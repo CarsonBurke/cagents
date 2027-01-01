@@ -79,6 +79,14 @@ impl TriggerRow {
         }
     }
 
+    /// Writes out the padding in what tells it apart too, for a person who
+    /// decides on it.
+    pub(super) fn write_out(&mut self) {
+        if let Some(apart) = crate::hidden_text::reveal_line(&self.apart) {
+            self.apart = apart;
+        }
+    }
+
     /// Adds a line beneath it.
     pub(super) fn note(&mut self, said: &str) {
         if !self.notes.is_empty() {
@@ -167,13 +175,7 @@ fn row<'a, Message: Clone + 'static>(
                 .spacing(space::XS),
         );
     if let Some(command) = command {
-        // It can go on without a place to break, and nothing of it may run past
-        // the edge.
-        let command = crate::design::body(command)
-            .wrapping(Wrapping::WordOrGlyph)
-            .font(cosmic::iced::Font::MONOSPACE)
-            .width(Length::Fill);
-        lines = lines.push(on_label_column(command));
+        lines = lines.push(on_label_column(super::bot_page::command_text(command)));
     }
     if !notes.is_empty() {
         lines = lines.push(on_label_column(crate::design::description(notes)));

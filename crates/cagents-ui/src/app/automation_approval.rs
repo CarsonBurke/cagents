@@ -574,29 +574,35 @@ fn command_question(
     former: Option<&crate::commands::Definition>,
     existing: &[crate::commands::Summary],
 ) -> String {
-    let name = command_name(proposal, former, existing);
-    match proposal.change {
-        crate::commands::Change::Create => format!("Save the command “{name}”?"),
-        crate::commands::Change::Edit { .. } => format!("Change the command “{name}”?"),
+    match (proposal.change, command_name(proposal, former, existing)) {
+        (crate::commands::Change::Create, _) => {
+            format!("Save the command “{}”?", proposal.definition.name)
+        }
+        (crate::commands::Change::Edit { .. }, Some(name)) => {
+            format!("Change the command “{name}”?")
+        }
+        // The name asked for may be another than it has.
+        (crate::commands::Change::Edit { .. }, None) => "Change a saved command?".to_owned(),
     }
 }
 
 /// The name the person knows the command of a request by: the one it has now,
 /// by the command list or else by `former`, what the request would replace.
+/// None while neither says.
 fn command_name<'a>(
     proposal: &'a crate::commands::Proposal,
     former: Option<&'a crate::commands::Definition>,
     existing: &'a [crate::commands::Summary],
-) -> &'a str {
-    let now = match proposal.change {
-        crate::commands::Change::Create => None,
+) -> Option<&'a str> {
+    match proposal.change {
+        crate::commands::Change::Create => Some(&proposal.definition.name),
         crate::commands::Change::Edit { command, .. } => existing
             .iter()
             .find(|row| row.id == command)
             .map(|row| &row.name)
-            .or(former.map(|former| &former.name)),
-    };
-    now.unwrap_or(&proposal.definition.name)
+            .or(former.map(|former| &former.name))
+            .map(String::as_str),
+    }
 }
 
 fn command_change_summary(
@@ -1051,7 +1057,11 @@ impl Cagents {
             Proposal::Command(command) => AutomationRequestProps {
                 id: command.id,
                 revision: command.revision,
-                heading: shown_line(command_question(command, None, &self.commands.rows)),
+                heading: shown_line(command_question(
+                    command,
+                    self.automation_approval.replaced.get(&command.id),
+                    &self.commands.rows,
+                )),
                 review_name: shown_line(format!(
                     "Review the request to save command {}",
                     command.definition.name
@@ -1791,7 +1801,7 @@ impl Cagents {
                 let definition = &command.definition;
                 let former = state.replaced.get(&command.id);
                 let review = crate::command_ui::CommandReview::new(
-                    command_name(command, former, &self.commands.rows),
+                    command_name(command, former, &self.commands.rows).unwrap_or_default(),
                     definition,
                     former,
                     &accounts,
@@ -1823,7 +1833,10 @@ impl Cagents {
                 (
                     command_question(command, former, &self.commands.rows),
                     asked,
-                    None,
+                    (command.requested.variants != definition.variants).then(|| {
+                        "Its permissions are limited to what the agent that asked may do."
+                            .to_owned()
+                    }),
                     warnings,
                     review.view(),
                     match &state.prompt.changes {
@@ -1841,16 +1854,26 @@ impl Cagents {
                 )
             }
         };
+        let (title, asked) = (shown.line(title), shown.line(asked));
+        // Names an agent wrote may be long, and written out far longer. Such a
+        // question scrolls with the rest rather than take the room of it.
+        let pinned = title.chars().count() + asked.chars().count() <= PINNED_QUESTION;
         let head = widget::column::with_children(vec![
-            design::title(shown.line(title))
+            design::title(title)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .width(Length::Fill)
                 .into(),
-            design::description(shown.line(asked)).into(),
+            design::description(asked).into(),
         ])
         .spacing(design::rhythm::TITLE_TO_DESCRIPTION)
         .width(Length::Fill);
-        let mut content = widget::column::with_capacity(cards.len() + 5).spacing(space::L);
+        let mut content = widget::column::with_capacity(cards.len() + 6).spacing(space::L);
+        let head = if pinned {
+            Some(head)
+        } else {
+            content = content.push(head);
+            None
+        };
         // Above everything it is said of.
         for warning in warnings {
             content = content.push(notice_warning(shown.line(warning)));
@@ -1913,14 +1936,14 @@ impl Cagents {
             .spacing(space::S);
         // The request scrolls; the decision stays in reach at any window size
         // and interface scale.
+        let (width, height) = (600.0, dialog_ui::MAX_HEIGHT);
         let overlay = dialog_ui::overlay(
-            dialog_ui::headed_scrolling_surface_with_actions(
-                head,
-                content,
-                controls,
-                600.0,
-                dialog_ui::MAX_HEIGHT,
-            ),
+            match head {
+                Some(head) => dialog_ui::headed_scrolling_surface_with_actions(
+                    head, content, controls, width, height,
+                ),
+                None => dialog_ui::scrolling_surface_with_actions(content, controls, width, height),
+            },
             (!state.deciding).then_some(dismiss),
             1.0,
         );
@@ -1934,6 +1957,10 @@ impl Cagents {
         )
     }
 }
+
+/// The most characters of a request's question and of who asks it that stay
+/// above what scrolls: a few lines in the smallest window.
+const PINNED_QUESTION: usize = 240;
 
 fn approval_control_id(generation: u64, role: &str) -> widget::Id {
     widget::Id::new(format!("automation-approval.{generation}.{role}"))
@@ -2824,6 +2851,8 @@ pub(super) mod tests {
         };
         automation.definition.prompt =
             "Read all of the saved request before deciding.\n".repeat(80);
+        // Each blank of its name after another is written out.
+        automation.definition.name = format!("Watch{}it", " ".repeat(150));
         let generation = app.automation_approval.generation;
         for role in ["dismiss", "decline", "approve"] {
             let geometry = |window| {
@@ -3441,6 +3470,11 @@ pub(super) mod tests {
             updated_at: 0,
             last_run_at: None,
         };
+        // Nor is the name it asks for taken for the one the command has.
+        assert_eq!(
+            command_question(&edit, None, &[]),
+            "Change a saved command?"
+        );
         assert_eq!(
             command_question(&edit, None, &[saved]),
             "Change the command “Release checklist”?"

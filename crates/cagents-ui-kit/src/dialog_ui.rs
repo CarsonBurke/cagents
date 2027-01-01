@@ -42,9 +42,19 @@ fn scroller<'a, M: 'a>(
 const SIDES: Padding = Padding {
     top: 0.0,
     bottom: 0.0,
-    left: space::L,
-    right: space::L - design::SCROLLBAR_GUTTER,
+    ..around_scrolling(space::L)
 };
+
+/// The padding of a surface around [`scrolling_with_actions`] that reads as
+/// `inset` on every side: the scrollbar's rail lies in the trailing one.
+pub const fn around_scrolling(inset: f32) -> Padding {
+    Padding {
+        top: inset,
+        bottom: inset,
+        left: inset,
+        right: inset - design::SCROLLBAR_GUTTER,
+    }
+}
 
 /// What stands still above or below a dialog's scrolled body, held off the
 /// trailing edge as the body's content is.
@@ -70,8 +80,8 @@ fn scrolled_body<'a, M: 'a>(
 }
 
 /// A list inside a dialog's body that scrolls on its own once it is taller
-/// than `max_height`, fading into the dialog at its edges. It is as wide as
-/// the body, so its scrollbar runs along the dialog's edge. Like the body
+/// than `max_height`, fading into the dialog at its edges. Its scrollbar runs
+/// along the body's trailing edge. Like the body
 /// around it, it keeps the dialog's text color.
 pub fn scrolled_region<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
@@ -179,7 +189,7 @@ fn surface_with_actions<'a, M: 'a>(
     let top = space::L - design::BORDER_WIDTH;
     let body = scrolling_with_actions(
         content,
-        beside_rail(actions, Padding::ZERO),
+        actions,
         Padding {
             top: if head.is_some() { space::M } else { top },
             bottom: space::M,
@@ -221,7 +231,8 @@ fn surface_with_actions<'a, M: 'a>(
 /// height and scrolls, fading at its edges into `fill`, the surface behind
 /// it. `padding` holds the content off the scrollbar's rail and scrolls with
 /// it. The pair is as tall as its parts, so short content leaves no gap
-/// above the actions.
+/// above the actions. Both end a rail's width short of the trailing edge, which
+/// [`around_scrolling`] makes up for.
 pub fn scrolling_with_actions<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     actions: impl Into<Element<'a, M>>,
@@ -230,7 +241,7 @@ pub fn scrolling_with_actions<'a, M: 'a>(
 ) -> Element<'a, M> {
     crate::interaction::footed(
         fading_scroll(content, padding, fill, Length::Shrink),
-        actions,
+        beside_rail(actions, Padding::ZERO),
     )
 }
 
@@ -247,7 +258,7 @@ pub fn scrolling_with_actions_at_bottom<'a, M: 'a>(
     // before the content is given the rest.
     widget::column::with_children(vec![
         fading_scroll(content, padding, fill, Length::Fill),
-        actions.into(),
+        beside_rail(actions, Padding::ZERO),
     ])
     .width(Length::Fill)
     .height(Length::Fill)

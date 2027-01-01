@@ -2150,7 +2150,7 @@ notification, unless you turned those off. **Review request** shows the bot much
 page will: what starts it, its project, where its runs open, agent, account, model
 and permissions, any command it runs first, and its instructions. Hidden characters
 are written out, such as `\u{200b}`. **Turn on** adds the bot,
-which then runs on its schedule; **Decline** adds nothing. The agent is told which you chose.
+which then runs whenever one of its triggers starts it; **Decline** adds nothing. The agent is told which you chose.
 
 You can also answer from a terminal:
 

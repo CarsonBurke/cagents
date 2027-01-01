@@ -119,8 +119,10 @@ impl RequestReview {
             None,
         )
         .map(|allows| crate::hidden_text::shown_line(&allows).into_owned());
+        let mut triggers = trigger_rows(definition, calendar);
+        triggers.iter_mut().for_each(TriggerRow::write_out);
         Self {
-            triggers: trigger_rows(definition, calendar),
+            triggers,
             facts,
             allows,
             revealed,
@@ -334,6 +336,18 @@ mod tests {
             label: Some("Deploy\u{202e}".into()),
         };
         assert!(review(&asked).revealed);
+
+        // Padding that the note speaks of is written out.
+        asked.definition.when = When::External {
+            label: Some("CI  nightly".into()),
+        };
+        let said = review(&asked);
+        assert!(said.revealed);
+        assert!(
+            said.lines()[0].contains("CI \\u{20}nightly"),
+            "{:?}",
+            said.lines()
+        );
 
         // That a command has several lines hides nothing.
         asked.definition.when = When::ShellCommand {

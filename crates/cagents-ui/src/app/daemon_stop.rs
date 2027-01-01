@@ -278,7 +278,7 @@ impl Application for DaemonStop {
             Padding::ZERO.bottom(space::L),
             crate::design::base,
         ))
-        .padding(space::XL)
+        .padding(super::dialog_ui::around_scrolling(space::XL))
         .width(Length::Fill)
         .height(Length::Fill)
         .into()

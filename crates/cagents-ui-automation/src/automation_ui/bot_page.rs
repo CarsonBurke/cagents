@@ -63,31 +63,23 @@ impl Fact {
         self
     }
 
-    /// Says that it takes the place of `was`: before the value where one line
-    /// has room for both, and beneath the name where not.
+    /// Says that it takes the place of `was`. [`Self::write_out`] decides where.
     pub(crate) fn in_place_of(mut self, was: String) -> Self {
-        let short = was.chars().count() + self.value.chars().count() <= CHANGE_ON_A_LINE;
-        if short && self.shape == Shape::Line {
-            self.was = Some(was);
-        } else {
-            self.detail = format!("Was {was}");
-        }
+        self.was = Some(was);
         self
     }
 
     /// Says `detail` beneath its name, after how it changed where that is
     /// there.
     pub(crate) fn explain(&mut self, detail: impl Into<String>) {
-        let detail = detail.into();
-        self.detail = if self.detail.is_empty() {
-            detail
-        } else {
-            format!("{}. {detail}", self.detail)
-        };
+        let said = std::mem::take(&mut self.detail);
+        self.detail = one_after_another(said, detail.into());
     }
 
     /// Writes out what doesn't show in its lines, and returns whether anything
-    /// didn't. A command is made with that written out.
+    /// didn't. A command is made with that written out. As written, what it
+    /// replaces stays before the value where one line has room for both, and
+    /// goes beneath the name where not, so that neither squeezes the other.
     pub(crate) fn write_out(&mut self) -> bool {
         use crate::hidden_text::{reveal, reveal_line};
         let value = match self.shape {
@@ -100,7 +92,10 @@ impl Fact {
             Shape::Text => reveal(&self.detail),
             Shape::Line | Shape::Command => reveal_line(&self.detail),
         };
-        let was = self.was.as_deref().and_then(reveal_line);
+        let was = self.was.as_deref().and_then(|was| match self.shape {
+            Shape::Text => reveal(was),
+            Shape::Line | Shape::Command => reveal_line(was),
+        });
         let hid = value.is_some() || detail.is_some() || was.is_some();
         if was.is_some() {
             self.was = was;
@@ -110,6 +105,15 @@ impl Fact {
         }
         if let Some(detail) = detail {
             self.detail = detail;
+        }
+        if let Some(was) = self.was.take() {
+            if self.shape == Shape::Line && columns(&was) + columns(&self.value) <= CHANGE_ON_A_LINE
+            {
+                self.was = Some(was);
+            } else {
+                let said = std::mem::take(&mut self.detail);
+                self.detail = one_after_another(format!("Was {was}"), said);
+            }
         }
         hid
     }
@@ -135,8 +139,24 @@ impl Fact {
     }
 }
 
-/// The most characters of what was and what is that share a line.
+/// The most columns of what was and what is that share a line.
 const CHANGE_ON_A_LINE: usize = 48;
+
+/// How many columns `text` takes at most, where a Latin letter takes one.
+fn columns(text: &str) -> usize {
+    text.chars()
+        .map(|character| if character.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// `first`, then `second` as a sentence of its own, where both say anything.
+fn one_after_another(first: String, second: String) -> String {
+    match (first.is_empty(), second.is_empty()) {
+        (true, _) => second,
+        (_, true) => first,
+        _ => format!("{first}. {second}"),
+    }
+}
 
 /// `facts` on a card, as Settings has its rows.
 pub(crate) fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
@@ -176,6 +196,17 @@ pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_
     )
 }
 
+/// A command as it runs, to read or to copy and look into. It can go on without
+/// a place to break, and nothing of it may run past the edge.
+pub(super) fn command_text<'a, Message: 'static>(command: Cow<'a, str>) -> Element<'a, Message> {
+    widget::selectable_text(command)
+        .size(crate::design::text_body())
+        .font(cosmic::iced::Font::MONOSPACE)
+        .wrapping(Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
 fn row_of<'a, Message: Clone + 'static>(
     name: &'static str,
     was: Option<Cow<'a, str>>,
@@ -184,16 +215,11 @@ fn row_of<'a, Message: Clone + 'static>(
     shape: Shape,
     provider: Option<Provider>,
 ) -> Setting<'a, Message> {
-    // A command can go on without a place to break, and nothing of it may run
-    // past the edge.
-    let value = crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
+    let written = |value| crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
     let value: Element<'a, Message> = match shape {
-        Shape::Line => value.into(),
-        Shape::Text => value.width(Length::Fill).into(),
-        Shape::Command => value
-            .font(cosmic::iced::Font::MONOSPACE)
-            .width(Length::Fill)
-            .into(),
+        Shape::Line => written(value).into(),
+        Shape::Text => written(value).width(Length::Fill).into(),
+        Shape::Command => command_text(value),
     };
     let value = match provider {
         Some(provider) => beside_provider(provider, value),

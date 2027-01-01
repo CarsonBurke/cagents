@@ -390,6 +390,32 @@ mod tests {
         );
         assert!(!review.revealed, "{:?}", review.lines());
 
+        // Nor are they where both are short.
+        described.description = "Ship.\nTag.".into();
+        let mut short = definition();
+        short.description = "Ship it.".into();
+        let review = CommandReview::new(
+            &former.name,
+            &short,
+            Some(&described),
+            &[],
+            &Models::default(),
+        );
+        assert!(!review.revealed, "{:?}", review.lines());
+        assert!(
+            review
+                .lines()
+                .contains(&"Description: Ship it. (Was Ship.\nTag.)".to_owned()),
+            "{:?}",
+            review.lines()
+        );
+
+        // What was there can't take the room of what would be.
+        let mut wide = definition();
+        wide.input_label = Some("版".repeat(40));
+        let said = lines(&changed, Some(&wide));
+        assert!(said.contains("Asks for: Version (Was 版"), "{said}");
+
         // The other way round, what goes is said too.
         let said = lines(&former, Some(&changed));
         assert!(said.contains("Asks for: Version → Nothing"), "{said}");
