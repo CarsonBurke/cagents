@@ -272,8 +272,6 @@ impl Cagents {
     /// narrower one must agree with.
     pub(super) fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
         self.note_chat_readings();
-        let protections =
-            projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
         projection_stage!("sidebar_channels", self.refresh_sidebar_channels());
         projection_stage!("decision_inbox", self.sync_decision_inbox_summary());
@@ -287,6 +285,8 @@ impl Cagents {
         }
         let worktree_owners =
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
+        let protections =
+            projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus

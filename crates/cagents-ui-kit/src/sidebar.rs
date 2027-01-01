@@ -2604,6 +2604,7 @@ impl SidebarWorktree {
     }
 
     /// Whether a folded query finds this row.
+    #[cfg(test)]
     pub(crate) fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }

@@ -863,6 +863,9 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         let state = tree.state.downcast_mut::<State>();
         state.focus_known = false;
         state.actions_settled = false;
+        if let Some(actions_layout) = state.actions_layout.as_mut() {
+            actions_layout.base_node = None;
+        }
         if let Kind::Reorder {
             ids,
             disabled,

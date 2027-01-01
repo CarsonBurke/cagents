@@ -15685,7 +15685,8 @@ fn cached_project_list_layout_matches_a_fresh_layout_through_hover_and_focus() {
 
     // Keyboard focus onto a project header reveals its commands too. The
     // window moves focus with an operation, which has no shell, and then
-    // redraws: that redraw must ask for the layout that reveals them.
+    // redraws: that redraw narrows the base row locally without invalidating
+    // the surrounding retained subtree layout.
     let focus = selection_row_focus_id(SelectionRow::Project(project_id(1)));
     for (element, tree, node) in [
         (&mut cached, &mut cached_tree, &cached_node),
@@ -15708,8 +15709,20 @@ fn cached_project_list_layout_matches_a_fresh_layout_through_hover_and_focus() {
             &mut shell,
             &viewport,
         );
-        assert!(shell.is_layout_invalid(), "the redraw after focus relays");
+        assert!(
+            !shell.is_layout_invalid(),
+            "focus reveal updates the header base layout locally without full-list relayout"
+        );
     }
+    let focused_local = header(&mut cached, &mut cached_tree, &cached_node);
+    assert_eq!(
+        focused_local,
+        header(&mut fresh, &mut fresh_tree, &fresh_node)
+    );
+    assert!(
+        focused_local.width < resting.width,
+        "focus reveals the header's commands locally: {resting:?} {focused_local:?}"
+    );
     cached_node = cached
         .as_widget_mut()
         .layout(&mut cached_tree, &renderer, &limits);

@@ -2965,11 +2965,11 @@ impl Member {
 
     fn focus_id(self, project: &SidebarProject) -> Id {
         match self {
-            Self::Channel(at) => project.channels[at].chrome.open_id.clone(),
+            Self::Channel(at) => project.channels[at].open_id.clone(),
             Self::Worktree(at) => {
                 worktree_row_id("worktree.open", project.id, project.worktrees[at].id)
             }
-            Self::Card(at) => project.panes[at].chrome.open_id.clone(),
+            Self::Card(at) => project.panes[at].open_id.clone(),
         }
     }
 }
