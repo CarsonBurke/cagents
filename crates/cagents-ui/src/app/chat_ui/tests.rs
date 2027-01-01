@@ -36589,7 +36589,8 @@ fn a_chat_view_reads_its_account_choices_without_resolving_account_homes() {
     }
     assert_eq!(
         offered(&app),
-        [Account::system(Provider::Codex).id(), work.clone()]
+        [work.clone(), Account::system(Provider::Codex).id()],
+        "by name, where \"Codex's own login\" follows the fixture's address"
     );
     assert_eq!(
         account_ui::home_resolutions(),
@@ -36602,7 +36603,7 @@ fn a_chat_view_reads_its_account_choices_without_resolving_account_homes() {
     let personal = app.account_ui.add_managed_fixture(Provider::Codex, 107);
     assert_eq!(
         offered(&app),
-        [Account::system(Provider::Codex).id(), work, personal]
+        [work, personal, Account::system(Provider::Codex).id()]
     );
 }
 
