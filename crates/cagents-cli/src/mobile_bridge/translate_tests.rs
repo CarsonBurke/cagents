@@ -1533,6 +1533,38 @@ fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
     assert_eq!(ended.catalog.unwrap().permission_modes, usual);
 }
 
+/// Antigravity is started again for a mode once nothing runs, which a subagent
+/// can outlast the turn with.
+#[test]
+fn a_mode_that_waits_for_a_subagent_does_not_speak_of_a_turn() {
+    let mut held = snapshot(Vec::new());
+    held.busy = true;
+    held.capabilities.permission_modes = vec!["default".into(), "bypassPermissions".into()];
+    held.permission_mode = Some("default".into());
+    held.next_permission_mode = Some("bypassPermissions".into());
+    held.subagents = vec![chat::Subagent {
+        id: "child".into(),
+        kind: "agent".into(),
+        description: String::new(),
+        status: chat::ToolStatus::Running,
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        background: true,
+        items: Vec::new(),
+    }];
+    let told = |held: &chat::Snapshot| {
+        let catalog = catalog(held, cagents::agent::Provider::Antigravity);
+        catalog.permission_modes[0].description.clone()
+    };
+    assert_eq!(told(&held), "In force until this turn ends");
+    held.busy = false;
+    assert_eq!(
+        told(&held),
+        "Ask before edits stays until the work under way ends."
+    );
+}
+
 #[test]
 fn the_state_says_what_the_composer_can_do() {
     let mut snapshot = snapshot(Vec::new());

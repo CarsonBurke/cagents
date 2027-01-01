@@ -765,7 +765,8 @@ fn mode_until_turn_ends(
     let keeps =
         chat::permission_mode::turn_keeps(provider, now, next, snapshot.granted_access.as_ref())?;
     Some(match now {
-        Some(now) if snapshot.granted_access.is_some() => (now, keeps.into()),
+        // Work that outlasts the turn can be all that keeps it.
+        Some(now) if snapshot.granted_access.is_some() || !snapshot.busy => (now, keeps.into()),
         Some(now) => (now, chat::permission_mode::UNTIL_TURN_ENDS.into()),
         None => (next, keeps.into()),
     })
