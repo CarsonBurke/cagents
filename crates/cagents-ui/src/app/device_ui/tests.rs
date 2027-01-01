@@ -6586,8 +6586,15 @@ fn clicking_listed_file_closes_dialog_and_opens_repository_pane() {
     crate::interaction::forget_presses_for_test();
     let opener = widget::Id::new(MENU_CONTROL_ID);
 
-    for name in ["notes.txt", "chart.png", "blob.bin"] {
+    for (directory, name) in [
+        ("/remote/project", "notes.txt"),
+        ("/remote/project", "chart.png"),
+        ("/remote/project", "blob.bin"),
+        ("/", "etc"),
+    ] {
         let mut app = listed_files();
+        app.device_ui.directory = directory.into();
+        app.device_ui.path = directory.into();
         app.input_focus.dialog_opener = Some(opener.clone());
         let task = app.update_device(Action::Read(name.into()));
         assert!(!app.device_ui.open, "{name} should close the dialog");
@@ -6603,19 +6610,22 @@ fn clicking_listed_file_closes_dialog_and_opens_repository_pane() {
         let card = app.card_state(focused).expect("card state exists");
         match &card.kind {
             CardKind::Repository(view) => {
-                assert_eq!(view.repository, Path::new("/remote/project"));
-                assert_eq!(view.worktree, Path::new("/remote/project"));
+                assert_eq!(view.repository, Path::new(directory));
+                assert_eq!(view.worktree, Path::new(directory));
                 assert_eq!(view.selected_file.as_deref(), Some(Path::new(name)));
             }
             other => panic!("expected Repository card for {name}, got {other:?}"),
         }
-        assert!(
-            !super::super::tests::task_focuses_unheld(task, &opener),
-            "{name} must not bounce focus back to dialog_opener"
+        let pane_focus = app.card_keyboard_focus(focused);
+        assert_eq!(
+            super::super::tests::task_focuses_from(task, &pane_focus, &opener),
+            (true, false),
+            "{name} should focus the opened pane and not bounce back to dialog_opener"
         );
     }
 
-    // Invalid/traversal paths, non-absolute directory, and closed dialog do nothing.
+    // Invalid/traversal paths, non-absolute directory, non-Files dialog modes,
+    // modal-over-dialog, and closed dialog do nothing.
     for invalid in [
         "",
         ".",
@@ -6640,6 +6650,34 @@ fn clicking_listed_file_closes_dialog_and_opens_repository_pane() {
     assert!(app.device_ui.open, "empty directory keeps dialog open");
     assert_eq!(app.durable.cards.len(), before_cards);
 
+    for (label, mutate) in [
+        (
+            "choosing",
+            (|app: &mut Cagents| app.device_ui.choosing = true) as fn(&mut Cagents),
+        ),
+        ("configure", |app: &mut Cagents| {
+            app.device_ui.configure = true
+        }),
+        ("changes panel", |app: &mut Cagents| {
+            app.device_ui.panel = Panel::Changes
+        }),
+        ("modal over dialog", |app: &mut Cagents| {
+            app.dialogs.transient_work_close = Some(window::Id::unique());
+        }),
+    ] {
+        let mut app = listed_files();
+        mutate(&mut app);
+        let before_cards = app.durable.cards.len();
+        drop(app.update_device(Action::Read("notes.txt".into())));
+        assert!(app.device_ui.open, "{label} should ignore Action::Read");
+        assert_eq!(app.durable.cards.len(), before_cards);
+        drop(app.update_device(Action::OpenListedInSystemApp("notes.txt".into())));
+        assert!(
+            app.external_opens.device_file_opens.is_empty(),
+            "{label} should ignore Action::OpenListedInSystemApp"
+        );
+    }
+
     let mut app = listed_files();
     app.device_ui.open = false;
     let before_cards = app.durable.cards.len();
@@ -6663,25 +6701,35 @@ fn clicking_listed_file_closes_dialog_and_opens_repository_pane() {
 }
 
 /// `RepositoryAction::OpenInSystemApp` copies the selected remote file with
-/// `asker = Some(card)`, ignores local panes, and refuses panes on another
-/// device via `refuse_card_elsewhere`.
+/// `asker = Some(card)`, ignores local and non-openable panes (`None`,
+/// `Loading`, `Failed`, `NotRegularFile`, `Symlink`), and refuses panes on
+/// another device via `refuse_card_elsewhere`.
 #[test]
 fn repository_open_in_system_app_copies_remote_file_and_respects_device_refusal() {
     use crate::repository_widget::{FileHost, RepositoryRuntime, SelectedDevice};
+    use cagents_ui_kit::editor::{
+        FileContent, FileIoError, LinkRefusal, LoadedFile, ReadOnlyReason,
+    };
 
-    let make_pane = |app: &mut Cagents, remote: bool| -> CardId {
+    let make_pane = |app: &mut Cagents,
+                     remote: bool,
+                     load: Option<Result<FileContent, FileIoError>>|
+     -> CardId {
         let card = CardId::new();
-        let view = RepositoryView {
-            project: ProjectId::new(),
-            repository: "/remote/project".into(),
-            worktree: "/remote/project".into(),
-            selected_file: Some("report.pdf".into()),
-            reveal: None,
-        };
-        let mut runtime = RepositoryRuntime::new_directory(view.clone());
+        let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "report.pdf");
         if remote {
             runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
         }
+        if let Some(result) = load {
+            drop(runtime.update(RepositoryAction::FileLoaded {
+                identity,
+                result: result.map(|content| LoadedFile {
+                    source: "report.pdf".into(),
+                    content,
+                }),
+            }));
+        }
+        let view = runtime.descriptor.clone();
         app.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
         let state = CardState {
@@ -6696,9 +6744,13 @@ fn repository_open_in_system_app_copies_remote_file_and_respects_device_refusal(
         card
     };
 
-    // Remote pane: opens in system app with asker = Some(card).
+    // Remote openable pane (`ReadOnly(Binary)`): copies with `asker = Some(card)`.
     let mut app = super::super::tests::context_inspector_test_app(false);
-    let remote_card = make_pane(&mut app, true);
+    let remote_card = make_pane(
+        &mut app,
+        true,
+        Some(Ok(FileContent::ReadOnly(ReadOnlyReason::Binary))),
+    );
     drop(
         app.update(Message::Repository(RepositoryAction::OpenInSystemApp {
             card: remote_card,
@@ -6711,13 +6763,17 @@ fn repository_open_in_system_app_copies_remote_file_and_respects_device_refusal(
         .values()
         .next()
         .unwrap();
-    assert_eq!(open.source.path(), Path::new("/remote/project/report.pdf"));
+    assert_eq!(open.source.path(), Path::new("/repo/report.pdf"));
     assert_eq!(open.asker, Some(remote_card));
     assert!(!open.in_dialog);
 
     // Local pane: does not start a remote device copy.
     let mut app = super::super::tests::context_inspector_test_app(false);
-    let local_card = make_pane(&mut app, false);
+    let local_card = make_pane(
+        &mut app,
+        false,
+        Some(Ok(FileContent::ReadOnly(ReadOnlyReason::Binary))),
+    );
     drop(
         app.update(Message::Repository(RepositoryAction::OpenInSystemApp {
             card: local_card,
@@ -6725,9 +6781,62 @@ fn repository_open_in_system_app_copies_remote_file_and_respects_device_refusal(
     );
     assert!(app.external_opens.device_file_opens.is_empty());
 
+    // Remote pane with DocumentState::None (no selected file loaded): ignored.
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let empty_card = CardId::new();
+    let empty_view = RepositoryView {
+        project: ProjectId::new(),
+        repository: "/remote/project".into(),
+        worktree: "/remote/project".into(),
+        selected_file: Some("report.pdf".into()),
+        reveal: None,
+    };
+    let mut empty_runtime = RepositoryRuntime::new_directory(empty_view.clone());
+    empty_runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    app.cards
+        .insert(empty_card, CardRuntime::Repository(Box::new(empty_runtime)));
+    Arc::make_mut(&mut app.durable).cards.push(CardState {
+        id: empty_card,
+        generation: app.durable.generation,
+        title: "report.pdf".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Repository(empty_view),
+    });
+    drop(
+        app.update(Message::Repository(RepositoryAction::OpenInSystemApp {
+            card: empty_card,
+        })),
+    );
+    assert!(app.external_opens.device_file_opens.is_empty());
+
+    // Remote panes in Loading, Failed, NotRegularFile, or Symlink state: ignored.
+    for state in [
+        None,
+        Some(Err(FileIoError::Device("offline".into()))),
+        Some(Ok(FileContent::ReadOnly(ReadOnlyReason::NotRegularFile))),
+        Some(Ok(FileContent::ReadOnly(ReadOnlyReason::Symlink {
+            target: PathBuf::from("/etc/hosts"),
+            refusal: LinkRefusal::LeavesWorktree,
+        }))),
+    ] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let card = make_pane(&mut app, true, state);
+        drop(
+            app.update(Message::Repository(RepositoryAction::OpenInSystemApp {
+                card,
+            })),
+        );
+        assert!(app.external_opens.device_file_opens.is_empty());
+    }
+
     // Pane on another device: refused via refuse_card_elsewhere.
     let mut app = super::super::tests::context_inspector_test_app(false);
-    let away_card = make_pane(&mut app, true);
+    let away_card = make_pane(
+        &mut app,
+        true,
+        Some(Ok(FileContent::ReadOnly(ReadOnlyReason::Binary))),
+    );
     super::super::device_keys::place_card_on(
         &mut app,
         away_card,

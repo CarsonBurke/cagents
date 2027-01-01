@@ -939,9 +939,7 @@ impl Cagents {
                     return Task::none();
                 }
                 let (close_overflow, path) = match self.cards.get_mut(&card) {
-                    Some(CardRuntime::Repository(runtime))
-                        if runtime.files_on_device() && !runtime.is_saving() =>
-                    {
+                    Some(CardRuntime::Repository(runtime)) if runtime.can_open_in_system_app() => {
                         let close_overflow = repository_task(
                             runtime.update(RepositoryAction::OpenInSystemApp { card }),
                         );

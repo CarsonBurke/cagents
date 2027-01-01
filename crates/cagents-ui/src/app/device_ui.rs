@@ -3025,7 +3025,7 @@ impl Cagents {
                 }
             }
             Action::OpenListedInSystemApp(name) => {
-                if !self.device_ui.open || self.modal_over_form_dialogs() {
+                if !self.device_files_list_active() {
                     return Task::none();
                 }
                 // A file the listing shows. A linked file stays unopened:
@@ -3128,7 +3128,7 @@ impl Cagents {
             }
             Action::Visit(path) => Some(Operation::List { path }),
             Action::Read(path) => {
-                if !self.device_ui.open || self.modal_over_form_dialogs() {
+                if !self.device_files_list_active() {
                     return Task::none();
                 }
                 let mut components = path.components();
@@ -3476,6 +3476,18 @@ impl Cagents {
         } else {
             started
         }
+    }
+
+    /// Whether the Device files dialog is actively showing its Files list,
+    /// without a sub-page or modal covering it.
+    fn device_files_list_active(&self) -> bool {
+        self.device_ui.open
+            && !self.modal_over_form_dialogs()
+            && !self.device_ui.choosing
+            && !self.device_ui.configure
+            && self.device_ui.comparison.is_none()
+            && self.device_ui.worktree_source.is_none()
+            && self.device_ui.panel == Panel::Files
     }
 
     pub(super) fn check_device_project_pick_registry(&mut self) -> Task<Message> {

@@ -19845,7 +19845,8 @@ fn remote_read_only_panes_and_file_menu_offer_open_in_system_app() {
         );
     }
 
-    // Remote NotRegularFile keeps "Open in Device files" (not system app).
+    // Remote NotRegularFile keeps "Open in Device files" (not system app) in
+    // both the placeholder and the file menu.
     let (card, not_regular) = open_read_only(true, "subdir", ReadOnlyReason::NotRegularFile);
     let labels = element_labels(view(card, &not_regular));
     assert!(
@@ -19858,8 +19859,15 @@ fn remote_read_only_panes_and_file_menu_offer_open_in_system_app() {
             .any(|label| label == "Open in this computer's app"),
         "{labels:?}"
     );
+    assert!(
+        !menu_labels(card, &not_regular)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "NotRegularFile must omit Open in this computer's app from file_menu"
+    );
 
-    // Remote Symlink keeps read-only placeholder without system-app button.
+    // Remote Symlink keeps read-only placeholder without system-app button or
+    // file menu entry.
     let (card, symlink) = open_read_only(
         true,
         "escape.txt",
@@ -19874,6 +19882,84 @@ fn remote_read_only_panes_and_file_menu_offer_open_in_system_app() {
             .iter()
             .any(|label| label == "Open in this computer's app"),
         "{labels:?}"
+    );
+    assert!(
+        !menu_labels(card, &symlink)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "Symlink must omit Open in this computer's app from file_menu"
+    );
+
+    // Remote Loading and Failed panes omit "Open in this computer's app".
+    let card = CardId::new();
+    let (mut loading_or_failed, identity) = RepositoryRuntime::selection_fixture(card, "gone.txt");
+    loading_or_failed.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    assert!(
+        !menu_labels(card, &loading_or_failed)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "Loading pane must omit Open in this computer's app"
+    );
+    drop(loading_or_failed.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Err(FileIoError::Device("offline".into())),
+    }));
+    assert!(
+        !menu_labels(card, &loading_or_failed)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "Failed pane must omit Open in this computer's app"
+    );
+
+    // Remote Image and Pdf panes offer "Open in this computer's app" in file_menu.
+    let card = CardId::new();
+    let (mut image_pane, identity) = RepositoryRuntime::selection_fixture(card, "chart.png");
+    image_pane.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    drop(image_pane.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "chart.png".into(),
+            content: FileContent::Image {
+                width: 2,
+                height: 1,
+                file_bytes: 70,
+                has_transparency: false,
+                tiles: vec![crate::editor::ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    rgba: vec![255u8; 8].into(),
+                }],
+            },
+        }),
+    }));
+    assert!(
+        menu_labels(card, &image_pane)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "remote Image pane should offer Open in this computer's app"
+    );
+
+    let card = CardId::new();
+    let (mut pdf_pane, identity) = RepositoryRuntime::selection_fixture(card, "report.pdf");
+    pdf_pane.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    drop(pdf_pane.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "report.pdf".into(),
+            content: FileContent::Pdf {
+                pages: 2,
+                page: rendered_document_page(0, 2).page,
+                copy: None,
+            },
+        }),
+    }));
+    assert!(
+        menu_labels(card, &pdf_pane)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "remote Pdf pane should offer Open in this computer's app"
     );
 
     // File menu includes "Open in this computer's app" only for remote panes

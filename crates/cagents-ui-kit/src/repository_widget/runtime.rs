@@ -5545,6 +5545,26 @@ impl RepositoryRuntime {
         !self.standalone && self.selected.is_some() && !self.is_saving()
     }
 
+    /// Whether the pane's selected file can be copied from its device and
+    /// opened in this computer's default app.
+    pub fn can_open_in_system_app(&self) -> bool {
+        if !self.files_on_device() || self.selected_path().is_none() || self.is_saving() {
+            return false;
+        }
+        match &self.document {
+            DocumentState::Editable(_)
+            | DocumentState::Image { .. }
+            | DocumentState::Pdf { .. } => true,
+            DocumentState::ReadOnly { reason, .. } => !matches!(
+                reason,
+                ReadOnlyReason::NotRegularFile | ReadOnlyReason::Symlink { .. }
+            ),
+            DocumentState::None | DocumentState::Loading { .. } | DocumentState::Failed { .. } => {
+                false
+            }
+        }
+    }
+
     /// Whether the open buffer reads as Markdown, by its name, its content or
     /// the reader's choice.
     pub fn reads_as_markdown(&self) -> bool {

@@ -1156,7 +1156,7 @@ pub(super) fn file_menu<'a, M: Clone + 'static>(
         )]);
     }
     let mut external = Vec::new();
-    if runtime.files_on_device() && runtime.selected_path().is_some() && !runtime.is_saving() {
+    if runtime.can_open_in_system_app() {
         external.push(command(
             Icon::PopOut.handle(),
             "Open in this computer's app".to_owned(),
@@ -2002,7 +2002,7 @@ pub(super) fn editor_surface<'a>(
         )
         .into(),
         DocumentState::ReadOnly { path, reason } => {
-            read_only_state(card, path, reason, runtime.files_on_device())
+            read_only_state(card, path, reason, runtime.can_open_in_system_app())
         }
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
@@ -6519,7 +6519,7 @@ fn read_only_state(
     card: CardId,
     path: &Path,
     reason: &ReadOnlyReason,
-    files_on_device: bool,
+    can_open_in_system_app: bool,
 ) -> Element<'static, RepositoryAction> {
     let title = match reason {
         ReadOnlyReason::Image(_)
@@ -6535,12 +6535,7 @@ fn read_only_state(
         _ => "Read-only file",
     };
     let detail = read_only_detail(path, reason);
-    if files_on_device
-        && !matches!(
-            reason,
-            ReadOnlyReason::NotRegularFile | ReadOnlyReason::Symlink { .. }
-        )
-    {
+    if can_open_in_system_app {
         return crate::ui_controls::placeholder(title)
             .icon(Icon::Info)
             .detail(detail)
