@@ -104,7 +104,7 @@ pub use icon_button::{
 pub use labeled_controls::labeled_controls;
 pub use labelled::{labelled, spoken};
 pub use leading::{among_rows, empty_icon_slot, file_line, icon_slot, leading, on_label_column};
-pub use list_row::{ListRow, list_row, row_label};
+pub use list_row::{ListRow, list_row, row_button, row_label};
 pub use multi_select::{
     Changed, Chosen, MultiOption, MultiSelect, MultiSelectAction, MultiSelectState, multi_select,
 };

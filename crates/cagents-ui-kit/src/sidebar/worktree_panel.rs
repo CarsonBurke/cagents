@@ -6,7 +6,7 @@ use crate::design::list;
 use crate::interaction::{
     Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control,
 };
-use crate::ui_controls::among_rows;
+use crate::ui_controls::{among_rows, row_button};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -1767,7 +1767,7 @@ fn panel_section<'a>(
     body: impl FnOnce() -> Element<'a, SidebarAction>,
 ) -> Element<'a, SidebarAction> {
     let parts = SectionHeader::new(key, section, count, expanded, modal_open);
-    let row = button::custom(
+    let row = row_button(
         widget::row::with_children(vec![
             crate::ui_controls::FadeText::heading(parts.title).into(),
             parts.count.map_or_else(
@@ -1778,15 +1778,10 @@ fn panel_section<'a>(
             crate::ui_controls::icon_slot(parts.icon.handle().icon().size(design::ROW_ICON_SIZE)),
         ])
         .align_y(Alignment::Center)
-        .spacing(space::XS)
-        .height(Length::Fill),
+        .spacing(space::XS),
     )
-    .class(sidebar_button_style(false))
     .id(id)
     .name(parts.title)
-    .padding([0.0, list::INSET])
-    .height(Length::Fixed(PANEL_ROW_HEIGHT))
-    .width(Length::Fill)
     .on_press_maybe(parts.toggle);
     let header = RowInteraction::listed(
         // Its name and whether it is open say what the tip does.
@@ -5265,13 +5260,10 @@ fn commit_changes_section<'a>(
                 ));
             }
             if entries.len() > changes.visible_files {
-                let more = button::custom(design::caption(format!(
+                let more = row_button(design::caption(format!(
                     "Show more files ({} remaining)",
                     entries.len() - changes.visible_files
                 )))
-                .class(sidebar_button_style(false))
-                .padding([0.0, list::INSET])
-                .height(PANEL_ROW_HEIGHT)
                 .on_press_maybe(gated(
                     SidebarAction::ShowMoreCommitFiles {
                         key: key.clone(),
@@ -5369,14 +5361,11 @@ fn history_section_scoped<'a>(
         || {
             // The first page is not "more": labelling it that way while the list is
             // empty hides that nothing has been asked for yet.
-            button::custom(design::caption(if source.history.is_empty() {
+            row_button(design::caption(if source.history.is_empty() {
                 format!("Load {HISTORY_PAGE_SIZE} commits")
             } else {
                 format!("Load {HISTORY_PAGE_SIZE} more commits")
             }))
-            .class(sidebar_button_style(false))
-            .padding([0.0, list::INSET])
-            .height(PANEL_ROW_HEIGHT)
             .id(scope.id(
                 &source.chrome.more_history_id,
                 "panel.history.more",
@@ -5512,23 +5501,17 @@ fn styled_panel_row<'a>(
     modal_open: bool,
     tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
-    let row: Element<'a, SidebarAction> = button::custom(
-        crate::ui_controls::file_line(
-            depth,
-            icon,
-            widget::row::with_children(parts)
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-        )
-        .height(Length::Fill),
-    )
+    let row: Element<'a, SidebarAction> = row_button(crate::ui_controls::file_line(
+        depth,
+        icon,
+        widget::row::with_children(parts)
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
+    ))
     .class(style)
     .name(name)
     .selected(selected)
     .current(selected)
-    .padding([0.0, list::INSET])
-    .height(Length::Fixed(PANEL_ROW_HEIGHT))
-    .width(Length::Fill)
     .on_press_maybe(action.and_then(|action| gated(action, modal_open)))
     .into();
     // Each row's accessible name already states the path, so the tooltip's

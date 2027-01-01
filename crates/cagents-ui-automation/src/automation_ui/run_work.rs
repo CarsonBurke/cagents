@@ -146,11 +146,21 @@ fn work_row(item: &WorkItem) -> Element<'_, Action> {
             .on_press(Action::OpenLink(url.clone()))
             .into(),
         // Its changes are read in its chat, which Open agent opens.
-        WorkItem::Worktree { branch, facts } => widget::column::with_capacity(2)
-            .push(crate::design::body(branch.as_str()))
-            .push(crate::design::caption(facts.as_str()))
-            .padding([space::XS, crate::design::list::INSET])
-            .into(),
+        // Not pressed, so what it says wraps rather than fades.
+        WorkItem::Worktree { branch, facts } => crate::ui_controls::leading(
+            Some(
+                crate::ui_controls::Icon::Worktree
+                    .handle()
+                    .icon()
+                    .size(crate::design::ROW_ICON_SIZE)
+                    .into(),
+            ),
+            widget::column::with_capacity(2)
+                .push(crate::design::body(branch.as_str()))
+                .push(crate::design::caption(facts.as_str())),
+        )
+        .padding([space::XS, crate::design::list::INSET])
+        .into(),
     }
 }
 
