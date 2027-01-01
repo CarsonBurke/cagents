@@ -429,9 +429,13 @@ fn tab_fixture(count: usize, width: f32) -> Cagents {
 fn close_last_tab(app: &mut Cagents) {
     let durable = Arc::make_mut(&mut app.durable);
     durable.cards.remove(durable.cards.len() - 1);
-    let width = app.workspace.viewport_width();
+    // The window stays as wide, while the strip takes the room the gaps of
+    // panes side by side had.
+    let window = app.untiled_strip_width() + app.trailing_edge_inset();
     app.workspace = Cagents::rebuild_workspace(&app.durable);
-    app.workspace.resize_viewport(width);
+    let padding = app.strip_padding(app.pane_tiling());
+    app.workspace
+        .resize_viewport(window - padding.left - padding.right);
     drop(app.sync_chrome());
 }
 
