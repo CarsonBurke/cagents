@@ -208,7 +208,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::OpenBrowserInSystem(_)
         | Message::OpenLink(..)
         | Message::OpenDocumentLink(..)
-        | Message::PreviewLocalFile(_)
+        | Message::OpenPageInBrowser(_)
         | Message::OpenTerminalOutput(_)
         | Message::NewBrowser
         | Message::RetryCard(_)
@@ -553,7 +553,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
             | Message::OpenDocumentLink(..)
-            | Message::PreviewLocalFile(_)
+            | Message::OpenPageInBrowser(_)
             | Message::ChatUi(chat_ui::Action::OpenUrl(_) | chat_ui::Action::ReviewTurnEdits(_))
             | Message::PullRequestUi(
                 pull_request_ui::Action::Open { .. }

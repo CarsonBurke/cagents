@@ -5474,6 +5474,50 @@ fn a_failed_copy_withdraws_its_progress_from_the_window() {
     );
 }
 
+/// A page on another computer can't be read by the integrated browser, so it is
+/// copied here for the system's, and the button is there all the same.
+#[test]
+fn a_page_opens_in_the_browser_whichever_computer_has_it() {
+    use crate::repository_widget::{FileHost, RepositoryRuntime, SelectedDevice};
+
+    for (name, remote, offered) in [
+        ("report.html", true, true),
+        ("report.HTM", false, true),
+        ("report.rs", true, false),
+    ] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let card = app.workspace.focused().unwrap();
+        let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, name);
+        if remote {
+            runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+        }
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        let names =
+            super::super::context_sections::tests::names_in(app.card_view(card, true, false));
+        assert_eq!(
+            names.iter().any(|drawn| drawn == "Open in browser"),
+            offered,
+            "{name}: {names:?}"
+        );
+        if !offered {
+            continue;
+        }
+        drop(app.update(Message::OpenPageInBrowser(card)));
+        let copied: Vec<_> = app
+            .external_opens
+            .device_file_opens
+            .values()
+            .map(|open| open.source.path().to_owned())
+            .collect();
+        if remote {
+            assert_eq!(copied, [Path::new("/repo").join(name)]);
+        } else {
+            assert!(copied.is_empty(), "this computer's page is opened in place");
+        }
+    }
+}
+
 /// The process waits for a copy's read of the device, which can take half an
 /// hour for a large file, so closing the pane it was opened from ends that one
 /// and leaving the window ends them all.
