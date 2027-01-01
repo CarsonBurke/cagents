@@ -18,6 +18,7 @@ import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.WaitingFor
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -251,6 +252,16 @@ class AttentionInboxTest {
         assertTrue(dismissed.isEmpty())
         val again = reworded.copy(failure = "Usage limit reached")
         assertEquals(Ask.Problem, AttentionInbox.of(listOf(again), emptyList(), dismissed).failed.single().ask)
+    }
+
+    @Test
+    fun anAutoResumingUsageWaitIsNotFlaggedAsAFailedProblem() {
+        val waiting = session("wait", Activity.Idle, 1, failure = "Usage limit reached")
+            .copy(limit = SessionLimit(1_000, goesOn = true))
+        val stuck = session("stuck", Activity.Idle, 2, failure = "Usage limit reached")
+            .copy(limit = SessionLimit(1_000, goesOn = false))
+        val inbox = AttentionInbox.of(listOf(waiting, stuck), emptyList())
+        assertEquals(listOf("problem/stuck"), inbox.failed.map { it.key })
     }
 
     @Test

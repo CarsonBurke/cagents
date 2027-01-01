@@ -19,7 +19,7 @@ pub struct ModelsArgs {
     /// Also accepts `list` or `ls` as in `cagents model list`.
     #[arg(value_name = "QUERY")]
     pub query: Vec<String>,
-    /// Only show models for this provider (claude, codex, agy, muse or omp).
+    /// Only show models for this provider (claude, codex, agy, muse, opencode or omp).
     #[arg(long, value_parser = super::agents::parse_provider)]
     pub provider: Option<Provider>,
     /// Only show models offered by this account; see `cagents account list`.

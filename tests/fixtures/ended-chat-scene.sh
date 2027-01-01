@@ -60,6 +60,17 @@
 #   paused-end-up   after scrolling back in it
 #   paused-end-down after scrolling down to its end again
 #
+# With `antigravity` a long Antigravity chat is ended the first way, in a
+# session started with --acp, and nothing is sent. Each window is opened as an
+# update opens it, which takes up the agents that run and starts none. Shots:
+#
+#   agy          the chat, its agent gone, with nothing pressed
+#   agy-back     after scrolling back
+#   agy-start    after pressing Home
+#   agy-unread   opened again while its saved conversation can't be opened
+#   agy-retried  after pressing Retry once it can
+#   agy-gone     opened again with the saved conversation deleted
+#
 # What the window showed goes to logs/ended-SIDE.txt in the task.
 set -euo pipefail
 trap 'echo "ended-chat-scene: line $LINENO failed" >&2' ERR
@@ -242,13 +253,18 @@ if [ "${1:-}" = paused ]; then
     exit
 fi
 
+provider=(claude --model haiku) prompt='Tidy the documentation'
+if [ "${1:-}" = antigravity ]; then
+    provider=(agy) prompt='Take the long way round'
+    echo 150 >"$fx/acp/agy/long-steps"
+fi
 reply 'The documentation is tidy. Two pages had old links, and both are fixed.'
 evidence cli project open "$project" >/dev/null
 channel=$(evidence cli --json channel spawn --repository "$project" --title 'Tidy the docs' |
     jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
-evidence cli agent spawn --provider claude --model haiku --surface chat \
+evidence cli agent spawn --provider "${provider[@]}" --surface chat \
     --repository "$project" --channel "$channel" --name docs \
-    --prompt 'Tidy the documentation' >/dev/null
+    --prompt "$prompt" >/dev/null
 sleep 6
 press 'Open channel Tidy the docs'
 
@@ -278,14 +294,73 @@ if [ "${1:-}" = abort ]; then
     exit
 fi
 
+# leave: closes the window, and ends the daemon and what it runs.
+leave() {
+    # The window first: native-evidence takes one that is killed for a failure.
+    evidence nested niri msg action close-window >/dev/null
+    # That the first window exited is still noted once another is open.
+    if [ -n "${opened:-}" ]; then
+        timeout 60 tail --pid="$opened" -f /dev/null
+    else
+        timeout 60 bash -c 'until [ -f "$1" ]; do sleep 0.2; done' - "$CAGENTS_EVIDENCE_TASK/session/app-exited"
+    fi
+    end_agent all
+    sleep 1
+}
+# come_back [OPTION]: opens the window again with that option, and the chat in
+# it.
+come_back() {
+    nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch "$@" \
+        </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
+    opened=$!
+    evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
+    sleep 8
+    press 'Open channel Tidy the docs' || :
+}
+
+if [ "${1:-}" = antigravity ]; then
+    # Its rounds take 0.15 seconds each.
+    evidence drive wait 'Finished 150 rounds' --timeout 120 >/dev/null || sleep 20
+fi
 # An agent whose process is gone is not one the next daemon takes up.
 end_agent agents
 sleep 4
-# The window first: native-evidence takes one that is killed for a failure.
-evidence nested niri msg action close-window >/dev/null
-timeout 60 bash -c 'until [ -f "$1" ]; do sleep 0.2; done' - "$CAGENTS_EVIDENCE_TASK/session/app-exited"
-end_agent all
-sleep 1
+leave
+if [ "${1:-}" = antigravity ]; then
+    saved=$fx/home/.gemini/antigravity-cli/conversations
+    # read_again: opens the window and the chat again, with no agent to answer
+    # for what it said.
+    read_again() {
+        evidence cli daemon start >>"$said" 2>&1
+        come_back --restore-existing-only
+    }
+    loads() { grep -c '"method":"session/load"' "$fx/acp/agy/frames.log" || :; }
+    loaded=$(loads)
+    read_again
+    sleep 40
+    shot agy
+    evidence drive scroll --at "${CHAT_AT:-900,450}" v --settle 3 -- -120 >/dev/null
+    shot agy-back
+    evidence drive key Home --settle 5 >/dev/null
+    shot agy-start
+    leave
+    chmod 000 "$saved"
+    read_again
+    sleep 40
+    shot agy-unread
+    chmod 700 "$saved"
+    # Before, there is nothing to press.
+    press Retry || :
+    sleep 3
+    shot agy-retried
+    leave
+    mv "$saved" "$saved-deleted"
+    read_again
+    sleep 40
+    shot agy-gone
+    [ "$(loads)" = "$loaded" ] || { echo 'reading started the agent' >&2; exit 1; }
+    exit
+fi
 if [ "${1:-}" = forgotten ] || [ "${1:-}" = unmatched ]; then
     python3 -I - "$fx/data" "$1" "${2:-}" <<'PYTHON'
 import json, pathlib, sqlite3, sys
@@ -325,11 +400,7 @@ if [ "${2:-}" = running ] || [ "${2:-}" = ends ]; then
     running=$!
     trap 'kill "$running" 2>/dev/null || :' EXIT
 fi
-nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch \
-    </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
-evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
-sleep 8
-press 'Open channel Tidy the docs' || :
+come_back
 # A window says nothing of a chat it can't reach while its attempts go on.
 sleep 40
 if [ "${2:-}" = paired ]; then

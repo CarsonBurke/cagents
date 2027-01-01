@@ -55,7 +55,7 @@ use std::{
 
 use super::{
     agent_execution,
-    delivery::{DeliveryQueue, Outbound},
+    delivery::DeliveryQueue,
     file_revision::FileRevision,
     state::{ClientId, HostLock, SharedHost},
 };
@@ -719,8 +719,8 @@ struct Shared {
     projects_loaded: bool,
     /// GitHub facts shared by every local project that names the same remote.
     listings: forge::Listings,
-    pins: BTreeMap<(PathBuf, String), Column>,
-    session_activity: HashMap<PathBuf, u64>,
+    pins: Arc<BTreeMap<(PathBuf, String), Column>>,
+    session_activity: Arc<HashMap<PathBuf, u64>>,
     /// How much the branches measured so far would land.
     sizes: Arc<sizes::Sizes>,
     /// Worktrees a live session runs in now, whose files are watched first.
@@ -730,7 +730,7 @@ struct Shared {
     edited: bool,
     /// Resolved Linear tickets by reference: a linked issue's id or a branch
     /// name's identifier.
-    tickets: BTreeMap<String, store::Ticket>,
+    tickets: Arc<BTreeMap<String, store::Ticket>>,
     /// Why Linear cannot be asked about tickets cards still want.
     linear_unavailable: Option<String>,
     /// A person refreshed the board, so tickets that couldn't be read are
@@ -1135,12 +1135,9 @@ impl Publication {
         now: Instant,
     ) -> Option<Duration> {
         if let Some((sent, at)) = &self.sent
-            && sent.without_read_times() == board.without_read_times()
+            && sent.same_without_read_times(board)
         {
-            let read_again = Board {
-                generated_at_unix_ms: board.generated_at_unix_ms,
-                ..sent.clone()
-            } != *board;
+            let read_again = !sent.same_except_generated_at(board);
             let wait = (*at + CONFIRMED_AGAIN).saturating_duration_since(now);
             if !read_again {
                 return None;
@@ -1153,22 +1150,11 @@ impl Publication {
         self.revision += 1;
         let proof = host.proof_arc();
         let revision = self.revision;
-        self.watchers.retain(|client, delivery| {
-            if Some(*client) == except {
-                return true;
+        super::delivery::publish_retaining(&proof, &mut self.watchers, except.as_ref(), || {
+            ServerMessage::WorkBoard {
+                revision,
+                board: Box::new(board.clone()),
             }
-            let Some(delivery) = delivery.upgrade() else {
-                return false;
-            };
-            delivery
-                .push(Outbound::broadcast(
-                    &proof,
-                    ServerMessage::WorkBoard {
-                        revision,
-                        board: Box::new(board.clone()),
-                    },
-                ))
-                .is_ok()
         });
         None
     }
@@ -1764,12 +1750,12 @@ impl Handle {
             projects: BTreeMap::new(),
             projects_loaded: false,
             listings: forge::Listings::default(),
-            pins: BTreeMap::new(),
-            session_activity: HashMap::new(),
+            pins: Arc::default(),
+            session_activity: Arc::default(),
             sizes: Arc::default(),
             in_use: Arc::default(),
             edited: false,
-            tickets: BTreeMap::new(),
+            tickets: Arc::default(),
             linear_unavailable: None,
             refresh_tickets: false,
             stale_after_days,
@@ -1778,9 +1764,9 @@ impl Handle {
         };
         if let Some(store) = &mut store {
             let restored = (|| -> Result<(), String> {
-                shared.pins = store.pins()?;
-                shared.session_activity = store.session_activity()?;
-                shared.tickets = store.tickets()?;
+                shared.pins = Arc::new(store.pins()?);
+                shared.session_activity = Arc::new(store.session_activity()?);
+                shared.tickets = Arc::new(store.tickets()?);
                 Ok(())
             })();
             if let Err(error) = restored {
@@ -2491,9 +2477,10 @@ impl Handle {
         {
             let mut shared = self.shared();
             let entry = (item.project.clone(), key);
+            let pins = Arc::make_mut(&mut shared.pins);
             match column {
-                Some(column) => shared.pins.insert(entry, column),
-                None => shared.pins.remove(&entry),
+                Some(column) => pins.insert(entry, column),
+                None => pins.remove(&entry),
             };
         }
         let through_revision = publication.revision;
@@ -2614,9 +2601,10 @@ impl Handle {
         } else {
             BTreeSet::new()
         };
-        shared
-            .pins
-            .retain(|(project, item), _| *project != job.repository || !stale.contains(item));
+        if !stale.is_empty() {
+            Arc::make_mut(&mut shared.pins)
+                .retain(|(project, item), _| *project != job.repository || !stale.contains(item));
+        }
         drop(shared);
         if !stale.is_empty() {
             self.store(|store| store.retain_pins(&job.repository, |item| !stale.contains(item)));
@@ -2939,10 +2927,13 @@ impl Handle {
                 .any(|(reference, ticket)| shared.tickets.get(reference) != Some(ticket))
                 || !round.gone.is_empty()
                 || shared.linear_unavailable != unavailable;
-            for reference in &round.gone {
-                shared.tickets.remove(reference);
+            if !round.gone.is_empty() || !round.resolved.is_empty() {
+                let tickets = Arc::make_mut(&mut shared.tickets);
+                for reference in &round.gone {
+                    tickets.remove(reference);
+                }
+                tickets.extend(round.resolved);
             }
-            shared.tickets.extend(round.resolved);
             shared.linear_unavailable = unavailable;
             drop(shared);
             if changed {
@@ -3220,47 +3211,66 @@ impl Scanner {
         let sessions = live_sessions(host, watched);
         let now = now_unix_ms();
         let mut shared = handle.shared();
-        let worktrees = shared
-            .projects
+        let Shared {
+            projects,
+            session_activity,
+            in_use: shared_in_use,
+            ..
+        } = &mut *shared;
+        let worktrees = projects
             .values()
             .filter_map(|tracked| tracked.local.as_ref())
-            .flat_map(|local| local.worktrees.iter().map(|worktree| worktree.path.clone()))
-            .collect::<Vec<_>>();
+            .flat_map(|local| {
+                local
+                    .worktrees
+                    .iter()
+                    .map(|worktree| worktree.path.as_path())
+            })
+            .collect::<HashSet<_>>();
         let mut stamps = Vec::new();
         let mut in_use = BTreeSet::new();
         let mut working = false;
+        let mut activity_updates = Vec::new();
         for session in &sessions {
-            let Some(worktree) = worktrees
-                .iter()
-                .filter(|worktree| session.directory.starts_with(worktree))
-                .max_by_key(|worktree| worktree.components().count())
+            let Some(worktree) = session
+                .directory
+                .ancestors()
+                .find_map(|folder| worktrees.get(folder).copied())
             else {
                 continue;
             };
-            in_use.insert(worktree.clone());
+            in_use.insert(worktree.to_owned());
             // A build an agent left running is work in its checkout too.
             if !session.state.is_unfinished() && !session.state.runs_in_background() {
                 continue;
             }
             working = true;
-            shared.session_activity.insert(worktree.clone(), now);
+            let worktree_owned = worktree.to_owned();
+            activity_updates.push(worktree_owned.clone());
             if self
                 .stamped
                 .get(worktree)
                 .is_none_or(|stamped| stamped.elapsed() >= SESSION_STAMP)
             {
-                self.stamped.insert(worktree.clone(), Instant::now());
-                stamps.push((worktree.clone(), now));
+                self.stamped.insert(worktree_owned.clone(), Instant::now());
+                stamps.push((worktree_owned, now));
+            }
+        }
+        drop(worktrees);
+        if !activity_updates.is_empty() {
+            let activity = Arc::make_mut(session_activity);
+            for worktree in activity_updates {
+                activity.insert(worktree, now);
             }
         }
         // A worktree a session started or ended in is planned again, so its
         // files are watched while it is in use.
-        if in_use != *shared.in_use {
+        if in_use != **shared_in_use {
             let moved = in_use
-                .symmetric_difference(&shared.in_use)
+                .symmetric_difference(shared_in_use)
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            for tracked in shared.projects.values_mut() {
+            for tracked in projects.values_mut() {
                 if tracked
                     .local
                     .iter()
@@ -3270,11 +3280,13 @@ impl Scanner {
                     tracked.pending.get_or_insert_with(Default::default);
                 }
             }
-            shared.in_use = Arc::new(in_use);
+            *shared_in_use = Arc::new(in_use);
         }
         let horizon =
             now.saturating_sub(u64::from(crate::work::MAX_STALE_AFTER_DAYS) * crate::work::DAY_MS);
-        shared.session_activity.retain(|_, at| *at >= horizon);
+        if session_activity.values().any(|&at| at < horizon) {
+            Arc::make_mut(session_activity).retain(|_, at| *at >= horizon);
+        }
         drop(shared);
         if working || sessions != self.sessions {
             handle.0.publisher.notify();

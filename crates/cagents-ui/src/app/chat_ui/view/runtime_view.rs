@@ -3021,7 +3021,11 @@ impl Runtime {
         // block so the dropdown shares the bar's margins and keeps its field
         // at the same tree slot as the list opens and closes.
         let find_list = self.find_list_view(pane_height, content_width);
-        let covered = if let Some(bar) = self.find_bar(content_width) {
+        let covered = if let Some(bar) = self.find_bar(
+            content_width,
+            transitioning,
+            waiting_for_account_home || waiting_for_workspace,
+        ) {
             let mut find = Vec::with_capacity(2);
             find.push(bar);
             let covered = find_list.map_or(0.0, |(list, height)| {
@@ -3406,6 +3410,7 @@ impl Runtime {
         if let Some(refusal) = self.close_refusal_view() {
             content.push(refusal);
         }
+        let mut shows_reopen_wait = false;
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
@@ -3466,6 +3471,7 @@ impl Runtime {
                 || ((self.disconnected || self.provider_stopped())
                     && self.auth_error().is_none()))
         {
+            shows_reopen_wait = !waiting_for_workspace;
             content.push(self.stopped_controls(
                 transitioning,
                 matches!(transition, ViewTransition::Resuming),
@@ -3512,6 +3518,7 @@ impl Runtime {
         if !snapshot.requests.is_empty() {
             content.push(self.with_keys_resting(self.requests_view(
                 available,
+                stop_available,
                 content_width,
                 pane_height,
                 prompt_answering.as_ref(),
@@ -4386,6 +4393,21 @@ impl Runtime {
                                 submission_waits
                                     .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
                             )
+                            .chain(
+                                shows_reopen_wait
+                                    .then(|| self.reopen_wait_note(fresh_available))
+                                    .flatten()
+                                    .map(|why| {
+                                        widget::container(
+                                            design::caption(why)
+                                                .live(Live::Polite)
+                                                .wrapping(iced::widget::text::Wrapping::Word)
+                                                .width(Length::Fill),
+                                        )
+                                        .padding([step::GAP_XS, step::GAP_S])
+                                        .into()
+                                    }),
+                            )
                             .chain(self.composer_note_view(
                                 provider_note.map(|text| ProviderNote {
                                     text,
@@ -4618,7 +4640,7 @@ impl Runtime {
             // The ring is a glyph; a screen reader hears what its tooltip
             // says, which in the tightest pane is also the only figure.
             let ring = crate::ui_controls::labelled(
-                crate::ui_controls::budget_radial(meter.fraction),
+                crate::ui_controls::budget_radial_toned(meter.fraction, meter.tone.ring_tone()),
                 detail.clone(),
             );
             spend.push(crate::interaction::tooltip_above(

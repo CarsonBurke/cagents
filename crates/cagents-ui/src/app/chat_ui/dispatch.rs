@@ -1986,7 +1986,7 @@ impl Cagents {
                     // says it is leaving, and it lands in the composer.
                     if runtime.awaited_recalls().any(|recall| recall.returns) {
                         runtime.note_while(
-                            composer_note::Cause::Recalling,
+                            composer_note::Cause::Returning,
                             "That message is already on its way back to the composer.",
                         );
                     } else if runtime.awaits_recall() {
@@ -2441,6 +2441,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.reads_saved_view_again() {
+                    return Task::none();
+                }
                 if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
                     return Task::none();
                 }

@@ -168,6 +168,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         kept_chat_drafts: HashMap::new(),
         unsent_text: Default::default(),
         returned_chat_queues: Default::default(),
+        drafted_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),
@@ -4712,6 +4713,214 @@ fn session_navigation_reads_open_terminals_and_closed_conversations_without_writ
         store.stored_generations(workspace.id).unwrap().workspace,
         before
     );
+}
+
+fn drafted_queue_for(session: &crate::chat::Session, id: &str) -> crate::model::DraftedQueue {
+    let mut draft =
+        crate::model::DraftedQueue::new(crate::model::QueueConversation::of(session).unwrap());
+    draft.remember(id.into());
+    draft
+}
+
+#[test]
+fn a_saved_draft_keeps_the_latest_two_exit_queues() {
+    let directory = tempdir().unwrap();
+    let store =
+        StateStore::open(directory.path().join("bounded.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, session) = agent_workspace(crate::agent::Provider::Codex);
+    let chat = workspace.cards[0].id;
+    workspace.cards[0].kind = CardKind::Chat(session.clone());
+    workspace.chat_drafts.insert(chat, "Edited request".into());
+    let mut receipt = drafted_queue_for(&session, "oldest");
+    let limit = 2 * crate::chat::QueuedMessage::LIMIT;
+    for index in 1..=limit {
+        receipt.remember(index.to_string());
+    }
+    workspace.drafted_chat_queues = HashMap::from([(chat, receipt)]).into();
+    SaveLane::default().save(&store, &workspace).unwrap();
+    let read = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    let ids = &read.drafted_chat_queues[&chat].ids;
+    assert_eq!(ids.len(), limit);
+    assert_eq!(ids[0], "1");
+    assert_eq!(ids[limit - 1], limit.to_string());
+}
+
+#[test]
+fn a_drafted_message_needs_its_recipient_and_the_exact_saved_draft() {
+    let directory = tempdir().unwrap();
+    let store =
+        StateStore::open(directory.path().join("drafted.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, session) = agent_workspace(crate::agent::Provider::Claude);
+    let chat = workspace.cards[0].id;
+    workspace.cards[0].kind = CardKind::Chat(session.clone());
+    let mut lane = SaveLane::default();
+    let id = workspace.id;
+    let read = || store.load_workspace(id, None).unwrap().unwrap();
+    let receipt = drafted_queue_for(&session, "accepted");
+    workspace.drafted_chat_queues = HashMap::from([(chat, receipt)]).into();
+    workspace.chat_waiting_messages.insert(
+        chat,
+        SavedQueue {
+            messages: vec![crate::chat::QueuedMessage::new(
+                "waiting".into(),
+                "Still queued".into(),
+            )],
+            ..Default::default()
+        },
+    );
+    lane.save(&store, &workspace).unwrap();
+    assert!(
+        read().drafted_chat_queues.is_empty(),
+        "a queue alone proves nothing"
+    );
+
+    workspace.chat_draft_attachments.insert(
+        chat,
+        vec![crate::chat::Attachment::file("/project/review.txt")],
+    );
+    let saved = lane.save(&store, &workspace).unwrap();
+    assert_eq!(
+        lane.save(&store, &workspace).unwrap().generation,
+        saved.generation
+    );
+    let restored = read();
+    assert_eq!(restored.drafted_chat_queues[&chat].ids, ["accepted"]);
+    assert_eq!(
+        restored.chat_waiting_messages[&chat].messages[0].id,
+        "waiting"
+    );
+
+    // A compatible writer refreshes the binding when text and files change.
+    workspace.chat_draft_attachments.clear();
+    workspace.chat_drafts.insert(chat, "Revised request".into());
+    lane.save(&store, &workspace).unwrap();
+    let saved = read();
+    assert_eq!(saved.drafted_chat_queues[&chat].ids, ["accepted"]);
+    let key = drafted_queues_key(&id.to_string());
+    let proof = metadata(&store.lock_inner().unwrap().connection, &key)
+        .unwrap()
+        .unwrap();
+    assert!(!proof.contains("Revised request"));
+    assert!(!proof.contains("waiting"));
+
+    // Removing just the receipt must also work when the draft is unchanged.
+    let receipts = std::mem::take(&mut workspace.drafted_chat_queues);
+    lane.save(&store, &workspace).unwrap();
+    assert_eq!(read().chat_drafts[&chat], "Revised request");
+    assert!(read().drafted_chat_queues.is_empty());
+    workspace.drafted_chat_queues = receipts;
+    lane.save(&store, &workspace).unwrap();
+    assert_eq!(read().drafted_chat_queues[&chat].ids, ["accepted"]);
+
+    // An older writer knows only the text and files. It can change either,
+    // remove them, or leave a different conversation in this pane.
+    let overwrite = |field: &str, json: &str| {
+        store
+            .lock_inner()
+            .unwrap()
+            .connection
+            .execute(
+                "UPDATE metadata SET value = ?1 WHERE key = ?2",
+                params![json, format!("workspace:{id}:navigation:{field}")],
+            )
+            .unwrap();
+    };
+    let files = HashMap::from([(
+        chat,
+        vec![crate::chat::Attachment::file("/project/added.txt")],
+    )]);
+    overwrite("chat_draft_attachments", &to_json(&files).unwrap());
+    assert!(read().drafted_chat_queues.is_empty());
+    overwrite("chat_draft_attachments", "{}");
+    assert_eq!(read().drafted_chat_queues[&chat].ids, ["accepted"]);
+    for draft in [HashMap::from([(chat, "Different text")]), HashMap::new()] {
+        overwrite("chat_drafts", &to_json(&draft).unwrap());
+        assert!(read().drafted_chat_queues.is_empty());
+    }
+    overwrite("chat_drafts", &to_json(&workspace.chat_drafts).unwrap());
+    assert_eq!(read().drafted_chat_queues[&chat].ids, ["accepted"]);
+    let mut other = workspace.clone();
+    let CardKind::Chat(replacement) = &mut other.cards[0].kind else {
+        unreachable!()
+    };
+    replacement.id = TerminalId::new();
+    assert!(
+        saved.drafted_chat_queues[&chat]
+            .opened(&other, &other.cards[0])
+            .is_none()
+    );
+
+    // No record, or a record the current version cannot decode, must not
+    // strand the window or turn a reconciliation record into a draft receipt.
+    for value in ["{}", "not json"] {
+        overwrite("drafted_chat_queues", value);
+        assert!(read().drafted_chat_queues.is_empty());
+    }
+}
+
+#[test]
+fn a_refused_recipient_cannot_checkpoint_drafted_messages_even_when_closed() {
+    let directory = tempdir().unwrap();
+    let store =
+        StateStore::open(directory.path().join("refused.sqlite3"), boot("chat-boot")).unwrap();
+    let (mut workspace, session) = agent_workspace(crate::agent::Provider::Claude);
+    let card = workspace.cards[0].id;
+    workspace.cards[0].kind = CardKind::Chat(session.clone());
+    let mut sibling = workspace.cards[0].clone();
+    sibling.id = CardId::new();
+    let other = sibling.id;
+    let second = crate::chat::Session {
+        id: TerminalId::new(),
+        terminal: None,
+        ..session.clone()
+    };
+    sibling.kind = CardKind::Chat(second.clone());
+    workspace.cards.push(sibling);
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+
+    let mut rebound = session;
+    rebound.launch.provider = crate::agent::Provider::Codex;
+    workspace.cards[0].kind = CardKind::Chat(rebound.clone());
+    workspace.chat_drafts.insert(card, "Refused".into());
+    workspace.chat_drafts.insert(other, "Accepted".into());
+    workspace.drafted_chat_queues = HashMap::from([
+        (card, drafted_queue_for(&rebound, "refused-id")),
+        (other, drafted_queue_for(&second, "accepted-id")),
+    ])
+    .into();
+    let commit = lane.save(&store, &workspace).unwrap();
+    assert_eq!(commit.refused.len(), 1);
+    let id = workspace.id;
+    let check = || {
+        let read = store.load_workspace(id, None).unwrap().unwrap();
+        assert_eq!(read.drafted_chat_queues.len(), 1);
+        assert_eq!(read.drafted_chat_queues[&other].ids, ["accepted-id"]);
+        let proof = metadata(
+            &store.lock_inner().unwrap().connection,
+            &drafted_queues_key(&id.to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            !proof.contains("refused-id"),
+            "never even write the refused proof"
+        );
+    };
+    check();
+    workspace.cards[0].existence = closed_by_user();
+    workspace.focused = Some(other);
+    workspace.chat_drafts.remove(&card);
+    workspace.kept_chat_drafts.insert(
+        card,
+        KeptChatDraft {
+            text: "Refused".into(),
+            closed_at_unix_ms: now_unix_ms(),
+            ..Default::default()
+        },
+    );
+    lane.save(&store, &workspace).unwrap();
+    check();
 }
 
 #[test]

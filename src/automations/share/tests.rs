@@ -237,7 +237,10 @@ fn the_format_stays_as_it_is() {
         let file = serde_json::to_value(Shared::new(&definition, None)).unwrap();
         file["provider"].as_str().unwrap().to_owned()
     });
-    assert_eq!(providers, ["omp", "claude", "codex", "agy", "muse"]);
+    assert_eq!(
+        providers,
+        ["omp", "claude", "codex", "agy", "muse", "opencode"]
+    );
 }
 
 #[test]

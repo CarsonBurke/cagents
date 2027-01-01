@@ -406,8 +406,10 @@ determine which models and permissions are available.
   reach those results.
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
-  Keyboard settings let you record a chord, remove it, or reset a command;
-  conflicts name the command that already uses the chord.
+  In **Settings → Keyboard**, press a shortcut's keys to change them. Point at
+  its row to add another or remove one; a changed row has **Undo changes**. If
+  another command already uses the keys, its name is shown and you can take
+  them from it.
 
 ### Change how wide panes are
 
@@ -1602,12 +1604,14 @@ detached HEAD, are kept in a snapshot. If they can't be read, the worktree stays
 On Linux, turn on **Settings → Projects → Work → Delete finished worktrees** and
 the background service deletes worktrees whose work is done, with or without a window open.
 It is off until you turn it on, and applies to every project on that computer.
+Use **Wait before deleting** (default **1 day**, between 3 hours and 30 days) to choose how long a finished worktree must stay untouched first.
+From a window connected to another computer, the same controls show and change that computer's setting (even from macOS, when the other computer runs Linux). From a window on this computer, **Other computers → Check other computers** lets you view and override each running Linux computer individually, or (on Linux) apply this computer's setting to every reachable Linux computer at once.
 A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
   default branch, and you haven't pinned its card. With remotes for both a
   project and a fork of it, the project's default branch is meant
-- for a day, nothing was committed or staged, its pull request didn't change,
+- for the configured wait period (1 day by default), nothing was committed or staged, its pull request didn't change,
   and no file or folder anywhere in it did, not even in an ignored folder such
   as `node_modules`. A tool that updates Git's index there, as `git status` can,
   puts the deletion off too
@@ -1638,7 +1642,7 @@ the folders you list go by their name alone. Your list replaces the whole
 default one, so name `node_modules` and the others you want in it too.
 
 The background service looks every 10 minutes and deletes one worktree at a time, with a
-rest after each. One that changed lately isn't read again until its day is up.
+rest after each. One that changed lately isn't read again until its wait period is up.
 Turning the setting off stops it before the next one. Before a worktree goes,
 the background service writes the time, its path, its branch and its last commit in
 `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it
@@ -3387,9 +3391,12 @@ turn that started it and you haven't stopped it. Choosing another mode or
 stopping the turn ends this at once, and so does a restart of the daemon;
 requests are then shown again. Network or further access that the turn or a
 subagent was already given stays until that one's turn ends; the menu says so,
-also after a restart of the daemon and on the phone. Where the turn still differs from the
-mode you chose, the control beside the message box says **Next turn**, and the
-permissions menu says what differs and offers **Stop this turn**.
+also after a restart of the daemon and on the phone. The permissions menu
+says which work keeps that access and whether files in the chat's folder can
+already change. The control beside the message box says **Next turn** while
+work still has different permissions. The menu offers **Stop this turn**
+when stopping it would bring the selected mode into effect. If a subagent
+still has extra access, wait for it to finish or stop it separately.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another

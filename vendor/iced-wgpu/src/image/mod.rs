@@ -397,6 +397,7 @@ impl State {
         &mut self,
         pipeline: &Pipeline,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         belt: &mut wgpu::util::StagingBelt,
         encoder: &mut wgpu::CommandEncoder,
         cache: &mut Cache,
@@ -438,6 +439,7 @@ impl State {
                 } => {
                     let Some((atlas_entry, bind_group)) = cache.upload_raster(
                         device,
+                        queue,
                         encoder,
                         belt,
                         &image.handle,
@@ -955,10 +957,8 @@ fn add_instance(
     allocation: &atlas::Allocation,
     instances: &mut Vec<Instance>,
 ) {
-    let (x, y) = allocation.position();
-    let Size { width, height } = allocation.size();
     let layer = allocation.layer();
-    let atlas_size = allocation.atlas_size();
+    let (pos_in_atlas, size_in_atlas) = allocation.uv_rect();
 
     let instance = Instance {
         _center: center,
@@ -967,14 +967,8 @@ fn add_instance(
         _tile: tile,
         _rotation: rotation,
         _opacity: opacity,
-        _position_in_atlas: [
-            x as f32 / atlas_size as f32,
-            y as f32 / atlas_size as f32,
-        ],
-        _size_in_atlas: [
-            width as f32 / atlas_size as f32,
-            height as f32 / atlas_size as f32,
-        ],
+        _position_in_atlas: pos_in_atlas,
+        _size_in_atlas: size_in_atlas,
         _layer: layer as u32,
         _snap: snap as u32,
     };

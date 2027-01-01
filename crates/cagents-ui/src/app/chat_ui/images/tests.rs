@@ -1285,6 +1285,13 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
     gallery.loaded(current, &shown, Loaded::Ready(pixels()));
     assert!(gallery.entries[0].full.is_some());
     // Only the shown picture is held whole.
+    gallery.geometry.percent.set(Some(150));
+    gallery.geometry.measure.set(Some((
+        iced::Size::new(100.0, 100.0),
+        iced::Size::new(200.0, 200.0),
+    )));
     drop(gallery.next(ViewerHost::Dialog, true));
     assert!(gallery.entries[0].full.is_none());
+    assert_eq!(gallery.geometry.percent.get(), None);
+    assert_eq!(gallery.geometry.measure.get(), None);
 }

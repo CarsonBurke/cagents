@@ -67,7 +67,7 @@ pub(super) fn draft_snapshot(
             skill_reach: match provider {
                 // As each provider's native chat reports once it starts.
                 Provider::Codex | Provider::Antigravity => chat::SkillReach::Anywhere,
-                Provider::Claude | Provider::Muse => chat::SkillReach::Leading,
+                Provider::Claude | Provider::Muse | Provider::OpenCode => chat::SkillReach::Leading,
                 Provider::Omp => chat::SkillReach::First,
             },
             ..chat::Capabilities::default()
@@ -155,7 +155,7 @@ pub(super) fn clear_draft_permission_override(recipe: &mut LaunchRecipe, provide
     match provider {
         Provider::Claude => chat::clear_claude_permission_mode(recipe),
         Provider::Codex => crate::agent::codex::clear_permission_mode(&mut recipe.arguments),
-        Provider::Antigravity | Provider::Muse | Provider::Omp => {}
+        Provider::Antigravity | Provider::Muse | Provider::Omp | Provider::OpenCode => {}
     }
 }
 
@@ -457,6 +457,12 @@ pub(super) const PERMISSION_BLOCKER: &str =
 /// The same where the change waits for the turn that runs.
 pub(super) const PERMISSION_TURN_BLOCKER: &str =
     "Wait for this turn to end, so the new permissions apply, then switch again.";
+pub(super) const PERMISSION_SUBAGENT_BLOCKER: &str =
+    "Wait for the subagent to finish, then switch again.";
+pub(super) const PERMISSION_GRANT_BLOCKER: &str =
+    "Wait for the work with extra access to finish, then switch again.";
+pub(super) const PERMISSION_BOTH_BLOCKER: &str =
+    "Wait for this turn and the subagent to finish, then switch again.";
 
 /// The words a chat whose first message is still waiting to be sent refuses
 /// to be left with.
