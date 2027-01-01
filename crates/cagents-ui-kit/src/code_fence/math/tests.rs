@@ -158,6 +158,37 @@ fn text_between_prices_is_still_markdown() {
     assert_eq!(lines.as_ref(), [1..=1, 3..=5, 7..=7]);
 }
 
+/// The chat reads an answer's dollar signs a line at a time, before there is
+/// anything for the parser to read, and finds the same math in it.
+#[test]
+fn the_chat_pairs_dollar_signs_as_the_parser_does() {
+    const CHARACTERS: &[u8] = b"$5x -{}";
+    let options = markdown::OPTIONS | Options::ENABLE_MATH;
+    let math = |text: &str| -> Vec<String> {
+        Parser::new_ext(text, options)
+            .filter_map(|event| match event {
+                Event::InlineMath(tex) => Some(format!("${tex}$")),
+                Event::DisplayMath(tex) => Some(format!("$${tex}$$")),
+                _ => None,
+            })
+            .collect()
+    };
+    for length in 1..=5 {
+        for index in 0..CHARACTERS.len().pow(length) {
+            let signs: String = (0..length)
+                .map(|place| index / CHARACTERS.len().pow(place) % CHARACTERS.len())
+                .map(|character| char::from(CHARACTERS[character]))
+                .collect();
+            let body = format!("a {signs}$x$ b");
+            assert_eq!(
+                math(&markdown_source::rewrite(&body)),
+                math(&readable(&body, markdown::OPTIONS)),
+                "{body:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_formula_that_cannot_be_drawn_shows_its_tex_and_no_other_is_affected() {
     assert_eq!(

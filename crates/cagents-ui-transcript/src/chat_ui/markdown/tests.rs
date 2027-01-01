@@ -267,6 +267,61 @@ fn prices_code_and_unclosed_dollars_are_not_math() {
     );
 }
 
+/// Two prices or shell variables hid the Markdown and the formulas between
+/// them, which the parser had taken for math.
+#[test]
+fn text_between_prices_is_still_markdown() {
+    for (body, plain, strong, code, formulas) in [
+        (
+            "From $5 to **$10** now.",
+            "From $5 to $10 now.",
+            "$10",
+            "",
+            0,
+        ),
+        (
+            "It costs **$5**-**$6** for $x$ of them.",
+            "It costs $5-$6 for x of them.",
+            "$5$6",
+            "",
+            1,
+        ),
+        (
+            "About $5, or `$HOME`.",
+            "About $5, or $HOME.",
+            "",
+            "$HOME",
+            0,
+        ),
+        (
+            "From $5\nto **$10** now.",
+            "From $5 to $10 now.",
+            "$10",
+            "",
+            0,
+        ),
+    ] {
+        let content = Content::parse(&super::super::markdown_source::rewrite(body));
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        assert_eq!(text.plain().as_ref(), plain);
+        assert_eq!(
+            text.inlines().map_or(0, |inlines| inlines.formulas.len()),
+            formulas
+        );
+        let set = |wanted: fn(&Attributes) -> bool| -> String {
+            text.spans
+                .iter()
+                .filter(|span| wanted(&span.run.attributes))
+                .map(|span| span.text)
+                .collect()
+        };
+        assert_eq!(set(|attributes| attributes.strong), strong, "{body:?}");
+        assert_eq!(set(|attributes| attributes.code), code, "{body:?}");
+    }
+}
+
 #[test]
 fn a_formula_streams_in_as_source_until_it_closes() {
     let mut content = Content::parse("Area is $\\pi r");
