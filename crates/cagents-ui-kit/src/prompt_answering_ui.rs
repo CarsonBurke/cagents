@@ -109,8 +109,9 @@ impl Why {
 }
 
 /// How long a prompt without a record is given to have one. Longer than
-/// carrying out a decision takes.
-const RECORDED_WITHIN: Duration = Duration::from_secs(4);
+/// carrying out a decision takes: the daemon gives a session five seconds to
+/// take it.
+const RECORDED_WITHIN: Duration = Duration::from_secs(10);
 
 /// What one prompt says about the automation that answers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,18 +151,28 @@ impl SessionReview {
         let why = (self.left.iter())
             .find(|(left, _)| *left == request.id)
             .and_then(|(_, why)| why.as_ref());
-        match why {
-            Some(Why::NotTakenUp) => PromptReview::Waited,
+        let (outcome, title, summary) = match why {
+            Some(Why::NotTakenUp) => return PromptReview::Waited,
             Some(Why::Recorded {
-                outcome: Outcome::Failed,
+                outcome,
                 title,
                 summary,
-            }) if *title == prompts::title(request)
-                && (summary.is_empty() || *summary == prompts::summary(request)) =>
-            {
-                PromptReview::Failed
-            }
-            _ => PromptReview::Left,
+            }) => (outcome, title, summary),
+            Some(Why::Nothing(_) | Why::Unread) | None => return PromptReview::Left,
+        };
+        let because = match outcome {
+            Outcome::Failed => PromptReview::Failed,
+            // Turned off or changed before it answered. On again, it leaves
+            // what was waiting then.
+            Outcome::Withdrawn => PromptReview::Waited,
+            _ => return PromptReview::Left,
+        };
+        let this_one = *title == prompts::title(request)
+            && (summary.is_empty() || *summary == prompts::summary(request));
+        if this_one {
+            because
+        } else {
+            PromptReview::Left
         }
     }
 
@@ -356,17 +367,21 @@ impl State {
             .map(str::to_owned)
             .collect();
         for request in left {
-            // The newest comes first.
+            // The newest comes first. Where there are more than are sent, one
+            // that isn't among them can still be recorded.
             let recorded = match result {
                 Ok(Response::PromptDecisions(decisions)) => {
-                    Some((decisions.iter()).find(|decision| {
+                    let of_it = (decisions.iter()).find(|decision| {
                         decision.device.is_none() && decision.request_id == request
-                    }))
+                    });
+                    (of_it.is_some() || decisions.len() < prompts::MAX_HISTORY).then_some(of_it)
                 }
                 _ => None,
             };
             let key = (session, automation, request);
             let why = match (recorded, self.whys.get(&key)) {
+                // Asked for another prompt's sake, this one keeps what is known.
+                (None, Some(known)) if known.is_settled() => known.clone(),
                 (None, _) => Why::Unread,
                 (Some(Some(decision)), _) => Why::Recorded {
                     outcome: decision.outcome,
@@ -700,6 +715,20 @@ mod tests {
         };
         assert_eq!(said(&state, &other), PromptReview::Left);
 
+        // Turned off as it decided, it leaves the prompt once it is on again.
+        let stopped = vec![decision(session, &failed, Outcome::Withdrawn)];
+        state.learn_why(
+            session,
+            Uuid::from_u128(1),
+            &Ok(Response::PromptDecisions(stopped)),
+        );
+        assert_eq!(said(&state, &failed), PromptReview::Waited);
+        state.learn_why(
+            session,
+            Uuid::from_u128(1),
+            &Ok(Response::PromptDecisions(decisions())),
+        );
+
         // The record of a decision being carried out may be still to come.
         assert_eq!(said(&state, &waited), PromptReview::Left);
         assert!(!state.undecided([(session, ["P1"])]));
@@ -744,6 +773,15 @@ mod tests {
         let note = review.note(&prompt("P1", "cargo test")).unwrap();
         assert_eq!((note.review, note.error), (PromptReview::Left, None));
         assert!(!state.undecided([(session, ["P1"])]));
+
+        // Nor can it where the record could be among older ones it doesn't
+        // send.
+        let other = decision(session, &prompt("P2", "ls"), Outcome::Approved);
+        let newest = vec![other; prompts::MAX_HISTORY];
+        let automation = Uuid::from_u128(1);
+        state.learn_why(session, automation, &Ok(Response::PromptDecisions(newest)));
+        let why = state.whys.values().collect::<Vec<_>>();
+        assert_eq!(why, [&Why::Unread]);
     }
 
     #[test]
