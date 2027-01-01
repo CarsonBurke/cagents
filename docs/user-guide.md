@@ -2855,7 +2855,8 @@ want done and press **Enter**. The agent works in the folder you selected.
 
 Under a chat whose agent isn't running, as after an update, the model, the
 permissions and the context used stay as they were when the chat last ran in this
-window. They are plain text then, and point at one to read that it is from before.
+window. They are plain text then, not menus. Point at one to read that it is from
+before.
 
 If an agent you installed isn't offered, run `cagents provider status` to see
 which agent CLIs the background service finds; see
