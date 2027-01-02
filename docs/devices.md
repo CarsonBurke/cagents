@@ -114,15 +114,17 @@ arrive, and only then says whether the disk filled up meanwhile.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
-What the device's own daemon reads is set in cagents on the device, or in its
-[`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
-new worktrees go, when work is stale, crediting
-cagents, sending problems back, reopening chats and agents, and the notice
-about a merged worktree that still has your files.
-**Settings → Projects → Trust** and **Settings → Projects → Work → Delete finished worktrees** are the exceptions: they show and change which
-projects the device's chats [trust](user-guide.md#trust-a-project-in-chats) and whether that Linux computer [deletes finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves) and how long it waits. If
-the device can't be reached, or runs a cagents too old to be asked, it says so,
-and **Chosen on DEVICE**.
+What the device's own daemon goes by is the device's, and this window shows and
+changes it there, each setting saying **Saved on DEVICE**: where new worktrees
+go, when work is stale, crediting cagents, sending problems back, reopening
+chats and agents, and the notice about a merged worktree that still has your
+files. So are which projects the device's chats [trust](user-guide.md#trust-a-project-in-chats)
+and whether that Linux computer [deletes finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves) and how long it waits.
+This computer's own are changed in a window that works with this computer, and
+a reset here leaves both alone. If
+the device can't be reached, the setting says so. Where it runs a cagents too
+old to be asked, the setting says **Chosen on DEVICE**, and is changed in cagents
+there or in its [`settings.toml`](configuration.md).
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, the accounts new chats use, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's
@@ -131,9 +133,7 @@ accounts.
 Files and Git work in a device window as they do on this computer: a file opens
 in an editor tab, which edits text up to 8 MiB, and **Source control** commits,
 pulls and pushes on the device. **Browse device files** in the device menu
-browses any folder there, opens a file you press in an editor tab, and runs Git
-status, unstaged/staged diff, stage, unstage, and commit. It can also list
-worktrees and remove a clean one without forcing deletion.
+browses any folder there and opens a file you press in an editor tab.
 
 **Open in this computer's app** copies a file of any size here, while this
 computer's disk has room, and opens it in its usual app. Choose it from a file's
@@ -157,9 +157,7 @@ and shows how it ended. A creation another window started on the device appears 
 a row here too, within a minute or so of the project next being read. If the window
 that started a creation closes first, the next one that sees it finish runs the
 worktree setup, once. **Check out pull request** in a device window's review makes or
-opens the pull request's worktree on the device the same way. A device too old for
-this opens its own simpler worktree tools instead, and says to run
-`cagents device update NAME`.
+opens the pull request's worktree on the device the same way.
 **Open project folder** (the sidebar's Projects **+** or the command palette;
 **Open folder on NAME** in an empty window) chooses a folder on the device:
 pick it, or type its path, and choose the **Open** button, which names the

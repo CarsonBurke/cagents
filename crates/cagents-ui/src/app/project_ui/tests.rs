@@ -462,8 +462,7 @@ fn a_github_refusal_stands_until_github_answers_again() {
             Some(ProjectKind::Folder),
         )
         .unwrap();
-        let missing = GitHubAvailability::MissingCli.refusal();
-        assert!(missing.is_some());
+        let missing = Some(crate::sidebar::GitHubRefusal::NoCli);
         for (generation, github, refusal) in [
             (1, GitHubAvailability::MissingCli, missing),
             (2, GitHubAvailability::Loading { confirmed: None }, missing),

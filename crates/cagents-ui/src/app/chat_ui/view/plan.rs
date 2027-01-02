@@ -209,9 +209,6 @@ impl Runtime {
                 rows.extend(steps(true));
             }
         }
-        widget::container(crate::interaction::keyed_list_rows_with_spacing(rows, 0.0))
-            .padding(design::list::scroll_padding(space::XS))
-            .width(Length::Fill)
-            .into()
+        crate::interaction::keyed_list_rows_with_spacing(rows, 0.0)
     }
 }

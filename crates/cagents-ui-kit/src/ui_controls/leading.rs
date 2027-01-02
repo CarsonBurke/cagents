@@ -51,6 +51,19 @@ pub fn leading<'a, Message: 'a>(
     .align_y(Alignment::Center)
 }
 
+/// A file or folder in a list or tree of them: its `icon` in the icon column,
+/// `depth` levels in, and `content`, its name and then its marks, after it.
+pub fn file_line<'a, Message: 'a>(
+    depth: usize,
+    icon: widget::Icon,
+    content: impl Into<Element<'a, Message>>,
+) -> widget::Row<'a, Message, cosmic::Theme> {
+    let indent = u16::try_from(depth)
+        .unwrap_or(u16::MAX)
+        .saturating_mul(list::TREE_INDENT);
+    leading(Some(icon.into()), content).padding(Padding::ZERO.left(f32::from(indent)))
+}
+
 /// `content` on the label column of the lines above it: a caption, detail or
 /// action beneath a [`leading`] line, measured from the same edge.
 pub fn on_label_column<'a, Message: 'a>(
@@ -59,6 +72,17 @@ pub fn on_label_column<'a, Message: 'a>(
     widget::container(content.into())
         .class(design::transparent())
         .padding(Padding::ZERO.left(list::TEXT_INDENT))
+}
+
+/// `content` standing among list rows without being one of them: a heading,
+/// a caption or a notice, from the line the rows' icons start on to the one
+/// their trailing marks end on.
+pub fn among_rows<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> widget::Container<'a, Message, cosmic::Theme> {
+    widget::container(content.into())
+        .class(design::transparent())
+        .padding([0.0, list::INSET])
 }
 
 #[cfg(test)]

@@ -1,0 +1,116 @@
+{
+  "client": {
+    "Container": "cagents::device_service::daemon_settings::Request"
+  },
+  "server": {
+    "Container": "cagents::device_service::daemon_settings::Reply"
+  },
+  "containers": {
+    "cagents::device_service::daemon_settings::Change": {
+      "Enum": [
+        [
+          "NotifyMergedWorktrees",
+          {
+            "Newtype": "Bool"
+          }
+        ],
+        [
+          "ManagedWorktreeDirectory",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "WorkStaleAfterDays",
+          {
+            "Newtype": "U16"
+          }
+        ],
+        [
+          "CreditCagentsInCommits",
+          {
+            "Newtype": "Bool"
+          }
+        ],
+        [
+          "SendProblemsBack",
+          {
+            "Newtype": "Bool"
+          }
+        ],
+        [
+          "ResumeSessionsAfterReboot",
+          {
+            "Newtype": "Bool"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::daemon_settings::Reply": {
+      "Enum": [
+        [
+          "Settings",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::daemon_settings::Settings"
+            }
+          }
+        ],
+        [
+          "Unusable",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_service::daemon_settings::Request": {
+      "Enum": [
+        [
+          "Read",
+          "Unit"
+        ],
+        [
+          "Change",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::daemon_settings::Change"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::daemon_settings::Settings": {
+      "Struct": [
+        [
+          "notify_merged_worktrees",
+          "Bool"
+        ],
+        [
+          "managed_worktree_directory",
+          "Str"
+        ],
+        [
+          "work_stale_after_days",
+          "U16"
+        ],
+        [
+          "credit_cagents_in_commits",
+          "Bool"
+        ],
+        [
+          "send_problems_back",
+          "Bool"
+        ],
+        [
+          "resume_sessions_after_reboot",
+          "Bool"
+        ],
+        [
+          "outdated_git",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}

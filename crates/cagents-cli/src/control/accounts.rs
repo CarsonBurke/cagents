@@ -18,6 +18,7 @@ pub(super) mod reference;
 mod removal;
 mod reset;
 mod restore;
+mod uninstalled;
 
 pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
     match command {
@@ -98,7 +99,8 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             } else {
                 read_report(&mut client, effective_authority(), query)?
             };
-            return Ok(list::output(&report, provider, ids));
+            let missing = uninstalled::among(&mut client, &report, provider);
+            return Ok(list::output(&report, provider, ids, &missing));
         }
         AccountCommand::Info {
             named,
@@ -126,6 +128,7 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
     let limited = query.provider;
     let mut client = control_daemon_client()?;
     let report = read_report(&mut client, effective_authority(), query)?;
+    let missing = uninstalled::among(&mut client, &report, limited);
     // A filter can leave out the caller's own account; ask what it is called.
     let caller = report
         .caller
@@ -135,7 +138,14 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
         .and_then(reference::name_of);
     Ok(CommandOutput {
         command: "account.info",
-        human: human(&report, ids, typed.as_deref(), limited, caller.as_deref()),
+        human: human(
+            &report,
+            ids,
+            typed.as_deref(),
+            limited,
+            caller.as_deref(),
+            &missing,
+        ),
         data: info_json(&report)?,
     })
 }
@@ -205,13 +215,14 @@ fn read_report(
 /// command named it, and otherwise by a reference checked against the
 /// accounts in `report`, which the daemon `limited` to one provider's where
 /// the command did. The caller's account is named as `caller` where the
-/// report leaves it out.
+/// report leaves it out. A provider that is `missing` is said to be.
 fn human(
     report: &Report,
     ids: bool,
     typed: Option<&str>,
     limited: Option<cagents::agent::Provider>,
     caller_named: Option<&str>,
+    missing: &[cagents::agent::Provider],
 ) -> String {
     let mut lines = Vec::new();
     if let Some(caller) = &report.caller {
@@ -255,7 +266,11 @@ fn human(
     } else {
         lines.push("Caller context: not running inside a live cagents chat or terminal".into());
     }
-    for account in &report.accounts {
+    for account in report
+        .accounts
+        .iter()
+        .filter(|account| !missing.contains(&account.provider))
+    {
         lines.push(format!(
             "\n{}  {}{}{}{}",
             account.provider.executable(),
@@ -292,7 +307,8 @@ fn human(
         ));
         let refresh = || {
             format!(
-                "`cagents account info {} --refresh`",
+                "`{} account info {} --refresh`",
+                super::format::program(),
                 super::format::shell_word(&match typed {
                     Some(typed) => typed.to_owned(),
                     None => reference::typeable(account, &report.accounts, limited),
@@ -389,6 +405,7 @@ fn human(
             lines.push(format!("  {detail}"));
         }
     }
+    lines.extend(uninstalled::notice(missing).map(|notice| format!("\n{notice}")));
     lines.extend(
         report
             .diagnostics
@@ -527,7 +544,7 @@ mod tests {
             accounts: vec![],
             diagnostics: vec!["OMP has no recorded account usage".into()],
         };
-        let output = human(&report, false, None, None, None);
+        let output = human(&report, false, None, None, None, &[]);
         assert!(output.contains("account unknown"));
         assert!(output.contains("Context: unavailable"));
         assert!(!output.contains("0%"));
@@ -567,7 +584,7 @@ mod tests {
             ],
             diagnostics: vec![],
         };
-        let info = human(&report, false, None, None, None);
+        let info = human(&report, false, None, None, None, &[]);
         assert!(info.contains("\nclaude  team plan (own login)\n"), "{info}");
         assert!(info.contains("\nclaude  me@example.invalid\n"), "{info}");
         assert!(
@@ -579,7 +596,7 @@ mod tests {
             "{info}"
         );
 
-        let list = list::output(&report, None, false);
+        let list = list::output(&report, None, false, &[]);
         let rows: Vec<&str> = list.human.lines().collect();
         // Three rows, then a hint that names one by a reference.
         assert_eq!(rows.len(), 6, "{}", list.human);

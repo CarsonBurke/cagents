@@ -321,7 +321,7 @@ pub(super) fn stop_task(
     client_id: ClientId,
     delivery: &Arc<DeliveryQueue>,
     frame: &NamedEnvelope,
-    proof: &HostSessionProof,
+    proof: &Arc<HostSessionProof>,
 ) -> Result<(), ProtocolError> {
     use crate::chat::{TaskStop, runtime::Rejection};
     let ChatTaskStop { chat, item } = payload::<ChatTaskStop>(frame)?;
@@ -341,18 +341,18 @@ pub(super) fn stop_task(
         crate::host::chat::stops_tasks(host, client_id, chat)?
     };
     let answer = {
-        let (delivery, proof) = (Arc::clone(delivery), proof.clone());
+        let (delivery, proof) = (Arc::clone(delivery), Arc::clone(proof));
         let (version, request_id) = (frame.version, frame.request_id);
         move |answer| match NamedEnvelope::new(
             version,
             request_id,
-            proof.clone(),
+            (*proof).clone(),
             ChatTaskStop::CAPABILITY,
             answer,
         ) {
             // A connection that closed meanwhile hears nothing.
             Ok(reply) => {
-                let _ = delivery.push(crate::host::delivery::Outbound::named(reply));
+                let _ = delivery.push(crate::host::delivery::Outbound::named(&proof, reply));
             }
             Err(error) => tracing::warn!(%error, "cannot say how stopping a command went"),
         }
@@ -394,7 +394,7 @@ pub(super) fn resumes_after_stop(
     client_id: ClientId,
     delivery: &Arc<DeliveryQueue>,
     frame: &NamedEnvelope,
-    proof: &HostSessionProof,
+    proof: &Arc<HostSessionProof>,
 ) -> Result<(), ProtocolError> {
     let ChatResumesAfterStop { chat } = payload::<ChatResumesAfterStop>(frame)?;
     {
@@ -411,7 +411,7 @@ pub(super) fn resumes_after_stop(
         )?;
         crate::host::chat::require_attached(host, client_id, chat)?;
     }
-    let (host, delivery, proof) = (Arc::clone(host), Arc::clone(delivery), proof.clone());
+    let (host, delivery, proof) = (Arc::clone(host), Arc::clone(delivery), Arc::clone(proof));
     let (version, request_id) = (frame.version, frame.request_id);
     std::thread::Builder::new()
         .name(format!("cagentsd-stopped-{client_id}"))
@@ -427,13 +427,13 @@ pub(super) fn resumes_after_stop(
             match NamedEnvelope::new(
                 version,
                 request_id,
-                proof,
+                (*proof).clone(),
                 ChatResumesAfterStop::CAPABILITY,
                 ChatResumesAfterStopReply { resumes },
             ) {
                 // A connection that closed meanwhile hears nothing.
                 Ok(reply) => {
-                    let _ = delivery.push(crate::host::delivery::Outbound::named(reply));
+                    let _ = delivery.push(crate::host::delivery::Outbound::named(&proof, reply));
                 }
                 Err(error) => tracing::warn!(%error, "cannot say whether a stopped chat resumes"),
             }
@@ -451,7 +451,7 @@ pub(super) fn branch_before(
     client_id: ClientId,
     delivery: &Arc<DeliveryQueue>,
     frame: &NamedEnvelope,
-    proof: &HostSessionProof,
+    proof: &Arc<HostSessionProof>,
 ) -> Result<(), ProtocolError> {
     use crate::{
         chat::{BranchedBefore, runtime::Rejection},
@@ -478,18 +478,18 @@ pub(super) fn branch_before(
         crate::host::chat::branches_before(host, client_id, chat)?
     };
     let answer = {
-        let (delivery, proof) = (Arc::clone(delivery), proof.clone());
+        let (delivery, proof) = (Arc::clone(delivery), Arc::clone(proof));
         let (version, request_id) = (frame.version, frame.request_id);
         move |answer| match NamedEnvelope::new(
             version,
             request_id,
-            proof.clone(),
+            (*proof).clone(),
             ChatBranchBefore::CAPABILITY,
             answer,
         ) {
             // A connection that closed meanwhile hears nothing.
             Ok(reply) => {
-                let _ = delivery.push(crate::host::delivery::Outbound::named(reply));
+                let _ = delivery.push(crate::host::delivery::Outbound::named(&proof, reply));
             }
             Err(error) => tracing::warn!(%error, "cannot say how starting a chat went"),
         }

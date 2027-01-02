@@ -22,6 +22,12 @@ pub(super) struct Looks {
     cards: usize,
 }
 
+impl Looks {
+    pub(super) fn has_owed(&self) -> bool {
+        !self.owed.is_empty()
+    }
+}
+
 impl Cagents {
     pub(super) fn carry_looks(&mut self) {
         self.forget_closed_chats();

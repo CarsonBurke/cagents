@@ -151,6 +151,9 @@ impl Claude {
             .as_mut()
             .and_then(|history| history.opening_title.take())
         {
+            if let chat::OpeningTitle::Prompt(request) = &title {
+                self.naming.observe(request);
+            }
             step.events.push(Event::OpeningTitle(title));
         }
     }
@@ -176,6 +179,7 @@ impl Claude {
         wire.remove("_cagents_permission_update");
         wire.remove("_cagents_deferred_update");
         wire.remove("_cagents_automatic");
+        wire.remove("_cagents_session");
         wire.remove("_cagents_side");
         wire.remove("_cagents_restore_setting");
         wire.remove("_cagents_hold");

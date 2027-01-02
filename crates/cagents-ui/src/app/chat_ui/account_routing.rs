@@ -3367,16 +3367,17 @@ impl Cagents {
 
     /// Brings what draft `target` can choose from up to date: its own
     /// account's models, and with `every_provider`, those of the account it
-    /// would start on for each other provider it could move to.
+    /// would start on for each other provider it could move to. The same for a
+    /// chat whose agent has yet to list its own, which stays with its provider.
     pub(super) fn load_draft_models(
         &mut self,
         target: Target,
         every_provider: bool,
     ) -> Task<Message> {
-        let Some(launch) = self
+        let Some((launch, draft)) = self
             .chat_card_runtime_mut(target)
-            .filter(|runtime| runtime.is_draft())
-            .map(|runtime| runtime.session.launch.clone())
+            .filter(|runtime| runtime.is_draft() || runtime.settings_unheard())
+            .map(|runtime| (runtime.session.launch.clone(), runtime.is_draft()))
         else {
             return Task::none();
         };
@@ -3395,6 +3396,7 @@ impl Cagents {
                     .into_iter()
                     .filter(|provider| {
                         every_provider
+                            && draft
                             && *provider != launch.provider
                             && provider.has_native_chat()
                             && self.account_ui.offers(*provider)
@@ -3626,13 +3628,14 @@ impl Cagents {
         })
     }
 
-    /// Brings the models every draft offers up to date with its account's.
+    /// Brings the models every draft offers up to date with its account's, and
+    /// those of every chat whose agent has yet to list its own.
     pub(in crate::app) fn refresh_chat_drafts(&mut self) {
         let accounts: HashMap<_, _> = self
             .cards
             .iter()
             .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) if runtime.is_draft() => {
+                CardRuntime::Chat(runtime) if runtime.is_draft() || runtime.settings_unheard() => {
                     let launch = &runtime.session.launch;
                     Some((*card, self.chat_account(launch.provider, &launch.recipe)?))
                 }
@@ -3647,13 +3650,18 @@ impl Cagents {
             let CardRuntime::Chat(runtime) = runtime else {
                 continue;
             };
-            if !runtime.is_draft() {
+            let unheard = runtime.settings_unheard();
+            if !runtime.is_draft() && !unheard {
                 continue;
             }
             let provider = runtime.session.launch.provider;
             let Some(catalog) = catalogs.catalog_for(provider, accounts.get(card)) else {
                 continue;
             };
+            if unheard {
+                runtime.offer_unheard_settings(Some(&catalog.models));
+                continue;
+            }
             let current = (
                 runtime.snapshot.selected_model.clone(),
                 runtime.snapshot.reasoning.clone(),

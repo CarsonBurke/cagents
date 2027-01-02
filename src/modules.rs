@@ -97,6 +97,8 @@ pub mod github;
 pub use cagents_repository::git_requirement;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod github_sign_in;
 pub mod hidden_text;
 /// The installation on disk: its versions, moving between them and going back.
 pub use cagents_install as install;
@@ -116,7 +118,6 @@ pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;
 pub mod model_catalog;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod moment;
 /// What a new agent starts with, wherever it starts.
 pub mod new_agents;
@@ -146,6 +147,9 @@ pub mod prompt_data;
 pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_checkout;
+#[cfg(any(feature = "ui", feature = "host"))]
+#[doc(hidden)]
+pub mod read_only_database;
 pub use cagents_os::recovery_authority;
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod repository;

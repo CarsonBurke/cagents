@@ -874,18 +874,24 @@ impl Runtime {
     /// while the pane is hidden. Preserve that confirmed capability before
     /// any reconnect or saved-descriptor update.
     pub(in crate::app) fn refresh_session(&mut self) {
-        let Some(handle) = self.handle() else { return };
-        let observed = handle.session();
+        let Some(handle) = self.handle().cloned() else {
+            return;
+        };
         if self.session.launch.provider == Provider::Omp {
+            let observed = handle.session();
             self.select_recovery_source(Self::recovery_source(
                 &observed,
                 observed.launch.session_id.as_deref(),
             ));
+            if let Some(id) = &observed.launch.session_id
+                && self.session.launch.session_id.as_deref() != Some(id.as_str())
+            {
+                self.session.launch.session_id = Some(id.clone());
+            }
+            self.session.learn_native_continuity_from(&observed);
+        } else {
+            handle.refresh_session_into(&mut self.session);
         }
-        if let Some(id) = &observed.launch.session_id {
-            self.session.launch.session_id = Some(id.clone());
-        }
-        self.session.learn_native_continuity_from(&observed);
     }
     /// Why this chat cannot be swapped for its terminal view right now.
     ///

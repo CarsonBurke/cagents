@@ -398,7 +398,7 @@ pub(in crate::app) fn shares_conversation(a: &chat::Session, b: &chat::Session) 
 
 /// A saved pane removal must match the conversation, even when another
 /// window reuses the same chat ID for a replacement or a new draft.
-pub(super) fn returned_pane_source_matches(
+pub(in crate::app) fn returned_pane_source_matches(
     source: &chat::Session,
     current: &chat::Session,
 ) -> bool {

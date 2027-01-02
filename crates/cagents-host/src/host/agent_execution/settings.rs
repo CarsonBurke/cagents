@@ -9,6 +9,7 @@ use super::{
 use crate::{
     agent_execution::{AppliedSettings, Authority, Settings},
     chat::{self, Command},
+    host::model::Did,
     model::{AgentId, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -326,7 +327,7 @@ pub(in crate::host) fn change(
             return Err(invalid(TAKEN_OVER));
         }
         // An automation's next run has its own again.
-        super::kept_chat::note_use(host, &registry, &agent, None).map_err(store_error)?;
+        super::kept_chat::note_use(host, &registry, &agent, Did::Set, None).map_err(store_error)?;
         let mut error = None;
         for command in &commands {
             match handle.try_command(command.clone()) {
@@ -403,6 +404,76 @@ pub(super) fn put_back(
         handle.try_command(command).map_err(command_rejection)?;
     }
     Ok(())
+}
+
+/// Gives the process of `handle`, which a person changed the settings of, the
+/// model, effort and speed of `with`, and waits until it says that it has just
+/// those. What `with` doesn't know can't be given back, so that is refused.
+pub(super) fn give_back(
+    handle: &chat::runtime::Handle,
+    provider: crate::agent::Provider,
+    with: &crate::host::model::RanWith,
+) -> Result<(), ProtocolError> {
+    let model = with
+        .model
+        .clone()
+        .ok_or_else(|| invalid("Nothing says which model it had"))?;
+    let fast = with.fast.unwrap_or(false);
+    let is_fast = |snapshot: &chat::Snapshot| {
+        let mode = snapshot.fast_mode.as_ref();
+        mode.is_some_and(chat::FastMode::enabled)
+    };
+    let snapshot = ready_snapshot(handle)?;
+    let settings = Settings {
+        model: Some(model),
+        reasoning_effort: with.reasoning_effort.clone(),
+        fast: Some(fast).filter(|fast| *fast != is_fast(&snapshot)),
+    };
+    let mut commands = commands(provider, &snapshot, &settings).map_err(invalid)?;
+    // A model takes the effort the person chose where none is named.
+    for command in &mut commands {
+        if let Command::SetModel { reasoning, .. } = command {
+            reasoning.clone_from(&with.reasoning_effort);
+        }
+    }
+    let has = |snapshot: &chat::Snapshot| {
+        shows(snapshot, &commands)
+            && snapshot.reasoning == with.reasoning_effort
+            && is_fast(snapshot) == fast
+    };
+    if has(&snapshot) {
+        return Ok(());
+    }
+    for command in &commands {
+        if !shows(&snapshot, std::slice::from_ref(command)) {
+            handle
+                .try_command(command.clone())
+                .map_err(command_rejection)?;
+        }
+    }
+    applied(handle, &commands, false);
+    if handle.snapshot(None).as_ref().is_some_and(has) {
+        Ok(())
+    } else {
+        Err(transient("It doesn't say that it took them"))
+    }
+}
+
+/// Whether `snapshot` has what each of `commands` sets.
+fn shows(snapshot: &chat::Snapshot, commands: &[Command]) -> bool {
+    commands.iter().all(|command| match command {
+        Command::SetModel { model, reasoning } => {
+            // The provider keeps or resets the effort itself when none
+            // was named for the new model.
+            snapshot.selected_model.as_ref() == Some(model)
+                && (reasoning.is_none() || &snapshot.reasoning == reasoning)
+        }
+        Command::SetFastMode { enabled } => snapshot
+            .fast_mode
+            .as_ref()
+            .is_some_and(|mode| mode.enabled() == *enabled),
+        _ => true,
+    })
 }
 
 /// The chat session of an agent whose settings can change, or why they can't.
@@ -597,31 +668,18 @@ fn applied(
     commands: &[Command],
     reopened: bool,
 ) -> AppliedSettings {
-    let shows = |snapshot: &chat::Snapshot| {
-        commands.iter().all(|command| match command {
-            Command::SetModel { model, reasoning } => {
-                // The provider keeps or resets the effort itself when none
-                // was named for the new model.
-                snapshot.selected_model.as_ref() == Some(model)
-                    && (reasoning.is_none() || &snapshot.reasoning == reasoning)
-            }
-            Command::SetFastMode { enabled } => snapshot
-                .fast_mode
-                .as_ref()
-                .is_some_and(|mode| mode.enabled() == *enabled),
-            _ => true,
-        })
-    };
     let deadline = Instant::now() + CONFIRM;
     let mut snapshot = handle.snapshot(None);
     while let Some(current) = &snapshot
-        && !shows(current)
+        && !shows(current, commands)
         && Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(50));
         snapshot = handle.snapshot(None);
     }
-    let confirmed = snapshot.as_ref().is_some_and(shows);
+    let confirmed = snapshot
+        .as_ref()
+        .is_some_and(|snapshot| shows(snapshot, commands));
     let snapshot = snapshot.unwrap_or_default();
     AppliedSettings {
         model: snapshot.selected_model,

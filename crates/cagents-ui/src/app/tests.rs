@@ -6304,11 +6304,13 @@ fn a_pull_request_form_that_cannot_create_says_why_and_reads_github_again() {
         let retry = |words: &[String]| words.iter().any(|text| text == "Try again");
         assert!(!retry(&words(&app)));
 
-        let signed_out = GitHubAvailability::Unauthenticated;
-        let why = signed_out.label();
+        let failed = GitHubAvailability::Failed {
+            detail: "offline".into(),
+        };
+        let why = failed.label();
         app.repository_load
             .github_availability
-            .insert(project, signed_out);
+            .insert(project, failed);
         assert!(!app.pull_request_submission_allowed());
         let shown = words(&app);
         assert!(shown.iter().any(|text| text == why), "{shown:?}");
@@ -7558,16 +7560,42 @@ fn pull_request_recovery_survives_cancelling_an_unrelated_worktree_dialog() {
 #[test]
 fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out_of_its_border() {
     use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use cosmic::iced::advanced::{
+        Layout, layout, mouse,
+        widget::{Id, Operation, Tree},
+    };
     use iced_accessibility::accesskit::Role;
 
-    fn rules(node: &layout::Node, origin: iced::Point, out: &mut Vec<iced::Rectangle>) {
-        let bounds = node.bounds() + iced::Vector::new(origin.x, origin.y);
-        if node.children().is_empty() && bounds.height == design::BORDER_WIDTH {
+    fn rules(layout: Layout<'_>, out: &mut Vec<iced::Rectangle>) {
+        let bounds = layout.bounds();
+        if layout.children().next().is_none() && bounds.height == design::BORDER_WIDTH {
             out.push(bounds);
         }
-        for child in node.children() {
-            rules(child, bounds.position(), out);
+        for child in layout.children() {
+            rules(child, out);
+        }
+    }
+
+    /// The [`rules`] inside retained subtrees, such as the header's and the
+    /// status bar's, which the window's layout has only the bounds of.
+    #[derive(Default)]
+    struct KeptRules(Vec<iced::Rectangle>);
+
+    impl Operation for KeptRules {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn custom(
+            &mut self,
+            _: Option<&Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if let Some(cagents_ui_kit::retained_subtree::KeptLayout(node)) = state.downcast_ref() {
+                let offset = bounds.position() - node.bounds().position();
+                rules(Layout::with_offset(offset, node), &mut self.0);
+            }
         }
     }
 
@@ -7604,8 +7632,12 @@ fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
         );
-        let mut found = Vec::new();
-        rules(&node, iced::Point::ORIGIN, &mut found);
+        let mut kept = KeptRules::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut kept);
+        let mut found = kept.0;
+        rules(Layout::new(&node), &mut found);
         // Every rule that runs toward the edge reaches it, rather than
         // stopping where the resize border begins: the header rule of the
         // rightmost surface and the status bar rule, at least.
@@ -11671,7 +11703,8 @@ mod repository_clone_navigation {
                         message @ (Message::Repository(_)
                         | Message::FileSearch(..)
                         | Message::BranchUi(_)
-                        | Message::CommitUi(_)),
+                        | Message::CommitUi(_)
+                        | Message::HeldPress(_)),
                     )) = action
                     {
                         pending.push_back(app.update(message));
@@ -13684,7 +13717,8 @@ mod repository_clone_navigation {
                     while let Some(action) = stream.next().await {
                         if let iced::runtime::Action::Output(cosmic::Action::App(
                             message @ (Message::Repository(_)
-                            | Message::SourceControlMutated { .. }),
+                            | Message::SourceControlMutated { .. }
+                            | Message::HeldPress(_)),
                         )) = action
                         {
                             pending.push_back(app.update(message));
@@ -13778,6 +13812,37 @@ mod repository_clone_navigation {
             "the saved edits are what is staged"
         );
         assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Behind a commit begun while the file saved, it is staged once that
+        // ends.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        app.review_advanced = None;
+        let save = app.update(Message::ReviewFinishFile { card });
+        app.begin_mutation(&key, MutationKind::Commit, None)
+            .unwrap();
+        finish(&mut app, save).await;
+        assert!(!runtime(&app, card).is_dirty());
+        assert!(git(&["diff", "--name-only"]).contains("other.txt"));
+        assert!(app.presses_held());
+        assert_eq!(
+            app.notice_row_says()
+                .map(|(words, actions, _)| (words, actions)),
+            Some((
+                "other.txt will be staged once Git is free.".to_owned(),
+                vec!["Don't stage".to_owned()]
+            ))
+        );
+        app.source_control_mutations.remove(&key.canonical_path);
+        read(&mut app);
+        let ended = app.settle_held_presses();
+        finish(&mut app, ended).await;
+        assert!(!app.presses_held());
+        assert!(!git(&["diff", "--name-only"]).contains("other.txt"));
 
         // Nothing is staged before its comparison is on screen.
         read(&mut app);
@@ -14849,7 +14914,7 @@ mod repository_clone_navigation {
             key.clone(),
             RepoPath::parse("current.txt").unwrap(),
             Some(RepoPath::parse("previous.txt").unwrap()),
-            basis,
+            basis.clone(),
             app.panel_opener(),
         );
         settle(&mut app, task).await;
@@ -14868,6 +14933,47 @@ mod repository_clone_navigation {
             app.notice_row_says().map(|(words, ..)| words).as_deref(),
             Some("Save or discard your changes to current.txt to open this comparison")
         );
+
+        // One that only waits for the save opens by itself after it, unless
+        // the person has gone elsewhere.
+        let renamed = |app: &mut Cagents| {
+            app.open_committed_file(
+                key.clone(),
+                RepoPath::parse("current.txt").unwrap(),
+                Some(RepoPath::parse("previous.txt").unwrap()),
+                basis.clone(),
+                app.panel_opener(),
+            )
+        };
+        let save = Message::Repository(RepositoryAction::Save {
+            card: first,
+            overwrite: false,
+        });
+        for leaves in [true, false] {
+            if leaves {
+                assert!(runtime(&app, first).is_dirty());
+            } else {
+                edit(&mut app, first);
+            }
+            let saving = app.update(save.clone());
+            drop(renamed(&mut app));
+            assert!(app.holds_a_press());
+            assert_eq!(
+                app.status.as_ref().unwrap().message,
+                "The comparison will open once current.txt is saved."
+            );
+            if leaves {
+                // A press on another pane waits for the save too, but a pane
+                // that opens takes the front.
+                drop(app.workspace.focus(second));
+                drop(app.settle_held_presses());
+            }
+            assert_eq!(app.holds_a_press(), !leaves);
+            settle(&mut app, saving).await;
+            assert!(!runtime(&app, first).is_saving());
+            assert!(!app.holds_a_press());
+            assert_eq!(runtime(&app, first).shows_diff(), !leaves);
+        }
         assert_eq!(app.repository_browsers(&fixture.root).count(), 2);
     }
 
@@ -15578,6 +15684,40 @@ fn an_editor_drawing_source_control_pins_the_worktree_it_shows() {
         app.inspector_panel_pin(),
         Some(PathBuf::from("/repo/fix-sidebar"))
     );
+}
+
+/// An editor whose inspector lists problems and references: a server that
+/// stopped, whose lines are open, and results from before it did.
+pub(super) fn editor_with_language_results() -> (Cagents, CardId) {
+    use crate::lsp::{LspCoordinates, LspDiagnostic, LspLocation, LspPosition, LspRange};
+    let mut app = lsp_test_app();
+    let card = repository_card(&mut app, "/repo");
+    let range = LspRange::new(LspPosition::new(7, 2), LspPosition::new(7, 9));
+    let context = &mut lsp_state(&mut app, card).context;
+    context.status = Some(crate::lsp::LspStatus::Failed {
+        server: "rust-analyzer".into(),
+        reason: "The server exited with status 101".into(),
+        stderr_tail: vec!["thread 'main' panicked".into()],
+    });
+    context.details_open = true;
+    context.attachment.results.diagnostics = vec![LspDiagnostic::new(
+        range,
+        crate::lsp::LspSeverity::Error,
+        "cannot find value `retries` in this scope".into(),
+        None,
+        None,
+    )];
+    context.attachment.results.locations = Some((
+        crate::lsp::LocationKind::References,
+        vec![LspLocation {
+            target: crate::lsp::LspTarget::Workspace {
+                path: "src/queue.rs".into(),
+            },
+            range,
+            coordinates: LspCoordinates::Utf16,
+        }],
+    ));
+    (app, card)
 }
 
 #[test]
@@ -18438,14 +18578,9 @@ fn a_commit_message_that_is_not_committed_is_saved_with_the_window() {
     );
     assert!(app.navigation_save.is_some(), "typing alone saves it");
     app.navigation_save = None;
-    drop(app.update(Message::Device(device_ui::Action::CommitMessage(
-        "Tune the kernel".into(),
-    ))));
-    assert!(app.navigation_save.is_some());
     assert_eq!(app.window_close_transient_blocker(), None);
     let saved = app.persistent_workspace().unsent_text.clone();
     assert_eq!(saved.commits[&key.canonical_path].message, "Fix startup");
-    assert_eq!(saved.device_commits[0].message, "Tune the kernel");
 
     let mut back = context_inspector_test_app(false);
     let key = install_panel(&mut back);
@@ -20254,13 +20389,14 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_ui: device_ui::State::default(),
         device_update_ui: device_update_ui::State::default(),
         device_github: device_github::State::default(),
+        github_sign_in: github_sign_in::State::default(),
         phone_ui: phone_ui::State::default(),
         start_ui: start_ui::State::seen(),
         account_ui: account_ui::Accounts::default(),
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
         bot_inspector: bot_inspector::State::default(),
-        automation_accounts: 0,
+        automation_accounts: None,
         form_models: 0,
         automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
@@ -20294,6 +20430,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         tab_moves_focus: false,
         pending_panel_open: None,
         stage_after_save: HashMap::new(),
+        held_presses: held_press::State::default(),
         review_advanced: None,
         file_searches: file_search::Searches::default(),
         deferred_navigation: VecDeque::new(),

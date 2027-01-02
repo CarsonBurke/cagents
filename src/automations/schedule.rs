@@ -184,15 +184,6 @@ pub fn system_timezone() -> Option<String> {
     TimeZone::system().iana_name().map(str::to_owned)
 }
 
-#[cfg(feature = "ui")]
-/// Every IANA timezone name the database knows, in its own order.
-pub fn timezones() -> Vec<String> {
-    jiff::tz::db()
-        .available()
-        .map(|name| name.as_str().to_owned())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,12 +267,6 @@ mod tests {
         assert_eq!(late.fire.unwrap().local, "2026-12-01T09:30");
         assert_eq!(late.next.local, "2026-12-02T09:00");
         assert!(late.missed);
-    }
-
-    #[cfg(feature = "ui")]
-    #[test]
-    fn the_editor_offers_every_zone_the_database_names() {
-        assert!(timezones().iter().any(|name| name == "America/Vancouver"));
     }
 
     #[test]

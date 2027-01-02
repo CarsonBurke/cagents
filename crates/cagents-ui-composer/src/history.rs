@@ -25,6 +25,10 @@ pub struct History<Editor, Mark = ()> {
     /// Drafts that edited prompts took the place of, oldest first. A walk
     /// meets them between the sent prompts and the recoverable submissions.
     set_aside: Vec<SetAside<Mark>>,
+    /// Which provider `entries` was last refreshed from, or `None` when
+    /// optimistic sends, browsing, eviction, or test seeding diverged from
+    /// the transcript snapshot.
+    synced: Option<Provider>,
 }
 
 /// A draft set aside while an edited prompt takes its place, together with
@@ -104,6 +108,7 @@ impl<Editor, Mark> Default for History<Editor, Mark> {
             recovery_source: RecoverySource::Unscoped(None),
             browse: None,
             set_aside: Vec::new(),
+            synced: None,
         }
     }
 }
@@ -113,9 +118,14 @@ impl<Editor, Mark> History<Editor, Mark> {
         self.browse.is_some()
     }
 
+    pub fn is_synced_for(&self, provider: Provider) -> bool {
+        self.synced == Some(provider)
+    }
+
     pub fn release_if_idle(&mut self) {
         if !self.is_browsing() {
             self.entries = Vec::new();
+            self.synced = None;
         }
     }
 
@@ -285,6 +295,7 @@ impl<Editor, Mark> History<Editor, Mark> {
                 browse.index += 1;
             }
             self.entries.push(prompt);
+            self.synced = None;
         }
     }
 
@@ -600,6 +611,7 @@ impl<Editor, Mark> History<Editor, Mark> {
                 attachments: Vec::new(),
             })
             .collect();
+        self.synced = None;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -627,6 +639,7 @@ impl<Editor, Mark> History<Editor, Mark> {
     /// Preserve a recalled index while the reader is walking it.
     pub fn refresh(&mut self, provider: Provider, items: &[Arc<chat::Item>]) {
         if self.is_browsing() {
+            self.synced = None;
             return;
         }
         let mut prompt_count = 0;
@@ -682,6 +695,7 @@ impl<Editor, Mark> History<Editor, Mark> {
         self.entries.truncate(prompt_count);
         self.entries
             .retain(|record| !record.text.trim().is_empty() || !record.attachments.is_empty());
+        self.synced = Some(provider);
     }
 }
 
@@ -1218,5 +1232,46 @@ mod tests {
                 assert!(message_key(provider, bad).is_none());
             }
         }
+    }
+
+    #[test]
+    fn synced_flag_invalidates_on_unaccepted_remember_provider_change_and_release() {
+        let items = vec![Arc::new(chat::Item {
+            id: "u1".into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: "Accepted prompt".into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+            at: None,
+            started_at: None,
+        })];
+        let mut history = History::<String>::default();
+        assert!(!history.is_synced_for(Provider::Claude));
+
+        history.refresh(Provider::Claude, &items);
+        assert!(history.is_synced_for(Provider::Claude));
+        assert!(!history.is_synced_for(Provider::Codex));
+        assert_eq!(history.texts(), ["Accepted prompt"]);
+
+        // An optimistic send that the provider later rejects/returns must
+        // clear `synced` so the next refresh reconciles it away even if the
+        // snapshot's User items are unchanged.
+        history.remember("Rejected prompt".into(), Vec::new());
+        assert!(!history.is_synced_for(Provider::Claude));
+        assert_eq!(history.texts(), ["Accepted prompt", "Rejected prompt"]);
+
+        history.refresh(Provider::Claude, &items);
+        assert!(history.is_synced_for(Provider::Claude));
+        assert_eq!(history.texts(), ["Accepted prompt"]);
+
+        history.release_if_idle();
+        assert!(!history.is_synced_for(Provider::Claude));
+
+        history.refresh(Provider::Claude, &items);
+        assert!(history.is_synced_for(Provider::Claude));
+        history.seed_texts(&["Seeded"]);
+        assert!(!history.is_synced_for(Provider::Claude));
     }
 }

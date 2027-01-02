@@ -175,7 +175,7 @@ pub(super) fn footer_model_label<'a>(
         match selected {
             Some(model) if provider == Provider::Omp && !draft => model.label.as_str().into(),
             Some(model) => model_choice_label(model),
-            None => match (chosen.id, advertised) {
+            None => match (chosen.id.filter(|id| *id != "default"), advertised) {
                 (Some(id), _) => id.into(),
                 // Named, it says which provider it is, as Claude's does.
                 (None, Some(model)) => default_choice_label(Some(&model.label), "Default model"),
@@ -536,7 +536,7 @@ pub(super) fn reasoning_control<'a>(
     target: Target,
     model: &'a chat::Model,
     default: Option<&str>,
-    chosen: Option<&str>,
+    chosen: Option<Option<&str>>,
 ) -> Element<'a, Message> {
     let rows = reasoning_rows(model, default);
     let choice_id = |index: usize, effort: Option<&str>| {
@@ -553,7 +553,7 @@ pub(super) fn reasoning_control<'a>(
             .into_iter()
             .enumerate()
             .map(|(index, (effort, title))| {
-                let selected = effort == chosen;
+                let selected = chosen == Some(effort);
                 let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
                 let mut segment = crate::ui_controls::Segment::new(label, selected)
                     .name(title.clone())
@@ -570,17 +570,17 @@ pub(super) fn reasoning_control<'a>(
                 segment
             })
             .collect();
-        return widget::container(crate::ui_controls::segmented_full_width(segments, true))
-            .padding(design::with_vertical_rail(iced::Padding::ZERO))
-            .width(Length::Fill)
-            .into();
+        return crate::ui_controls::popover_part(
+            crate::ui_controls::segmented_full_width(segments, true),
+            PICKER_INSET,
+        );
     }
 
     let options: Vec<Element<'a, Message>> = rows
         .into_iter()
         .enumerate()
         .map(|(index, (effort, title))| {
-            let selected = effort == chosen;
+            let selected = chosen == Some(effort);
             let (visible_title, tag) = match (effort, default_display_parts(title.as_ref())) {
                 (None, Some(resolved)) => (
                     Cow::Owned(resolved.to_owned()),
@@ -604,25 +604,16 @@ pub(super) fn reasoning_control<'a>(
             )
         })
         .collect();
-    widget::container(crate::interaction::overflow_fade_y(
-        widget::scrollable(crate::ui_controls::pointer_moves_focus(
+    crate::ui_controls::popover_list(
+        crate::ui_controls::pointer_moves_focus(
             widget::column::with_children(options)
                 .spacing(design::POPOVER_ROW_GAP)
-                .padding(design::with_vertical_rail(
-                    iced::Padding::ZERO.bottom(space::XS),
-                )),
-        ))
-        .id(card_control_id(target.card, "chat-reasoning-list"))
-        .direction(iced::widget::scrollable::Direction::Vertical(
-            design::scrollbar(),
-        ))
-        .height(Length::Shrink),
-        design::floating_fill,
-    ))
-    .max_height(REASONING_LIST_CEILING)
-    .width(Length::Fill)
-    .clip(true)
-    .into()
+                .padding(iced::Padding::ZERO.bottom(space::XS)),
+        ),
+        card_control_id(target.card, "chat-reasoning-list"),
+        REASONING_LIST_CEILING,
+        PICKER_INSET,
+    )
 }
 
 /// The search field and the models `query` names among `offers`, under a
@@ -826,39 +817,34 @@ pub(super) fn model_list<'a>(
             ));
         }
     }
+    let search = crate::ui_controls::field::search(
+        if headed {
+            "Search all models"
+        } else {
+            "Search models"
+        },
+        query,
+    )
+    .id(card_control_id(target.card, "chat-model-search"))
+    .width(Length::Fill)
+    .on_input(move |query| action(Action::ModelQuery(target, query)))
+    // The keyboard stays in the search while it narrows the models, so
+    // the search names the one Enter takes to a screen reader.
+    .combobox(card_option_id(target.card, MODEL_OPTIONS), answer)
+    // Enter takes the top match, which is what makes three keystrokes
+    // enough to change model.
+    .on_submit_maybe(top.map(|choice| move |_: String| choice.clone()));
+    // The popover owns dismissal. Unfocusing on mouse-down inside a
+    // model row must not remove that row before its mouse-up selects it.
     let list = widget::column::with_children(vec![
-        crate::ui_controls::field::search(
-            if headed {
-                "Search all models"
-            } else {
-                "Search models"
-            },
-            query,
-        )
-        .id(card_control_id(target.card, "chat-model-search"))
-        .width(Length::Fill)
-        .on_input(move |query| action(Action::ModelQuery(target, query)))
-        // The keyboard stays in the search while it narrows the models, so
-        // the search names the one Enter takes to a screen reader.
-        .combobox(card_option_id(target.card, MODEL_OPTIONS), answer)
-        // Enter takes the top match, which is what makes three keystrokes
-        // enough to change model.
-        .on_submit_maybe(top.map(|choice| move |_: String| choice.clone()))
-        // The popover owns dismissal. Unfocusing on mouse-down inside a
-        // model row must not remove that row before its mouse-up selects it.
-        .into(),
-        // Fade into the actual opaque `floating_fill` surface so scrolling
-        // items disappear cleanly instead of clipping mid-glyph into the
-        // footer divider.
-        widget::container(crate::interaction::overflow_fade_y(
-            widget::scrollable(crate::interaction::type_to_search(
+        crate::ui_controls::popover_part(search, PICKER_INSET),
+        crate::ui_controls::popover_list(
+            crate::interaction::type_to_search(
                 crate::ui_controls::listbox::listbox(
                     crate::ui_controls::pointer_moves_focus(
                         widget::column::with_children(rows)
                             .spacing(design::POPOVER_ROW_GAP)
-                            .padding(design::with_vertical_rail(
-                                iced::Padding::ZERO.bottom(space::XS),
-                            )),
+                            .padding(iced::Padding::ZERO.bottom(space::XS)),
                     ),
                     card_option_id(target.card, MODEL_OPTIONS),
                     "Models",
@@ -870,17 +856,11 @@ pub(super) fn model_list<'a>(
                         text,
                     ))
                 },
-            ))
-            .id(card_control_id(target.card, MODEL_LIST))
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                design::scrollbar(),
-            ))
-            .height(Length::Shrink),
-            design::floating_fill,
-        ))
-        .max_height(design::MODEL_POPUP_CEILING)
-        .clip(true)
-        .into(),
+            ),
+            card_control_id(target.card, MODEL_LIST),
+            design::MODEL_POPUP_CEILING,
+            PICKER_INSET,
+        ),
     ])
     .spacing(space::XS + space::XXS)
     .width(Length::Fill)

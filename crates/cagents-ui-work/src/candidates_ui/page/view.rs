@@ -27,8 +27,8 @@ use crate::{
     repository::{ChangeArea, ChangeKind},
     steward_ui,
     ui_controls::{
-        Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
-        popover_choice, popover_item,
+        Close, Icon, SCROLLING_FRAME, badge, icon_button, owned, placeholder, pointer_moves_focus,
+        popover, popover_choice, popover_item, popover_part, popover_parts,
     },
 };
 
@@ -1257,7 +1257,14 @@ impl Page {
                     ),
                 ));
             }
-            pointer_moves_focus(widget::column::with_children(items).width(DESTINATION_WIDTH))
+            popover_parts(
+                popover_part(
+                    pointer_moves_focus(widget::column::with_children(items)),
+                    SCROLLING_FRAME,
+                ),
+                DESTINATION_WIDTH,
+                SCROLLING_FRAME,
+            )
         });
         (anchor.into(), content)
     }
