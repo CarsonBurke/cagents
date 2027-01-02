@@ -600,6 +600,7 @@ mod tests {
             observed_at: now,
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         };
         cache
             .store_account_catalog(

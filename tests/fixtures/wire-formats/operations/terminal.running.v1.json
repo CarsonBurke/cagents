@@ -1,0 +1,23 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::TerminalsRunning"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::TerminalsRunningReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::TerminalsRunning": {
+      "Struct": [
+        [
+          "terminals",
+          {
+            "Seq": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::TerminalsRunningReply": {
+      "Newtype": "Str"
+    }
+  }
+}

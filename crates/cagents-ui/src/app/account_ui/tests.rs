@@ -22,6 +22,7 @@ fn accounts_that_share_a_home_each_get_its_models() {
         observed_at: 10,
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     });
     let cached = BTreeMap::from([("claude:/shared".to_owned(), listed.clone())]);
     let catalogs = account_catalogs(

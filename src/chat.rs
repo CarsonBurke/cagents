@@ -4941,6 +4941,23 @@ impl Model {
         })
     }
 
+    /// Whether a person choosing among `listed` sees this model there already
+    /// under its other ID. Oh My Pi lists Anthropic's both by alias and by
+    /// dated version, `claude-opus-4-5` and `claude-opus-4-5-20251101`, which
+    /// are one model with one name. The alias stands for both, unless the
+    /// dated one is among those `in_use`.
+    pub fn repeats<'a>(&self, listed: impl IntoIterator<Item = &'a Self>, in_use: &[&str]) -> bool {
+        let used = |model: &Self| in_use.contains(&model.id.as_str());
+        // Most models are neither dated nor have a date in use, which settles
+        // it without a look at the list.
+        let may = dated_version(&self.id).is_some() || in_use.iter().any(|id| dates(id, &self.id));
+        may && !used(self)
+            && listed.into_iter().any(|other| {
+                (dates(&self.id, &other.id) || used(other) && dates(&other.id, &self.id))
+                    && same_words(&self.label, &other.label)
+            })
+    }
+
     /// Name the model Claude's default menu choice resolves to while keeping
     /// its alias and command ID recognizable in every catalog consumer.
     pub fn resolve_claude_labels(models: &mut [Self], values: &[serde_json::Value]) {
@@ -4994,6 +5011,30 @@ impl Model {
             }),
         })
     }
+}
+
+/// `id` without the date it ends with, as in `claude-opus-4-5-20251101`.
+fn dated_version(id: &str) -> Option<&str> {
+    let (version, date) = id.rsplit_once('-')?;
+    (date.len() == 8 && date.starts_with("20") && date.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(version)
+}
+
+/// Whether `dated` is a dated version of the model with the ID `alias`. The
+/// alias of a major version's first release says so: `claude-opus-4-0`.
+fn dates(dated: &str, alias: &str) -> bool {
+    dated_version(dated)
+        .is_some_and(|version| alias == version || alias.strip_suffix("-0") == Some(version))
+}
+
+/// "Claude Opus 4.1" and "Claude 4.1 Opus" are one name.
+fn same_words(a: &str, b: &str) -> bool {
+    let words = |label: &str| {
+        let mut words: Vec<_> = label.split_whitespace().map(str::to_lowercase).collect();
+        words.sort_unstable();
+        words
+    };
+    words(a) == words(b)
 }
 
 #[cfg(test)]

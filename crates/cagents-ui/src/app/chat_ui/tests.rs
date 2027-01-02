@@ -31559,11 +31559,14 @@ fn an_ended_terminal_switched_to_chat_continues_its_conversation_in_its_place() 
     };
     assert_eq!(app.terminal_close_state.completed_release, Some(card));
     let _ = app.update(answered(
-        crate::app::terminal_close::CompletedCloseOutcome::Active(crate::model::HostSessionProof {
-            host_session_id: "host".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        }),
+        crate::app::terminal_close::CompletedCloseOutcome::Active(
+            crate::model::HostSessionProof {
+                host_session_id: "host".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            },
+            vec!["npm run dev".into()],
+        ),
     ));
     assert!(app.terminal_close_dialog_visible());
     let _ = app.update(Message::CancelTerminalClose);
@@ -37041,6 +37044,7 @@ fn a_draft_offers_the_models_of_the_account_it_starts_on() {
                 observed_at,
                 default_model: Some(id.into()),
                 reasoning_defaults: Default::default(),
+                effort_descriptions: Default::default(),
             }
             .into()
         };
@@ -37112,6 +37116,7 @@ fn a_draft_regains_the_remembered_model_when_its_account_lists_it() {
             observed_at: now,
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         }
         .into()
     };
@@ -37199,6 +37204,7 @@ fn a_draft_says_its_account_does_not_list_the_chosen_model() {
             observed_at: now,
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         }
         .into()
     };
@@ -37310,6 +37316,7 @@ fn list_only_model(app: &mut Cagents, account: &AccountId, provider: Provider, m
             observed_at: crate::chat::now_ms().unwrap(),
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         }
         .into()
     };
@@ -37436,6 +37443,7 @@ fn automatic_switching_passes_over_an_account_without_the_model() {
                 observed_at: now,
                 default_model: None,
                 reasoning_defaults: Default::default(),
+                effort_descriptions: Default::default(),
             }
             .into()
         };

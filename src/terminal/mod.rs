@@ -12,6 +12,7 @@ pub mod client_session {
         validate_handshake,
     };
 }
+pub mod running;
 mod search;
 mod snapshot;
 pub use search::SearchMatch;

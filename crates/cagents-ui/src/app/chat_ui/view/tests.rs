@@ -16186,7 +16186,11 @@ fn footer_effort_labels_and_default_row_use_person_facing_names() {
         reasoning_rows(&model, Some("medium"))[0],
         (None, "Default (Medium)".into())
     );
-    assert_eq!(effort_label("future-effort"), "future-effort");
+    assert_eq!(effort_label("ultra"), "Ultra");
+    assert_eq!(effort_label("future-effort"), "Future effort");
+    for worded in ["Budget 3", "32k-budget", "Extended (32k_budget)", ""] {
+        assert_eq!(effort_label(worded), worded);
+    }
 }
 
 #[test]
@@ -16359,6 +16363,7 @@ fn footer_staged_choice_tooltip_keeps_running_values_separate() {
         observed_at: 1,
         default_model: None,
         reasoning_defaults: [("next".into(), "high".into())].into(),
+        effort_descriptions: Default::default(),
     };
     assert_eq!(
         reasoning_default(snapshot, &snapshot.models[1], Some(&catalog)),
@@ -16586,6 +16591,7 @@ fn draft_footer_suppresses_catalog_default_but_keeps_high_override() {
         observed_at: 1,
         default_model: Some("offline-mini".into()),
         reasoning_defaults: [("offline-mini".into(), "medium".into())].into(),
+        effort_descriptions: Default::default(),
     };
     assert_eq!(
         footer_model_label(
@@ -16753,6 +16759,60 @@ fn a_draft_offers_each_providers_default_ahead_of_its_models() {
     );
 }
 
+/// Oh My Pi lists Anthropic's models by alias and by date, under one name.
+#[test]
+fn a_model_listed_under_two_ids_is_one_row_and_the_one_in_use_stays() {
+    let models = [
+        model("anthropic/claude-opus-4-5", "Claude Opus 4.5"),
+        model("anthropic/claude-opus-4-5-20251101", "Claude Opus 4.5"),
+        model("anthropic/claude-opus-5-5", "Claude Opus 5.5"),
+    ];
+    let offers = [Offer {
+        provider: Provider::Omp,
+        models: &models,
+        catalog: None,
+    }];
+    let renderer = crate::app::tests::headless_renderer();
+    for (current, query) in [
+        (None, ""),
+        (Some("anthropic/claude-opus-4-5-20251101"), ""),
+        (None, "opus 4.5"),
+        // Typed out, the dated one is found.
+        (None, "20251101"),
+    ] {
+        let (mut list, _) = model_list(
+            Target {
+                card: CardId::new(),
+                generation: 1,
+            },
+            &offers,
+            false,
+            (Provider::Omp, current),
+            query,
+            Provider::Omp,
+        );
+        let (mut tree, node) = laid_out(&mut list, &renderer, iced::Size::new(900.0, 4000.0));
+        let texts = operated(&mut list, &mut tree, &node, &renderer, Texts(Vec::new()));
+        assert_eq!(
+            texts
+                .0
+                .iter()
+                .filter(|text| *text == "Claude Opus 4.5")
+                .count(),
+            1,
+            "{current:?} {query:?}: {:?}",
+            texts.0
+        );
+        // Under its own ID where it is the dated one.
+        assert_eq!(
+            texts.0.iter().any(|text| text.contains("20251101")),
+            current.is_some() || query == "20251101",
+            "{current:?} {query:?}: {:?}",
+            texts.0
+        );
+    }
+}
+
 /// Every provider's default reads one way: "Default" and the model it
 /// resolves to, whether the provider lists the default as an alias, as
 /// Claude does, or marks one of its models, as Codex, ACP agents and Muse
@@ -16764,6 +16824,7 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         observed_at: 1,
         default_model: default.map(str::to_owned),
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     let codex = [model("gpt-5.4", "GPT-5.4"), model("gpt-5.5", "GPT-5.5")];
     let codex_catalog = catalog(&codex, Some("gpt-5.5"));
@@ -20797,7 +20858,7 @@ fn the_effort_control_selects_a_level() {
         generation: 1,
     };
     let high = card_control_id(target.card, "chat-reasoning-choice-2");
-    let mut control = reasoning_control(target, &model, Some("high"), Some(Some("low")));
+    let mut control = reasoning_control(target, &model, Some("high"), Some(Some("low")), None);
     let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&high));
     assert_eq!(laid.description("Low"), Some("Selected"));
     assert_eq!(laid.description("Default (High)"), None);
@@ -20854,6 +20915,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         &dozen,
         Some("Budget 3"),
         Some(Some("Budget 2")),
+        None,
     ))
     .width(design::MODEL_POPUP_WIDTH)
     .into();
@@ -20914,6 +20976,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         &long_label,
         None,
         Some(Some("Extended reasoning budget")),
+        None,
     ))
     .width(design::MODEL_POPUP_WIDTH)
     .into();
@@ -20946,6 +21009,76 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         long_bounds.y > default_bounds.y,
         "{default_bounds:?} vs {long_bounds:?}"
     );
+}
+
+/// Codex says what each of its levels is for, which a name such as "Ultra"
+/// does not.
+#[test]
+fn a_described_effort_level_says_what_it_is_for() {
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let model = chat::Model {
+        id: "gpt-6.3-astra".into(),
+        label: "GPT-6.3-Astra".into(),
+        reasoning: [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ]
+        .map(str::to_owned)
+        .into(),
+    };
+    let catalog = crate::account::cache::Catalog {
+        models: vec![model.clone()],
+        observed_at: 1,
+        default_model: None,
+        reasoning_defaults: Default::default(),
+        effort_descriptions: [(
+            model.id.clone(),
+            [
+                ("low", "Fast responses with lighter reasoning"),
+                ("high", "Greater reasoning depth for complex problems"),
+                ("ultra", "Maximum reasoning with automatic task delegation"),
+            ]
+            .map(|(level, words)| (level.to_owned(), words.to_owned()))
+            .into(),
+        )]
+        .into(),
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &model,
+        Some("medium"),
+        Some(Some("low")),
+        Some(&catalog),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let laid = PickerLayout::of(&mut control);
+    assert_eq!(
+        laid.description("Ultra"),
+        Some("Maximum reasoning with automatic task delegation")
+    );
+    assert_eq!(
+        laid.description("Low"),
+        Some("Selected. Fast responses with lighter reasoning")
+    );
+    assert_eq!(laid.description("Persistent"), None);
+    // A name such as "High" says enough in the list.
+    let texts = {
+        let renderer = crate::app::tests::headless_renderer();
+        let (mut tree, node) = laid_out(&mut control, &renderer, iced::Size::new(900.0, 900.0));
+        operated(&mut control, &mut tree, &node, &renderer, Texts(Vec::new())).0
+    };
+    let shown = |words: &str| texts.iter().any(|text| text.contains(words));
+    assert!(shown("automatic task delegation"), "{texts:?}");
+    assert!(!shown("complex problems"), "{texts:?}");
 }
 
 /// The rail keeps the providers' own order whichever one the conversation

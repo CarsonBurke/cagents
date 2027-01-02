@@ -1160,7 +1160,7 @@ fn a_lost_connection_only_asks_whether_the_terminal_is_gone() {
 
 fn request_active_close(app: &mut Cagents, card: CardId) {
     let _ = app.update(Message::CloseCard(card));
-    report_close(app, terminal_close::CloseOutcome::Active);
+    report_close(app, terminal_close::CloseOutcome::Active(Vec::new()));
 }
 
 #[test]
@@ -1174,7 +1174,7 @@ fn pointer_and_keyboard_close_preserve_live_card_until_confirmation() {
         };
         let _ = app.update(message);
         assert!(app.terminal_close_dialog().is_none());
-        report_close(&mut app, terminal_close::CloseOutcome::Active);
+        report_close(&mut app, terminal_close::CloseOutcome::Active(Vec::new()));
         assert!(app.terminal_close_state.intent.is_some());
         assert!(app.card_state(card).unwrap().existence.is_open());
         assert!(app.terminal_close_state.attempts.is_empty());
@@ -1720,7 +1720,7 @@ fn idle_inspection_closes_without_confirmation_and_stale_results_cannot_close_re
     let (mut app, card, _, _) = live_app();
     let _ = app.update(Message::CloseCard(card));
     let old = app.terminal_close_state.intent.as_ref().unwrap().clone();
-    report_close(&mut app, terminal_close::CloseOutcome::Active);
+    report_close(&mut app, terminal_close::CloseOutcome::Active(Vec::new()));
     let _ = app.update(Message::CancelTerminalClose);
     let _ = app.update(Message::CloseCard(card));
     let _ = app.update(Message::TerminalCloseFinished {

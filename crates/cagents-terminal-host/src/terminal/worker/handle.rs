@@ -1496,6 +1496,18 @@ impl TerminalHandle {
             .map_err(|error| format!("Cannot inspect terminal for upgrade: {error}"))?
     }
 
+    /// Asks what the terminal runs. What is returned waits for the answer
+    /// until a deadline and names each program, or is `None` where that can't
+    /// be told, as of a terminal that ends meanwhile.
+    pub fn ask_running_programs(
+        &self,
+    ) -> Option<impl FnOnce(std::time::Instant) -> Option<Vec<String>> + use<>> {
+        let (sender, receiver) = crossbeam_channel::bounded::<super::close_processes::Running>(1);
+        self.try_command(Command::RunningPrograms(sender)).ok()?;
+        // Read here, as a process can hold up whoever reads its command line.
+        Some(move |deadline| Some(receiver.recv_deadline(deadline).ok()?.programs()))
+    }
+
     /// Leaves the terminal running under its holder for a successor daemon
     /// to [adopt](TerminalConfig::adoption) from `socket`, with its screen as
     /// this worker last drew it. The worker then ends without touching the

@@ -5141,7 +5141,7 @@ fn stop_hosted(terminal: TerminalId, proof: &HostSessionProof) -> Result<(), Str
     match outcome {
         CloseOutcome::Closed | CloseOutcome::ClosedWithBasis(_) => Ok(()),
         CloseOutcome::NotHosted | CloseOutcome::NotHostedWithBasis(_) => Ok(()),
-        CloseOutcome::Active
+        CloseOutcome::Active(_)
         | CloseOutcome::Stale
         | CloseOutcome::SourceChanged
         | CloseOutcome::Kept(_)

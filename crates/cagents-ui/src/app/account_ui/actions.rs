@@ -1534,6 +1534,7 @@ impl Cagents {
             observed_at: now,
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         };
         if let Some(active) = &snapshot.active_model
             && let Some(effort) = &active.default_reasoning

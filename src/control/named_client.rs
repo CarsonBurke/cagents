@@ -400,6 +400,20 @@ impl ControlClient {
             .unwrap_or_default())
     }
 
+    /// What runs in each of `terminals`, by name; see
+    /// [`crate::terminal::running`]. Empty from a daemon that predates it.
+    pub fn terminals_running(
+        &mut self,
+        terminals: Vec<crate::model::TerminalId>,
+        deadline: Instant,
+    ) -> Result<Vec<crate::terminal::running::Running>, ControlError> {
+        let asked = crate::terminal_ipc::named::TerminalsRunning { terminals };
+        Ok(self
+            .request_named_until(asked, deadline)?
+            .map(|reply| reply.0)
+            .unwrap_or_default())
+    }
+
     /// What became of a message whose answer was lost, instead of sending it
     /// again; see [`crate::chat::sent`]. A daemon that predates the question
     /// cannot say.

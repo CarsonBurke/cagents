@@ -29,6 +29,9 @@ pub struct Catalog {
     /// Advertised defaults, separate from a conversation's chosen override.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reasoning_defaults: BTreeMap<String, String>,
+    /// What the provider says each level is for, by model and level.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effort_descriptions: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// A catalog together with the provider observations supporting its ACP
@@ -251,7 +254,7 @@ pub enum Outcome {
         snapshot: Box<UsageSnapshot>,
         /// The models the CLI listed while it was asked, which a cached
         /// answer does not repeat: the cache holds its own list.
-        catalog: Option<CatalogObservation>,
+        catalog: Option<Box<CatalogObservation>>,
     },
     /// The CLI gave no usable answer about the account's usage.
     Failed(Failure),

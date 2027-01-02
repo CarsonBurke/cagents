@@ -2146,6 +2146,7 @@ pub(in crate::host) mod tests {
                 observed_at: at,
                 default_model: None,
                 reasoning_defaults: Default::default(),
+                effort_descriptions: Default::default(),
             };
             Cache::installation()
                 .unwrap()
@@ -2263,6 +2264,7 @@ pub(in crate::host) mod tests {
                 observed_at: super::super::now(),
                 default_model: None,
                 reasoning_defaults: Default::default(),
+                effort_descriptions: Default::default(),
             };
             Cache::installation()
                 .unwrap()

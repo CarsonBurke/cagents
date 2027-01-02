@@ -1492,6 +1492,36 @@ fn an_upgrade_preview_finds_the_family_preparing_stops() {
     );
 }
 
+/// What closing would stop is named: a script by its file, and what runs in
+/// front of the terminal first. The shell itself isn't, and nor is anything
+/// said after a program's name.
+#[test]
+fn what_a_terminal_runs_is_named() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let running = || {
+        let answer = shell.terminal.ask_running_programs().unwrap();
+        answer(Instant::now() + Duration::from_secs(5)).unwrap()
+    };
+    shell.wait_for("an idle shell", || running().is_empty());
+
+    fs::write(shell.home.path().join("watch.sh"), "sleep 60\n:\n").unwrap();
+    shell
+        .terminal
+        .input(b"sleep 61 & bash watch.sh s3cret\n")
+        .unwrap();
+    shell.wait_for("both to be named", || {
+        running() == ["bash watch.sh", "sleep"]
+    });
+    assert_eq!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Active
+    );
+    assert_eq!(
+        shell.terminal.close_checked(true),
+        TerminalCloseResult::Closed
+    );
+}
+
 /// A daemon a shell starts in its own session, as `ssh-agent` or a `tmux`
 /// server does, outlives its terminal; preparing an update does not stop it,
 /// so the review must not count it as the terminal's work either.
