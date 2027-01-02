@@ -2,7 +2,7 @@
   {
     "tag": "v0.2.28",
     "date": "2027-01-02",
-    "headline": "Your bots stop repeating their instructions in a chat they keep, and closing a chat that waits for you ends it.",
+    "headline": "Your Claude, Codex and Muse bots stop repeating their instructions in a chat they keep, and closing a chat that waits for you ends it.",
     "new": [
       "Your own Claude, Codex and Muse bots that keep one chat get their instructions there once, and later runs send only what is new. A bot's row shows whether it works, needs you or is held up.",
       "Claude chats get a title of their own after the first reply, so you can tell them apart.",
@@ -13,7 +13,7 @@
     "fixed": [
       "Closing a chat that waits for you now ends it, after asking, so Next decision no longer brings it back. A bot's chat closes the first time.",
       "Write to an Antigravity agent while it works for another agent. What you queued for when it's done no longer waits for a command it left in the background.",
-      "A chat whose agent has stopped still shows its model and permissions under the message box, so you can change them before you write.",
+      "After an update or a restart, a Claude or Codex chat whose agent has stopped shows its model and permissions under the message box again, and you can change them before you write.",
       "The time, Edit and Copy are in one place beneath a message, scrollbars stay off the text, and on Linux the window's buttons are no longer blank without COSMIC's icons."
     ],
     "install": [
