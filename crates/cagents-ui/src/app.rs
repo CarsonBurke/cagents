@@ -656,6 +656,9 @@ pub struct Cagents {
     automation_accounts: u64,
     /// The model lists the bot and command forms were last given.
     form_models: u64,
+    /// The cards' structural revision when none of them was the Bots page; see
+    /// [`Cagents::bots_page_is_open`].
+    no_bots_page: Option<u64>,
     automation_reads_ahead: automation_ui::ReadsAhead,
     commands: command_ui::Commands,
     prompt_answering: crate::prompt_answering_ui::State,
@@ -1888,6 +1891,7 @@ impl Application for Cagents {
             project_page: project_page::State::default(),
             automation_accounts: 0,
             form_models: 0,
+            no_bots_page: None,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),
             prompt_answering: crate::prompt_answering_ui::State::default(),

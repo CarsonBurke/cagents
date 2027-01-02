@@ -152,6 +152,30 @@ fn an_open_form_reads_and_takes_the_models_it_offers() {
     assert!(app.account_ui.models_reading.is_empty());
 }
 
+/// What the page takes from the accounts waits for it to open, without each
+/// update until then searching the cards for it.
+#[test]
+fn updates_search_for_the_bots_page_only_once_the_cards_change() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    // Ends an update that may have changed the accounts.
+    let update = |app: &mut Cagents| {
+        app.account_ui.models_reading.clear();
+        drop(app.update(Message::ReturnToAutomationBeforeClose));
+    };
+    update(&mut app);
+    let searches = BOTS_PAGE_SEARCHES.get();
+    for _ in 0..3 {
+        update(&mut app);
+    }
+    assert_eq!(BOTS_PAGE_SEARCHES.get(), searches);
+    assert_eq!((app.automation_accounts, app.form_models), (0, 0));
+
+    drop(app.open_utility_card(CardKind::Automations));
+    update(&mut app);
+    assert_ne!(app.automation_accounts, 0);
+    assert_eq!(app.form_models, app.account_ui.catalog_version());
+}
+
 fn observe(app: &mut Cagents, notice: &Notice) {
     drop(
         app.update_notifications(NotificationAction::Snapshot(Snapshot {

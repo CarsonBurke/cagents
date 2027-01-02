@@ -66,6 +66,11 @@ pub(super) fn failure_cause(row: &crate::automations::Summary) -> Option<Option<
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    static BOTS_PAGE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy)]
 struct HistoryOpen {
     firing: uuid::Uuid,
@@ -873,6 +878,20 @@ impl Cagents {
             .set_syntax_theme(self.settings.syntax_theme());
     }
 
+    /// Whether the Bots page is open, for what every update asks until it is:
+    /// the cards are searched again only once one opened, closed or moved.
+    fn bots_page_is_open(&mut self) -> bool {
+        let cards = self.durable.cards.structural_revision();
+        if self.no_bots_page == Some(cards) {
+            return false;
+        }
+        #[cfg(test)]
+        BOTS_PAGE_SEARCHES.set(BOTS_PAGE_SEARCHES.get() + 1);
+        let open = self.utility_card(&CardKind::Automations).is_some();
+        self.no_bots_page = (!open).then_some(cards);
+        open
+    }
+
     /// Names the accounts in an open pane as they are now, at the end of an
     /// update that may have changed them: nothing else reads the pane again
     /// when one is found or says who it is signed in as.
@@ -880,8 +899,7 @@ impl Cagents {
         let revision = self.account_ui.revision();
         if self.automation_accounts != revision
             // The bot inspector names a bot's account too.
-            && (self.utility_card(&CardKind::Automations).is_some()
-                || self.focused_bot_id().is_some())
+            && (self.bots_page_is_open() || self.focused_bot_id().is_some())
         {
             self.automation_accounts = revision;
             self.refresh_automation_labels();
@@ -895,7 +913,7 @@ impl Cagents {
         let mut unread = self.commands.pane.models_to_read();
         unread.extend(self.automation_ui.models_to_read());
         let version = self.account_ui.catalog_version();
-        if self.form_models != version && self.utility_card(&CardKind::Automations).is_some() {
+        if self.form_models != version && self.bots_page_is_open() {
             self.form_models = version;
             let models = self.automation_models();
             self.automation_ui.set_models(models.clone());
