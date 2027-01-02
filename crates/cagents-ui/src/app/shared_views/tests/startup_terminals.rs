@@ -835,7 +835,7 @@ fn a_shared_terminal_a_restored_daemon_does_not_host_is_reported_at_once() {
             &replacement_proof(),
             &[descriptor(&rehosted(&live_terminal()))],
         ),
-        "the pane says what Retry will find, as opening it does"
+        "the pane says what Try again will find, as opening it does"
     );
     assert!(attempt(&mut window, || Ok(
         RestoredAgentAttachment::Unhosted { source, reason }

@@ -585,7 +585,7 @@ impl Cagents {
         if retry_action {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "The automation chat is reconnecting. Your draft is kept. Retry the action once it’s open.",
+                "The automation chat is reconnecting. Your draft is kept. Try again once it’s open.",
             ));
         }
         // The person can have left it before the answer came.

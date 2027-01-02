@@ -1109,7 +1109,7 @@ Development builds under `native-evidence` refuse a pending terminal's completio
 save while `home/.config/fixture-pending-terminal-save-error` exists in
 `CAGENTS_EVIDENCE_FIXTURE`. Create the file before opening a terminal. Its worker
 starts normally; the fixture refuses only the edit that clears the pane's pending
-flag. Remove the file and use the terminal's existing Retry control to exercise
+flag. Remove the file and use the terminal's existing Try again control to exercise
 completion of that same worker.
 
 This simulates a save error in the actual daemon and native UI. It does not
@@ -1874,7 +1874,7 @@ kernel boot in the stopped fixture's stores, including the panes' terminal
 proofs and the session store's last boot, then names an earlier boot instead.
 Nothing else changes. It refuses while anything holds a store open, and
 writes `cleared-terminal-reboot.json` once. Every later `start` restores the
-two panes as **Terminal unavailable**, and **Retry** relaunches each one.
+two panes as **Terminal unavailable**, and **Try again** relaunches each one.
 The terminal then shows the conversation it resumed, or Claude Code's
 conversation picker.
 
@@ -1889,8 +1889,8 @@ scripts/native-evidence --task "$TASK" cli terminal write THIRD_TERMINAL_ID $'/c
 ```
 
 `inspect` shows hint version 2 for it too. After the reboot its pane offers
-**Open new terminal**, with **Retry** disabled. Left uncleared, its hint is
-version 3, which confirms the conversation the command names, and **Retry**
+**Open new terminal**, with **Try again** disabled. Left uncleared, its hint is
+version 3, which confirms the conversation the command names, and **Try again**
 runs the command again from the beginning, as it does for the same option
 without `--resume`.
 
@@ -2015,7 +2015,7 @@ exact invented conversation UUID:
 ```sh
 python3 tests/fixtures/native-retired-ownership.py \
     ~/.local/state/cev/TASK/fixture CONVERSATION_UUID
-# Exercise the pane's normal Retry once; the daemon reads the conflicted recipe.
+# Exercise the pane's normal Try again once; the daemon reads the conflicted recipe.
 # Capture the diagnostic and available controls, then undo only this fault:
 python3 tests/fixtures/native-retired-ownership.py \
     ~/.local/state/cev/TASK/fixture CONVERSATION_UUID --restore
@@ -2674,7 +2674,7 @@ open a terminal in the project.
 
 | File in fixture home | What to check |
 | --- | --- |
-| `.cagents-fixture-terminal-insert-refused` | The workspace refuses the pane before the shell starts. The pane stays open with Copy details, no transcript, and Retry. Retry can then open the shell. |
+| `.cagents-fixture-terminal-insert-refused` | The workspace refuses the pane before the shell starts. The pane stays open with Copy details, no transcript, and Try again. Try again can then open the shell. |
 | `.cagents-fixture-terminal-insert-unqueued` | The first Insert goes unqueued. A later edge carrying no changed rows prompts the window to queue it again. The terminal starts once. Start the session with `--workspace-trace` to see the reconciliation. |
 | `.cagents-fixture-terminal-insert-fenced` | The view says another session already owns the terminal. The pane cannot start a duplicate. |
 
@@ -2823,7 +2823,7 @@ session's daemon with one whose disk is full, or whose writes wait, for the
 fixture's own directory only. It sends, spawns and renames from the CLI and the
 window, makes a channel, then gives the disk back and looks again. Without a
 word it does both of these. `opening` instead ends the window and its daemon,
-opens cagents while the disk is full, and presses Retry once there is room.
+opens cagents while the disk is full, and presses Try again once there is room.
 What each command answered, and how long it took, is in the
 task's `logs/storage-*.txt`.
 
@@ -2874,8 +2874,8 @@ bash "$scene" retry wide
 ```
 
 `refuse` captures the saved draft before opening notices. `notice` checks the
-existing warning control's tooltip and captures the refusal and Retry action.
-`retry` removes the fixture refusal, presses Retry and waits for the saved pane
+existing warning control's tooltip and captures the refusal and Try again action.
+`retry` removes the fixture refusal, presses Try again and waits for the saved pane
 to reopen. Repeat with `narrow` in a new session at the narrower viewport;
 both widths restore the same seed. To avoid taking another native slot, a
 1500×900 session can instead use `native-evidence nested niri msg action

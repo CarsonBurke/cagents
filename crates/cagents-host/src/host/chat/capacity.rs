@@ -1063,7 +1063,7 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
                     provider: held.sources.last()?.launch.provider,
                     status: "console disconnected".into(),
                     release_blocked: Some(
-                        "The agent is still running; use Retry in its pane".into(),
+                        "The agent is still running; press Try again in its pane".into(),
                     ),
                 })
             }))

@@ -1200,7 +1200,7 @@ impl Handle {
             .is_none()
         {
             return Err(
-                "The candidate channel was closed while it was being created. Retry the feedback."
+                "The candidate channel was closed while it was being created. Send the feedback again."
                     .into(),
             );
         }

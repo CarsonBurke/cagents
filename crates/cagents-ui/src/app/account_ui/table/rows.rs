@@ -196,7 +196,9 @@ pub(super) struct Problem {
 impl Problem {
     /// Whether its remedy is to check the account again.
     fn offers_retry(&self) -> bool {
-        matches!(self.remedy, Some(("Try again", _)))
+        self.remedy
+            .as_ref()
+            .is_some_and(|(label, _)| *label == CommonAction::TryAgain.label())
     }
 }
 
@@ -270,7 +272,7 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
                     // The row says what failed beneath it.
                     tip: None,
                     remedy: Some((
-                        "Try again",
+                        CommonAction::TryAgain.label(),
                         account
                             .schedule()
                             .manual_ready(now)
@@ -2225,7 +2227,7 @@ pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, M
         LoginPhase::Unconfirmed | LoginPhase::SaveFailed
     ) {
         widget::row::with_children(vec![
-            crate::ui_controls::button::quiet("Try again")
+            crate::ui_controls::button::quiet(CommonAction::TryAgain.label())
                 .on_press(Message::AccountUi(Action::CheckLogin(login.key)))
                 .into(),
             crate::ui_controls::icon_button(Icon::Close, "Leave it for later")

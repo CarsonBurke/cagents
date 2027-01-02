@@ -157,7 +157,7 @@ Chromium's subprocesses.
   sends `Request::Ping` two seconds after a request, and once no answer comes its
   panes say so and it lets go. A message loop that hasn't noticed a window
   leaving after twenty seconds hangs for the others too, so the host tells every
-  window that it stopped responding and ends, and **Retry** starts another. Time
+  window that it stopped responding and ends, and **Try again** starts another. Time
   the computer slept doesn't count, and time the host was itself stopped counts
   as one second at most (`patience.rs`).
   The first window's compositor decides how frames are drawn, and a window on another compositor has its

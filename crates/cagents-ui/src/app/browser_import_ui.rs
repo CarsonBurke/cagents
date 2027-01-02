@@ -1806,7 +1806,7 @@ impl Cagents {
                     if !outcome.imported && outcome.again {
                         dialog_ui::confirmation_actions(
                             back("Close", Action::Cancel),
-                            scan(button::primary("Try again")),
+                            scan(button::primary(CommonAction::TryAgain.label())),
                         )
                     } else {
                         // A whole import leaves nothing to do again.

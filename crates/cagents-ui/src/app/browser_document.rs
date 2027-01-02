@@ -735,7 +735,7 @@ impl Cagents {
                 .action(
                     widget::column::with_children(vec![
                         self.browser_document_fallbacks(card, document),
-                        crate::ui_controls::button::secondary("Try again")
+                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                             .on_press(Message::BrowserDocument(card, Action::Retry))
                             .into(),
                     ])
@@ -895,7 +895,7 @@ pub(super) fn folder_name(path: &Path) -> String {
 /// system browser, which may manage what this one couldn't.
 fn retry_actions<'a>(card: CardId) -> Element<'a, Message> {
     widget::row::with_children(vec![
-        crate::ui_controls::button::primary("Try again")
+        crate::ui_controls::button::primary(CommonAction::TryAgain.label())
             .on_press(Message::BrowserDocument(card, Action::Retry))
             .into(),
         crate::ui_controls::button::secondary("Open in system browser")

@@ -16,7 +16,7 @@ use crate::{
     candidates::steward::MAX_AT_ONCE,
     commands::{self, Accepts},
     design::space,
-    ui_controls::Calendar,
+    ui_controls::{Calendar, CommonAction},
 };
 use cosmic::{
     Element,
@@ -6681,7 +6681,7 @@ impl State {
                         .spacing(space::S)
                         .push(crate::design::failure(error))
                         .push(
-                            crate::ui_controls::button::secondary("Try again")
+                            crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                                 .id(retry_run_button_id())
                                 .on_press_maybe((!busy).then_some(run.action())),
                         )
@@ -6854,7 +6854,11 @@ impl State {
                     field(
                         "Couldn't load decisions",
                         crate::design::failure_cause(error),
-                        button("Try again", Action::RetryDecisions, !busy),
+                        button(
+                            CommonAction::TryAgain.label(),
+                            Action::RetryDecisions,
+                            !busy,
+                        ),
                     )
                     .shown(),
                 ])),
@@ -6868,7 +6872,11 @@ impl State {
                     widget::container(crate::design::failure_caption(error))
                         .width(Length::Fill)
                         .into(),
-                    button("Try again", Action::RetryDecisions, !busy),
+                    button(
+                        CommonAction::TryAgain.label(),
+                        Action::RetryDecisions,
+                        !busy,
+                    ),
                 ])
                 .spacing(space::S)
                 .align_y(Alignment::Center),

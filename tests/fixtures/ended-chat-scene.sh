@@ -12,7 +12,7 @@
 #   ended-sent     right after a message is sent there
 #   ended-replied  once that had time to be answered
 #   ended-failed   after a message whose start failed
-#   ended-retried  after pressing Retry, where that is offered
+#   ended-retried  after pressing Try again, where that is offered
 #
 # With `forgotten` the daemon also loses its record of the agent's process, and
 # the scene stops at `ended-replied`: nothing of the agent runs, so the message
@@ -68,7 +68,7 @@
 #   agy-back     after scrolling back
 #   agy-start    after pressing Home
 #   agy-unread   opened again while its saved conversation can't be opened
-#   agy-retried  after pressing Retry once it can
+#   agy-retried  after pressing Try again once it can
 #   agy-gone     opened again with the saved conversation deleted
 #
 # With `settings`, in a session started with --codex tool-rows, it compares what
@@ -397,7 +397,7 @@ if [ "${1:-}" = antigravity ]; then
     shot agy-unread
     chmod 700 "$saved"
     # Before, there is nothing to press.
-    press Retry || :
+    press 'Try again' || :
     sleep 3
     shot agy-retried
     leave
@@ -504,6 +504,6 @@ sleep 4
 touch "$fx/home/.claude/fixture-fail-resume"
 send 'And the images'
 shot ended-failed
-press Retry || press 'Try again' || press Reconnect || :
+press 'Try again' || press Reconnect || :
 sleep 8
 shot ended-retried

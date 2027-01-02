@@ -140,12 +140,12 @@ PY
     sleep 20
     look opening-full
     say agent list
-    press 'Retry'
+    press 'Try again'
     sleep 15
     look opening-retried
     rm -f -- "$marker"
     sleep 3
-    press 'Retry'
+    press 'Try again'
     sleep 15
     look opening-back
     press 'Open channel Release checks'

@@ -568,7 +568,7 @@ floats over the side. The sidebar's edge works the same way.
   definitions request.
   Neither appears while there is nothing to show. When the server can't be
   found, stopped, or is still starting, Problems says so in one line:
-  **Retry** after installing a missing server or setting its full path in
+  **Try again** after installing a missing server or setting its full path in
   [`language_servers`](configuration.md#language-servers), **Restart** one
   that stopped, and press the line itself for the full reason and the
   server's last output.
@@ -3729,10 +3729,10 @@ nothing. If the agent refuses it, the chat says so and your message stays unsent
 
 A chat that loses its connection while it works, as when the background service restarts, keeps
 your draft and reconnects by itself. Only when that has failed for about a minute does it say so,
-with **Retry**. No message is sent again. One that was queued goes before the next message
+with **Try again**. No message is sent again. One that was queued goes before the next message
 you send; one that may already have arrived is left out, and offers **Send again**.
 
-If the chat can't be brought back, it says what went wrong and keeps your message; **Retry**
+If the chat can't be brought back, it says what went wrong and keeps your message; **Try again**
 sends it. When the agent may still be running, cagents doesn't start it a second time.
 **Details** names the process that may be it, where it is known; once that has ended, send
 your message again. Or **Start a new chat**, with your message in it but without the earlier
@@ -3784,7 +3784,7 @@ marks its pane as having something new until you look at it.
 
 ### After the computer restarts
 
-A shell or command pane that starts again, by itself or with **Retry**, first
+A shell or command pane that starts again, by itself or with **Try again**, first
 shows the end of what it last printed, above a line that says where it started
 again. The programs that ran in it are not started again. Output is recorded
 for this in a private log per terminal, which keeps the newest 1 MiB at most.

@@ -5,7 +5,7 @@ a provider. A pane that only shows saved history, such as one an update paused,
 holds no slot, so a full daemon still opens saved conversations. Nor does a
 chat whose provider stopped with nothing unsettled; resuming it takes a slot
 again. An agent whose console could not reconnect after an update keeps its
-slot while it still runs, so Retry on its pane works however many chats were
+slot while it still runs, so Try again on its pane works however many chats were
 opened since. This limit is separate from account usage allowances and provider plan
 quotas.
 
@@ -38,7 +38,7 @@ message stays in the phone's box with the reason.
 
 If no chat qualifies, the daemon refuses the new chat with "No room for another
 chat", how many are open, and the limit. The pane keeps the message you wrote
-and offers Retry; close a chat you have finished with, then retry. The
+and offers Try again; close a chat you have finished with, then retry. The
 refusal's details name the `cagents chat capacity set` command that allows more
 at once.
 

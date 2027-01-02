@@ -428,7 +428,7 @@ fn a_missing_server_is_one_line_naming_it_with_only_retry() {
             Run::code("typescript-language-server"),
             Run::words(" wasn't found on PATH. Install it, or set its full path in "),
             Run::code("settings.toml"),
-            Run::words(", then choose Retry."),
+            Run::words(", then choose Try again."),
         ]
     );
     assert!(!line.reason.contains('`'), "{}", line.reason);
@@ -437,8 +437,8 @@ fn a_missing_server_is_one_line_naming_it_with_only_retry() {
             .starts_with("typescript-language-server wasn't found")
     );
     // Restarting can't install anything; retrying after installing can.
-    let action = line.action.as_ref().expect("Retry");
-    assert_eq!(action.label, "Retry");
+    let action = line.action.as_ref().expect("Try again");
+    assert_eq!(action.label, "Try again");
     assert_eq!(action.message, InspectorAction::RestartLanguageServer(card));
     assert!(action.name.contains("TypeScript language server"));
     // A server this app doesn't know by name is called by its identifier.
@@ -621,7 +621,7 @@ fn a_retry_that_fails_the_same_way_says_that_it_ran() {
 fn an_unusable_server_line_leads_with_its_first_sentence() {
     let card = CardId::new();
     let lsp = with_status(LspStatus::Unavailable {
-        reason: "This file is already open for language tools in another pane. Close it there, then choose Retry here.".into(),
+        reason: "This file is already open for language tools in another pane. Close it there, then choose Try again here.".into(),
     });
     let line = &status_lines(card, &lsp)[0];
     assert_eq!(
@@ -629,13 +629,13 @@ fn an_unusable_server_line_leads_with_its_first_sentence() {
         "This file is already open for language tools in another pane"
     );
     assert!(
-        line.reason.ends_with("choose Retry here."),
+        line.reason.ends_with("choose Try again here."),
         "{}",
         line.reason
     );
     assert_eq!(
         line.action.as_ref().map(|action| action.label),
-        Some("Retry")
+        Some("Try again")
     );
 }
 
@@ -648,7 +648,7 @@ fn an_abbreviation_does_not_end_the_first_sentence() {
         status_lines(CardId::new(), &lsp)[0].summary.clone()
     };
     assert_eq!(
-        summary("Name a server, e.g. zls, in the settings. Then choose Retry."),
+        summary("Name a server, e.g. zls, in the settings. Then choose Try again."),
         "Name a server, e.g. zls, in the settings"
     );
     assert_eq!(summary("Only one sentence."), "Only one sentence.");

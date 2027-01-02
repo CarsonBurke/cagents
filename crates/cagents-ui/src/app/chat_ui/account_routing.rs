@@ -3240,7 +3240,7 @@ impl Cagents {
             // among the other accounts, not the obvious next step.
             let restore = Message::ChatUi(Action::RestoreAccount(card));
             content.push(if restorable.failure.is_some() {
-                crate::ui_controls::button::secondary("Try again")
+                crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                     .on_press_maybe((!busy).then_some(restore))
                     .into()
             } else {

@@ -150,7 +150,7 @@ fn missing_folder(reason: &str) -> Option<&str> {
 pub(super) fn runtime_error_code(message: &str, default: &'static str) -> &'static str {
     missing_terminal_code(message).unwrap_or(default)
 }
-const RESTORE_FOLDER: &str = "Restore the folder and choose Retry, or close this pane and open a terminal in another folder.";
+const RESTORE_FOLDER: &str = "Restore the folder and choose Try again, or close this pane and open a terminal in another folder.";
 const RECONNECT: &str = "Reconnect to the existing terminal.";
 /// The daemon holds this terminal's agent, which runs on without its console.
 /// Whatever else the pane would say of the terminal is about a process that no
@@ -159,52 +159,51 @@ const CONSOLE_DISCONNECTED: (&str, &str) = (
     crate::chat::unfinished::CONSOLE_DISCONNECTED,
     "This agent is still running. Only its console is disconnected.",
 );
-const RETRY_CONSOLE: &str = "Retry reconnects the console. Nothing the agent did is run again.";
-const RETRY_AFTER_RESTORING: &str = "Once restoring has finished, Retry reconnects this terminal, or starts it again if it wasn't restored.";
-const RETRY_AFTER_RESTORING_RESUME: &str = "Once restoring has finished, Retry resumes the saved chat in this pane, unless a restored terminal already holds it.";
+const RETRY_CONSOLE: &str = "Try again reconnects the console. Nothing the agent did is run again.";
+const RETRY_AFTER_RESTORING: &str = "Once restoring has finished, Try again reconnects this terminal, or starts it again if it wasn't restored.";
+const RETRY_AFTER_RESTORING_RESUME: &str = "Once restoring has finished, Try again resumes the saved chat in this pane, unless a restored terminal already holds it.";
 const RETRY_AFTER_RESTORING_SHELL: &str =
-    "Once restoring has finished, Retry starts a new shell in this pane.";
-const RETRY_AFTER_RESTORING_FRESH: &str = "Once restoring has finished, Retry runs the saved command again from the beginning in this pane.";
+    "Once restoring has finished, Try again starts a new shell in this pane.";
+const RETRY_AFTER_RESTORING_FRESH: &str = "Once restoring has finished, Try again runs the saved command again from the beginning in this pane.";
 const RETRY_REFUSED_RESTORING: &str =
-    "Retry didn't start anything because restoring hasn't finished. Press Retry again once it has.";
-const RETRY_REFUSED: &str = "Retry didn't start anything. Open a new terminal to keep working.";
+    "Nothing was started, because restoring hasn't finished. Press Try again once it has.";
+const RETRY_REFUSED: &str = "Nothing was started. Open a new terminal to keep working.";
 // A failure isn't re-evaluated, and either obstacle can go away, so these keep
 // the Retry button and say when it can work.
-const RETRY_BLOCKED_RETIRED: &str = "Retry can't restore it while this background service is running. Open a new terminal to keep working.";
-const RETRY_BLOCKED_RESUME: &str =
-    "That terminal keeps its work. Once it has stopped, Retry resumes the saved chat in this pane.";
+const RETRY_BLOCKED_RETIRED: &str = "It can't be restored while this background service is running. Open a new terminal to keep working.";
+const RETRY_BLOCKED_RESUME: &str = "That terminal keeps its work. Once it has stopped, Try again resumes the saved chat in this pane.";
 const RETRY_BLOCKED_REFUSED: &str = "That terminal keeps its work. Even once it has stopped, cagents can't restart this agent: its saved command may reopen a chat the agent has since left. Open a new terminal to keep working.";
 const RETRY_BLOCKED_SHELL: &str =
-    "That terminal keeps its work. Once it has stopped, Retry starts a new shell in this pane.";
-const RETRY_BLOCKED_FRESH: &str = "That terminal keeps its work. Once it has stopped, Retry runs the saved command again from the beginning in this pane.";
-const RETRY_REFUSED_AFTER_CHECK: &str = "Retry didn't start anything. If its process is still running, stop it and press Retry again, or open a new terminal.";
-const RETRY_PENDING: &str = "Retry to reconnect or start it again.";
+    "That terminal keeps its work. Once it has stopped, Try again starts a new shell in this pane.";
+const RETRY_BLOCKED_FRESH: &str = "That terminal keeps its work. Once it has stopped, Try again runs the saved command again from the beginning in this pane.";
+const RETRY_REFUSED_AFTER_CHECK: &str = "Nothing was started. If its process is still running, stop it and press Try again, or open a new terminal.";
+const RETRY_PENDING: &str = "Try again to reconnect or restart it.";
 pub(super) const NATIVE_OWNER: &str = "Open the existing chat in the chat view.";
-const RETRY_FRESH: &str = "Retry runs the saved command again from the beginning in this pane.";
-const RETRY_RESUME: &str = "Retry resumes the saved chat in this pane.";
+const RETRY_FRESH: &str = "Try again runs the saved command again from the beginning in this pane.";
+const RETRY_RESUME: &str = "Try again resumes the saved chat in this pane.";
 /// Retry opens the provider's picker, as recovery does for an agent whose
 /// exact conversation cagents couldn't confirm.
 fn retry_picker(provider: &str) -> String {
     format!(
-        "Retry opens {provider}'s chat picker. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
+        "Try again opens {provider}'s chat picker. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
     )
 }
 fn retry_after_restoring_picker(provider: &str) -> String {
     format!(
-        "Once restoring has finished, Retry opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
+        "Once restoring has finished, Try again opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
     )
 }
 fn retry_after_check_picker(provider: &str) -> String {
     format!(
-        "Retry checks that it has stopped, then opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
+        "Try again checks that it has stopped, then opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
     )
 }
 fn retry_blocked_picker(provider: &str) -> String {
     format!(
-        "That terminal keeps its work. Once it has stopped, Retry opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
+        "That terminal keeps its work. Once it has stopped, Try again opens {provider}'s chat picker in this pane. cagents couldn't confirm which chat this terminal was last in, so it can't resume it directly."
     )
 }
-const RETRY_SHELL: &str = "Retry starts a new shell in this pane.";
+const RETRY_SHELL: &str = "Try again starts a new shell in this pane.";
 /// Retry would refuse to start anything, so the pane disables it. The disabled
 /// Retry's accessible description repeats this.
 pub(super) use crate::terminal::recovery::RETRY_UNAVAILABLE;
@@ -270,7 +269,7 @@ pub(super) fn creation_failure(
             "start_failed"
         },
         guidance: if !setup {
-            Some("Fix the problem above, then choose Retry.")
+            Some("Fix the problem above, then choose Try again.")
         } else if sentence.contains("cagents work setup run") {
             None
         } else {
@@ -362,14 +361,14 @@ fn replacement_consequence(session: &TerminalSession) -> Cow<'static, str> {
 fn after_check_consequence(session: &TerminalSession) -> Cow<'static, str> {
     match recovered_terminal(session) {
         NewTerminal::Resume => {
-            "Retry checks that it has stopped, then resumes the saved chat in this pane.".into()
+            "Try again checks that it has stopped, then resumes the saved chat in this pane.".into()
         }
         NewTerminal::Picker(provider) => retry_after_check_picker(provider).into(),
         NewTerminal::Shell => {
-            "Retry checks that it has stopped, then starts a new shell in this pane.".into()
+            "Try again checks that it has stopped, then starts a new shell in this pane.".into()
         }
         NewTerminal::Fresh => {
-            "Retry checks that it has stopped, then runs the saved command again from the beginning in this pane.".into()
+            "Try again checks that it has stopped, then runs the saved command again from the beginning in this pane.".into()
         }
         NewTerminal::Refused => retry_unavailable(session).into(),
     }
@@ -389,7 +388,7 @@ fn blocked_consequence(session: &TerminalSession) -> Cow<'static, str> {
 fn refused_text(code: &str, consequence: &str) -> String {
     match code {
         "terminal_retired" | "terminal_superseded" | "terminal_directory_missing" => {
-            format!("Retry didn't start anything. {consequence}")
+            format!("Nothing was started. {consequence}")
         }
         "terminal_daemon_restarted" => RETRY_REFUSED_AFTER_CHECK.to_owned(),
         "terminals_restoring" => RETRY_REFUSED_RESTORING.to_owned(),
@@ -482,7 +481,7 @@ fn known_failure(code: &str) -> (&'static str, &'static str) {
         "runtime_failed" => ("runtime_failed", "The terminal connection is unavailable."),
         _ => (
             "terminal_unavailable",
-            "The terminal is unavailable. Retry to reconnect or start it again.",
+            "The terminal is unavailable. Try again to reconnect or restart it.",
         ),
     }
 }
@@ -1636,7 +1635,7 @@ impl Cagents {
         let takes_press = self.close_control_enabled(card);
         rows.push(
             widget::row::with_children(vec![
-                crate::ui_controls::button::primary("Retry")
+                crate::ui_controls::button::primary(CommonAction::TryAgain.label())
                     .id(card_control_id(card, "retry"))
                     // Retry does nothing once Close owns the pane.
                     .on_press_maybe(
@@ -1939,7 +1938,7 @@ impl Cagents {
                             Raised::Asked,
                             terminal_notice(
                                 pane.as_deref(),
-                                "Retry couldn't reconnect the console.",
+                                "The console couldn't be reconnected.",
                             ),
                         )
                         .with_details(refusal)
@@ -1976,7 +1975,7 @@ impl Cagents {
                             Raised::Asked,
                             terminal_notice(
                                 pane.as_deref(),
-                                &format!("Retry didn't start anything. {message}"),
+                                &format!("Nothing was started. {message}"),
                             ),
                         )
                         .with_details(refusal)

@@ -1163,7 +1163,7 @@ fn panel_parts<'a>(
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word),
             )
             .push(
-                crate::ui_controls::button::secondary("Try again")
+                crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                     .id(scope.id(&chrome.retry_id, "panel.retry", key.worktree_id))
                     .on_press_maybe(gated(
                         SidebarAction::RefreshWorktree { key: key.clone() },
@@ -3103,12 +3103,13 @@ fn branch_changes_section<'a>(
                         .wrapping(cosmic::iced::widget::text::Wrapping::Word),
                     ))
                     .push(
-                        crate::ui_controls::button::secondary("Try again").on_press_maybe(gated(
-                            SidebarAction::RefreshWorktree {
-                                key: source.key.clone(),
-                            },
-                            modal_open,
-                        )),
+                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
+                            .on_press_maybe(gated(
+                                SidebarAction::RefreshWorktree {
+                                    key: source.key.clone(),
+                                },
+                                modal_open,
+                            )),
                     )
                     .into(),
                 BranchChanges::Ready(_) => unreachable!(),
@@ -5275,13 +5276,14 @@ fn commit_changes_section<'a>(
             column = column
                 .push(among_rows(design::caption(error).width(Length::Fill)))
                 .push(
-                    crate::ui_controls::button::secondary("Try again").on_press_maybe(gated(
-                        SidebarAction::OpenCommit {
-                            key: key.clone(),
-                            oid: commit.oid.clone(),
-                        },
-                        modal_open,
-                    )),
+                    crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
+                        .on_press_maybe(gated(
+                            SidebarAction::OpenCommit {
+                                key: key.clone(),
+                                oid: commit.oid.clone(),
+                            },
+                            modal_open,
+                        )),
                 );
         }
         Some(Ok(entries)) => {

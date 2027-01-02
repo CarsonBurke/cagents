@@ -1122,7 +1122,7 @@ fn list_failure(why: &str, modal_open: bool) -> Element<'static, SidebarAction> 
         design::caption(design::failure_cause(why).to_string())
             .class(theme::Text::Custom(design::muted_text))
             .into(),
-        crate::ui_controls::button::secondary("Retry")
+        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
             .compact()
             .id(stable_id("bots.retry"))
             .on_press_maybe(gated(SidebarAction::Bots(BotsAction::Retry), modal_open))
@@ -1148,7 +1148,7 @@ fn stale_list(
     );
     widget::row::with_children(vec![
         widget::container(says).width(Length::Fill).into(),
-        crate::ui_controls::button::secondary("Retry")
+        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
             .compact()
             .id(stable_id(id))
             .on_press_maybe(gated(SidebarAction::Bots(retry), modal_open))
@@ -1254,7 +1254,7 @@ pub(super) fn bot_mode_list(
         if list.failure.is_some() {
             cells.push(icon_action(
                 Icon::Refresh,
-                "Couldn't load bots. Retry",
+                "Couldn't load bots. Try again",
                 gated(SidebarAction::Bots(BotsAction::Retry), modal_open),
                 stable_id("bots.retry"),
             ));
@@ -1263,7 +1263,7 @@ pub(super) fn bot_mode_list(
             cells.push(icon_action(
                 Icon::More,
                 if list.more_failure.is_some() {
-                    "Couldn't load more bots. Retry"
+                    "Couldn't load more bots. Try again"
                 } else {
                     "Load more bots"
                 },

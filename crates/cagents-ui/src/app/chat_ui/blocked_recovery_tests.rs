@@ -229,14 +229,16 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
             .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
             .filter_map(|node| {
                 let label = node.node().label()?;
-                (label == "Start a new chat" || label == "Close Chat" || label.starts_with("Retry"))
-                    .then(|| {
-                        (
-                            label.to_owned(),
-                            node.node().is_disabled(),
-                            node.node().bounds().map_or(0.0, |bounds| bounds.x0),
-                        )
-                    })
+                (label == "Start a new chat"
+                    || label == "Close Chat"
+                    || label.starts_with("Try again"))
+                .then(|| {
+                    (
+                        label.to_owned(),
+                        node.node().is_disabled(),
+                        node.node().bounds().map_or(0.0, |bounds| bounds.x0),
+                    )
+                })
             })
             .collect::<Vec<_>>();
         buttons.sort_by(|a, b| a.2.total_cmp(&b.2));
@@ -254,7 +256,7 @@ fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
             ("Start a new chat".to_owned(), false),
             ("Close Chat".to_owned(), false)
         ],
-        "Fresh leads, Close follows, and no Retry is offered"
+        "Fresh leads, Close follows, and no Try again is offered"
     );
     app.terminal_close_state.completed_release = Some(card);
     assert!(app.terminal_close_in_progress(card));
@@ -1870,8 +1872,11 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
 #[test]
 fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
     use blocked_recovery::{Reopen, unproven_headline};
-    assert_eq!(Reopen::AfterRestart.reopen_label(), "Retry after restart");
-    assert_eq!(Reopen::RecheckOwner.reopen_label(), "Retry");
+    assert_eq!(
+        Reopen::AfterRestart.reopen_label(),
+        "Try again after restart"
+    );
+    assert_eq!(Reopen::RecheckOwner.reopen_label(), "Try again");
     for runtime in [false, true] {
         let (mut app, card) = blocked_app_with(true, false, runtime, Reopen::AfterRestart);
         let computer = if runtime {
@@ -1912,7 +1917,7 @@ fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
     assert!(
         local_buttons
             .iter()
-            .all(|(label, _)| label != "Retry after restart"),
+            .all(|(label, _)| label != "Try again after restart"),
         "{local_buttons:?}"
     );
     assert!(
@@ -1930,7 +1935,7 @@ fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
     );
     let remote_buttons = buttons(&remote_failed, card);
     assert!(
-        remote_buttons.contains(&("Retry after restart".to_owned(), true)),
+        remote_buttons.contains(&("Try again after restart".to_owned(), true)),
         "{remote_buttons:?}"
     );
     assert!(remote_failed.chat_takes_resume(card));
@@ -1979,8 +1984,8 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
             chat::Recovery::RecheckOwner,
             Reopen::RecheckOwner,
             restart.as_str(),
-            "Retry once it has ended, or start a new chat, which won't know this conversation.",
-            "Retry once it has ended.",
+            "Try again once it has ended, or start a new chat, which won't know this conversation.",
+            "Try again once it has ended.",
         ),
     ] {
         assert_eq!(Reopen::of(recovery), Some(reopen));
@@ -2300,7 +2305,7 @@ fn an_agent_that_may_still_run_is_told_of_by_one_card() {
             let offered = buttons(&app, card);
             let named = |name: &str| offered.iter().any(|(label, _)| label == name);
             assert!(named("Start a new chat"), "{offered:?}");
-            assert!(!named("Close") && !named("Retry"), "{offered:?}");
+            assert!(!named("Close") && !named("Try again"), "{offered:?}");
         }
         assert!(
             chat_runtime(&app, card).blocked_until(true).is_none(),
@@ -2652,9 +2657,9 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
             }
             let buttons = buttons(&app, card);
             assert!(
-                buttons.iter().all(|(label, _)| !label.starts_with("Retry")
-                    && label != "Try again"
-                    && label != "Start a new chat"),
+                buttons.iter().all(
+                    |(label, _)| !label.starts_with("Try again") && label != "Start a new chat"
+                ),
                 "{case}: {buttons:?}"
             );
             assert!(
@@ -2676,7 +2681,11 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
                 .any(|l| *l == UpdateWait::Unconfirmed.guidance(false)),
             "runtime={runtime}: {labels:?}"
         );
-        let retry = if runtime { "Retry" } else { "Retry Chat" };
+        let retry = if runtime {
+            "Try again"
+        } else {
+            "Try again: Chat"
+        };
         assert!(
             buttons(&app, card)
                 .iter()
@@ -3213,9 +3222,9 @@ fn a_conversation_the_update_stopped_offers_reopen_and_reopens_on_request() {
         );
         let buttons = buttons(&app, card);
         assert!(
-            buttons.iter().all(|(label, _)| label != "Retry Chat"
-                && label != "Try again"
-                && label != "Start a new chat"),
+            buttons
+                .iter()
+                .all(|(label, _)| label != "Try again: Chat" && label != "Start a new chat"),
             "{case}: {buttons:?}"
         );
         assert!(
@@ -3273,7 +3282,7 @@ fn a_stopped_conversation_is_reopened_by_the_message_sent_to_it() {
         app.chat_runtime_mut(target).unwrap().disconnected = true;
         app.chat_runtime_mut(target).unwrap().refresh_failure_ui();
         let labels = labels(&frame(app.card_view(card, true, false), 1200.0, None).0).join("\n");
-        for absent in [REOPEN_LABEL, STOPPED_HEADLINE, "Retry", "Close"] {
+        for absent in [REOPEN_LABEL, STOPPED_HEADLINE, "Try again", "Close"] {
             assert!(!labels.contains(absent), "{reopen:?}: {labels}");
         }
         assert_eq!(chat_runtime(&app, card).send_refusal(false), None);

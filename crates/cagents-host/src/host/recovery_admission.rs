@@ -669,7 +669,7 @@ fn refusal_beside_held(hold: Hold<'_>) -> ProtocolError {
                 )
             });
             format!(
-                "{named} may still be working, but its console could not reconnect. Use Retry on its pane to reconnect it{end}, then try again: {reason}"
+                "{named} may still be working, but its console could not reconnect. Press Try again on its pane to reconnect it{end}, then try again: {reason}"
             )
         }
     };

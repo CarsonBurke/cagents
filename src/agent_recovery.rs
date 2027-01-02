@@ -1054,9 +1054,9 @@ fn antigravity_conversation_at(
 ) -> Result<Option<String>, &'static str> {
     // A pid reused since it was observed settles on the next look.
     const CHANGED: &str =
-        "The terminal's Antigravity process changed while it was read. Retry in a moment.";
+        "The terminal's Antigravity process changed while it was read. Try again in a moment.";
     const UNREADABLE: &str = "Cagents couldn't read which conversation this Antigravity \
-         terminal is in. Retry in a moment.";
+         terminal is in. Try again in a moment.";
     // Held locks that name no single conversation stay that way until the CLI
     // is restarted on one.
     const UNSETTLED: &str = "Cagents can't tell which conversation this Antigravity terminal \

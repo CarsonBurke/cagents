@@ -194,7 +194,7 @@ fn earlier_messages_that_could_not_be_read_say_so_and_can_be_asked_for_again() {
         says(&lines, "Earlier messages couldn’t be read."),
         "{lines:?}"
     );
-    assert!(says(&lines, "Retry"), "{lines:?}");
+    assert!(says(&lines, "Try again"), "{lines:?}");
     assert!(!says(&lines, "Load earlier history"), "{lines:?}");
     assert!(!says(&lines, "Beginning of chat"), "{lines:?}");
     assert!(chat_runtime(&app, card).error.is_none(), "it is said once");

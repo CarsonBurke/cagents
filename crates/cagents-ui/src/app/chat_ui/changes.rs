@@ -1063,7 +1063,7 @@ impl Runtime {
             )];
             if shown {
                 notice.push(
-                    crate::ui_controls::button::quiet("Try again")
+                    crate::ui_controls::button::quiet(CommonAction::TryAgain.label())
                         .name(name)
                         .on_press_maybe(readable.then(|| action(retry)))
                         .disabled_reason(UNREADABLE)

@@ -2,7 +2,7 @@ use super::*;
 
 /// What Resume says when the folder it needs is still gone.
 const FOLDER_STILL_MISSING: &str =
-    "That folder still isn't there. Restore it, then press Retry again.";
+    "That folder still isn't there. Restore it, then press Try again.";
 
 /// Whether a same-service `ChatAttach` refusal means the background service
 /// no longer hosts that chat at all, as opposed to an explicit close

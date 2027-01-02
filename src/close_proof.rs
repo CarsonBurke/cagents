@@ -35,6 +35,16 @@ pub struct KeptPane {
     pub unreadable: Vec<UnreadableProcess>,
 }
 
+impl KeptPane {
+    /// The reason with the pane's button by the name it has here. Some
+    /// sentences, and every daemon that wasn't updated yet, call it Retry.
+    pub fn shown(&self) -> String {
+        self.reason
+            .replace("Use Retry", "Press Try again")
+            .replace("Try Retry", "Press Try again")
+    }
+}
+
 impl From<String> for KeptPane {
     fn from(reason: String) -> Self {
         Self {

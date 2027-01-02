@@ -78,7 +78,7 @@ impl Cagents {
                 })
                 .then(|| {
                     NoticeAction::new(
-                        "Try again",
+                        CommonAction::TryAgain.label(),
                         "Check again which account signed in",
                         id,
                         Message::AccountUi(Action::CheckLogin(*login)),

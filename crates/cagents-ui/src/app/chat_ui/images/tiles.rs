@@ -259,7 +259,7 @@ impl Runtime {
                 Some((cached, None)) if cached.image_unavailable && cached.image_passing => (
                     widget::column::with_children(vec![
                         design::caption("Preview unavailable").into(),
-                        design::caption("Try again").into(),
+                        design::caption(CommonAction::TryAgain.label()).into(),
                     ])
                     .align_x(Alignment::Center)
                     .into(),

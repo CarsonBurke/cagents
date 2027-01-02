@@ -99,10 +99,10 @@ impl Runtime {
             } => (page, cause, retries),
         };
         let retry = button(
-            "Retry",
+            CommonAction::TryAgain.label(),
             match page {
-                Page::Earlier => "Retry loading earlier messages",
-                Page::Newer | Page::Latest => "Retry loading later messages",
+                Page::Earlier => "Try again to load earlier messages",
+                Page::Newer | Page::Latest => "Try again to load later messages",
             },
             retries,
         );
@@ -580,7 +580,7 @@ impl Runtime {
         let again = if unsent.send.is_some() {
             "Send again"
         } else {
-            "Retry"
+            CommonAction::TryAgain.label()
         };
         let label = widget::row::with_children(vec![
             crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
