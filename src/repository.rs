@@ -121,6 +121,7 @@ mod fetch_tests;
 mod request;
 mod review;
 mod sent_reply;
+mod side_reads;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
     AbortedOperation, Discarded, GitHubRead, KeptDiscards, RepositoryReply, RepositoryRequest,

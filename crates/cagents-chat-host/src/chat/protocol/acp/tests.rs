@@ -5708,64 +5708,157 @@ fn steering(step: &Step) -> Option<(bool, bool)> {
     })
 }
 
-/// A run's caller waits for its turn's answer, which a message steered in
-/// would change: the message is queued for the next turn instead, and the
-/// conversation says it takes no steering until the run is answered, so the
-/// composer offers to queue rather than steer and no Send now.
-#[test]
-fn a_correlated_runs_turn_is_never_steered() {
-    let mut acp = adapter(&[], None);
-    ready(&mut acp);
+/// How often `steps` say that `run` ended, and how.
+fn run_ends(steps: &[&Step], run: crate::model::RunId) -> Vec<Kind> {
+    use crate::agent_execution::ProviderEvent;
+    steps
+        .iter()
+        .flat_map(|step| &step.events)
+        .filter_map(|event| match event {
+            Event::Execution {
+                run: ended,
+                event: ProviderEvent::Finished { outcome },
+            } if *ended == run => Some(*outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Starts a turn that answers a run, and gives the run and its prompt.
+fn run_turn(acp: &mut Acp) -> (crate::model::RunId, Value) {
     let run = crate::model::RunId::new();
     let started = acp
         .command_for_run(run, send("the run's", PromptMode::Send))
         .unwrap();
-    assert_eq!(steering(&started), Some((false, false)));
     let request = only_write(&started).clone();
-    let step = steer(&mut acp, "mine");
-    assert!(step.writes.is_empty(), "{:?}", step.writes);
-    let refused = acp.command(Command::SendQueuedNow).unwrap_err();
-    assert!(refused.contains("when the turn ends"), "{refused}");
-    assert_eq!(acp.queue.len(), 1);
-    assert_eq!(acp.turn.as_ref().unwrap().requests.len(), 1);
-    // Answered, the run lets go: the queue starts the next turn, which
-    // takes steering again.
-    let ended = acp
-        .receive(reply(&request, json!({"stopReason": "end_turn"})))
-        .unwrap();
-    assert_eq!(steering(&ended), Some((true, true)));
-    stage_queued_turn(&mut acp);
-    assert!(acp.turn.as_ref().is_some_and(|turn| turn.run.is_empty()));
+    (run, request)
 }
 
-/// A run the reader stops lets go of the conversation as one it answers
-/// does: once the stopped turn ends, the conversation takes steering again,
-/// and what was queued meanwhile waits for the reader.
+/// A turn that answers a run takes the reader's message, and what they queued
+/// with Send now, like any other. The run stays the turn's: all the agent goes
+/// on to say is the run's, which ends once, with the newest prompt's reply.
 #[test]
-fn a_stopped_correlated_run_gives_steering_back() {
+fn a_correlated_runs_turn_takes_the_readers_messages() {
+    use crate::agent_execution::ProviderEvent;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (run, asked) = run_turn(&mut acp);
+    let Event::Capabilities(offered) = acp.capabilities() else {
+        unreachable!();
+    };
+    assert!(offered.steer && offered.send_queued_now);
+    let says = |text: &str, message: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": message,
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    acp.receive(says("Working.", "step-1")).unwrap();
+    acp.receive(usage()).unwrap();
+
+    let steered = steer(&mut acp, "status?");
+    assert_eq!(prompt_texts(only_write(&steered)), ["status?"]);
+    let first = acp
+        .receive(reply(&asked, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let read = acp.receive(says("Halfway.", "step-2")).unwrap();
+    assert_eq!(user_texts(&read), ["status?"]);
+    assert!(read.events.iter().any(|event| matches!(event,
+        Event::Execution { run: scoped, event: ProviderEvent::Scope } if *scoped == run)));
+    acp.receive(usage()).unwrap();
+
+    acp.command(send("and the tests?", PromptMode::Queue))
+        .unwrap();
+    let sent = acp.command(Command::SendQueuedNow).unwrap();
+    let sent = written(&mut acp, sent);
+    assert_eq!(prompt_texts(only_write(&sent)), ["and the tests?"]);
+    let second = acp
+        .receive(reply(
+            only_write(&steered),
+            json!({"stopReason": "end_turn"}),
+        ))
+        .unwrap();
+    acp.receive(says("All pass.", "step-3")).unwrap();
+    assert!(run_ends(&[&first, &read, &second], run).is_empty());
+    let last = acp
+        .receive(reply(only_write(&sent), json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(run_ends(&[&last], run), [Kind::Succeeded]);
+    assert_eq!(finished(&last), Some(Kind::Succeeded));
+    assert!(queue_texts(&acp).is_empty());
+}
+
+/// A message the agent refuses changes nothing of the run it was sent into:
+/// the run ends once, as the work that survives does, whichever reply comes
+/// first, and the message waits for the reader. Why it was refused is told in
+/// the chat, and is no part of what the run reports.
+#[test]
+fn a_refused_message_leaves_a_correlated_run_to_its_own_reply() {
+    use crate::agent_execution::ProviderEvent;
+    for refused_first in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let (run, asked) = run_turn(&mut acp);
+        let steered = steer(&mut acp, "status?");
+        let mut replies = [
+            reply(&asked, json!({"stopReason": "end_turn"})),
+            refusal(only_write(&steered), -32603, "Could not steer"),
+        ];
+        if refused_first {
+            replies.reverse();
+        }
+        let steps = replies.map(|frame| acp.receive(frame).unwrap());
+        let refused = &steps[usize::from(!refused_first)].events;
+        assert!(refused.iter().any(
+            |event| matches!(event, Event::Error { message, .. } if message == "Could not steer")
+        ));
+        assert!(!refused.iter().any(|event| matches!(
+            event,
+            Event::Execution {
+                event: ProviderEvent::Scope,
+                ..
+            }
+        )));
+        assert_eq!(
+            run_ends(&[&steps[0], &steps[1]], run),
+            [Kind::Succeeded],
+            "{refused_first}"
+        );
+        assert_eq!(queue_texts(&acp), ["status?"]);
+        assert!(!acp.queued_turn_pending(), "it waits for the reader");
+    }
+}
+
+/// A run the reader stops ends once, and gives back what the agent had yet to
+/// read, which waits for the reader.
+#[test]
+fn a_stopped_correlated_run_gives_back_what_was_not_read() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
-    let started = acp
-        .command_for_run(
-            crate::model::RunId::new(),
-            send("the run's", PromptMode::Send),
-        )
-        .unwrap();
-    let request = only_write(&started).clone();
-    steer(&mut acp, "mine");
+    let (run, asked) = run_turn(&mut acp);
+    let steered = steer(&mut acp, "mine");
     let stopping = acp.command(Command::Interrupt).unwrap();
     assert!(stopping.events.contains(&Event::Status {
         busy: true,
         detail: crate::chat::TURN_STOPPING.into(),
     }));
-    // Still stopping, the turn answers the run and takes nothing steered.
-    assert_eq!(steering(&stopping), None);
-    let ended = acp
-        .receive(reply(&request, json!({"stopReason": "cancelled"})))
-        .unwrap();
-    assert_eq!(steering(&ended), Some((true, true)));
+    let cancelled = json!({"stopReason": "cancelled"});
+    let ended = acp.receive(reply(&asked, cancelled.clone())).unwrap();
+    let late = acp.receive(reply(only_write(&steered), cancelled)).unwrap();
+    assert_eq!(
+        run_ends(&[&stopping, &ended, &late], run),
+        [Kind::Cancelled]
+    );
     assert!(acp.turn.is_none());
-    assert_eq!(acp.queue.len(), 1);
+    assert_eq!(queue_texts(&acp), ["mine"]);
+    assert!(!acp.queued_turn_pending());
 }
 
 /// The courier steers another session's message into a turn only while the
@@ -5810,18 +5903,12 @@ fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
 }
 
 /// Another session's message joins the turn that answers a run, which stays
-/// that run's: it ends once, with the turn. A person's own message still
-/// waits for the next turn.
+/// that run's: it ends once, with the turn.
 #[test]
 fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
-    use crate::agent_execution::ProviderEvent;
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
-    let run = crate::model::RunId::new();
-    let started = acp
-        .command_for_run(run, send("the run's", PromptMode::Send))
-        .unwrap();
-    let asked = only_write(&started).clone();
+    let (run, asked) = run_turn(&mut acp);
     let says = |text: &str| {
         update(
             &session,
@@ -5833,22 +5920,11 @@ fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
     let message = courier_steer(&mut acp, "From the lead: stop early.");
     let steered = only_write(&message).clone();
     assert_eq!(prompt_texts(&steered), ["From the lead: stop early."]);
-    assert!(steer(&mut acp, "mine").writes.is_empty());
-    assert_eq!(acp.queue.len(), 1, "the person's waits for the run");
     acp.receive(says("Stopping early.")).unwrap();
-    let ends = |step: &Step| {
-        step.events
-            .iter()
-            .filter(|event| {
-                matches!(event, Event::Execution { run: ended, event: ProviderEvent::Finished { .. } }
-                    if *ended == run)
-            })
-            .count()
-    };
     let end = json!({"stopReason": "end_turn"});
     let first = acp.receive(reply(&asked, end.clone())).unwrap();
     let last = acp.receive(reply(&steered, end)).unwrap();
-    assert_eq!(ends(&first) + ends(&last), 1);
+    assert_eq!(run_ends(&[&first, &last], run), [Kind::Succeeded]);
     assert_eq!(acp.take_courier_steer(), Some(Ok(())));
 }
 

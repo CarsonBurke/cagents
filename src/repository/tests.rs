@@ -4809,6 +4809,57 @@ fn discover_uses_single_rev_parse_and_fast_worktree_root_lookup() {
     );
 }
 
+/// Many worktrees change at once after a fetch or a switch of branches.
+#[test]
+fn snapshots_taken_at_once_share_the_git_processes_beside_them() {
+    use super::test_fixture::git::{IsolatedExecutor, git};
+
+    #[derive(Default)]
+    struct Busiest {
+        running: Mutex<usize>,
+        most: Mutex<usize>,
+    }
+    impl ProcessExecutor for Busiest {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            {
+                let mut running = self.running.lock().unwrap();
+                *running += 1;
+                let mut most = self.most.lock().unwrap();
+                *most = (*most).max(*running);
+            }
+            let output = IsolatedExecutor.execute(command, cancellation);
+            *self.running.lock().unwrap() -= 1;
+            output
+        }
+    }
+
+    const SNAPSHOTS: usize = 6;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    git(&root, &["init", "-b", "main"]);
+    fs::write(root.join("one.txt"), "one\n").unwrap();
+    git(&root, &["add", "one.txt"]);
+    git(&root, &["commit", "-m", "initial"]);
+    let executor = Arc::new(Busiest::default());
+    let service = RepositoryService::new("git", Arc::clone(&executor));
+    let together = std::sync::Barrier::new(SNAPSHOTS);
+    std::thread::scope(|scope| {
+        for _ in 0..SNAPSHOTS {
+            scope.spawn(|| {
+                together.wait();
+                let snapshot = service.snapshot(&root, &CancellationToken::new()).unwrap();
+                assert_eq!(snapshot.files.tracked_count, 1);
+            });
+        }
+    });
+    let most = *executor.most.lock().unwrap();
+    assert!(most <= SNAPSHOTS + side_reads::SIDE_READS, "{most}");
+}
+
 #[test]
 fn snapshot_without_files_reads_index_count_without_ls_files() {
     use super::test_fixture::git::git;

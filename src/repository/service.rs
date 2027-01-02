@@ -1,3 +1,4 @@
+use super::side_reads::{self, SideRead};
 use super::*;
 
 /// How long a cancelled push may ask its remotes what they hold.
@@ -1353,100 +1354,58 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         let remotes_command = self.remotes_command(worktree);
 
-        if self.executor.supports_concurrent_reads() {
-            let (status_res, files_res, remotes_res, refs_res, op_res) =
-                std::thread::scope(|scope| {
-                    let status_handle = scope.spawn(read_status);
-                    let files_handle = include_files.then(|| {
-                        scope.spawn(|| {
-                            if options.untracked_files {
-                                match self.run_checked(
-                                    &self.working_files_command(worktree),
-                                    cancellation,
-                                ) {
-                                    Err(failure)
-                                        if failure.kind == ProcessFailureKind::OutputLimit =>
-                                    {
-                                        tracked_files().map(|out| (out, true))
-                                    }
-                                    read => read.map(|out| (out, false)),
-                                }
-                            } else {
-                                tracked_files().map(|out| (out, true))
-                            }
-                        })
-                    });
-                    let remotes_handle = scope.spawn(|| self.run(&remotes_command, cancellation));
-                    let refs_handle = scope
-                        .spawn(|| self.run_checked(&self.refs_command(worktree), cancellation));
-                    let op_res = read_operation();
-                    (
-                        status_handle.join().unwrap(),
-                        files_handle.map(|handle| handle.join().unwrap()),
-                        remotes_handle.join().unwrap(),
-                        refs_handle.join().unwrap(),
-                        op_res,
-                    )
-                });
-            let (status, status_hash) = status_res?;
-            let files = match files_res {
-                Some(res) if unlistable(&status) => match res {
-                    Ok((output, true)) => SnapshotFiles::Listed(output),
-                    Err(failure) if failure.kind == ProcessFailureKind::Cancelled => {
-                        return Err(failure.into());
-                    }
-                    Ok((_, false)) | Err(_) => SnapshotFiles::Listed(tracked_files()?),
-                },
-                Some(res) => {
-                    let (output, _) = res?;
-                    SnapshotFiles::Listed(output)
+        // Until the status is known, a guess at what it makes worth listing.
+        // Says whether it is the tracked files alone.
+        let list_files = || -> Result<(ProcessOutput, bool), ProcessFailure> {
+            if options.untracked_files {
+                match self.run_checked(&self.working_files_command(worktree), cancellation) {
+                    Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => {}
+                    read => return read.map(|files| (files, false)),
                 }
-                None => {
-                    if status.dirty.conflicted == 0
-                        && let Some(count) = read_index_tracked_count(worktree)
-                    {
-                        SnapshotFiles::TrackedCount(count)
-                    } else {
-                        SnapshotFiles::Listed(tracked_files()?)
-                    }
-                }
-            };
-            let remotes = remotes_res?;
-            let refs = refs_res?;
-            let operation = op_res?;
-            return Ok(SnapshotListing {
-                status,
-                status_hash,
-                files,
-                remotes_command,
-                remotes,
-                refs,
-                operation,
-            });
-        }
-
-        let (status, status_hash) = read_status()?;
-        let files = if !include_files {
-            if status.dirty.conflicted == 0
-                && let Some(count) = read_index_tracked_count(worktree)
-            {
-                SnapshotFiles::TrackedCount(count)
-            } else {
-                SnapshotFiles::Listed(tracked_files()?)
             }
-        } else if options.untracked_files && !unlistable(&status) {
-            SnapshotFiles::Listed(match self
-                .run_checked(&self.working_files_command(worktree), cancellation)
-            {
-                Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => tracked_files(),
-                read => read,
-            }?)
-        } else {
-            SnapshotFiles::Listed(tracked_files()?)
+            tracked_files().map(|files| (files, true))
         };
-        let remotes = self.run(&remotes_command, cancellation)?;
-        let refs = self.run_checked(&self.refs_command(worktree), cancellation)?;
-        let operation = read_operation()?;
+        let read_remotes = || self.run(&remotes_command, cancellation);
+        let read_refs = || self.run_checked(&self.refs_command(worktree), cancellation);
+        let permits = self
+            .executor
+            .supports_concurrent_reads()
+            .then(|| &*side_reads::PERMITS);
+
+        let (status, status_hash, files, remotes, refs, operation) =
+            std::thread::scope(|scope| -> Result<_, RepositoryError> {
+                let status = SideRead::begin(scope, permits, &read_status);
+                let files = include_files.then(|| SideRead::begin(scope, permits, &list_files));
+                let remotes = SideRead::begin(scope, permits, &read_remotes);
+                let refs = SideRead::begin(scope, permits, &read_refs);
+                let operation = status.has_begun().then(read_operation);
+
+                let (status, status_hash) = status.finish()?;
+                let files = match files {
+                    None => {
+                        if status.dirty.conflicted == 0
+                            && let Some(count) = read_index_tracked_count(worktree)
+                        {
+                            SnapshotFiles::TrackedCount(count)
+                        } else {
+                            SnapshotFiles::Listed(tracked_files()?)
+                        }
+                    }
+                    Some(files) if !unlistable(&status) => {
+                        SnapshotFiles::Listed(files.finish()?.0)
+                    }
+                    Some(files) => {
+                        SnapshotFiles::Listed(match files.has_begun().then(|| files.finish()) {
+                            Some(Ok((tracked, true))) => tracked,
+                            _ => tracked_files()?,
+                        })
+                    }
+                };
+                let remotes = remotes.finish()?;
+                let refs = refs.finish()?;
+                let operation = operation.unwrap_or_else(read_operation)?;
+                Ok((status, status_hash, files, remotes, refs, operation))
+            })?;
         Ok(SnapshotListing {
             status,
             status_hash,
