@@ -3077,14 +3077,22 @@ impl Omp {
         let mut items: Vec<Item> = Vec::new();
         let mut rows = HashMap::new();
         for (message, key) in &messages {
-            for item in self.saved_items(message, key) {
-                // A call's result takes the place of the call.
+            for mut item in self.saved_items(message, key) {
+                // A call's result takes the place of the call, and doesn't
+                // say what it was called with.
                 let row = *rows.entry(item.id.clone()).or_insert(items.len());
                 if row == items.len() {
                     items.push(item);
-                } else {
-                    items[row] = item;
+                    continue;
                 }
+                let called = &mut items[row];
+                if let (ItemContent::Tool { input: known, .. }, ItemContent::Tool { input, .. }) =
+                    (&mut called.content, &mut item.content)
+                    && input.is_empty()
+                {
+                    *input = std::mem::take(known);
+                }
+                *called = item;
             }
         }
         self.calls = calls;
