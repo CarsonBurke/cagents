@@ -3658,7 +3658,10 @@ class InstalledProof(Proof):
                 self.windows.join(timeout=5.0)
         if self.has_desktop:
             try:
-                self.rehearse("desktop", "stop")
+                for line in self.rehearse("desktop", "stop").splitlines():
+                    if line.startswith("crashed: "):
+                        # A window that crashed as it closed lost nobody's work, so this refuses no update.
+                        print(f"prove-update: {line}", file=sys.stderr, flush=True)
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 self.record_failure("desktop_left", "harness", str(error))
         try:
