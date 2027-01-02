@@ -3436,6 +3436,13 @@ pub(super) mod tests {
                 apps.push(inspect(WorkspaceView::SourceControl, tab, mode));
             }
         }
+        let (mut commit, commit_card) = inspect(
+            WorkspaceView::SourceControl,
+            sidebar::ChangesTab::History,
+            sidebar::FileListMode::Flat,
+        );
+        commit.sidebar_model = sidebar::test_support::open_commit_model();
+        apps.push((commit, commit_card));
         let files = || {
             inspect(
                 WorkspaceView::Files,

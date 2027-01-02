@@ -5187,8 +5187,8 @@ fn commit_changes_section<'a>(
     let mut column = widget::column::with_capacity(5)
         .spacing(space::XS)
         .push(
-            crate::ui_controls::button::quiet("History")
-                .icon(Icon::ChevronLeft)
+            crate::ui_controls::list_row(Some(Icon::ChevronLeft), "History")
+                .dense()
                 .name("Back to history")
                 .on_press_maybe(gated(
                     SidebarAction::CloseCommit { key: key.clone() },

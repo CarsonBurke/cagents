@@ -4015,6 +4015,25 @@ fn laid_out_texts(mut element: Element<'_, SidebarAction>, size: Size) -> Vec<(S
     collect.texts
 }
 
+/// The way back from an open commit is a row like its files': its chevron
+/// stands on the line the commit's subject starts on.
+#[test]
+fn the_way_back_from_a_commit_stands_on_its_lines() {
+    let model = open_commit_model();
+    let state = panel_state(&model);
+    let source = model.source_control.as_ref().unwrap();
+    let texts = laid_out_texts(
+        history_section(&state, source, false),
+        Size::new(300.0, 600.0),
+    );
+    let starts = |words: &str| {
+        let text = texts.iter().find(|(text, _)| text == words);
+        text.unwrap_or_else(|| panic!("{words:?} in {texts:?}")).1.x
+    };
+    assert_eq!(starts("Draw the panel"), design::list::INSET);
+    assert_eq!(starts("History"), design::list::label_offset());
+}
+
 fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> ChannelRowLayout {
     use cosmic::iced::{
         Event, Point,

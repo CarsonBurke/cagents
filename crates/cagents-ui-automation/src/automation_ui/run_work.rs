@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::model::TerminalId;
-use crate::ui_controls::{ReferenceKind, ReferenceState, WorktreePullRequestState};
+use crate::ui_controls::{ReferenceKind, ReferenceState, WorktreePullRequestState, among_rows};
 
 /// What the chat of a run worked on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -85,30 +85,30 @@ impl State {
         };
         let mut list = widget::column::with_capacity(work.items.len() + work.issues.len() + 5);
         if !work.items.is_empty() || !work.unknown || work.issues.is_empty() {
-            list = list.push(crate::design::caption(heading));
+            list = list.push(among_rows(crate::design::caption(heading)));
         }
         for item in &work.items {
             list = list.push(work_row(item));
         }
         if work.items.is_empty() && !work.unknown {
-            list = list.push(crate::design::caption(
+            list = list.push(among_rows(crate::design::caption(
                 "No pull requests or edited worktrees found",
-            ));
+            )));
         }
         if !work.issues.is_empty() {
-            list = list.push(crate::design::caption(issues_heading));
+            list = list.push(among_rows(crate::design::caption(issues_heading)));
         }
         for issue in &work.issues {
             list = list.push(issue_row(issue));
         }
         if work.more_issues > 0 {
-            list = list.push(crate::design::caption(format!(
+            list = list.push(among_rows(crate::design::caption(format!(
                 "{} more in its chat",
                 work.more_issues
-            )));
+            ))));
         }
         if let Some(note) = &work.note {
-            list = list.push(crate::design::caption(note.as_str()));
+            list = list.push(among_rows(crate::design::caption(note.as_str())));
         }
         Some(list.spacing(space::XXS).into())
     }
@@ -228,5 +228,42 @@ mod tests {
         assert!(says(&state, "Label the new issues."));
         state.update(Action::ToggleRunPrompt);
         assert!(!says(&state, "Label the new issues."));
+    }
+
+    /// The headings and the notes start where the rows' icons do.
+    #[test]
+    fn what_stands_between_a_runs_rows_starts_on_their_icons_line() {
+        let state = State {
+            run: Some(run_of(&automation())),
+            run_work: Some(RunWork {
+                items: vec![WorkItem::PullRequest {
+                    title: "Label issues".into(),
+                    state: Some(WorktreePullRequestState::Open),
+                    facts: "Opened #12 · Open".into(),
+                    url: "https://github.com/me/repo/pull/12".into(),
+                }],
+                issues: vec![NamedIssue {
+                    title: "Scrolling jumps".into(),
+                    state: None,
+                    facts: "#31".into(),
+                    url: "https://github.com/me/repo/issues/31".into(),
+                }],
+                more_issues: 2,
+                note: Some("GitHub did not answer.".into()),
+                unknown: false,
+            }),
+            ..Default::default()
+        };
+        let outline = Outline::of(&state, 900.0, 700.0);
+        let icons = outline.text("Label issues").x - crate::design::list::TEXT_INDENT;
+        for words in [
+            "What its chat worked on",
+            "Issues its chat named",
+            "2 more in its chat",
+            "GitHub did not answer.",
+        ] {
+            let starts = outline.text(words).x;
+            assert!((starts - icons).abs() <= 0.5, "{words}: {starts}, {icons}");
+        }
     }
 }

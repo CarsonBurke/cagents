@@ -246,6 +246,23 @@ pub fn compared_panel_model() -> SidebarModel {
     model
 }
 
+/// A [`compared_panel_model`] with its commit open, listing the first of the
+/// files it changed.
+pub fn open_commit_model() -> SidebarModel {
+    let mut model = compared_panel_model();
+    let source = model.source_control.as_mut().expect("a bound worktree");
+    let BranchChanges::Ready(branch) = &source.branch_changes else {
+        unreachable!("the branch is compared");
+    };
+    let entries = branch.rows.iter().map(|row| row.entry.clone()).collect();
+    source.commit_changes = Some(CommitChanges {
+        commit: source.history[0].clone(),
+        visible_files: 1,
+        result: Some(Ok(entries)),
+    });
+    model
+}
+
 pub fn focus_on(key: &ActiveWorktreeKey) -> SidebarFocus {
     SidebarFocus::Repository {
         worktree: key.canonical_path.clone(),
