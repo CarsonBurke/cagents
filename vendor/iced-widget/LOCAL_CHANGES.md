@@ -332,3 +332,8 @@ correctly.
 is selected, guards text insertion against control/command chords while
 preserving multi-character compose/emoji text, and shares the same word-boundary
 rule as `cosmic-text`.
+
+`text_editor` inserts every character one key press types, as a `Sequence` of
+`Insert`s, rather than only the first: a compose sequence, or an Arabic
+layout's lam-alef key, types several. Coverage:
+`a_key_that_types_several_characters_types_them_all` in `crates/cagents-ui-kit`.

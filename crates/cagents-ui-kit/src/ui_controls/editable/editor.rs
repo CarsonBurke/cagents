@@ -2008,6 +2008,79 @@ mod tests {
         assert_eq!(selection, None);
     }
 
+    /// A compose sequence, or a ligature key of some layouts, types several
+    /// characters with one press.
+    #[test]
+    fn a_key_that_types_several_characters_types_them_all() {
+        use crate::repository_widget::text_editor as editor_widget;
+        use cosmic::iced::advanced::widget::operation;
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use text_editor::Action;
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        macro_rules! after_typing {
+            ($content:ty, $editor:expr) => {{
+                let mut content = <$content>::with_text("ab");
+                content.move_to(text_editor::Cursor {
+                    position: text_editor::Position { line: 0, column: 1 },
+                    selection: None,
+                });
+                let id = Id::new("several-characters");
+                let mut ui = UserInterface::build(
+                    $editor(&content, id.clone()),
+                    Size::new(400.0, 200.0),
+                    Cache::new(),
+                    &mut renderer,
+                );
+                ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+                let mut actions = Vec::new();
+                let _ = ui.update(
+                    &[Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: Key::Character("g".into()),
+                        modified_key: Key::Character("g".into()),
+                        physical_key: key::Physical::Code(key::Code::KeyG),
+                        location: Location::Standard,
+                        modifiers: Modifiers::empty(),
+                        text: Some("\u{644}\u{627}".into()),
+                        repeat: false,
+                    })],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut actions,
+                );
+                drop(ui);
+                for action in actions {
+                    content.perform(action);
+                }
+                content.text().trim_end_matches('\n').to_owned()
+            }};
+        }
+        fn form(content: &text_editor::Content<Renderer>, id: Id) -> Element<'_, Action> {
+            TextEditor::new("Description", content)
+                .id(id)
+                .on_action(|action| action)
+                .into()
+        }
+        fn native(content: &editor_widget::Content<Renderer>, id: Id) -> Element<'_, Action> {
+            editor_widget::TextEditor::new(content)
+                .id(id)
+                .on_action(|action| action)
+                .key_binding(|press| editor_widget::default_bindings(press, false))
+                .into()
+        }
+        let expected = "a\u{644}\u{627}b";
+        assert_eq!(
+            after_typing!(text_editor::Content<Renderer>, form),
+            expected
+        );
+        assert_eq!(
+            after_typing!(editor_widget::Content<Renderer>, native),
+            expected
+        );
+    }
+
     /// A double or triple click on an empty line selects nothing, so the next
     /// deletion still reaches across the line's edge, in form editors and in
     /// the composer's and ceditor's alike.
