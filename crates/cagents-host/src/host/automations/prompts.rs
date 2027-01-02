@@ -991,7 +991,7 @@ impl Handle {
             answerer.execution_revision,
             by,
             1,
-            &shared::input(key.0, &context),
+            &shared::input(key.0, &context, work.ledger.unclear(&key)),
             None,
         )?;
         if !firing.state.is_active() {
@@ -1023,14 +1023,17 @@ impl Handle {
         let by = By::turn(answerer.id, turn, firing.agent.or(Some(run.agent)));
         let (key, expected) = (&turn.key, &turn.request);
         let replied = run.state == State::Succeeded;
-        let said = if replied {
-            Said::of(run)
-        } else {
-            Err(run
+        let reply = replied.then(|| Said::of(run));
+        let unclear = reply
+            .as_ref()
+            .and_then(|reply| reply.as_ref().err().copied());
+        let said = match reply {
+            Some(reply) => reply.map_err(|unclear| unclear.to_string()),
+            None => Err(run
                 .result
                 .diagnostic
                 .clone()
-                .unwrap_or_else(|| format!("The automation's run ended {}", run.state.key())))
+                .unwrap_or_else(|| format!("The automation's run ended {}", run.state.key()))),
         };
         if let Err(error) = &said {
             tracing::warn!(%error, automation = %answerer.id, "an automation gave no usable answer to a prompt");
@@ -1043,6 +1046,13 @@ impl Handle {
         if matches!(run.state, State::Failed | State::Interrupted)
             && work.ledger.retry(key, expected, now)
         {
+            return None;
+        }
+        if let Some(unclear) = unclear
+            && work.ledger.ask_again(key, expected, unclear)
+        {
+            let why = unclear.to_string();
+            (work.unused).push(Unused::of(failed(key, expected, &why, by, now)));
             return None;
         }
         // Whether the reply said to do something about the prompt.
@@ -2525,6 +2535,53 @@ mod tests {
         deciding.close();
     }
 
+    /// As one does that couldn't open a file of a linked computer's and says so.
+    /// A clear reply to the second question counts, and there is no third.
+    #[test]
+    fn a_reply_that_is_unclear_is_asked_about_once_more() {
+        const UNCLEAR: &str = "Allowed. I couldn't inspect the file, as it is on another computer.";
+        for (second, outcome) in [
+            ("allow", Outcome::Approved),
+            ("deny", Outcome::Denied),
+            ("Left for you. It may hold a token.", Outcome::Deferred),
+            (UNCLEAR, Outcome::Failed),
+        ] {
+            let deciding = Deciding::new();
+            let unclear = || deciding.answering.work().ledger.unclear(&deciding.key);
+            deciding.run(UNCLEAR, || {});
+            assert!(deciding.answers().is_empty(), "it is no yes");
+            assert!(deciding.recorded().is_empty() && !deciding.is_settled());
+            assert!(deciding.is_due());
+            assert_eq!(unclear(), Some(shared::Unclear::Unread));
+            assert_eq!(
+                deciding.answering.work().unused.len(),
+                1,
+                "its chat says so"
+            );
+
+            deciding.run(second, || {});
+            let [decision] = <[_; 1]>::try_from(deciding.recorded()).unwrap();
+            assert_eq!(decision.outcome, outcome);
+            let sent = matches!(outcome, Outcome::Approved | Outcome::Denied);
+            assert_eq!(deciding.answers().len(), usize::from(sent));
+            assert!(!deciding.is_due(), "it isn't asked a third time");
+            deciding.close();
+        }
+    }
+
+    /// What the person writes between the two questions counts.
+    #[test]
+    fn a_yes_to_the_second_question_is_theirs_once_the_person_wrote() {
+        let deciding = Deciding::new();
+        deciding.run("Looks fine to me.", || {});
+        let written = deciding.host.services().written();
+        written.note(&deciding.host, deciding.key.0);
+        deciding.run("allow", || {});
+        assert_eq!(deciding.recorded()[0].reason, WROTE);
+        assert!(deciding.answers().is_empty());
+        deciding.close();
+    }
+
     /// What was said in the session is never sent to it, and what an agent says
     /// there meanwhile keeps no answer from being given.
     #[test]
@@ -2533,7 +2590,7 @@ mod tests {
             let deciding = Deciding::new();
             say(&deciding.handle, "Leave main alone");
             let told = deciding.run(action, || say(&deciding.handle, "Tag it too"));
-            let text = shared::input(deciding.key.0, &told);
+            let text = shared::input(deciding.key.0, &told, None);
             assert!(text.contains(&deciding.key.0.to_string()), "{text}");
             // The session's name can be the opening message's short form.
             for line in text.lines().skip(1) {
@@ -3339,7 +3396,7 @@ mod tests {
         let ruling = match action {
             "allow" => "Allowed",
             "deny" => "Denied",
-            _ => panic!("{action}"),
+            unclear => return unclear.into(),
         };
         format!("{ruling}. The task says so.")
     }

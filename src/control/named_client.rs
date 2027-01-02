@@ -149,6 +149,18 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Reads or changes the other settings the daemon goes by, as a window on
+    /// another computer does; see [`crate::device_service::daemon_settings`].
+    /// `Ok(None)` from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn daemon_settings(
+        &mut self,
+        request: crate::device_service::daemon_settings::Request,
+        timeout: Duration,
+    ) -> Result<Option<crate::device_service::daemon_settings::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(

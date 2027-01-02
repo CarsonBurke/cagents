@@ -301,6 +301,10 @@ pub(super) struct Reattach {
 }
 
 impl Reattach {
+    pub(super) fn is_empty(&self) -> bool {
+        self.chats.is_empty()
+    }
+
     /// Whether any conversation is on its way back, or was given up on in a
     /// way another attempt could answer.
     pub(in crate::app) fn follows_any(&self) -> bool {
@@ -2890,7 +2894,7 @@ pub(super) mod tests {
             assert_eq!(chat_runtime(app, card).rejoin, Rejoin::Settled);
             let said = visible_text(app, card).join("\n");
             assert!(said.contains("This chat couldn't be reached."), "{said}");
-            assert!(said.contains("Retry"), "{said}");
+            assert!(said.contains("Try again"), "{said}");
             assert!(!said.contains("once you send"), "{said}");
             assert!(notices(app).is_empty(), "{:?}", notices(app));
         };
@@ -2904,7 +2908,7 @@ pub(super) mod tests {
             assert_eq!(out.intent, chat::Intent::RestoreExisting, "{asked}");
         };
         drop(app.reattach_now(card, Instant::now()));
-        joins(&app, "Retry asks once more");
+        joins(&app, "Try again asks once more");
         refuse_as(&mut app, card, TAKING_OVER);
         settled(&app);
 
@@ -2941,7 +2945,7 @@ pub(super) mod tests {
             let said = visible_text(&app, card).join("\n");
             assert!(said.contains("Connecting to this chat."), "{said}");
             assert!(!said.contains("once you send"), "{said}");
-            assert!(!said.contains("Retry"), "{said}");
+            assert!(!said.contains("Try again"), "{said}");
 
             for _ in DELAYS {
                 make_attempt(&mut app, card);
@@ -2949,7 +2953,7 @@ pub(super) mod tests {
             }
             let said = visible_text(&app, card).join("\n");
             assert!(said.contains("This chat couldn't be reached."), "{said}");
-            assert!(said.contains("Retry"), "{said}");
+            assert!(said.contains("Try again"), "{said}");
             assert!(!said.contains("once you send"), "{said}");
             assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
 
@@ -3001,7 +3005,7 @@ pub(super) mod tests {
                     refused.push_str(" Your message is kept.");
                 }
                 assert!(place(&refused).is_some(), "{case}: {said:?}");
-                assert!(place("Retry").is_some(), "{case}: {said:?}");
+                assert!(place("Try again").is_some(), "{case}: {said:?}");
                 assert!(place("Details").is_some(), "{case}: {said:?}");
                 let headline = format!("{} didn't connect", provider.label());
                 assert!(place(&headline).is_some(), "{case}: {said:?}");
@@ -3586,7 +3590,7 @@ pub(super) mod tests {
         assert!(!runtime.comes_back_on_send(false));
         assert_eq!(
             runtime.stopped(false, false).primary,
-            Some(("Retry", stopped::Press::Retry, true))
+            Some(("Try again", stopped::Press::Retry, true))
         );
     }
 
@@ -4889,7 +4893,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             stopped.primary,
-            Some(("Retry", stopped::Press::Retry, true))
+            Some(("Try again", stopped::Press::Retry, true))
         );
         assert_eq!(runtime.reported_errors().next(), None);
         assert_eq!(

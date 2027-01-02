@@ -241,7 +241,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `terminal_scroll_on_input` | boolean | `true` | Typing in a terminal scrolled into its history returns it to the prompt |
 | `terminal_clipboard_write` | boolean | `true` | A program in the focused terminal may put text on the clipboard with OSC 52, up to 1 MiB at a time. No program can read or clear it |
 | `terminal_padding` | float | `8.0` | `0.0` through `24.0` logical pixels |
-| `terminal_scroll_size` | integer | `2` | `1` through `10` lines per mouse-wheel notch. Trackpad scrolling stays proportional |
+| `terminal_scroll_size` | integer | `2` | `1` through `10` lines per mouse-wheel notch, before `terminal_scroll_speed`. Trackpad scrolling doesn't use it. Only this file sets it: Settings has **Scroll speed**, which changes both |
 | `terminal_cursor_style` | string | `"beam"` | `"application"` uses the cursor shape the program requests. `"block"`, `"beam"`, and `"underline"` override that request |
 | `terminal_theme` | string or table | `"auto"` | `"auto"` follows the application theme: a named app theme such as `"dracula"` uses its own palette, and `"system"`, `"dark"` or `"light"` use the Dark or Light preset to match. Otherwise choose one of the 25 terminal presets (see [Terminal themes](#terminal-themes)). When **Custom** is selected, the file stores the palette here as a `[terminal_theme.custom]` table |
 | `terminal_minimum_contrast` | string | `"standard"` | The least contrast terminal text keeps with its background: `"off"` shows the program's own colors, `"standard"` lifts them to 3:1 and `"high"` to 4.5:1 |
@@ -250,17 +250,16 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_font_family` | optional string | absent | Follows the terminal family when absent; otherwise a font family of up to 128 bytes |
 | `editor_font_size` | optional float | absent | Follows the terminal size when absent; otherwise `8.0` through `40.0` logical pixels |
 | `confirm_multiline_paste` | boolean | `true` | Confirm multiline terminal paste when bracketed paste is unavailable |
-| `browser_search_url` | string | `"https://duckduckgo.com/?q={query}"` | HTTP(S) search URL containing `{query}` |
+| `browser_search_url` | string | `"https://duckduckgo.com/?q={query}"` | HTTP(S) search URL containing `{query}`. Settings offers common engines by name, and **Custom** for any other address |
 | `sidebar_width` | float | `260.0` | `180.0` through `420.0` |
 | `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
 | `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
 | `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it, except beside a pane whose open inspector shows the same worktree |
-| `inspector_toggle_every_pane` | boolean | `true` | The inspector button in a pane's corner opens or closes every pane's inspector. `false`: that pane's only, with one for every pane in the window's header |
 | `inspector_show_work` | boolean | `true` | Lists the pull requests and worktrees a chat worked on in its inspector |
 | `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
 | `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
-| `pane_gap` | integer | `8` | `0` through `32` logical pixels between panes that share the workspace, and around them (Settings → Appearance → **Space between panes**). A pane alone fills the workspace, with no gap, rounded corners or outline |
+| `pane_gap` | integer | `8` | `0` through `32` logical pixels between panes that share the workspace, and between them and the window's bare edges. The title bar, the sidebar and the status bar keep their own space (Settings → Appearance → **Space between panes**). A pane alone fills the workspace, with no gap, rounded corners or outline |
 | `pane_corner_radius` | integer | `10` | `0` through `24` logical pixels. How round the corners of panes that share the workspace are |
 | `pane_outline_width` | integer | `1` | `0` through `4` logical pixels. The outline of panes that share the workspace; `0` draws none |
 | `pane_highlight_active` | boolean | `true` | Draws the active pane's outline brighter than the others' |
@@ -272,7 +271,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `show_mentioned_pull_requests` | boolean | `false` | Also lists pull requests a channel only mentioned |
 | `managed_worktree_directory` | string | `".worktrees/"` | A path that is not blank and has no control characters. It can be absolute or relative to the repository root; an in-checkout destination is excluded clone-locally on creation |
 | `worktree_sort` | string | `"newest"` | `"newest"`, `"oldest"`, or `"alphabetical"`. The main worktree always comes first. Imported worktrees with no known creation date come after dated ones, sorted by path |
-| `sidebar_worktrees` | string | `"hidden"` | How the sidebar shows each project's worktrees: `"grouped"`, `"expanded"`, or `"hidden"`. Hidden lists each open pane under its project instead, and applies to every project whatever its own mode. The sidebar header's **Show worktrees** button switches between hidden and the visible mode last used. Takes effect only with the `sidebar_checkouts` experiment on; while it is off the sidebar lists panes and keeps this value for later |
+| `sidebar_worktrees` | string | `"hidden"` | How the sidebar shows each project's worktrees: `"grouped"`, `"expanded"`, or `"hidden"`. Hidden lists each open pane under its project instead, and applies to every project whatever its own mode. The sidebar header's **Show worktrees** button switches between hidden and the visible mode last used. Takes effect only with the `sidebar_checkouts` experiment on; while it is off the sidebar lists panes and keeps this value for later. Turning the experiment on in Settings also replaces `"hidden"` with the visible mode last used |
 | `sidebar_worktrees_when_shown` | string | `"grouped"` | The mode showing worktrees again returns to: `"grouped"` or `"expanded"`. Written by cagents |
 | `sidebar_worktree_overrides.<project>` | string | absent | One project's own mode in place of `sidebar_worktrees`, by the project's ID. Set from the project's menu |
 | `worktree_branch_prefixes.<project>` | string | absent | What the names of a project's new branches start with, such as `"agent/"`, by the project's ID. Up to 128 bytes that Git accepts at the start of a branch name. Set it under **Prefix, base & destination** when you create a worktree |

@@ -13,6 +13,10 @@ struct Worn<'a> {
     titled: Option<&'a crate::model::ProjectChannel>,
 }
 
+/// What a managed pane is titled before the daemon says what to call its
+/// agent, and its bot's.
+pub(super) const UNLABELLED_AGENTS: [&str; 2] = ["Agent", "Automation"];
+
 impl Cagents {
     /// A card kind's names and mark, with the Automations pane named for the
     /// commands it shows while it shows them.
@@ -231,17 +235,22 @@ impl Cagents {
             || self.shared_views.reopening.is_some()
             || self.card_state(id).is_some_and(|card| {
                 matches!(&card.kind, CardKind::Terminal(session) if runs_errand(&session.launch))
-                    || self.managed_agent_title(card).is_some()
             })
         {
+            return false;
+        }
+        let labelled = self
+            .card_state(id)
+            .is_some_and(|card| self.managed_agent_title(card).is_some());
+        if labelled && !self.agent_takes_titles(id) {
             return false;
         }
         let Some(title) = normalize_card_name(&title) else {
             return false;
         };
         // A named card keeps its own title current beneath the name, which
-        // clearing the name shows.
-        if self.given_pane_name(id).is_none() {
+        // clearing the name shows. An agent's chat shows more than its own.
+        if self.given_pane_name(id).is_none() && !labelled {
             let presentation = self
                 .card_state(id)
                 .map_or(title.as_str(), |card| {
@@ -256,9 +265,71 @@ impl Cagents {
             && let Some(state) = self.card_state_mut(id)
         {
             state.title = title;
+            if labelled {
+                self.sync_agent_chat_titles();
+                if let Some(card) = self.card_state(id) {
+                    let presentation = self.card_display_title(card).to_owned();
+                    let _ = self.workspace.rename_card(id, presentation);
+                }
+            }
             return true;
         }
         false
+    }
+
+    /// Whether what the agent of pane `id` is called changes with its
+    /// conversation's title. A bot's chat is told from others by its bot, and
+    /// a terminal's title is its program's.
+    fn agent_takes_titles(&self, id: CardId) -> bool {
+        let agent = crate::model::AgentId::from_uuid(id.as_uuid());
+        let mut agents = self.workspace_model.agents.iter();
+        self.card_state(id)
+            .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)))
+            && agents
+                .find(|known| known.id == agent)
+                .is_none_or(|known| !known.runs_for_bot())
+    }
+
+    /// Makes what each agent's chat is called again where its label or its
+    /// conversation's title changed, for those [`Self::agent_takes_titles`]
+    /// tells of.
+    pub(super) fn sync_agent_chat_titles(&mut self) {
+        use crate::workspace_model::is_unnamed_chat;
+        let mut changed = Vec::new();
+        for agent in &self.workspace_model.agents {
+            if agent.runs_for_bot() {
+                continue;
+            }
+            let id = CardId::from_uuid(agent.id.as_uuid());
+            let Some(card) = self.card_state(id) else {
+                continue;
+            };
+            let CardKind::Chat(session) = &card.kind else {
+                continue;
+            };
+            let Some(label) = self.chrome_ui.agent_labels.get(&agent.id) else {
+                continue;
+            };
+            let own = card.title.as_str();
+            let made = self.chrome_ui.agent_chat_titles.get(&id);
+            if made.is_some_and(|made| made.label == *label && made.own == own) {
+                continue;
+            }
+            let conversation = Some(own).filter(|own| {
+                !UNLABELLED_AGENTS.contains(own) && !is_unnamed_chat(own, session.launch.provider)
+            });
+            let title =
+                crate::agent_execution::agent_title(agent.name.as_deref(), label, conversation);
+            changed.push((
+                id,
+                super::chrome_ui::AgentChatTitle {
+                    label: label.to_owned(),
+                    own: own.to_owned(),
+                    title: title.into_owned(),
+                },
+            ));
+        }
+        self.chrome_ui.agent_chat_titles.extend(changed);
     }
 
     pub(super) fn index_cards(&mut self) {
@@ -367,6 +438,7 @@ impl Cagents {
         self.terminal_ui
             .retain_cards(|card| self.cards.contains_key(card));
         self.index_cards();
+        self.sync_agent_chat_titles();
         if self.chrome_ui.terminal_ordinals_revision
             != Some(self.durable.cards.structural_revision())
         {
@@ -644,6 +716,7 @@ impl Cagents {
 
     pub(super) fn sync_scoped_chrome(&mut self, cards: &[CardId]) -> Task<Message> {
         self.index_cards();
+        self.sync_agent_chat_titles();
         let held_closed = self.closed_cards_on_the_strip();
         // Missing chrome or ordinals can mean this is the first projection
         // after restoration. Reconcile the full set before assigning numbers.
@@ -1005,7 +1078,18 @@ impl Cagents {
     /// the exact managed process. A replacement conversation owns its title.
     pub(super) fn managed_agent_title<'a>(&'a self, card: &CardState) -> Option<&'a str> {
         use crate::agent_execution::HostedSession;
-        let source = self.chrome_ui.agent_title_sources.get(&card.id)?;
+        let id = crate::model::AgentId::from_uuid(card.id.as_uuid());
+        let label = self.agent_name_label(id)?;
+        // A window started again adopts no run that is open in its bot's own
+        // folder already, so the run itself says what it presents.
+        let source = self
+            .chrome_ui
+            .agent_title_sources
+            .get(&card.id)
+            .or_else(|| {
+                let mut agents = self.workspace_model.agents.iter();
+                agents.find(|agent| agent.id == id)?.session.as_ref()
+            })?;
         let matches = match (source, &card.kind) {
             (HostedSession::Chat(source), CardKind::Chat(current)) => {
                 crate::agent_execution::same_chat_process(source, current)
@@ -1015,14 +1099,7 @@ impl Cagents {
             }
             _ => false,
         };
-        matches
-            .then(|| {
-                self.chrome_ui
-                    .agent_labels
-                    .get(&crate::model::AgentId::from_uuid(card.id.as_uuid()))
-                    .map(String::as_str)
-            })
-            .flatten()
+        matches.then_some(label)
     }
 
     /// Provider activity belongs in the status icon, including restored titles.
@@ -1152,6 +1229,27 @@ impl Cagents {
         }
     }
 
+    /// The name of the bot whose run chat `card` shows, for one that nothing
+    /// else names. A build that titled such a chat with the line cagents heads
+    /// a permission request with may have saved that as its `own`, and the
+    /// run's agent may be gone; the bot's folder still says whose it was.
+    fn bot_of_chat(
+        &self,
+        card: &CardState,
+        session: &crate::chat::Session,
+        own: &str,
+    ) -> Option<&str> {
+        let id = crate::model::AgentId::from_uuid(card.id.as_uuid());
+        let agent = self.workspace_model.agents.iter().find(|run| run.id == id);
+        match agent.map(|agent| &agent.origin) {
+            Some(crate::agent_execution::Origin::Automation { id }) => self.bot_name(*id),
+            _ if crate::agent_execution::mailbox::opens_with_heading(own) => {
+                self.folder_bot_name(&session.launch.recipe.working_directory)
+            }
+            _ => None,
+        }
+    }
+
     /// What chat `card` is called without a name given to its pane, by the
     /// order [`crate::workspace_model::ChatNames`] keeps for every place that
     /// names a chat. `own` is what its conversation is titled.
@@ -1173,7 +1271,10 @@ impl Cagents {
             channel: leads
                 .filter(|channel| channel.title_source == ChannelTitleSource::Manual)
                 .map(|channel| channel.title.as_str()),
-            started_as: self.managed_agent_title(card),
+            started_as: self.managed_agent_title(card).map(|label| {
+                let made = self.chrome_ui.agent_chat_titles.get(&card.id);
+                made.map_or(label, |made| made.title.as_str())
+            }),
             conversation: Some(own).filter(named).or_else(|| {
                 // What the channel took from this conversation, which a pane
                 // saved before it was named never heard. One that has not
@@ -1190,6 +1291,7 @@ impl Cagents {
             }),
         }
         .title()
+        .or_else(|| self.bot_of_chat(card, session, own))
         .unwrap_or(NEW_CHAT)
     }
 
@@ -1521,10 +1623,17 @@ impl Cagents {
         headline: PaneFailure,
     ) -> TransientNotice {
         self.fail_runtime(card, cause.clone());
-        let message = self.missing_terminal_notice(card).unwrap_or_else(|| {
-            headline.message(&self.pane_notice_name(card), self.failed_pane_advice(card))
-        });
-        self.keyed_for_pane_failure(card, TransientNotice::failure(raised, message, cause))
+        let notice = match self.missing_terminal_notice(card) {
+            Some(message) => TransientNotice::failure(raised, message, cause),
+            // It points at the pane's button, which helps only once a lost
+            // daemon is back, so the details say that too.
+            None => TransientNotice::error(
+                raised,
+                headline.message(&self.pane_notice_name(card), self.failed_pane_advice(card)),
+            )
+            .with_workspace_error(cause),
+        };
+        self.keyed_for_pane_failure(card, notice)
     }
 
     /// What a failed pane's controls lead with. The pane draws them from
@@ -1571,9 +1680,9 @@ impl Cagents {
             FailedPaneLead::ReopenProject => Some("Reopen the project from its pane."),
             FailedPaneLead::NewTerminal => Some("Open a new terminal from its pane instead."),
             FailedPaneLead::Retry(_) if self.terminal_retry_opens_conversation(card) => {
-                Some("Press Retry in its pane to open its chat.")
+                Some("Press Try again in its pane to open its chat.")
             }
-            FailedPaneLead::Retry(_) => Some("Retry it from its pane."),
+            FailedPaneLead::Retry(_) => Some("Try again from its pane."),
         }
     }
 
@@ -1738,17 +1847,20 @@ impl Cagents {
             Some(CardKind::Terminal(session))
                 if crate::account::install::installs(&session.launch).is_some()
         );
+        if !already_ended && self.card_signs_in_to_github(card) {
+            self.github_sign_in_ended(card);
+        }
         let ended_unasked = !already_ended && !intentional;
         if self.card_clones(card) {
             if ended_unasked {
                 self.clone_ended(card);
             }
         } else if ended_unasked && !installs && (exit_code != 0 || signal.is_some()) {
-            match self.card_signs_in_to(card) {
+            match self.card_signs_in_service(card) {
                 // In view, it says so itself, with the way to start it over.
                 Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}
-                Some(provider) => {
-                    self.status = Some(terminal_notices::sign_in_notice(card, provider));
+                Some(service) => {
+                    self.status = Some(terminal_notices::sign_in_notice(card, service));
                 }
                 None => {
                     let pane = self.terminal_notice_pane(card);
@@ -2205,6 +2317,6 @@ pub(super) fn retry_label(browser: bool) -> &'static str {
     if cfg!(not(target_os = "linux")) && browser {
         SYSTEM_BROWSER_RETRY
     } else {
-        "Retry"
+        CommonAction::TryAgain.label()
     }
 }

@@ -30,14 +30,14 @@ pub const PROTOCOL_VERSION: u32 = 32;
 /// What a pane says once the host that served its window hangs: the window
 /// noticed, or the host said so in an [`Event::Failed`] before it ended.
 pub const HUNG: &str =
-    "The browser stopped responding. Retry, or open the page in your system browser.";
+    "The browser stopped responding. Try again, or open the page in your system browser.";
 
 /// What a host says in an [`Event::Failed`] to a window it gives up on before it
 /// served it, for the pane to say as it is after "The browser couldn't start: ".
 /// Anything else it says then is an error's own text, which isn't for the
 /// person.
 pub const REFUSALS: [&str; 2] = [STILL_CLOSING, NOT_SHARED];
-pub const STILL_CLOSING: &str = "the one that ran before is still closing. Retry in a moment";
+pub const STILL_CLOSING: &str = "the one that ran before is still closing. Try again in a moment";
 pub const NOT_SHARED: &str =
     "a window opened from a cagents chat or terminal can't share it with your other windows";
 

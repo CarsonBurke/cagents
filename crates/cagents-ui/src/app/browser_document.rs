@@ -735,7 +735,7 @@ impl Cagents {
                 .action(
                     widget::column::with_children(vec![
                         self.browser_document_fallbacks(card, document),
-                        crate::ui_controls::button::secondary("Try again")
+                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                             .on_press(Message::BrowserDocument(card, Action::Retry))
                             .into(),
                     ])
@@ -791,7 +791,7 @@ impl Cagents {
                 let name = display_name(&document.document, fetch);
                 let (title, detail) = match (fetch, &document.saved) {
                     // Once saved, the panel says where the file went, so the
-                    // reader knows what Open and Show in folder act on.
+                    // reader knows what Open and Show in file manager act on.
                     (_, Some(saved)) => (
                         format!("Saved to {}", folder_name(saved)),
                         saved
@@ -826,7 +826,8 @@ impl Cagents {
         let mut actions = Vec::with_capacity(3);
         if document.saved.is_some() {
             actions.push(
-                crate::ui_controls::icon_button(Icon::OpenFolder, "Show in folder")
+                CommonAction::ShowInFileManager
+                    .icon_button()
                     .on_press(Message::BrowserDocument(card, Action::ShowSaved))
                     .into(),
             );
@@ -841,7 +842,8 @@ impl Cagents {
             );
         }
         actions.push(
-            crate::ui_controls::icon_button(Icon::PopOut, "Open in default app")
+            CommonAction::OpenInDefaultApp
+                .icon_button()
                 .on_press(Message::BrowserDocument(card, Action::OpenExternally))
                 .into(),
         );
@@ -849,7 +851,7 @@ impl Cagents {
     }
 
     /// Download and Open as the way out of a panel; once the file is saved,
-    /// Open and Show in folder.
+    /// Open and Show in file manager.
     fn browser_document_fallbacks<'a>(
         &self,
         card: CardId,
@@ -860,7 +862,7 @@ impl Cagents {
                 crate::ui_controls::button::primary("Open")
                     .on_press(Message::BrowserDocument(card, Action::OpenExternally))
                     .into(),
-                crate::ui_controls::button::secondary("Show in folder")
+                crate::ui_controls::button::secondary(CommonAction::ShowInFileManager.label())
                     .on_press(Message::BrowserDocument(card, Action::ShowSaved))
                     .into(),
             ]
@@ -872,7 +874,7 @@ impl Cagents {
                             .then_some(Message::BrowserDocument(card, Action::Download)),
                     )
                     .into(),
-                crate::ui_controls::button::secondary("Open in default app")
+                crate::ui_controls::button::secondary(CommonAction::OpenInDefaultApp.label())
                     .on_press(Message::BrowserDocument(card, Action::OpenExternally))
                     .into(),
             ]
@@ -893,7 +895,7 @@ pub(super) fn folder_name(path: &Path) -> String {
 /// system browser, which may manage what this one couldn't.
 fn retry_actions<'a>(card: CardId) -> Element<'a, Message> {
     widget::row::with_children(vec![
-        crate::ui_controls::button::primary("Try again")
+        crate::ui_controls::button::primary(CommonAction::TryAgain.label())
             .on_press(Message::BrowserDocument(card, Action::Retry))
             .into(),
         crate::ui_controls::button::secondary("Open in system browser")

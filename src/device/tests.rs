@@ -2,6 +2,29 @@ use super::*;
 use crate::test_fixture::write_script;
 
 #[test]
+fn a_name_no_device_is_saved_under_is_told_with_those_that_are() {
+    let device = |name: &str| Device {
+        name: name.into(),
+        host: name.into(),
+        executable: DEFAULT_EXECUTABLE.into(),
+    };
+    assert_eq!(
+        not_saved_among(
+            "lbaa",
+            &[device("studio"), device("lab")],
+            "/c/devices.json"
+        ),
+        "No saved device is named \"lbaa\". Saved: lab, studio. Add one with “Connect to a device” in the app, or to /c/devices.json."
+    );
+    assert_eq!(
+        not_saved_among("lab", &[], "/c/devices.json"),
+        "No saved device is named \"lab\". Add one with “Connect to a device” in the app, or to /c/devices.json."
+    );
+    let many: Vec<Device> = (10..22).map(|n| device(&format!("lab{n}"))).collect();
+    assert!(not_saved_among("lab", &many, "").contains("lab19 and 2 more."));
+}
+
+#[test]
 fn registry_keeps_the_selected_primary_among_remote_endpoints() {
     let id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
     let other = "6affbec6-604a-4dab-a8fe-ec78ba8ab341".parse().unwrap();

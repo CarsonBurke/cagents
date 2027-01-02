@@ -348,9 +348,7 @@ esac
 printf '%s\n' 3 >"$config/fixture-first-turn-seconds"
 
 # The lead's build outlasts the scene, so its turn is still running when the
-# message reaches it. A turn that answers the agent's spawn prompt answers a
-# correlated run, which a message must not change, so the person starts the
-# long turn.
+# message reaches it. The person starts that turn.
 case $lead in
     agy)
         printf '%s\n' 600 >"$acp/background-seconds"

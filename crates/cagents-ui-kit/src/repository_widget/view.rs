@@ -1,5 +1,6 @@
 use super::*;
 use crate::text_selection::document::Document as _;
+use crate::ui_controls::CommonAction;
 
 /// Which part of a file's changes a pull-request review diff shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1158,19 +1159,15 @@ pub(super) fn file_menu<'a, M: Clone + 'static>(
     let mut external = Vec::new();
     if runtime.can_open_in_system_app() {
         external.push(command(
-            Icon::PopOut.handle(),
-            "Open in this computer's app".to_owned(),
+            CommonAction::OpenInThisComputersApp.icon().handle(),
+            CommonAction::OpenInThisComputersApp.label().to_owned(),
             RepositoryAction::OpenInSystemApp { card },
         ));
     }
     if runtime.can_open_external() {
         external.extend(runtime.external_editors.iter().map(|editor| {
             command(
-                if Path::new(&editor.icon).is_absolute() {
-                    widget::icon::from_path(PathBuf::from(&editor.icon))
-                } else {
-                    widget::icon::from_name(editor.icon.clone()).handle()
-                },
+                crate::external_editor::icon(editor),
                 format!("Open in {}", editor.name),
                 RepositoryAction::OpenExternal {
                     card,
@@ -1971,7 +1968,7 @@ pub(super) fn editor_surface<'a>(
             if runtime.files_on_device() {
                 failed
                     .action(
-                        crate::ui_controls::button::secondary("Retry")
+                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                             .description("Read the file again")
                             .on_press(RepositoryAction::ReadAgain { card }),
                     )
@@ -2207,6 +2204,12 @@ fn image_context_menu(card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>>
     widget::menu::items(&key_binds, vec![Item::Button("Copy image", None, command)])
 }
 
+/// The space around an image that scrolls. It scrolls with the image, and its
+/// trailing and bottom sides hold the scrollbars' rails, so the bars lie at the
+/// pane's edges.
+const SHEET_MARGIN: f32 = space::M;
+const _: () = assert!(SHEET_MARGIN >= crate::design::SCROLLBAR_GUTTER);
+
 fn image_surface_view(
     image: crate::image_surface::TiledImage,
     zoom: crate::editor::ImageZoom,
@@ -2220,40 +2223,26 @@ fn image_surface_view(
             .into(),
         crate::editor::ImageZoom::FitWidth => {
             let sheet = widget::container(surface)
-                .padding(crate::design::with_vertical_rail(iced::Padding::from(
-                    crate::design::BORDER_WIDTH,
-                )))
+                .padding(SHEET_MARGIN)
                 .width(Length::Fill);
-            widget::container(
-                widget::scrollable(sheet)
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        crate::design::scrollbar(),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .padding(space::M)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            widget::scrollable(sheet)
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    crate::design::scrollbar(),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         }
         crate::editor::ImageZoom::Scaled(_) => {
-            let sheet = widget::container(surface).padding(crate::design::with_both_rails(
-                iced::Padding::from(crate::design::BORDER_WIDTH),
-            ));
-            widget::container(
-                widget::scrollable(sheet)
-                    .direction(iced::widget::scrollable::Direction::Both {
-                        vertical: crate::design::scrollbar(),
-                        horizontal: crate::design::scrollbar(),
-                    })
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .padding(space::M)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            let sheet = widget::container(surface).padding(SHEET_MARGIN);
+            widget::scrollable(sheet)
+                .direction(iced::widget::scrollable::Direction::Both {
+                    vertical: crate::design::scrollbar(),
+                    horizontal: crate::design::scrollbar(),
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         }
     }
 }
@@ -2762,7 +2751,7 @@ fn disk_notice<'a>(
                     .into(),
             ],
             DiskProblem::Unreadable { .. } => {
-                let retry = button::primary("Retry")
+                let retry = button::primary(CommonAction::TryAgain.label())
                     .description("Read the file again")
                     .on_press_maybe(choosable.then_some(RepositoryAction::ReadAgain { card }))
                     .into();
@@ -2951,6 +2940,52 @@ enum DiffChild {
 std::thread_local! {
     /// How many pages of diff rows this thread has built.
     pub(super) static DIFF_PAGES_BUILT: Cell<usize> = const { Cell::new(0) };
+    /// Optional clock-minute override for deterministic review-card tests.
+    pub(super) static TEST_CLOCK_MINUTE: Cell<Option<i64>> = const { Cell::new(None) };
+    /// Optional fence-cache generation override for deterministic review-card tests.
+    pub(super) static TEST_FENCE_GENERATION: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Pins the thread-local clock minute and fence-cache generation for
+/// deterministic review-card tests, restoring previous values on drop.
+#[cfg(test)]
+pub(super) struct ReviewCardPins {
+    previous_clock: Option<i64>,
+    previous_fences: Option<u64>,
+}
+
+#[cfg(test)]
+impl ReviewCardPins {
+    pub(super) fn set(clock_minute: i64, fence_generation: u64) -> Self {
+        Self {
+            previous_clock: TEST_CLOCK_MINUTE.replace(Some(clock_minute)),
+            previous_fences: TEST_FENCE_GENERATION.replace(Some(fence_generation)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReviewCardPins {
+    fn drop(&mut self) {
+        TEST_CLOCK_MINUTE.set(self.previous_clock);
+        TEST_FENCE_GENERATION.set(self.previous_fences);
+    }
+}
+
+fn current_clock_minute() -> i64 {
+    #[cfg(test)]
+    if let Some(minute) = TEST_CLOCK_MINUTE.get() {
+        return minute;
+    }
+    jiff::Timestamp::now().as_second().div_euclid(60)
+}
+
+fn current_fence_generation() -> u64 {
+    #[cfg(test)]
+    if let Some(generation) = TEST_FENCE_GENERATION.get() {
+        return generation;
+    }
+    crate::code_fence::cache_generation()
 }
 
 /// Everything a page of diff rows is built from that can change before the
@@ -2972,19 +3007,21 @@ pub(super) struct DiffMount {
     pub(super) horizontal: f32,
     pub(super) viewport_height: f32,
     pub(super) visible: VisibleRows,
-    pub(super) cards: Option<Unsettled>,
+    pub(super) cards: Option<ReviewCards>,
 }
 
-/// Review discussions on the page. Their cards read the clock for a comment's
-/// age and a shared cache for highlighted code, so a page showing them equals
-/// no other and is built at every layout.
-#[derive(Debug, Clone)]
-pub(super) struct Unsettled;
-
-impl PartialEq for Unsettled {
-    fn eq(&self, _: &Self) -> bool {
-        false
-    }
+/// Deterministic cache key for visible review discussion cards on a diff page.
+///
+/// Captures every external or mutable input a rendered review card depends on
+/// across layout passes of one view: the review host's annotation revision
+/// (threads, fold state, inline composer state), the shared code-fence cache
+/// generation (for background syntax highlighting), and the current wall-clock
+/// minute (for relative timestamps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReviewCards {
+    pub(super) revision: (u64, u64),
+    pub(super) fences: u64,
+    pub(super) clock_minute: i64,
 }
 
 impl DiffMount {
@@ -3384,7 +3421,10 @@ pub(super) fn editable_document_view<'a>(
                             widget::scrollable(
                                 widget::column::with_children(rows)
                                     .push_maybe(copy)
-                                    .spacing(space::M),
+                                    .spacing(space::M)
+                                    .padding(crate::design::with_vertical_rail(
+                                        iced::Padding::ZERO,
+                                    )),
                             )
                             .height(Length::Shrink),
                         ),
@@ -4400,17 +4440,22 @@ pub(super) fn diff_model_view_with_review<'a, R: DiffReviewHost>(
             if size.height.is_finite() && size.height > 0.0 {
                 runtime.diff_viewport_height.set(size.height);
             }
-            let shows_cards = context.is_some_and(|ctx| {
-                ctx.has_leading_annotation()
-                    || (mount.visible.start..mount.visible.end).any(|index| {
-                        let DisplayRow::Code(row) = folded.row(index) else {
-                            return false;
-                        };
-                        let (old, new) = diff_row_lines(model, mode, row);
-                        ctx.has_annotation(old, new)
-                    })
-            });
-            mount.cards = shows_cards.then_some(Unsettled);
+            mount.cards = context
+                .filter(|ctx| {
+                    ctx.has_leading_annotation()
+                        || (mount.visible.start..mount.visible.end).any(|index| {
+                            let DisplayRow::Code(row) = folded.row(index) else {
+                                return false;
+                            };
+                            let (old, new) = diff_row_lines(model, mode, row);
+                            ctx.has_annotation(old, new)
+                        })
+                })
+                .map(|ctx| ReviewCards {
+                    revision: ctx.review.annotation_revision(),
+                    fences: current_fence_generation(),
+                    clock_minute: current_clock_minute(),
+                });
             mount
         };
         crate::ui_controls::responsive_reading(read, move |size, mount| {
@@ -6542,7 +6587,7 @@ fn read_only_state(
             .icon(Icon::Info)
             .detail(detail)
             .action(
-                crate::ui_controls::button::secondary("Open in this computer's app")
+                crate::ui_controls::button::secondary(CommonAction::OpenInThisComputersApp.label())
                     .on_press(RepositoryAction::OpenInSystemApp { card }),
             )
             .into();
@@ -6582,7 +6627,9 @@ fn comparison_failed<'a>(
         .detail(error)
         .announced();
     if let Some(action) = retry {
-        state = state.action(crate::ui_controls::button::secondary("Try again").on_press(action));
+        state = state.action(
+            crate::ui_controls::button::secondary(CommonAction::TryAgain.label()).on_press(action),
+        );
     }
     state.into()
 }

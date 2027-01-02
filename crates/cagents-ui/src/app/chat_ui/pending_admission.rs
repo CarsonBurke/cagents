@@ -468,9 +468,9 @@ impl Runtime {
             if retry {
                 children.push(
                     widget::row::with_children(vec![
-                        crate::ui_controls::button::primary("Retry")
+                        crate::ui_controls::button::primary(CommonAction::TryAgain.label())
                             .id(card_control_id(card, "failed.retry"))
-                            .name("Retry Agent")
+                            .name("Try again: Agent")
                             .on_press(Message::RetryCard(card))
                             .into(),
                         crate::ui_controls::button::secondary("Close")
@@ -1157,7 +1157,7 @@ impl Cagents {
                 checkpoint.write = ReopeningWrite::Failed;
                 self.chat_ui.reopening_checkpoints.insert(card, checkpoint);
                 self.reopening_chat_notice(card, |pane| {
-                    format!("Couldn’t reconnect {pane}. Choose Retry in the pane.")
+                    format!("Couldn’t reconnect {pane}. Choose Try again in the pane.")
                 });
             }
             return Task::none();
@@ -1855,11 +1855,11 @@ impl Cagents {
                 || self.chat_ui.draft_attachments.contains_key(&pane.id)
                 || self.chat_ui.held_for_update.contains_key(&pane.id);
             let notice = if saved_copy.is_some() {
-                "Could not reconnect this chat. Your draft is in the pane beside it. Retry to reconnect."
+                "Could not reconnect this chat. Your draft is in the pane beside it. Try again to reconnect."
             } else if kept_here {
-                "Could not reconnect this chat. Retry to reconnect; your unsent draft comes back with it."
+                "Could not reconnect this chat. Try again to reconnect; your unsent draft comes back with it."
             } else {
-                "Could not reconnect this chat. Retry to reconnect."
+                "Could not reconnect this chat. Try again to reconnect."
             };
             self.cards
                 .insert(pane.id, CardRuntime::Failed(notice.into()));

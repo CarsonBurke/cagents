@@ -12,8 +12,6 @@ pub(in crate::app) struct KeptFiles {
     /// apart, and put back as its pane reads it.
     #[serde(skip_serializing)]
     file: Option<PathBuf>,
-    #[serde(deserialize_with = "crate::sidebar::known_or_default")]
-    panel: Panel,
 }
 
 impl Cagents {
@@ -36,7 +34,6 @@ impl Cagents {
             device: selected_device(),
             directory: directory.clone(),
             file: None,
-            panel: state.panel,
         })
     }
 
@@ -60,7 +57,6 @@ impl Cagents {
             .map(|device| device.name.as_str())
             .hash(state);
         directory.hash(state);
-        files.panel.hash(state);
     }
 
     pub(in crate::app) fn reopen_files(&mut self, kept: KeptFiles) -> Task<Message> {
@@ -68,16 +64,14 @@ impl Cagents {
             return Task::none();
         }
         if let Some(file) = kept.file.filter(|file| {
-            kept.panel == Panel::Files
-                && kept.directory.is_absolute()
-                && Some(file.as_os_str()) == file.file_name()
+            kept.directory.is_absolute() && Some(file.as_os_str()) == file.file_name()
         }) {
             return self.open_file_in_pane(None, kept.directory.join(file), None);
         }
-        let path = (!kept.directory.as_os_str().is_empty()).then_some(kept.directory);
-        self.update_device(Action::OpenIn {
-            path,
-            panel: kept.panel,
+        self.update_device(if kept.directory.as_os_str().is_empty() {
+            Action::Open
+        } else {
+            Action::OpenAt(kept.directory)
         })
     }
 }

@@ -447,7 +447,7 @@ impl Cagents {
             let state = self.lsp_ui.contexts.entry(card).or_default();
             state.blocked_by_other_buffer = true;
             state.context.set_status(LspStatus::Unavailable {
-                reason: "This file is already open for language tools in another pane. Close it there, then choose Retry here.".into(),
+                reason: "This file is already open for language tools in another pane. Close it there, then choose Try again here.".into(),
             });
             return self.flush_pending_lsp_jump_with_source(card, path, Some(text));
         }

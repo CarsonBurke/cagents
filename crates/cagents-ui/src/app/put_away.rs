@@ -1,6 +1,6 @@
 //! Tabs closed while their chat carries on.
 //!
-//! Closing a tab never stops an agent. A chat that is running, asking,
+//! Closing a tab never stops an agent at work. A chat that is running,
 //! scheduled, or has news the person hasn't seen only loses its tab: it keeps
 //! its place in the channel and still marks its row in the sidebar as at work
 //! or asking, while the row's icon and number are the tabs'. The tab stays
@@ -12,6 +12,12 @@
 //! action, End chat. One this window can't ask about for now, as while its
 //! connection is lost or its projects load, may be at work, so it only loses
 //! its tab too.
+//!
+//! A chat that waits for the person, or did when this window last heard from
+//! it, goes no further without them, and closing its tab is their answer: it
+//! ends as by End chat, which asks first. Without a tab it would go on
+//! counting as waiting for them, and Next decision would bring back what they
+//! just closed.
 //!
 //! Which tabs are away belongs to this window and is saved with it. The strip
 //! still holds the pane, hidden as a closing one is, so everything that counts
@@ -34,7 +40,7 @@ struct Away {
     closed_before: Vec<CardId>,
 }
 
-/// Whether an agent in `state` still has something running or waiting.
+/// Whether an agent in `state` still has something running or to come.
 const fn goes_on(state: ActivityState) -> bool {
     !matches!(state, ActivityState::Idle | ActivityState::Unknown)
 }
@@ -90,13 +96,16 @@ impl Cagents {
         {
             return false;
         }
+        if self.agent_waits_on_person(card) {
+            return false;
+        }
         let activity = self
             .sidebar_state
             .card_activity(card)
             .map(|activity| activity.state);
         match &state.kind {
-            // A terminal stays only while its agent is known to be at work
-            // or asking; any other one ends or asks as it always did.
+            // A terminal stays only while its agent is known to be at work;
+            // any other one ends or asks as it always did.
             CardKind::Terminal(_) if !self.chat_has_parked_runtime(card) => {
                 activity.is_some_and(|state| {
                     goes_on(state)
@@ -137,6 +146,11 @@ impl Cagents {
         reopenable
             .is_none_or(|at| away.closed_before.contains(&self.recently_closed[at].0.id))
             .then_some(away.card)
+    }
+
+    /// Whether `card` has no tab and goes on, so that only ending it closes it.
+    pub(super) fn only_ending_closes(&self, card: CardId) -> bool {
+        self.is_put_away(card) && self.keeps_going(card)
     }
 
     /// Whether `card` runs an agent, natively or in a terminal, which End chat
@@ -181,13 +195,20 @@ impl Cagents {
         if !away.is_empty() {
             tasks.push(self.hide_tabs(&away));
         }
-        tasks.extend(ending.into_iter().map(|card| self.begin_card_close(card)));
+        for card in ending {
+            tasks.push(self.begin_card_close(card));
+            self.held_close_is_of_tab(card);
+        }
         Task::batch(tasks)
     }
 
     fn hide_tabs(&mut self, cards: &[CardId]) -> Task<Message> {
+        // One closed in a channel the person has since left empties nothing.
+        let on_screen = self.workspace.shown().any(|shown| cards.contains(&shown));
         let mut tasks: Vec<_> = cards.iter().map(|card| self.hide_tab(*card)).collect();
-        tasks.push(self.leave_emptied_strip());
+        if on_screen {
+            tasks.push(self.leave_emptied_strip());
+        }
         tasks.push(self.save_window_view_soon());
         Task::batch(tasks)
     }

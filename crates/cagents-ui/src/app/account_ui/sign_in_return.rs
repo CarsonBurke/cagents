@@ -48,6 +48,14 @@ pub(in crate::app) fn sign_in_name(provider: Provider) -> &'static str {
     }
 }
 
+/// What `launch` signs in to, whether an agent's account or GitHub.
+pub(in crate::app) fn sign_in_service(launch: &LaunchRecipe) -> Option<&'static str> {
+    if crate::github_sign_in::signs_in(launch) {
+        return Some("GitHub");
+    }
+    sign_in_provider(launch).map(sign_in_name)
+}
+
 impl Cagents {
     /// What the notice under `key` offers where a sign-in left something to
     /// do, while that is still to be done.
@@ -70,7 +78,7 @@ impl Cagents {
                 })
                 .then(|| {
                     NoticeAction::new(
-                        "Try again",
+                        CommonAction::TryAgain.label(),
                         "Check again which account signed in",
                         id,
                         Message::AccountUi(Action::CheckLogin(*login)),
@@ -186,6 +194,14 @@ impl Cagents {
     pub(in crate::app) fn card_signs_in_to(&self, card: CardId) -> Option<Provider> {
         match &self.card_state(card)?.kind {
             CardKind::Terminal(session) => sign_in_provider(&session.launch),
+            _ => None,
+        }
+    }
+
+    /// What `card` is a terminal to sign in to, as [`sign_in_service`].
+    pub(in crate::app) fn card_signs_in_service(&self, card: CardId) -> Option<&'static str> {
+        match &self.card_state(card)?.kind {
+            CardKind::Terminal(session) => sign_in_service(&session.launch),
             _ => None,
         }
     }

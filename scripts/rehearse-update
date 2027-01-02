@@ -128,6 +128,9 @@ DIR holds one private user. Its path must be short (sockets live below it).
   stop                 End everything the private user runs, the daemon too.
   stop-daemon          Stop only the private daemon with counted confirmation.
   status               Report the desktop, daemon and processes.
+
+`stop`, `cleanup`, `desktop stop` and `status` also name each installed program
+that crashed since init, such as a window, where systemd-coredump records them.
 USAGE
 }
 
@@ -348,6 +351,8 @@ cmd_init() {
     mkdir -p -- "$root"
     chmod 700 "$root"
     printf '%s\n' "$root" >"$root/.rehearse-update"
+    # Crashes before this are of an earlier root by the same name.
+    [ -e "$root/began" ] || : >"$root/began"
     mark_fixture_root "$root"
     if [ "$in_memory" -eq 1 ] && [ ! -f "$runtime_in_memory" ]; then
         [ ! -e "$runtime" ] || die 'this user already has a runtime directory in its root' 2
@@ -604,7 +609,7 @@ cmd_desktop() {
     require_init
     case ${1:-} in
         start) shift; desktop_start "$@" ;;
-        stop) desktop_stop ;;
+        stop) desktop_stop; await_crashed_windows; report_crashes ;;
         *) die 'desktop start|stop' 2 ;;
     esac
 }
@@ -886,6 +891,53 @@ record_private_scopes() {
     done
 }
 
+# Waits, for ten seconds at most, while a window is still ending, and then while
+# a crash on this host is being recorded, which comes after the process is gone.
+await_crashed_windows() {
+    [ "$is_darwin" -eq 0 ] && command -v coredumpctl >/dev/null || return 0
+    local attempt pid ending
+    for attempt in $(seq 1 20); do
+        ending=
+        for pid in $(user_processes); do
+            case $(readlink "/proc/$pid/exe" 2>/dev/null) in
+                */ceditor | */cagents-ui) ending=1; break ;;
+            esac
+        done
+        # Not one that failed, which systemd goes on listing.
+        [ -n "$ending" ] || ending=$(systemctl --plain --no-legend --no-pager \
+            --state=activating,active,deactivating list-units 'systemd-coredump@*' 2>/dev/null) || :
+        [ -n "$ending" ] || return 0
+        sleep 0.5
+    done
+}
+
+# Names what crashed of what this root has installed. A window that the update
+# opened is nobody's child here, so its exit status can't tell.
+report_crashes() {
+    [ "$is_darwin" -eq 0 ] && [ -e "$root/began" ] && command -v coredumpctl >/dev/null || return 0
+    { coredumpctl --quiet --no-pager --json=short --since "@$(stat -c %Y -- "$root/began")" list 2>/dev/null || :; } |
+        "$python_bin" -I -c '
+import json, os, signal, sys, time
+try:
+    crashes = json.load(sys.stdin)
+except ValueError:
+    sys.exit()  # None, which it says in words.
+for crash in crashes:
+    # Its version may have been removed from under it.
+    program = (crash.get("exe") or "").removesuffix(" (deleted)")
+    if not program.startswith(sys.argv[1]):
+        continue
+    version, _, rest = program.removeprefix(sys.argv[1]).partition("/")
+    try:
+        how = signal.Signals(crash["sig"]).name
+    except (KeyError, TypeError, ValueError):
+        how = "a signal"
+    when = time.strftime(" at %H:%M:%S", time.localtime(crash["time"] / 1e6)) if crash.get("time") else ""
+    process = crash.get("pid")
+    print(f"crashed: {os.path.basename(rest)} of {version} ended with {how}{when}; see `coredumpctl info {process}`")
+' "$install_prefix/versions/" || :
+}
+
 cmd_stop() {
     require_init
     # Let clients disconnect before their display disappears.
@@ -956,6 +1008,8 @@ cmd_stop() {
         printf 'rehearse-update: private processes survived stop\n' >&2
         cleanup_status=1
     fi
+    await_crashed_windows
+    report_crashes
     [ "$cleanup_status" -ne 0 ] || printf 'stopped everything %s ran; no attributed scopes remain\n' "$root"
     return "$cleanup_status"
 }
@@ -974,6 +1028,7 @@ cmd_status() {
     if desktop_live; then printf 'desktop: running (pid %s)\n' "$(cat "$desktop/pid")"; else printf 'desktop: stopped\n'; fi
     printf 'installed: %s\n' "$(readlink -- "$install_prefix/current" 2>/dev/null || echo none)"
     printf 'processes: %s\n' "$(user_processes | wc -l)"
+    report_crashes
 }
 
 command=${1:-}

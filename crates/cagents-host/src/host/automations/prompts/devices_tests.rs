@@ -126,7 +126,7 @@ fn described(request: &chat::Request) -> PromptContext {
     }
 }
 
-fn yes() -> Result<Said, String> {
+fn yes() -> Result<Said, Unclear> {
     Said::read("Allowed. The task says so.")
 }
 
@@ -203,7 +203,7 @@ impl Deciding {
     }
 
     /// A run says `said` of what is due, having been told of it.
-    fn decide(&mut self, said: Result<Said, String>) {
+    fn decide(&mut self, said: Result<Said, Unclear>) {
         let owner = self.desk.by.id;
         let due = self.desk.ledger.due(LATER).remove(&owner).unwrap();
         let (key, request) = due;
@@ -340,6 +340,10 @@ fn a_reply_that_decides_nothing_leaves_its_prompt_for_the_person() {
     // One prompt has one run, so the next waits for another.
     assert!(deciding.is_due());
     deciding.decide(Said::read("Allowed, but only the tests."));
+    // It is asked once more, and the device hears nothing of that.
+    assert!(deciding.is_due() && deciding.recorded().is_empty());
+    assert_eq!(deciding.desk.unused.len(), 1);
+    deciding.decide(Said::read("Allowed. If you are sure."));
     device.becomes.push_back(approved());
     deciding.told(&mut device);
     assert_eq!(device.answers.len(), 1);
@@ -365,7 +369,22 @@ fn a_reply_that_decides_nothing_leaves_its_prompt_for_the_person() {
         .find(|decision| decision.outcome == Outcome::Failed)
         .unwrap();
     assert_eq!(why.as_ref(), Some(&failed.reason));
-    assert_eq!(deciding.desk.unused.len(), 1, "the chat of the second");
+    assert_eq!(deciding.desk.unused.len(), 2, "the chats of the second");
+}
+
+#[test]
+fn a_clear_reply_to_the_second_question_is_what_the_device_is_told() {
+    let (mut deciding, mut device) = (Deciding::new(), Device::asking(&["r1"]));
+    deciding.watch(&mut device);
+    deciding.decide(Said::read("Allowed. I couldn't inspect the file."));
+    deciding.told(&mut device);
+    assert!(device.answers.is_empty() && device.left.is_empty());
+    deciding.decide(yes());
+    device.becomes.push_back(approved());
+    deciding.told(&mut device);
+    assert_eq!(device.answers.len(), 1);
+    assert_eq!(deciding.recorded()[0].outcome, Outcome::Approved);
+    assert!(!deciding.is_due());
 }
 
 /// A device on an earlier release offers its questions and plans.
@@ -627,7 +646,19 @@ fn a_devices_prompts_wait_for_this_computers_and_share_no_chat_with_them() {
         "which is not the one this computer's go on in"
     );
 
-    // The fixture's reply holds no verdict.
+    // The fixture's reply holds no verdict, so it is asked once more.
+    let told = |firing: &crate::automations::Firing| {
+        let registry = here.registry.lock().unwrap();
+        registry.agent_request(firing.run.unwrap()).unwrap().prompt
+    };
+    const AGAIN: &str = "- Asked again, ";
+    assert!(!told(&there).contains(AGAIN));
+    here.follow_run(&mut desk);
+    assert!(here.recorded().is_empty() && desk.untold.is_empty());
+    let second = here.begin(&mut desk, &mut device).expect("it is due");
+    let second = told(&here.ended(second));
+    assert!(second.contains(AGAIN), "{second}");
+    assert!(second.contains(&Unclear::NoRuling.to_string()), "{second}");
     here.follow_run(&mut desk);
     let [decision] = <[_; 1]>::try_from(here.recorded()).unwrap();
     assert_eq!(decision.outcome, Outcome::Failed);

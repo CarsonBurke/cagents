@@ -100,7 +100,7 @@ const SHUTDOWN_CONFIRMATION_TTL: Duration = Duration::from_secs(60);
 const MAX_SHUTDOWN_CAPABILITIES: usize = 32;
 
 pub(super) const RETAINED_CHILD_CLEANUP_MESSAGE: &str = "Original helper cleanup is still retained or quarantined outside the session inventory; termination was not requested. Wait for exact cleanup, or resolve retained ownership diagnostics before retrying.";
-pub(super) const LOCAL_STARTUP_CLEANUP_MESSAGE: &str = "A failed native start still owns cleanup. Retry or close that conversation before shutdown or upgrade.";
+pub(super) const LOCAL_STARTUP_CLEANUP_MESSAGE: &str = "A failed native start still owns cleanup. Try that conversation again or close it before shutdown or upgrade.";
 
 /// Why the shared model cannot be served.
 ///

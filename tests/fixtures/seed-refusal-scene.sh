@@ -97,12 +97,12 @@ notice)
     evidence drive hover "${NOTICE_CONTROL_POINT:?name the native notices icon point}" >/dev/null
     evidence drive wait 'notices' --timeout 10 >/dev/null
     evidence drive click "$NOTICE_CONTROL_POINT" >/dev/null
-    evidence drive wait 'Retry' --timeout 15 >/dev/null
+    evidence drive wait 'Try again' --timeout 15 >/dev/null
     shot "seed-refused-notice-$layout"
     ;;
 retry)
     evidence env python3 "$here/seed-refusal-registry.py" allow >"$scene_state/allowed.json"
-    evidence drive click 'Retry' >/dev/null
+    evidence drive click 'Try again' >/dev/null
     evidence drive wait 'Saved draft' --gone --timeout 45 >/dev/null
     shot "seed-retry-succeeded-$layout"
     ;;

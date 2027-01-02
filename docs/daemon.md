@@ -792,7 +792,7 @@ require an explicit local debug capture.
 | An exact agent conversation | Resumes that conversation |
 | An agent recognised without an exact conversation (for example mid-`/clear`) | Opens the provider's resume picker in the same directory with the original options |
 | A plain login shell | Starts a new shell |
-| Any other command | Waits for **Retry**; it is never replayed automatically |
+| Any other command | Waits for **Try again**; it is never replayed automatically |
 
 Private production evidence is available through `cagents diagnostics`; it records
 closed lifecycle and failure categories without terminal commands or working
@@ -1215,7 +1215,7 @@ upgrade.
 When the daemon incarnation changes, cagents authenticates the replacement and
 checks for surviving owners before recovering safe shell or exact agent
 launches. Unknown or orphaned processes block recovery rather than risk
-duplicate writers. **Retry** explicitly authorizes saved launch recipes that
+duplicate writers. **Try again** explicitly authorizes saved launch recipes that
 cannot be replayed automatically. Transcripts remain available; recovery starts
 or adopts a proven replacement, not the old terminal process. Activity evidence
 never authorizes conversation recovery.
@@ -1284,7 +1284,7 @@ badged tray item with its own name, so it can run beside the installed
 production application. It does not register an autostart entry. Release builds
 without that feature are production builds.
 
-Manual sidebar order is stored by the selected device daemon and shared across windows, including a device window viewing that daemon. Drag a project by its grip, or use the project menu's **Move project up** and **Move project down**, to arrange projects; a project opened since is listed after the arranged ones, by path, and `cagents project list` answers in the same order. A window that arranged its projects before the order was shared (wire protocol 211) carries its order over the first time it connects, unless another window has arranged them already. Drag worktree or channel titles within a project to arrange them; the project menu’s **Reset sidebar order** restores automatic channel and worktree sorting. Missing worktree paths retain their position if they reappear. The registry bounds each retained order at 4096 entries; resetting also discards obsolete paths. Navigation changes require a matched CLI, UI and daemon (wire protocol 56).
+Manual sidebar order is stored by the selected device daemon and shared across windows, including a device window viewing that daemon. Drag a project by its grip, or use the project menu's **Move project up** and **Move project down**, to arrange projects; a project opened since is listed after the arranged ones, by path, and `cagents project list` answers in the same order. A window that arranged its projects before the order was shared (wire protocol 211) carries its order over the first time it connects, unless another window has arranged them already. Drag worktree or channel titles within a project to arrange them; once you have, its menu's **Reset this project's order** brings back the automatic order. Missing worktree paths retain their position if they reappear. The registry bounds each retained order at 4096 entries; resetting also discards obsolete paths. Navigation changes require a matched CLI, UI and daemon (wire protocol 56).
 
 ### Merged worktree notices
 
@@ -1311,7 +1311,7 @@ launches that wait together share one notice. A
 daemon that dies during admission releases the waiting window at once, and
 that window starts a daemon itself. The wait is bounded by the daemon's own
 startup allowance plus ten seconds; past that, the window reports that the
-daemon is still starting and offers **Retry**. An exclusive holder without the
+daemon is still starting and offers **Try again**. An exclusive holder without the
 declaration is treated as an update: the reviewed update coordinator, an
 installer's inherited guard, a daemon admitted under one of those, and builds
 that predate the declaration. An update that takes the fence while a window

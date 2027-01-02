@@ -461,6 +461,10 @@ pub struct ReleasingTerminal {
     /// Processes the person chose to leave running.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leave: Vec<crate::upgrade::UnreadableProcess>,
+    /// The person chose to close it although processes it started may run on:
+    /// the daemon lets it go without stopping anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abandon: bool,
     /// The device whose daemon hosts it, named as its pane closed, as the
     /// closed pane no longer says. `None` for the window's own device. Only
     /// that device's daemon is ever asked for the release.
@@ -1720,10 +1724,31 @@ pub struct Cards(
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum UtilityKind {
+    Settings,
+    Accounts,
+    Automations,
+    Work,
+}
+
+impl UtilityKind {
+    fn from_card_kind(kind: &CardKind) -> Option<Self> {
+        match kind {
+            CardKind::Settings => Some(Self::Settings),
+            CardKind::Accounts => Some(Self::Accounts),
+            CardKind::Automations => Some(Self::Automations),
+            CardKind::Work => Some(Self::Work),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CardIndexKey {
     id: CardId,
     open: bool,
     terminal: Option<TerminalId>,
+    utility: Option<UtilityKind>,
 }
 
 impl From<&CardState> for CardIndexKey {
@@ -1735,6 +1760,7 @@ impl From<&CardState> for CardIndexKey {
                 CardKind::Terminal(session) => Some(session.id),
                 _ => None,
             },
+            utility: UtilityKind::from_card_kind(&card.kind),
         }
     }
 }

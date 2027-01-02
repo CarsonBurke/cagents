@@ -822,6 +822,24 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
         super::super::agent_execution::terminals::full_agent(&host, &authority),
         Ok(false)
     );
+    // Nor are this computer's bots its to read, and its words name neither
+    // computer "this" one, which it would take for its own.
+    let error = crate::host::automations::service::process_under_control(
+        &host,
+        authority.clone(),
+        crate::automations::Request::List {
+            after: None,
+            limit: 1,
+        },
+    )
+    .unwrap_err()
+    .into_protocol();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(
+        error.message.contains("another computer's bots"),
+        "{}",
+        error.message
+    );
     // Nor does the connection that relays its mail, or it itself, merge, remove
     // or restore a worktree, or approve a project's setup commands.
     let relay: ClientId = 8;

@@ -6,7 +6,7 @@
 //! daemon for that final screen again; only when the daemon no longer holds
 //! it does the card fall back to saying so.
 
-use super::account_ui::{InstallEnd, SignInEnd, sign_in_name};
+use super::account_ui::{InstallEnd, SignInEnd, sign_in_name, sign_in_service, signed_in};
 use super::start_ui::clone::{self, CloneEnd, clone_end, clone_name};
 use super::*;
 use crate::account::login::sign_in_provider;
@@ -101,7 +101,7 @@ impl TerminalRelaunch {
             Self::Restart => "Restart",
             Self::NewTerminal => "Open new terminal",
             Self::SignInAgain => "Try signing in again",
-            Self::InstallAgain | Self::CloneAgain => "Try again",
+            Self::InstallAgain | Self::CloneAgain => CommonAction::TryAgain.label(),
             Self::OpenProject => "Open project",
             Self::LookAgain => "Check again",
             Self::BackToChat => "Back to chat",
@@ -327,7 +327,7 @@ pub(super) fn terminal_end_report(session: &TerminalSession) -> TerminalEndRepor
             ),
         };
     // Which program signed the reader in isn't news; whether it did is.
-    let headline = match sign_in_provider(&session.launch).map(sign_in_name) {
+    let headline = match sign_in_service(&session.launch) {
         Some(name) => match outcome {
             TerminalOutcome::Clean => format!("Signed in to {name}"),
             TerminalOutcome::Failed | TerminalOutcome::Stopped => {
@@ -339,7 +339,7 @@ pub(super) fn terminal_end_report(session: &TerminalSession) -> TerminalEndRepor
     };
     // A status code says nothing about a sign-in to whoever signs in.
     let status = match outcome {
-        _ if sign_in_provider(&session.launch).is_none() => status,
+        _ if sign_in_service(&session.launch).is_none() => status,
         TerminalOutcome::Clean => "Finished".to_owned(),
         TerminalOutcome::Failed | TerminalOutcome::Stopped => "Not finished".to_owned(),
         TerminalOutcome::Unknown => status,
@@ -676,17 +676,7 @@ fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
         // What a very narrow card has no room for is clipped rather than
         // spilled over its neighbour.
         .clip(true)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(iced::Background::Color(design::raised(theme))),
-                border: iced::Border {
-                    color: design::hairline(theme),
-                    width: design::BORDER_WIDTH,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
+        .class(design::surface(Some(design::raised), [0.0; 4], true))
         .into()
 }
 
@@ -718,6 +708,13 @@ impl Cagents {
                     TerminalRelaunch::Done
                 }
                 SignInEnd::Unfinished => TerminalRelaunch::SignInAgain,
+            };
+        }
+        if crate::github_sign_in::signs_in(&session.launch) && terminal_ended(session) {
+            return if signed_in(session) {
+                TerminalRelaunch::Done
+            } else {
+                TerminalRelaunch::SignInAgain
             };
         }
         if let Some((_, end)) = self.install_end(card, session) {
@@ -979,7 +976,7 @@ impl Cagents {
         let actions = (!pane_offers_actions).then(|| {
             let relaunch = self.terminal_relaunch(card, session);
             EndedTerminalActionsProps {
-                process_name: if crate::account::login::is_sign_in(&session.launch) {
+                process_name: if sign_in_service(&session.launch).is_some() {
                     "sign-in".to_owned()
                 } else if install.is_some() {
                     "install".to_owned()

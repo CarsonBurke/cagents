@@ -107,7 +107,7 @@ impl Transfers {
             .sum::<usize>();
         if retained + encoded_bytes > MAX_RETAINED_BYTES {
             return Err(retryable_unavailable(
-                "Other chat inventories are still being read. Retry shortly",
+                "Other chat inventories are still being read. Try again shortly",
             ));
         }
         let mut snapshot = Snapshot {

@@ -858,6 +858,7 @@ mod tests {
                     organization: None,
                     plan: Some("pro".into()),
                     disputed_by: None,
+                    sign_in_name: None,
                 }),
                 observed_identity: None,
                 identity_conflict: false,

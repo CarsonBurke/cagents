@@ -280,6 +280,8 @@ impl SidebarProjectsProps {
             steward: self.steward_queue,
             pull_requests: None,
             fold: None,
+            between: (false, false),
+            arranged: false,
         }
     }
 
@@ -1524,7 +1526,6 @@ pub(super) fn project_scroll(
             widget::scrollable(content)
                 .id(stable_id("projects.scroll"))
                 .direction(sidebar_scroll_direction())
-                .class(cosmic::style::iced::Scrollable::Minimal)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
@@ -2663,7 +2664,7 @@ fn stand_in_row(
     let control = stand_in_menu(
         control,
         [
-            ("Try again", Icon::Refresh, retry.clone()),
+            (CommonAction::TryAgain.label(), Icon::Refresh, retry.clone()),
             ("Rename project", Icon::Rename, rename),
             ("Close panes", Icon::Close, close_panes.clone()),
             ("Remove project", Icon::Delete, remove.clone()),
@@ -2737,7 +2738,7 @@ fn unreadable_description(name: &str, reason: &str, reloading: bool) -> String {
         if reloading {
             "Trying again"
         } else {
-            "Try again"
+            CommonAction::TryAgain.label()
         }
     )
 }
@@ -2785,16 +2786,11 @@ fn reason_block(
             )
             .padding(space::XS)
             .width(Length::Fill)
-            .class(theme::Container::custom(|theme| {
-                cosmic::iced::widget::container::Style {
-                    background: Some(cosmic::iced::Background::Color(design::raised(theme))),
-                    border: cosmic::iced::Border {
-                        radius: design::RADIUS_S.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            }))
+            .class(design::surface(
+                Some(design::raised),
+                [design::RADIUS_S; 4],
+                false,
+            ))
             .into()
         })));
     }
@@ -2823,7 +2819,7 @@ fn recovery_actions(
     let mut try_again = crate::ui_controls::button::secondary(if reloading {
         "Trying again…"
     } else {
-        "Try again"
+        CommonAction::TryAgain.label()
     })
     .name(description)
     .on_press_maybe(retry);
@@ -3707,7 +3703,11 @@ pub(super) fn project_menu(
             header,
             [
                 (fold_label, fold_icon, folds),
-                ("Try again", Icon::Refresh, retry_project(entity)),
+                (
+                    CommonAction::TryAgain.label(),
+                    Icon::Refresh,
+                    retry_project(entity),
+                ),
                 ("Rename project", Icon::Rename, Some(rename_project(entity))),
                 ("Close panes", Icon::Close, close_panes),
                 ("Remove project", Icon::Delete, Some(remove_project(entity))),
@@ -5421,8 +5421,8 @@ pub(super) fn card_view(
         ))
         .acts_on_press(true);
     RowInteraction::selectable(
-        grid.mount(card_context_controls(
-            row_tooltip(
+        names_pane_menu(
+            grid.mount(row_tooltip(
                 control,
                 name_shown,
                 named,
@@ -5431,12 +5431,10 @@ pub(super) fn card_view(
                 new_slot,
                 None,
                 String::new(),
-            ),
+            )),
             card.id,
-            modal_open,
-            unfinished.is_some_and(|left| left.settles),
-            new_slot,
-        )),
+            nav,
+        ),
         SelectionRow::Card(card.id),
         nav,
         !modal_open,
@@ -5835,17 +5833,12 @@ fn in_progress_row(
                 !modal_open,
             )
         }
-        InProgressItem::Card(card) => {
-            let control = card_context_controls(
-                control,
-                card.id,
-                modal_open,
-                nav.row_unfinished(ChatRow::Card(card.id))
-                    .is_some_and(|left| left.settles),
-                nav.opens_in_new_slot(SelectionRow::Card(card.id)),
-            );
-            RowInteraction::selectable(control, row.row(), nav, !modal_open)
-        }
+        InProgressItem::Card(card) => RowInteraction::selectable(
+            names_pane_menu(control, card.id, nav),
+            row.row(),
+            nav,
+            !modal_open,
+        ),
     }
 }
 
@@ -6138,7 +6131,16 @@ pub const MARK_DONE_LABEL: &str = "Mark as done";
 pub(super) const REOPEN_TABS_LABEL: &str = "Reopen closed tabs";
 
 /// What a row's menu calls opening it in a new slot of the workspace.
-const NEW_SLOT_LABEL: &str = "Open in new slot";
+pub const NEW_SLOT_LABEL: &str = "Open in new slot";
+
+/// A pane's row, whose menu is its tab's; see [`SidebarState::pane_menu`].
+fn names_pane_menu(
+    row: Element<'static, SidebarAction>,
+    card: CardId,
+    nav: &NavigationListState,
+) -> Element<'static, SidebarAction> {
+    crate::interaction::names_menu(row, nav.pane_menu.clone(), card)
+}
 
 /// How a row's tooltip says to open it in a new slot.
 pub(super) const NEW_SLOT_HINT: &str = if cfg!(target_os = "macos") {
@@ -6155,55 +6157,6 @@ pub(super) fn with_new_slot_hint(tooltip: Cow<'_, str>, new_slot: bool) -> Cow<'
         Cow::Owned(format!("{tooltip}\n{NEW_SLOT_HINT}"))
     } else {
         tooltip
-    }
-}
-
-/// A pane row's menu: Open in new slot, marked with the workspace's own icon,
-/// while the workspace shows, and Mark as done while its chat left something
-/// unfinished. With neither, the row has none.
-fn card_context_controls(
-    content: impl Into<Element<'static, SidebarAction>>,
-    card: CardId,
-    modal_open: bool,
-    unfinished: bool,
-    new_slot: bool,
-) -> Element<'static, SidebarAction> {
-    if modal_open || !(new_slot || unfinished) {
-        return content.into();
-    }
-    let mut entries = Vec::new();
-    if new_slot {
-        entries.push(widget::menu::Item::Button(
-            NEW_SLOT_LABEL,
-            Some(Icon::Grid.handle()),
-            CardContextCommand::OpenInNewSlot(card),
-        ));
-    }
-    if unfinished {
-        entries.push(widget::menu::Item::Button(
-            MARK_DONE_LABEL,
-            Some(Icon::CompletedIssue.handle()),
-            CardContextCommand::MarkDone(card),
-        ));
-    }
-    let menu = widget::menu::items(&std::collections::HashMap::new(), entries);
-    crate::interaction::context_menu(content, menu)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CardContextCommand {
-    OpenInNewSlot(CardId),
-    MarkDone(CardId),
-}
-
-impl widget::menu::Action for CardContextCommand {
-    type Message = SidebarAction;
-
-    fn message(&self) -> SidebarAction {
-        match *self {
-            Self::OpenInNewSlot(card) => SidebarAction::OpenInNewSlot(SelectionRow::Card(card)),
-            Self::MarkDone(card) => SidebarAction::MarkDone(SelectionRow::Card(card)),
-        }
     }
 }
 

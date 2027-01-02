@@ -1,7 +1,7 @@
 use super::super::tests::{
-    KNOWN_THREAD, account_commit_reply, chat_runtime, chat_runtime_attempt, fixture_handle,
-    flush_session, live_chat, open_session, provider_message, publish, report_codex_quota, settle,
-    write,
+    KNOWN_THREAD, account_commit_reply, answer_start, chat_runtime, chat_runtime_attempt,
+    draft_chat, fixture_handle, flush_session, live_chat, open_session, provider_message, publish,
+    report_codex_quota, retired, settle, write,
 };
 use super::*;
 use crate::account::routing::Hold;
@@ -708,4 +708,246 @@ fn a_turn_that_begins_meanwhile_keeps_the_queue_here() {
         "the caller sends nothing itself"
     );
     assert!(!chat.sends_queue() && !chat.moving());
+}
+
+/// A saved chat whose own account was removed since, opened again.
+struct Removed {
+    app: Cagents,
+    card: CardId,
+    source: chat::Session,
+    /// The account a new chat would start on, unless there is none.
+    system: AccountId,
+    _directory: tempfile::TempDir,
+}
+
+impl Removed {
+    fn new(another: bool) -> Self {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let system = Account::system(Provider::Codex).id();
+        app.account_ui.set_cli_for_test(Provider::Codex, another);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let mut source = chat_runtime(&app, card).session.clone();
+        source
+            .launch
+            .recipe
+            .environment
+            .insert("CODEX_HOME".into(), "/removed-account".into());
+        Hold::Pinned.record(&mut source.launch.recipe);
+        app.install_chat_session(card, source.clone());
+        // Saved from the start as it is on that account.
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        app.persist();
+        flush_session(&app);
+        app.chat_forget(card);
+        app.cards.insert(card, CardRuntime::Loading);
+        drop(app.open_chat(card, source.clone(), chat::Intent::Restore));
+        let mut chat = Self {
+            app,
+            card,
+            source,
+            system,
+            _directory: directory,
+        };
+        chat.refuse();
+        chat
+    }
+
+    /// The daemon refuses the start under way, as the account is gone.
+    fn refuse(&mut self) {
+        let attempt = chat_runtime_attempt(&self.app, self.card);
+        answer_start(
+            &mut self.app,
+            attempt,
+            Err(chat::StartFailure {
+                message: "This Codex account was removed.".into(),
+                recovery: chat::Recovery::Account(None),
+            }),
+        );
+    }
+
+    fn send(&mut self, text: &str) {
+        write(&mut self.app, self.card, text);
+        let target = chat_runtime(&self.app, self.card).target;
+        drop(
+            self.app
+                .update(Message::ChatUi(Action::Submit(target, PromptMode::Send))),
+        );
+    }
+
+    fn asks(&self) -> bool {
+        self.app.account_recovery_controls(self.card).is_some()
+    }
+}
+
+/// Nothing is asked about a chat whose account was removed, and nothing looks
+/// wrong with it: its next message takes it to another account.
+#[test]
+fn a_chat_whose_account_was_removed_goes_on_with_its_next_message() {
+    let mut chat = Removed::new(true);
+    assert!(!chat.asks());
+    let runtime = chat_runtime(&chat.app, chat.card);
+    assert_eq!(runtime.error, None);
+    let next = runtime.next_account.as_ref().expect("somewhere to go");
+    assert_eq!(next.account.id(), chat.system);
+    assert!(
+        !chat.app.chat_account_move_pending(chat.card),
+        "it stays as it is until then"
+    );
+
+    chat.send("Carry on");
+    assert!(chat.app.chat_account_move_pending(chat.card));
+    let attempt = chat_runtime_attempt(&chat.app, chat.card);
+    let handle = fixture_handle(&chat.app, chat.card, Some(KNOWN_THREAD));
+    let moved = handle.session();
+    assert_eq!(moved.launch.session_id, chat.source.launch.session_id);
+    assert_eq!(
+        Hold::recorded(&moved.launch.recipe),
+        Some(Hold::Pinned),
+        "a chat that someone keeps on one account stays that way"
+    );
+    let task = chat.app.update(Message::ChatUi(Action::Ready(
+        attempt,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    drop(chat.app.update(account_commit_reply(task)));
+    let runtime = chat_runtime(&chat.app, chat.card);
+    assert_eq!(runtime.session, moved);
+    let sent = runtime
+        .commands
+        .in_flight()
+        .and_then(|sent| sent.sent.clone())
+        .or_else(|| Some(runtime.followups.first()?.text.clone()));
+    assert_eq!(sent.as_deref().map(str::trim), Some("Carry on"));
+}
+
+/// With nowhere to go by itself, or when going there failed, the person gets
+/// the ways on, and the message is still theirs.
+#[test]
+fn a_chat_that_cannot_go_on_by_itself_offers_the_ways_on() {
+    assert!(Removed::new(false).asks(), "there is no other account");
+
+    let mut chat = Removed::new(true);
+    chat.send("Carry on");
+    let attempt = chat_runtime_attempt(&chat.app, chat.card);
+    answer_start(
+        &mut chat.app,
+        attempt,
+        Err(chat::StartFailure::retry("The other account did not start")),
+    );
+    let retirement = retired(&mut chat.app, chat.card);
+    drop(
+        chat.app
+            .update(Message::ChatUi(Action::Retired(retirement, Ok(())))),
+    );
+    assert!(chat.asks());
+    let runtime = chat_runtime(&chat.app, chat.card);
+    let kept = runtime.composer.text().contains("Carry on")
+        || runtime
+            .followups
+            .iter()
+            .any(|message| message.text.contains("Carry on"));
+    assert!(kept, "the message isn't lost");
+}
+
+/// A chat that rests stays open while its account is removed, and so does a
+/// draft, so neither is in the way. One that works would lose its turn.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "a running Codex is in the way there even while it rests"
+)]
+fn only_a_chat_that_works_is_in_the_way_of_a_removal() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let removed = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let account = app.known_account(&removed).unwrap();
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let mut session = chat_runtime(&app, card).session.clone();
+    bind_chat_account(&mut session.launch.recipe, &account).unwrap();
+    app.install_chat_session(card, session);
+    let draft = draft_chat(&mut app);
+    let target = chat_runtime(&app, draft).target;
+    drop(
+        app.select_chat_draft_account(target, &account, false)
+            .unwrap(),
+    );
+
+    let on_it = app.cards_on_account(&removed);
+    assert!(on_it.contains(&card) && on_it.contains(&draft), "{on_it:?}");
+    assert_eq!(app.cards_in_the_way(&removed), []);
+
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    handle.replace_snapshot_for_test(Snapshot {
+        ready: true,
+        busy: true,
+        ..(*handle.snapshot()).clone()
+    });
+    assert_eq!(app.cards_in_the_way(&removed), [card]);
+}
+
+/// An open chat that rests shows where its next message goes as soon as its
+/// account is removed, and its own again once that is restored.
+#[test]
+fn an_open_chat_shows_where_it_goes_on_once_its_account_is_removed() {
+    let mut chat = Healthy::new();
+    let (system, removed) = (chat.own.clone(), chat.other.clone());
+    // The footer names an account only where there are several.
+    chat.app
+        .account_ui
+        .add_managed_fixture(Provider::Codex, 106);
+    chat.app.account_ui.set_cli_for_test(Provider::Codex, true);
+    let account = chat.app.known_account(&removed).unwrap();
+    let mut session = chat_runtime(&chat.app, chat.card).session.clone();
+    bind_chat_account(&mut session.launch.recipe, &account).unwrap();
+    chat.app.install_chat_session(chat.card, session.clone());
+    let target = chat.target();
+    chat.app.chat_runtime_mut(target).unwrap().session = session;
+    assert_eq!(chat.shown().as_ref(), Some(&removed));
+
+    chat.remove(105);
+    assert_eq!(chat.shown().as_ref(), Some(&system));
+    assert_eq!(chat.note(), None);
+
+    // Its daemon says first that the account is gone, as it alone knows
+    // whether anything still runs there.
+    write(&mut chat.app, chat.card, "Carry on");
+    chat.send();
+    assert!(!chat.moving());
+    assert!(
+        chat_runtime(&chat.app, chat.card)
+            .commands
+            .in_flight()
+            .is_some()
+    );
+
+    chat.app.choose_accounts_for_test(|registry| {
+        assert!(registry.unarchive(uuid::Uuid::from_u128(105)))
+    });
+    drop(chat.app.leave_removed_choices());
+    assert_eq!(chat.shown().as_ref(), Some(&removed));
+}
+
+/// A draft shows the account it would start on, so it leaves one that was
+/// removed right away.
+#[test]
+fn a_draft_leaves_an_account_that_was_removed() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let system = Account::system(Provider::Codex).id();
+    app.account_ui.set_cli_for_test(Provider::Codex, true);
+    let gone = Account::managed(
+        Provider::Codex,
+        uuid::Uuid::from_u128(7),
+        "/removed-account".into(),
+    );
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    drop(app.select_chat_draft_account(target, &gone, false).unwrap());
+
+    drop(app.leave_removed_accounts(vec![(target, gone.id())]));
+    let launch = &chat_runtime(&app, card).session.launch;
+    assert_eq!(
+        app.chat_account(launch.provider, &launch.recipe),
+        Some(system)
+    );
+    assert_eq!(Hold::recorded(&launch.recipe), Some(Hold::Preferred));
 }

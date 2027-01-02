@@ -1,11 +1,13 @@
-//! What a conversation held before the compaction it was reopened from.
+//! What Oh My Pi's session file holds of a conversation: what came before the
+//! compaction it was reopened from, or all of it, for a reader that runs no
+//! agent ([`super::saved_history`]).
 //!
 //! OMP pages what the model still sees: the last compaction's summary, the
 //! messages kept beside it and those since. Its session file keeps the rest,
 //! one entry a line, each naming the entry before it and none written before
 //! the one it names. So the file is read backwards, a slice at a time, from
-//! that compaction up its chain of parents, which leaves out what other
-//! branches hold without an index of the file.
+//! that compaction, or its last entry, up its chain of parents, which leaves out
+//! what other branches hold without an index of the file.
 use super::*;
 use std::{
     fs::File,
@@ -28,9 +30,19 @@ const BLOB: &str = "blob:sha256:";
 
 /// The entry a read is looking for.
 enum Next {
+    /// The one the conversation ended on, which is the last in the file.
+    Newest,
     /// The compaction made at this time, which is all OMP says of it.
     Compaction(i64),
     Entry(String),
+}
+
+/// A message of a page.
+pub(super) struct PageMessage {
+    pub message: Value,
+    pub key: String,
+    /// It is the last reply to what the person asked.
+    pub ended: bool,
 }
 
 /// What places an entry in the conversation.
@@ -79,6 +91,9 @@ pub(super) struct Earlier {
     /// it: one is shown by the other.
     awaits_call: bool,
     seen: MessageOccurrences,
+    /// A reply comes next after what was read, as far as is known, so a
+    /// failure before it was got over.
+    replied: bool,
     /// When to read on, while someone waits for a page.
     pub(super) wanted: Option<Instant>,
 }
@@ -93,6 +108,19 @@ impl Earlier {
         compacted: i64,
         data: Option<&Path>,
     ) -> Option<Self> {
+        Self::open_at(path, session, Next::Compaction(compacted), data)
+    }
+
+    /// Opens the file at `path`, when it is `session`'s, to read all of it.
+    pub(super) fn open_whole(path: &Path, session: &str, data: Option<&Path>) -> Option<Self> {
+        let whole = Self::open_at(path, session, Next::Newest, data)?;
+        Some(Self {
+            replied: false,
+            ..whole
+        })
+    }
+
+    fn open_at(path: &Path, session: &str, next: Next, data: Option<&Path>) -> Option<Self> {
         if !path.is_absolute() {
             return None;
         }
@@ -118,13 +146,14 @@ impl Earlier {
                 .collect(),
             end,
             window: SLICE,
-            next: Some(Next::Compaction(compacted)),
+            next: Some(next),
             kept: None,
             newer: None,
             page: Vec::new(),
             bytes: 0,
             awaits_call: false,
             seen: MessageOccurrences::default(),
+            replied: true,
             wanted: None,
         })
     }
@@ -136,6 +165,9 @@ impl Earlier {
             return Ok(Some(false));
         }
         if self.end == 0 {
+            if matches!(self.next, Some(Next::Newest)) {
+                return Ok(Some(false));
+            }
             return self.broken("Oh My Pi's session file doesn't lead back to earlier messages.");
         }
         let start = self.end.saturating_sub(self.window);
@@ -175,18 +207,30 @@ impl Earlier {
         Ok(None)
     }
 
-    /// The page that is ready, oldest first, each message with its key.
-    pub(super) fn take_page(&mut self) -> Vec<(Value, String)> {
+    /// The page that is ready, oldest first.
+    pub(super) fn take_page(&mut self) -> Vec<PageMessage> {
         self.bytes = 0;
         self.awaits_call = false;
-        std::mem::take(&mut self.page)
+        let mut page: Vec<_> = std::mem::take(&mut self.page)
             .into_iter()
-            .rev()
             .map(|message| {
-                let key = self.seen.next_key(&message);
-                (message, key)
+                let mut ended = false;
+                if is_exchange_message(&message) {
+                    let reply = text(&message, "role") == "assistant";
+                    ended = !std::mem::replace(&mut self.replied, reply) && reply;
+                }
+                PageMessage {
+                    message,
+                    key: String::new(),
+                    ended,
+                }
             })
-            .collect()
+            .collect();
+        page.reverse();
+        for saved in &mut page {
+            saved.key = self.seen.next_key(&saved.message);
+        }
+        page
     }
 
     /// The file can't be followed further. What was read of it is shown
@@ -225,6 +269,7 @@ impl Earlier {
             return;
         };
         let compaction = match &self.next {
+            Some(Next::Newest) if head.id.is_some() && head.kind != "session" => false,
             // An entry without an ID is from before OMP linked them.
             Some(Next::Compaction(at))
                 if head.kind == "compaction"
@@ -315,8 +360,8 @@ impl Earlier {
 }
 
 /// Shows `item` as part of the past: a picture that wasn't found says so, and
-/// a call that never got its result is not still running.
-pub(super) fn settle(item: &mut Item) {
+/// a call that never got its result is `unanswered`, not still running.
+pub(super) fn settle(item: &mut Item, unanswered: ToolStatus) {
     if let ItemContent::Image {
         path,
         description,
@@ -332,7 +377,7 @@ pub(super) fn settle(item: &mut Item) {
         *reference = None;
     }
     if item.content.status() == Some(ToolStatus::Running) {
-        item.settle_tool(ToolStatus::Stopped, None, None, None);
+        item.settle_tool(unanswered, None, None, None);
     }
 }
 

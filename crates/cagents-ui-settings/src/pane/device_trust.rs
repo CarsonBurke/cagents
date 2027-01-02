@@ -1,6 +1,7 @@
 //! The trusted projects of the device a window works with.
 
 use super::*;
+use cagents_ui_kit::ui_controls::CommonAction;
 
 /// Which projects chats trust, as the computer they run on keeps it.
 pub enum Trust<'a> {
@@ -121,7 +122,7 @@ pub(super) fn unknown<'a>(
     }
     if again {
         lines.push(
-            ui_controls::button::secondary("Try again")
+            ui_controls::button::secondary(CommonAction::TryAgain.label())
                 .on_press(Action::ReadDeviceTrust)
                 .into(),
         );
@@ -141,10 +142,12 @@ pub(super) const KEYWORDS: &str =
 pub fn reset_trust_detail(device: &str, unreadable: bool) -> String {
     if unreadable {
         format!(
-            "cagents can’t read which projects chats trust on this computer. After a reset, chats here ask first, unless you already trusted the project in the agent. Projects stay off where cagents still finds a no, or an answer it can’t read. Trust on {device} doesn’t change."
+            "cagents can’t read which projects chats trust on this computer. After a reset, chats here ask first, unless you already trusted the project in the agent. Projects stay off where cagents still finds a no, or an answer it can’t read. What is saved on {device} doesn’t change."
         )
     } else {
-        format!("Which projects chats trust stays as it is, on this computer and on {device}.")
+        format!(
+            "What is saved on {device} stays, and so does which projects chats trust on this computer."
+        )
     }
 }
 

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::settings_widgets::{Setting, card, field, list_card, titled};
-use crate::ui_controls::Icon;
+use crate::ui_controls::{CommonAction, Icon};
 use cosmic::iced::widget::text::Wrapping;
 
 /// Something to know of a bot: a row of its card.
@@ -255,7 +255,8 @@ pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
             "Before each run",
             command_in_full(&precheck.command),
             format!(
-                "Runs this on your computer, for up to {}.",
+                "Runs this on {}, for up to {}.",
+                super::devices_row::host().unwrap_or("your computer"),
                 lasting(precheck.timeout_seconds)
             ),
         )
@@ -724,7 +725,7 @@ impl State {
                 field(
                     "Couldn't load its runs",
                     crate::design::failure_cause(error),
-                    button("Retry", Action::History, !busy),
+                    button(CommonAction::TryAgain.label(), Action::History, !busy),
                 )
                 .shown(),
             ])),
@@ -835,7 +836,7 @@ impl State {
                         .icon(crate::ui_controls::Icon::Warning.handle())
                         .detail(crate::design::failure_cause(error))
                         .action(
-                            crate::ui_controls::button::secondary("Retry")
+                            crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                                 .on_press_maybe((!busy).then_some(Action::Refresh)),
                         )
                         .into()

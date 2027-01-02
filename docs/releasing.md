@@ -1014,6 +1014,11 @@ GitHub couldn't be asked, three rehearsals ended without a verdict, or one began
 hours ago and never ended. A run that broke off by itself says nothing about the update and
 is tried again, three times in all; `ask` allows three more.
 
+A failure stands, and the repair ships in another commit. Only if the repair was to the
+checks themselves, as where they expected what the app no longer does, does `ask` have the
+same bundle rehearsed again. It has to pass all of them then. `verdict.json` names the
+checks by a digest of their scripts.
+
 Others use the host too. Before each switch the rehearsal waits up to ten minutes for a
 quiet moment. An update that only took longer than allowed, or after which only something
 in the app went wrong (`app_...`), is done once more, and passes only if nothing fails

@@ -118,6 +118,7 @@ mod retained_receipt_collection_tests;
 pub(super) mod retained_resolution_tests;
 mod retained_resume;
 pub(super) use retained_resume::provider_ended;
+pub(in crate::host) use retained_resume::{LeftSettings, last_settings_left};
 pub(super) mod settings_watch;
 #[cfg(test)]
 mod start_retryability_tests;
@@ -1738,7 +1739,7 @@ fn resolve_source(
         // Only a CLI view of a thread this daemon serves can switch, and the
         // window doesn't offer it otherwise; this answers one that asks anyway.
         Provider::Codex => "Chat can't take over Codex while it runs in this terminal. To continue in chat, quit Codex and open the conversation from Resume conversation.",
-        Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
+        Provider::Claude => "Claude has not published an exact live conversation yet. Try again once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
         // ACP agents leave only their command line to go by there, and that
         // may name a conversation since left.
@@ -3515,7 +3516,7 @@ impl RetainedStart {
             close_captured_with_startup(host, target, self.admission.take(), false)
         {
             return Err(retryable_unavailable(format!(
-                "{message}. The exact startup cleanup owner is retained: {}. Retry finishes its normal close before another launch.",
+                "{message}. The exact startup cleanup owner is retained: {}. Trying again finishes its normal close before another launch.",
                 cleanup.message
             )));
         }

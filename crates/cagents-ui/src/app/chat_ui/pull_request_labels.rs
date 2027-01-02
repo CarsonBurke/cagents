@@ -2,6 +2,14 @@
 
 use super::*;
 
+pub(in crate::app) fn label_inputs_revision() -> (u64, u64, u64) {
+    (
+        pull_request_links::Tooled::global_revision(),
+        pull_request_links::Inspected::global_revision(),
+        Runtime::global_label_revision(),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LabelSources {
     pub(super) board: u64,

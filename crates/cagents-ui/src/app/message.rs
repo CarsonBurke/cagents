@@ -292,7 +292,7 @@ pub enum Message {
     WorkspaceModelObserved(Box<workspace_model_sync::ModelUpdate>),
     /// The first of the shared model updates waiting for the window. The
     /// update takes the rest from the observer's channel, applies them in
-    /// order and reconciles once; see [`Cagents::apply_workspace_model_updates`].
+    /// order and reconciles once; see [`Cagents::apply_workspace_model_updates_for_update`].
     WorkspaceModelArrived(ingress::Arrival<workspace_model_sync::ModelUpdate>),
     Repository(RepositoryAction),
     OperationRecovery(crate::operation_recovery::Action),
@@ -460,6 +460,11 @@ pub enum Message {
     },
     /// The timer for releasing closed panes' terminals again fired.
     TerminalReleaseDue(Instant),
+    /// A chat's close that its shared views held up is due to be made again,
+    /// after the count of times it was.
+    CloseChatAgain(CardId, usize),
+    /// A press that waits is due, or called off.
+    HeldPress(held_press::Action),
     SaveAndCloseRepository(CardId),
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),
@@ -743,7 +748,8 @@ pub enum Message {
         message: String,
     },
     ClipboardReadFailed,
-    /// The mouse's back or forward button, for the editor in front.
+    /// The mouse's back or forward button: through the jumps of the editor
+    /// in front, or else the places the window has been.
     Travel(repository_widget::Travel),
     #[cfg(target_os = "linux")]
     ClipboardRead {
@@ -802,6 +808,7 @@ pub enum Message {
         fingerprint: String,
         result: Result<(), String>,
     },
+    WorktreeSetupReview(worktree_setup_review::Action),
     WorktreeSetupPrepared {
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
@@ -850,6 +857,9 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    /// Puts right what keeps this project from GitHub: signs its CLI in, or
+    /// opens the page to get one.
+    SetUpGitHub(ProjectId),
     /// Reads GitHub again for the open dialog, which can't create without it.
     PullRequestReadAgain,
     PullRequestDictate,
@@ -904,8 +914,6 @@ pub enum Message {
     /// Closes every pane's inspector if any in the strip is open, and opens
     /// them all otherwise.
     ToggleAllInspectors,
-    /// Opens or closes every pane's inspector, as a press leaves this one's.
-    ToggleInspectorsFrom(CardId),
     /// Opens or closes this pane's inspector.
     TogglePaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.
@@ -935,6 +943,10 @@ pub enum Message {
     ProjectPage(project_page::Action),
     DeviceProjectTrust(device_project_trust::Action),
     DeviceWorktreeCleanup(device_worktree_cleanup::Action),
+    DeviceDaemonSettings(device_daemon_settings::Action),
+    /// This computer's Git was asked its version, which comes when it is too
+    /// old to credit cagents in commits.
+    SettingsGitAsked(Option<String>),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

@@ -264,10 +264,7 @@ mod tests {
                 drop(app.update_chrome(chrome_ui::Action::RenameChanged("Notes".into())));
             }),
             ("files", |app| {
-                drop(app.update_device(device_ui::Action::OpenIn {
-                    path: Some("/repo/feature".into()),
-                    panel: device_ui::Panel::Files,
-                }));
+                drop(app.update_device(device_ui::Action::OpenAt("/repo/feature".into())));
             }),
             ("worktree", worktree),
             ("pull request", |app| {

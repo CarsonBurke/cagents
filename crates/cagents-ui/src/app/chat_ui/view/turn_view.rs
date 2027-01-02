@@ -290,7 +290,7 @@ impl Runtime {
                 0 => std::mem::take(&mut leading),
                 _ => Vec::with_capacity(1),
             };
-            let (item, footer) = match part {
+            let item = match part {
                 TurnPart::Steps => {
                     aliases.reserve(turn.steps.len());
                     aliases.extend(
@@ -300,7 +300,7 @@ impl Runtime {
                             .filter(|item| !turn::is_carded_edit(item))
                             .map(|item| scroll::item_id(&item.id)),
                     );
-                    (None, 0.0)
+                    None
                 }
                 TurnPart::Edits => {
                     aliases.extend(
@@ -310,37 +310,27 @@ impl Runtime {
                             .filter(|item| turn::is_carded_edit(item))
                             .map(|item| scroll::item_id(&item.id)),
                     );
-                    (None, 0.0)
+                    None
                 }
                 TurnPart::Prompt(index) => {
                     let item = &items[index];
                     aliases.push(scroll::item_id(&item.id));
-                    let footer = match item.content {
-                        ItemContent::Delivery { .. } if !self.delivery_carries_actions(item) => 0.0,
-                        _ => MESSAGE_ACTION_FOOTER,
-                    };
-                    (Some(item), footer)
+                    Some(item)
                 }
                 TurnPart::Card(prose) | TurnPart::Prose(prose) => {
                     let placed = &turn.prose[prose];
                     let item = &items[placed.index];
                     aliases.push(scroll::item_id(&item.id));
-                    let footer = match (part, cached) {
-                        (TurnPart::Prose(_), Some(cached)) => {
-                            self.prose_action_footer(item, cached, placed.slot)
-                        }
-                        _ => 0.0,
-                    };
-                    (Some(item), footer)
+                    Some(item)
                 }
-                TurnPart::Worked => (None, 0.0),
+                TurnPart::Worked => None,
                 TurnPart::Gallery { .. } => {
                     aliases.extend(
                         self.turn_gallery(turn, part)
                             .iter()
                             .map(|item| scroll::item_id(&item.id)),
                     );
-                    (None, 0.0)
+                    None
                 }
                 TurnPart::AttachedFiles { .. } => {
                     aliases.extend(
@@ -348,7 +338,7 @@ impl Runtime {
                             .iter()
                             .map(|item| scroll::item_id(&item.id)),
                     );
-                    (None, 0.0)
+                    None
                 }
             };
             // An exchange the reader or another agent opened is set apart
@@ -362,22 +352,21 @@ impl Runtime {
                 TurnPart::Prompt(index)
                     if matches!(items[index].content, ItemContent::Delivery { .. }) =>
                 {
-                    if step::is_compaction_notice(&items[index].content) {
+                    if chat::is_compacted_notice(&items[index].content) {
                         Rhythm::Block
                     } else {
                         Rhythm::Line
                     }
                 }
+                // All the reader sent, whether in words, pictures or files.
+                TurnPart::Prompt(_)
+                | TurnPart::Gallery { prompt: true, .. }
+                | TurnPart::AttachedFiles { .. } => Rhythm::Message,
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
-                // The next of several sent together leaves room for its
-                // actions above it.
-                TurnPart::Prompt(_) => Rhythm::Opening,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 // Pictures are read as a whole, as one image is, and the
                 // cards of what changed as one block of them.
-                TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
-                    Rhythm::Block
-                }
+                TurnPart::Gallery { .. } | TurnPart::Edits => Rhythm::Block,
                 TurnPart::Prose(prose) => self.placed_rhythm(&turn.prose[prose]),
             };
             let estimate = match (part, item) {
@@ -389,7 +378,7 @@ impl Runtime {
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => timeline_row(),
                 (TurnPart::Card(_), Some(_)) => coordination::card_estimate(cached),
-                (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
+                (_, Some(item)) => row_estimate(item, rhythm, content_width),
                 // A flat turn draws every visible row directly; a grouped
                 // strip starts at its single summary line.
                 (_, None) => self.steps_row_estimate(turn),
@@ -405,7 +394,6 @@ impl Runtime {
                 estimate,
                 aliases,
                 Some(rhythm),
-                footer,
                 move || {
                     retained::kept(fingerprint, move || {
                         self.turn_part_view(turn, part, settings)
@@ -420,15 +408,9 @@ impl Runtime {
             // spaced as if it were not there.
             let mut key = crate::fingerprint::hasher();
             (0u8, &turn.key).hash(&mut key);
-            transcript.lazy(
-                key.finish(),
-                common.finish(),
-                0.0,
-                leading,
-                None,
-                0.0,
-                || widget::Space::new().into(),
-            );
+            transcript.lazy(key.finish(), common.finish(), 0.0, leading, None, || {
+                widget::Space::new().into()
+            });
             push_notices(transcript, 0);
         }
     }
@@ -840,15 +822,6 @@ impl Runtime {
             TurnPart::Card(prose) | TurnPart::Prose(prose) => {
                 2u8.hash(&mut hasher);
                 let placed = &turn.prose[prose];
-                self.prose_continues(placed.index, placed.slot)
-                    .hash(&mut hasher);
-                Self::stops_at(
-                    &self.snapshot.items,
-                    placed.index,
-                    placed.slot,
-                    self.at_work(),
-                )
-                .hash(&mut hasher);
                 self.hash_turn_item(placed.index, cached, Some(placed.slot), &mut hasher)
             }
             TurnPart::Edits => {
@@ -1082,105 +1055,17 @@ impl Runtime {
         true
     }
 
-    /// Whether the next row continues this message's displayed prose.
-    pub(super) fn prose_continues(&self, index: usize, slot: turn::Slot) -> bool {
-        self.selected_subagent.is_none()
-            && slot != turn::Slot::Thinking
-            && self.prose_layout.continuations.contains_key(&(index + 1))
-    }
-
-    /// Whether the newest item shown may be one the agent goes on from: its
-    /// turn is open, or a subagent of it is still at work. The closing
-    /// caption, such as "Finished 5 min ago", waits for the same.
-    pub(super) fn at_work(&self) -> bool {
-        !self.snapshot.has_later && !self.snapshot.exited && self.snapshot.holds_work()
-    }
-
-    /// Whether the agent stopped with the words at `index` of `items`, rather
-    /// than going on to work or to say more. While it is `working`, the last
-    /// of them don't tell yet: a sentence it writes before a command is drawn
-    /// as what it will be, so the command moves nothing.
-    pub(super) fn stops_at(
-        items: &[Arc<chat::Item>],
-        index: usize,
-        slot: turn::Slot,
-        working: bool,
-    ) -> bool {
-        slot == turn::Slot::Prose
-            && items
-                .get(index + 1)
-                .map_or(!working, |next| next.role != chat::Role::Assistant)
-    }
-
-    /// Whether the agent, `working` or not, stopped with the last words of
-    /// `turn`.
-    pub(super) fn turn_ends_with_answer(&self, turn: &turn::Turn, working: bool) -> bool {
-        turn.prose.last().is_some_and(|last| {
-            Self::stops_at(&self.snapshot.items, last.index, last.slot, working)
-        })
-    }
-
     /// The rhythm of an exchange's prose, which may go on from the row above.
     pub(super) fn placed_rhythm(&self, placed: &turn::Placed) -> Rhythm {
-        let rhythm = Self::prose_rhythm(
-            &self.snapshot.items,
-            placed.index,
-            placed.slot,
-            false,
-            self.at_work(),
-        );
+        let item = &self.snapshot.items[placed.index];
         self.prose_layout
             .continuations
             .get(&placed.index)
             .filter(|_| placed.slot != turn::Slot::Thinking)
-            .map_or(rhythm, |&seam| Rhythm::Continuation {
-                seam,
-                answer: rhythm == Rhythm::Answer,
-            })
-    }
-
-    /// The rhythm of the item at `index` of `items`, whose agent may still be
-    /// `working`.
-    pub(super) fn prose_rhythm(
-        items: &[Arc<chat::Item>],
-        index: usize,
-        slot: turn::Slot,
-        card: bool,
-        working: bool,
-    ) -> Rhythm {
-        let item = &items[index];
-        if !card
-            && matches!(item.content, ItemContent::Text { .. })
-            && Self::stops_at(items, index, slot, working)
-        {
-            Rhythm::Answer
-        } else {
-            Rhythm::of(item, slot, card)
-        }
-    }
-
-    /// The room a prose row leaves under it for its hover actions. A
-    /// coordination row carries its actions in its context menu instead.
-    pub(super) fn prose_action_footer(
-        &self,
-        item: &chat::Item,
-        cached: &CachedItem,
-        slot: turn::Slot,
-    ) -> f32 {
-        if slot == turn::Slot::Thinking
-            && !(self.row_expanded(item)
-                && cached
-                    .reasoning
-                    .as_ref()
-                    .is_some_and(|preview| !preview.first.is_empty()))
-        {
-            return 0.0;
-        }
-        if matches!(item.content, ItemContent::Text { .. }) {
-            MESSAGE_ACTION_FOOTER
-        } else {
-            0.0
-        }
+            .map_or_else(
+                || Rhythm::of(item, placed.slot, false),
+                |&seam| Rhythm::Continuation { seam },
+            )
     }
 
     /// One row of an exchange, drawing `part` of it.
@@ -1382,18 +1267,9 @@ impl Runtime {
                     (Some(coordinated), _) if part == TurnPart::Card(prose) => {
                         self.coordination_card(item, cached, coordinated, settings)
                     }
-                    // A thought is a row of the timeline, whose glyph sits
-                    // where the words around it start.
-                    (_, ItemContent::Text { .. }) if slot == turn::Slot::Thinking => {
+                    (_, ItemContent::Text { .. }) => {
                         self.text_view(turn.prose[prose].index, item, cached, slot, settings)
                     }
-                    (_, ItemContent::Text { .. }) => step::on_timeline_edge(self.text_view(
-                        turn.prose[prose].index,
-                        item,
-                        cached,
-                        slot,
-                        settings,
-                    )),
                     (_, ItemContent::Image { .. }) => {
                         step::on_timeline_edge(self.image_preview(item, cached))
                     }
@@ -1482,10 +1358,7 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let gallery = self.image_tiles(pictures);
         if from_reader {
-            widget::container(user_bubble(gallery, true, false))
-                .align_x(Alignment::End)
-                .width(Length::Fill)
-                .into()
+            on_reader_side(user_bubble(gallery, true, false))
         } else {
             gallery
         }
@@ -2324,34 +2197,10 @@ impl Runtime {
         item: &chat::Item,
     ) -> Element<'static, Message> {
         let state = self.row_copy_state(item, None);
-        let mut controls = vec![small_icon(
-            state.icon(),
-            state.label("Copy this message"),
-            if item.logical_copy_body().is_some()
-                && !self
-                    .coordination_for(item)
-                    .is_some_and(|card| card.is_card())
-            {
-                Action::CopyMessage(
-                    self.target,
-                    self.row_target(item),
-                    self.message_copy_source(item),
-                )
-            } else if let Some(source) = self.excerpted_output_source(item) {
-                Action::CopyStep(self.target, self.row_target(item), CopyPart::Text, source)
-            } else {
-                Action::Copy(self.target, self.row_target(item), CopyPart::Text)
-            },
-        )];
-        if self.offers_edit(item) {
-            controls.push(small_icon(
-                Icon::Edit,
-                "Edit in new chat",
-                Action::EditInNewChat(self.target, self.row_target(item)),
-            ));
-        }
-        // What the copy did, beside the Copy that made it. It stands in for
-        // the timestamp until it lapses.
+        // The time first and Copy last: the row ends where the column does,
+        // so what the time says can change without moving Copy.
+        let mut controls = Vec::with_capacity(3);
+        // What the copy did stands in for the time until it lapses.
         if let Some(said) = state.said() {
             controls.push(said);
         } else if let Some((at, stamp, full)) = self
@@ -2370,6 +2219,32 @@ impl Runtime {
                 .into(),
             );
         }
+        if self.offers_edit(item) {
+            controls.push(small_icon(
+                Icon::Edit,
+                "Edit in new chat",
+                Action::EditInNewChat(self.target, self.row_target(item)),
+            ));
+        }
+        controls.push(small_icon(
+            state.icon(),
+            state.label("Copy this message"),
+            if item.logical_copy_body().is_some()
+                && !self
+                    .coordination_for(item)
+                    .is_some_and(|card| card.is_card())
+            {
+                Action::CopyMessage(
+                    self.target,
+                    self.row_target(item),
+                    self.message_copy_source(item),
+                )
+            } else if let Some(source) = self.excerpted_output_source(item) {
+                Action::CopyStep(self.target, self.row_target(item), CopyPart::Text, source)
+            } else {
+                Action::Copy(self.target, self.row_target(item), CopyPart::Text)
+            },
+        ));
         widget::row::with_children(controls)
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)
@@ -2669,11 +2544,22 @@ impl Runtime {
                 )]
             }
         };
+        status.extend(controls);
+        let queued = take_back.is_some();
+        if let Some(press) = take_back {
+            status.push(
+                crate::ui_controls::icon_button(Icon::Undo, "Take the message back to edit it")
+                    .compact()
+                    .on_press_maybe(press.map(action))
+                    .into(),
+            );
+        }
+        // Last, where a sent message has it.
         status.push(small_icon(
             Icon::Copy,
             // A message still to send is in the queue; one sent is the
             // reader's message like any other.
-            if take_back.is_some() {
+            if queued {
                 "Copy queued message"
             } else {
                 "Copy this message"
@@ -2683,15 +2569,6 @@ impl Runtime {
                 QueueCopy::Initial(Arc::downgrade(&local.source)),
             ),
         ));
-        status.extend(controls);
-        if let Some(press) = take_back {
-            status.push(
-                crate::ui_controls::icon_button(Icon::Undo, "Take the message back to edit it")
-                    .compact()
-                    .on_press_maybe(press.map(action))
-                    .into(),
-            );
-        }
         let status = widget::row::with_children(status)
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center);
@@ -2898,15 +2775,11 @@ impl Runtime {
                     .into()
             }
         };
-        widget::container(message_actions(
-            message,
+        message_actions(
+            on_reader_side(message),
             self.message_copy(item),
-            prompt_actions(long),
             self.row_copy_note_shown(item),
-        ))
-        .align_x(Alignment::End)
-        .width(Length::Fill)
-        .into()
+        )
     }
 
     fn attached_file_chip(
@@ -2939,15 +2812,11 @@ impl Runtime {
         path: String,
     ) -> Element<'static, Message> {
         let chip = self.attached_file_chip(item, name, path);
-        widget::container(message_actions(
-            chip,
+        message_actions(
+            on_reader_side(chip),
             self.message_copy(item),
-            prompt_actions(false),
             self.row_copy_note_shown(item),
-        ))
-        .align_x(Alignment::End)
-        .width(Length::Fill)
-        .into()
+        )
     }
 
     /// Consecutive files the reader attached to one message, laid out in a
@@ -2973,10 +2842,7 @@ impl Runtime {
                 .vertical_spacing(step::GAP_S),
         )
         .max_width(PROMPT_MEASURE);
-        widget::container(grid)
-            .align_x(Alignment::End)
-            .width(Length::Fill)
-            .into()
+        on_reader_side(grid.into())
     }
 
     /// A delivery's heading as the person reads it, which its row, tooltip
@@ -3050,7 +2916,7 @@ impl Runtime {
             return;
         };
         // A compaction's divider draws its body alone.
-        if step::is_compaction_notice(&item.content) || !self.row_expanded(item) {
+        if chat::is_compacted_notice(&item.content) || !self.row_expanded(item) {
             return;
         }
         let notice = self
@@ -3188,7 +3054,7 @@ impl Runtime {
         else {
             return self.prompt_view(item);
         };
-        if step::is_compaction_notice(&item.content) {
+        if chat::is_compacted_notice(&item.content) {
             return self.compaction_divider_view(item, cached, settings);
         }
         let expanded = self.row_expanded(item);
@@ -3436,7 +3302,7 @@ impl Runtime {
             let copy = self.message_copy(item);
             let pinned = self.row_copy_note_shown(item);
             let message = if show_surface {
-                widget::container(message_actions(message, copy, Alignment::Start, pinned))
+                widget::container(card_actions(message, copy, pinned))
                     .padding(iced::Padding::ZERO.bottom(step::DETAIL_FOOT))
                     .into()
             } else {
@@ -3459,38 +3325,6 @@ impl Runtime {
             .max_width(design::READABLE_MEASURE)
             .width(Length::Fill)
             .into()
-    }
-
-    /// Whether a delivered message draws its actions, and so reserves the
-    /// room for them beneath it: while its detail is shown, or always when
-    /// it has no detail to open, as a message does.
-    pub(super) fn delivery_carries_actions(&self, item: &chat::Item) -> bool {
-        let ItemContent::Delivery {
-            kind,
-            from,
-            sender,
-            summary,
-            body,
-        } = &item.content
-        else {
-            return false;
-        };
-        let monitor = delivery_monitor(*kind, summary);
-        let (has_body, long) = if *kind == chat::DeliveryKind::Notice {
-            // Drawn as loading, without actions, until it is prepared.
-            let Some(notice) = self
-                .prepared_literal(item)
-                .and_then(literal_content::Content::notice)
-            else {
-                return false;
-            };
-            (delivery_has_body(Some(notice), body, ""), notice.body.long)
-        } else {
-            let heading = self.delivery_heading(*kind, from, sender, summary, body);
-            let (_, remainder) = delivery_heading_lines(&heading);
-            (delivery_has_body(None, body, remainder), false)
-        };
-        delivery_actions(has_body, monitor, long, self.row_expanded(item))
     }
 
     pub(super) fn kept_child_prose<'a>(
@@ -3526,48 +3360,6 @@ impl Runtime {
         #[cfg(test)]
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
-        let prose_actions = |body| {
-            let (items, working) = self.shown_items();
-            let place = if self.prose_continues(index, slot) {
-                // What follows is the same message, whose words begin at the
-                // start of the line.
-                Some(hover::Place::Beneath(Alignment::End))
-            } else if Self::stops_at(items, index, slot, working) {
-                // Where reading it ends, in the room its row leaves.
-                Some(hover::Place::BeneathStart(MESSAGE_ACTION_INSET))
-            } else {
-                None
-            };
-            // Pointing anywhere along a line of an answer points at it, not
-            // only at the words of a short one.
-            let (body, place) = match place {
-                Some(place) => (widget::container(body).width(Length::Fill).into(), place),
-                None => (body, hover::Place::Beside),
-            };
-            // Hovering reveals the copy and timestamp overlay cleanly without
-            // keeping a persistent always-on copy icon or reserving dead air.
-            // It leaves the words beneath, which are read next, uncovered.
-            message_actions(
-                body,
-                self.message_copy(item),
-                place,
-                self.row_copy_note_shown(item),
-            )
-        };
-        if slot == turn::Slot::Commentary {
-            // Notes written between steps are the agent speaking to the
-            // reader, as its answer is, so they keep the answer's ink; it is
-            // the timeline of what it did around them that recedes.
-            return widget::container(prose_actions(prose::view(
-                cached,
-                settings,
-                self.target,
-                self.find.as_deref(),
-            )))
-            .max_width(design::READABLE_MEASURE)
-            .width(Length::Fill)
-            .into();
-        }
         if slot == turn::Slot::Thinking {
             let (items, busy, finished_at) = self
                 .selected_subagent
@@ -3647,7 +3439,6 @@ impl Runtime {
                             design::raised,
                         ),
                         self.message_copy(item),
-                        Alignment::Start,
                         self.row_copy_note_shown(item),
                     ))
                     .padding(
@@ -3680,15 +3471,19 @@ impl Runtime {
         }
         // The answer is bare prose on the pane's own surface. Wrapping it in
         // a panel would put a frame around the one thing the reader came for,
-        // and would make it look like just another block.
-        widget::container(prose_actions(prose::view(
-            cached,
-            settings,
-            self.target,
-            self.find.as_deref(),
-        )))
-        .max_width(design::READABLE_MEASURE)
-        .width(Length::Fill)
-        .into()
+        // and would make it look like just another block. Notes written
+        // between steps are the agent speaking to the reader too, so they
+        // keep its ink; it is the timeline of what it did around them that
+        // recedes.
+        let prose = prose::view(cached, settings, target, self.find.as_deref());
+        message_actions(
+            step::on_timeline_edge(
+                widget::container(prose)
+                    .max_width(design::READABLE_MEASURE)
+                    .into(),
+            ),
+            self.message_copy(item),
+            self.row_copy_note_shown(item),
+        )
     }
 }

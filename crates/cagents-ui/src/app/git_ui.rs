@@ -1387,7 +1387,7 @@ impl Cagents {
                     return Task::none();
                 };
                 row.github_ready = availability.repository_key().is_some();
-                row.github_refusal = availability.refusal();
+                row.github_refusal = crate::sidebar::GitHubRefusal::of(&availability);
                 if let GitHubAvailability::Ready {
                     pull_requests,
                     read,

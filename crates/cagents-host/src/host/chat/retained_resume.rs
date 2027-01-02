@@ -159,6 +159,65 @@ pub(super) fn settings_for_successor(
     Ok(None)
 }
 
+/// The settings the last process of a conversation ended with, where it says.
+#[derive(Debug)]
+pub(in crate::host) struct LeftSettings {
+    pub(in crate::host) mode: Option<String>,
+    pub(in crate::host) model: Option<String>,
+    /// `Some(None)` where it was set to the model's default.
+    pub(in crate::host) effort: Option<Option<String>>,
+}
+
+/// What `helper` left, which ran the conversation that `launch` opens last, for
+/// whoever only reads it. An error where nobody can tell, or where the next
+/// process may start [with](settings_for_successor) what an earlier one left.
+/// Nothing is retired here.
+pub(in crate::host) fn last_settings_left(
+    host: &SharedHost,
+    launch: &crate::chat::Launch,
+    helper: &Record,
+) -> Result<Option<LeftSettings>, String> {
+    use crate::chat::runtime::RetirementInspection::Verified;
+    if !matches!(launch.provider, Provider::Claude | Provider::Antigravity) {
+        return Ok(None);
+    }
+    let Verified(verified) = Handle::inspect_retained_retirement(helper, host.proof())? else {
+        return Err("The last process left no proof of how it ended".into());
+    };
+    let receipt = verified.receipt();
+    let next = Session {
+        id: crate::model::TerminalId::new(),
+        launch: launch.clone(),
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+    };
+    let resumes = receipt.installed
+        && receipt.confirmed_session == launch.session_id
+        && std::iter::once(&receipt.source)
+            .chain(&receipt.previous_sources)
+            .any(|source| crate::chat::is_retained_resume_successor(source, &next));
+    if !resumes {
+        return Err("The last process didn't get to go on with the conversation".into());
+    }
+    let named = |name: Option<&str>| name.map(str::to_owned);
+    Ok(match launch.provider {
+        Provider::Claude => verified.claude_settings().map(|settings| LeftSettings {
+            mode: named(settings.permission_mode()),
+            model: named(settings.model()),
+            effort: settings.effort().map(named),
+        }),
+        _ => verified
+            .antigravity_settings()
+            .map(|settings| LeftSettings {
+                mode: named(Some(settings.policy.mode())),
+                model: settings.model.clone(),
+                effort: settings.reasoning.clone().map(Some),
+            }),
+    })
+}
+
 /// Whether `session` goes on for one that ended before its provider named a
 /// conversation.
 pub(super) fn follows_unnamed(host: &SharedHost, session: &Session) -> Result<bool, SetupError> {
@@ -449,7 +508,7 @@ pub(super) fn ensure_prior_boot_account_for_start(
     Err(SetupError::Invalid(PRIOR_BOOT_ACCOUNT_CHANGED.to_owned()))
 }
 
-const SURVIVOR: &str = "A process from this conversation's earlier session is still running, so nothing was started in its place. Retry once it has exited";
+const SURVIVOR: &str = "A process from this conversation's earlier session is still running, so nothing was started in its place. Try again once it has exited";
 
 /// An actor that ended without retirement grants disk resume only when no
 /// writer of it can survive: its exact helper and provider are gone in this
@@ -824,7 +883,7 @@ pub(super) enum Unstarted {
     Unrecorded,
 }
 
-const STARTED_HERE: &str = "This pane's earlier process may still be running, so nothing was started in its place. Retry once it has exited";
+const STARTED_HERE: &str = "This pane's earlier process may still be running, so nothing was started in its place. Try again once it has exited";
 
 const OPEN_ELSEWHERE: &str = "Another pane may still be writing to this conversation, so nothing was started. Close that pane, then resume this conversation again";
 

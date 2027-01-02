@@ -1350,7 +1350,7 @@ mod action_tests {
             assert_eq!(
                 buttons
                     .iter()
-                    .any(|label| label == "Retry the integrated browser"),
+                    .any(|label| label == "Try again to open the integrated browser"),
                 retry,
                 "{reason:?}: {buttons:?}"
             );
@@ -1387,7 +1387,7 @@ mod action_tests {
         assert!(app.status.is_none());
         assert_eq!(app.card_state(card).unwrap().kind, saved);
         let buttons = buttons(&app);
-        for wanted in ["Open in system browser", "Retry Browser"] {
+        for wanted in ["Open in system browser", "Try again: Browser"] {
             assert!(buttons.iter().any(|label| label == wanted), "{buttons:?}");
         }
     }

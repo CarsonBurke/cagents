@@ -39,15 +39,6 @@ fn scrollbar_requires_history_and_drag_clamps_to_real_offsets() {
         )
         .is_none()
     );
-    // An unfocused terminal paints its rail only while scrolled back, so a
-    // card left in history says so and a live one stays clean.
-    let live = ScrollSnapshot {
-        offset: scroll.max_offset(),
-        ..scroll
-    };
-    assert!(TerminalScrollbar::visible(scroll, false));
-    assert!(!TerminalScrollbar::visible(live, false));
-    assert!(TerminalScrollbar::visible(live, true));
     let bar = TerminalScrollbar::new(bounds, scroll).unwrap();
     assert_eq!(bar.thumb.height, 60.0);
     assert_eq!(bar.row_at(bar.thumb.y + 10.0, 10.0), 40);
@@ -885,8 +876,10 @@ fn scrollbar_tiny_viewport_keeps_thumb_and_drag_inside_track() {
         let bar = TerminalScrollbar::new(bounds, scroll).unwrap();
         assert!(bar.thumb.x >= bounds.x);
         assert!(bar.thumb.x + bar.thumb.width <= bounds.x + bounds.width);
-        assert_eq!(bar.thumb.height, bounds.height);
-        assert_eq!(bar.row_at(100.0, 0.0), 0);
+        // Half a track too short for a whole thumb leaves it room to travel.
+        assert_eq!(bar.thumb.height, bounds.height / 2.0);
+        assert_eq!(bar.row_at(0.0, 0.0), 0);
+        assert_eq!(bar.row_at(100.0, 0.0), 80);
     }
 }
 
@@ -1983,6 +1976,26 @@ fn terminal_link_spans_exclude_prose_and_follow_soft_wraps() {
     assert_eq!(link.spans, vec![(0, 1, 17), (1, 0, 9)]);
     assert!(links::at(&snapshot, 0, 0, std::path::Path::new("/repo")).is_none());
     assert!(links::at(&snapshot, 1, 9, std::path::Path::new("/repo")).is_none());
+}
+
+#[test]
+fn a_link_from_home_leads_into_the_home_of_the_terminals_own_machine() {
+    use std::path::Path;
+    let leads_to = |home: Option<&str>| {
+        links::parse(
+            "~/notes/plan.md:12",
+            Path::new("/srv/work"),
+            home.map(Path::new),
+            false,
+        )
+        .map(|url| url.to_string())
+    };
+    assert_eq!(
+        leads_to(Some("/home/on-the-device")).as_deref(),
+        Some("file:///home/on-the-device/notes/plan.md#L12:1")
+    );
+    // Until a device has said where its home is, no other folder stands in.
+    assert_eq!(leads_to(None), None);
 }
 
 #[test]

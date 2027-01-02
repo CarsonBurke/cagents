@@ -1638,6 +1638,8 @@ fn missing_agent_attach_fallback_bails_quietly_when_card_closing_or_unremovable(
             resume_agent_left_without_pane(text);
         app.shared_views.pending.clear();
         app.shared_views.attached.insert(attached);
+        // A view may still come to list it.
+        app.shared_views.unqueued_creations.insert(attached);
         app.status = None;
         assert!(!app.try_prepare_shared_removal_quietly(attached));
         assert!(app.status.is_none());
@@ -1848,7 +1850,7 @@ fn fenced_pane_whose_attachment_failed_offers_no_retry() {
     assert!(
         visible.contains("Agent connection unavailable")
             && visible.contains(crate::app::shared_views::FENCED_PANE_EXPLANATION)
-            && !visible.contains("Retry")
+            && !visible.contains("Try again")
             && !visible.contains("connection lost"),
         "{visible}"
     );
@@ -3159,7 +3161,7 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         assert_eq!(daemon.requests(), vec![canonical.clone()]);
         let visible = element_text(app.card_view(pane.id, true, false));
         assert!(
-            visible.contains("Retry") && visible.contains("Saved draft"),
+            visible.contains("Try again") && visible.contains("Saved draft"),
             "{visible}"
         );
         let name = app.notice_pane_name(pane.id).unwrap();
@@ -3799,7 +3801,7 @@ fn exercise_proof_only_relaunch(draft: &str) {
     // The unproved lineage still leaves reconnecting the lead explicit, and
     // says the draft comes back when it does.
     let Some(CardRuntime::Failed(notice)) = app.cards.get(&lead.id) else {
-        panic!("the lead waits for Retry");
+        panic!("the lead waits for Try again");
     };
     assert_eq!(
         notice.contains("your unsent draft comes back"),
@@ -3818,10 +3820,10 @@ fn exercise_proof_only_relaunch(draft: &str) {
     check(&mut app);
     assert!(
         daemon.requests().contains(&canonical_lead),
-        "Retry attaches the daemon's descriptor"
+        "Try again attaches the daemon's descriptor"
     );
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&lead.id) else {
-        panic!("Retry opens the lead");
+        panic!("Try again opens the lead");
     };
     assert_eq!(
         runtime.unsent_text(),

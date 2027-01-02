@@ -95,9 +95,10 @@ impl Reason {
                     pane,
                 ))),
             ),
-            Cause::Refused { retry, .. } => {
-                ("Retry", retry?.then_some(Message::RetrySharedViewSeeds))
-            }
+            Cause::Refused { retry, .. } => (
+                CommonAction::TryAgain.label(),
+                retry?.then_some(Message::RetrySharedViewSeeds),
+            ),
             Cause::Reopening
             | Cause::NoAnswer
             | Cause::FullDisk
@@ -172,10 +173,10 @@ impl Hold {
 fn refusal(scope: &Scope) -> &'static str {
     match scope {
         Scope::Channel(_) => {
-            "This channel couldn't load, so your message wasn't sent. It's kept here; Retry loads the channel again and sends it."
+            "This channel couldn't load, so your message wasn't sent. It's kept here. Press Try again to load the channel and send it."
         }
         Scope::Worktree { .. } => {
-            "This project couldn't load, so your message wasn't sent. It's kept here; Retry loads the project again and sends it."
+            "This project couldn't load, so your message wasn't sent. It's kept here. Press Try again to load the project and send it."
         }
     }
 }

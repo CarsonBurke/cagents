@@ -1178,6 +1178,7 @@ impl State {
     pub(super) fn thread_among_what_was_said<'a>(
         &'a self,
         thread: &'a PullRequestReviewThread,
+        calendar: &crate::ui_controls::Calendar,
     ) -> Element<'a, super::Action> {
         let published = || (thread.comments.iter()).filter(|comment| !comment.is_pending());
         let place = match thread.line.filter(|_| !thread.outdated) {
@@ -1218,9 +1219,13 @@ impl State {
                 (comment.author.as_ref()).map_or("Deleted account", |author| author.login.as_str());
             let who = widget::row::with_capacity(2)
                 .push(design::heading(by).width(Length::Fill))
-                .push_maybe(comment.created_at.parse().ok().map(|at| {
-                    crate::ui_controls::time_caption(&crate::ui_controls::Calendar::now(), at)
-                }))
+                .push_maybe(
+                    comment
+                        .created_at
+                        .parse()
+                        .ok()
+                        .map(|at| crate::ui_controls::time_caption(calendar, at)),
+                )
                 .spacing(space::S)
                 .align_y(Alignment::Center);
             card = card.push(
@@ -2873,7 +2878,7 @@ impl State {
         };
         let anchor = crate::interaction::tooltip(button, tip);
         let popup = (self.discussion.review_open && !modal_open).then(|| self.review_popup());
-        let element = crate::ui_controls::popover(
+        let element = crate::ui_controls::scrolling_popover(
             anchor,
             popup,
             widget::popover::Position::BelowEnd {
@@ -2945,7 +2950,6 @@ impl State {
                         .direction(iced::widget::scrollable::Direction::Vertical(
                             design::scrollbar(),
                         ))
-                        .class(cosmic::style::iced::Scrollable::Minimal)
                         .width(Length::Fill)
                         .height(Length::Shrink),
                         design::sunken,
@@ -3158,11 +3162,15 @@ impl State {
             None => rows.into(),
         };
         // A low window has less room than it takes.
-        widget::container(widget::scrollable(rows))
-            .id(self.question_ids.review_popup.clone())
-            .padding(space::S)
-            .width(Length::Fixed(REVIEW_POPUP_WIDTH))
-            .into()
+        widget::container(crate::ui_controls::popover_scroll(
+            rows,
+            self.question_ids.review_scroll.clone(),
+            f32::INFINITY,
+            space::M,
+        ))
+        .id(self.question_ids.review_popup.clone())
+        .width(crate::ui_controls::scrolling_width(REVIEW_POPUP_WIDTH))
+        .into()
     }
 
     /// The review popover's content, as the pane's actions.
@@ -3695,7 +3703,7 @@ impl State {
                 .into(),
         ])
         .spacing(space::XS)
-        .padding(Padding::from([space::XS, space::M]))
+        .padding(Padding::from([space::XS, list::icon_x()]))
         .into();
         Some(element.map(|action| self.review_action(action)))
     }

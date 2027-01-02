@@ -178,6 +178,78 @@ impl<'t> Formatter<'t> {
         });
     }
 
+    /// Updates or clears the selection formatted by subsequent calls.
+    pub fn set_selection(&mut self, selection: Option<&Selection<'t>>) -> Result<()> {
+        let ptr = selection.map_or(std::ptr::null(), |sel| {
+            std::ptr::from_ref(&sel.inner).cast()
+        });
+        // SAFETY: SELECTION takes a GhosttySelection pointer, or NULL to clear.
+        from_result(unsafe {
+            ffi::ghostty_formatter_set(self.inner.as_ptr(), ffi::FormatterOption::SELECTION, ptr)
+        })
+    }
+
+    /// Formats into `out` (reusing its capacity), cancelling as soon as
+    /// `cancelled` returns `true`. Returns `Ok(true)` on completion and
+    /// `Ok(false)` when stopped early by `cancelled`.
+    pub fn format_into_vec<F: Fn() -> bool>(
+        &mut self,
+        out: &mut Vec<u8>,
+        cancelled: F,
+    ) -> Result<bool> {
+        struct Sink<'a, F> {
+            out: &'a mut Vec<u8>,
+            cancelled: F,
+            was_cancelled: bool,
+            out_of_memory: bool,
+        }
+        unsafe extern "C" fn write<F: Fn() -> bool>(
+            userdata: *mut c_void,
+            data: *const u8,
+            len: usize,
+        ) -> bool {
+            // SAFETY: `userdata` is the `Sink` below, borrowed exclusively for
+            // the synchronous format call, and `data` holds `len` bytes.
+            let sink = unsafe { &mut *userdata.cast::<Sink<'_, F>>() };
+            if (sink.cancelled)() {
+                sink.was_cancelled = true;
+                return false;
+            }
+            if sink.out.try_reserve(len).is_err() {
+                sink.out_of_memory = true;
+                return false;
+            }
+            if len > 0 {
+                sink.out
+                    .extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+            }
+            true
+        }
+        out.clear();
+        if cancelled() {
+            return Ok(false);
+        }
+        let mut sink = Sink {
+            out,
+            cancelled,
+            was_cancelled: false,
+            out_of_memory: false,
+        };
+        let writer = ffi::Writer {
+            write: Some(write::<F>),
+            userdata: (&raw mut sink).cast(),
+        };
+        // SAFETY: the writer's callback only touches `sink`, which outlives
+        // the call.
+        let result = unsafe { ffi::ghostty_formatter_format(self.inner.as_ptr(), writer) };
+        match from_result(result) {
+            Ok(()) => Ok(true),
+            Err(_) if sink.was_cancelled => Ok(false),
+            Err(_) if sink.out_of_memory => Err(Error::OutOfMemory),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The formatted output.
     pub fn format_vec(&mut self) -> Result<Vec<u8>> {
         self.format_vec_inner::<false>(usize::MAX)?
@@ -311,5 +383,10 @@ mod tests {
             formatter.format_vec_up_to(expected.len()).unwrap(),
             Some(expected)
         );
+
+        let mut reused = Vec::new();
+        assert!(formatter.format_into_vec(&mut reused, || false).unwrap());
+        assert_eq!(reused, formatter.format_vec().unwrap());
+        assert!(!formatter.format_into_vec(&mut reused, || true).unwrap());
     }
 }

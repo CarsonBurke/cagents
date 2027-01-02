@@ -1,3 +1,4 @@
+use super::side_reads::{self, SideRead};
 use super::*;
 
 /// How long a cancelled push may ask its remotes what they hold.
@@ -265,8 +266,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         (command, Some(copy))
     }
 
-    /// The queries every repository load starts from, in the order
-    /// [`Self::discover`] consumes them.
+    /// The query every repository load starts from, in the order
+    /// [`Self::discover`] consumes its lines.
     ///
     /// `--show-toplevel` is deliberately absent. It is the one query that is
     /// not valid everywhere a repository can be selected from: run inside a
@@ -274,23 +275,20 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// tree", and a reopened project hands its common directory —
     /// `<root>/.git` — straight back here, so batching it in failed a Git call
     /// on every single load. `--is-inside-work-tree` answers the same question
-    /// from anywhere without failing, so discovery asks that and resolves the
-    /// root separately.
+    /// from anywhere without failing, so discovery asks all four queries in
+    /// one `rev-parse` invocation and resolves the root separately.
     pub fn discovery_commands(&self, selected_path: &Path) -> Vec<CommandSpec> {
-        [
-            "--is-bare-repository",
-            "--git-common-dir",
-            "--git-dir",
-            "--is-inside-work-tree",
-        ]
-        .into_iter()
-        .map(|query| {
-            self.git_read(
-                selected_path,
-                ["rev-parse", "--path-format=absolute", query],
-            )
-        })
-        .collect()
+        vec![self.git_read(
+            selected_path,
+            [
+                "rev-parse",
+                "--path-format=absolute",
+                "--is-bare-repository",
+                "--is-inside-work-tree",
+                "--git-common-dir",
+                "--git-dir",
+            ],
+        )]
     }
 
     /// The root of the work tree containing `directory`, or configured by
@@ -763,31 +761,69 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<RepositoryInfo, RepositoryError> {
         let commands = self.discovery_commands(selected_path);
-        let bare_output = self.run_checked(&commands[0], cancellation)?;
-        let bare =
-            attach_repository_process(parse_bool_line(&bare_output.stdout, "bare"), &bare_output)?;
-        let common_output = self.run_checked(&commands[1], cancellation)?;
-        let common_dir = attach_repository_process(
-            parse_path_line(&common_output.stdout, "common_dir"),
-            &common_output,
-        )?;
-        let git_dir_output = self.run_checked(&commands[2], cancellation)?;
-        let git_dir = attach_repository_process(
-            parse_path_line(&git_dir_output.stdout, "git_dir"),
-            &git_dir_output,
-        )?;
-        // A bare repository has no work tree, so neither of the two remaining
-        // queries is asked: `--is-inside-work-tree` has nothing to report and
-        // `--show-toplevel` would fail there exactly as it does inside a Git
-        // directory.
+        let output = self.run_checked(&commands[0], cancellation)?;
+        let lines: Vec<&[u8]> = trim_one_line_ending(&output.stdout)
+            .split(|byte| *byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .collect();
+        let (bare, inside_work_tree, common_dir, git_dir) =
+            if let [bare_line, inside_line, common_line, git_dir_line] = lines.as_slice() {
+                let bare = attach_repository_process(parse_bool_line(bare_line, "bare"), &output)?;
+                let inside_work_tree = attach_repository_process(
+                    parse_bool_line(inside_line, "inside_work_tree"),
+                    &output,
+                )?;
+                let common_dir =
+                    attach_repository_process(parse_path_line(common_line, "common_dir"), &output)?;
+                let git_dir =
+                    attach_repository_process(parse_path_line(git_dir_line, "git_dir"), &output)?;
+                (bare, inside_work_tree, common_dir, git_dir)
+            } else if lines.len() > 4 {
+                // A directory name containing a literal newline splits across
+                // lines in the combined query; fall back to separate queries
+                // so byte-exact paths are preserved.
+                let bare = attach_repository_process(parse_bool_line(lines[0], "bare"), &output)?;
+                let inside_work_tree = attach_repository_process(
+                    parse_bool_line(lines[1], "inside_work_tree"),
+                    &output,
+                )?;
+                let common_output = self.run_checked(
+                    &self.git_read(
+                        selected_path,
+                        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    ),
+                    cancellation,
+                )?;
+                let common_dir = attach_repository_process(
+                    parse_path_line(&common_output.stdout, "common_dir"),
+                    &common_output,
+                )?;
+                let git_dir_output = self.run_checked(
+                    &self.git_read(
+                        selected_path,
+                        ["rev-parse", "--path-format=absolute", "--git-dir"],
+                    ),
+                    cancellation,
+                )?;
+                let git_dir = attach_repository_process(
+                    parse_path_line(&git_dir_output.stdout, "git_dir"),
+                    &git_dir_output,
+                )?;
+                (bare, inside_work_tree, common_dir, git_dir)
+            } else {
+                return attach_repository_process(
+                    Err(RepositoryError::InvalidOutput {
+                        field: "discover",
+                        reason: format!("expected 4 rev-parse lines, got {}", lines.len()),
+                    }),
+                    &output,
+                );
+            };
+        // A bare repository has no work tree, so `--show-toplevel` is not
+        // asked: it would fail there exactly as it does inside a Git directory.
         let worktree_root = if bare {
             None
         } else {
-            let inside_output = self.run_checked(&commands[3], cancellation)?;
-            let inside_work_tree = attach_repository_process(
-                parse_bool_line(&inside_output.stdout, "inside_work_tree"),
-                &inside_output,
-            )?;
             Some(if inside_work_tree {
                 self.invocation_worktree(selected_path, cancellation)?
             } else {
@@ -826,25 +862,32 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         git_dir: &Path,
         cancellation: &CancellationToken,
     ) -> Result<PathBuf, RepositoryError> {
+        let canonical_git_dir = fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
         for candidate in self.list_worktrees(git_directory, cancellation)? {
             if candidate.bare {
                 continue;
             }
-            let command = self.git_read(
-                &candidate.path,
-                ["rev-parse", "--path-format=absolute", "--git-dir"],
-            );
-            let output = match self.run_checked(&command, cancellation) {
-                Ok(output) => output,
-                Err(failure) if failure.kind == ProcessFailureKind::Cancelled => {
-                    return Err(failure.into());
-                }
-                Err(_) => continue,
-            };
-            let Ok(candidate_git_dir) = parse_path_line(&output.stdout, "git_dir") else {
-                continue;
-            };
-            if candidate_git_dir.as_path() == git_dir {
+            let matches_git_dir =
+                if let Some(dirs) = crate::project_location::git_directories(&candidate.path) {
+                    dirs.private == canonical_git_dir
+                } else {
+                    let command = self.git_read(
+                        &candidate.path,
+                        ["rev-parse", "--path-format=absolute", "--git-dir"],
+                    );
+                    let output = match self.run_checked(&command, cancellation) {
+                        Ok(output) => output,
+                        Err(failure) if failure.kind == ProcessFailureKind::Cancelled => {
+                            return Err(failure.into());
+                        }
+                        Err(_) => continue,
+                    };
+                    let Ok(candidate_git_dir) = parse_path_line(&output.stdout, "git_dir") else {
+                        continue;
+                    };
+                    candidate_git_dir.as_path() == git_dir
+                };
+            if matches_git_dir {
                 let command = self.worktree_root_command(&candidate.path);
                 let output = match self.run_checked(&command, cancellation) {
                     Ok(output) => output,
@@ -1125,14 +1168,37 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         previous: Option<&SnapshotDigest>,
         cancellation: &CancellationToken,
     ) -> Result<SnapshotRead, RepositoryError> {
+        self.snapshot_if_changed_with_files(worktree, options, previous, true, cancellation)
+    }
+
+    /// Like [`Self::snapshot_if_changed`], but when `include_files` is `false`
+    /// avoids listing every tracked file path and reads `tracked_count`
+    /// directly from `.git/index` when possible (falling back to `ls-files`
+    /// for conflicts, split indexes, or sparse checkouts).
+    pub fn snapshot_if_changed_with_files(
+        &self,
+        worktree: &Path,
+        options: SnapshotOptions,
+        previous: Option<&SnapshotDigest>,
+        include_files: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<SnapshotRead, RepositoryError> {
         let racy_after = std::time::SystemTime::now()
             .checked_sub(SNAPSHOT_RACY_WINDOW)
             .unwrap_or(std::time::UNIX_EPOCH);
-        self.snapshot_settled_before(worktree, options, previous, racy_after, cancellation)
+        self.snapshot_settled_before_with_files(
+            worktree,
+            options,
+            previous,
+            include_files,
+            racy_after,
+            cancellation,
+        )
     }
 
     /// [`Self::snapshot_if_changed`] trusting the identity of files last
     /// written before `racy_after`.
+    #[cfg(test)]
     pub(super) fn snapshot_settled_before(
         &self,
         worktree: &Path,
@@ -1141,9 +1207,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         racy_after: std::time::SystemTime,
         cancellation: &CancellationToken,
     ) -> Result<SnapshotRead, RepositoryError> {
+        self.snapshot_settled_before_with_files(
+            worktree,
+            options,
+            previous,
+            true,
+            racy_after,
+            cancellation,
+        )
+    }
+
+    pub(super) fn snapshot_settled_before_with_files(
+        &self,
+        worktree: &Path,
+        options: SnapshotOptions,
+        previous: Option<&SnapshotDigest>,
+        include_files: bool,
+        racy_after: std::time::SystemTime,
+        cancellation: &CancellationToken,
+    ) -> Result<SnapshotRead, RepositoryError> {
         let worktree = physical_worktree(worktree);
         let worktree = worktree.as_ref();
-        let listing = self.snapshot_listing(worktree, options, cancellation)?;
+        let listing =
+            self.snapshot_listing_with_files(worktree, options, include_files, cancellation)?;
         let digest = snapshot_digest(worktree, options, &listing, racy_after);
         if digest.is_some() && digest.as_ref() == previous {
             return Ok(SnapshotRead::Unchanged);
@@ -1187,8 +1273,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let listing = self.snapshot_listing(worktree, options, cancellation)?;
         let digest = snapshot_digest(worktree, options, &listing, racy_after);
         if digest.is_some() && digest.as_ref() == previous {
-            let parsed = parse_working_files(&listing.files.stdout);
-            let known = invalid_output(parsed, listing.files)?;
+            let SnapshotFiles::Listed(files) = listing.files else {
+                unreachable!("browsing_snapshot_settled_before always requests file paths");
+            };
+            let parsed = parse_working_files(&files.stdout);
+            let known = invalid_output(parsed, files)?;
             let ignored = self.ignored_files(worktree, &known.paths, cancellation)?;
             return Ok((SnapshotRead::Unchanged, ignored));
         }
@@ -1211,9 +1300,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         options: SnapshotOptions,
         cancellation: &CancellationToken,
     ) -> Result<SnapshotListing, RepositoryError> {
+        self.snapshot_listing_with_files(worktree, options, true, cancellation)
+    }
+
+    pub(super) fn snapshot_listing_with_files(
+        &self,
+        worktree: &Path,
+        options: SnapshotOptions,
+        include_files: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<SnapshotListing, RepositoryError> {
         // A folder of dependencies nobody ignored holds more files than are
         // worth listing. What Git tracks is still worth showing then.
-        let (status, status_hash) =
+        let read_status = || -> Result<(StatusSnapshot, [u8; 32]), RepositoryError> {
             match self.status_with_output(worktree, options.untracked_changes, cancellation) {
                 Err(RepositoryError::Process(failure))
                     if options.untracked_changes
@@ -1222,11 +1321,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     let (mut status, hash) =
                         self.status_with_output(worktree, false, cancellation)?;
                     status.untracked_overflow = true;
-                    (status, hash)
+                    Ok((status, hash))
                 }
-                read => read?,
-            };
-
+                read => read,
+            }
+        };
         let tracked_files = || {
             self.run_checked(
                 &self
@@ -1235,27 +1334,72 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             )
         };
-        let files = if options.untracked_files && !status.untracked_overflow {
-            match self.run_checked(&self.working_files_command(worktree), cancellation) {
-                Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => tracked_files(),
-                read => read,
-            }
-        } else {
-            tracked_files()
-        }?;
-        let remotes_command = self.remotes_command(worktree);
-        let remotes = self.run(&remotes_command, cancellation)?;
-        let refs = self.run_checked(&self.refs_command(worktree), cancellation)?;
-        // The panel is still worth showing without it: a failure to read
-        // the operation only costs its banner.
-        let operation = match self.in_progress_operation(worktree, cancellation) {
-            Ok(operation) => operation,
-            Err(error) if cancellation.is_cancelled() => return Err(error),
-            Err(error) => {
-                tracing::warn!(%error, "could not read the operation in progress");
-                None
+        let read_operation = || -> Result<Option<InProgressOperation>, RepositoryError> {
+            // The panel is still worth showing without it: a failure to read
+            // the operation only costs its banner.
+            match self.in_progress_operation(worktree, cancellation) {
+                Ok(operation) => Ok(operation),
+                Err(error) if cancellation.is_cancelled() => Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the operation in progress");
+                    Ok(None)
+                }
             }
         };
+        let remotes_command = self.remotes_command(worktree);
+
+        // Until the status is known, a guess at what it makes worth listing.
+        // Says whether it is the tracked files alone.
+        let list_files = || -> Result<(ProcessOutput, bool), ProcessFailure> {
+            if options.untracked_files {
+                match self.run_checked(&self.working_files_command(worktree), cancellation) {
+                    Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => {}
+                    read => return read.map(|files| (files, false)),
+                }
+            }
+            tracked_files().map(|files| (files, true))
+        };
+        let read_remotes = || self.run(&remotes_command, cancellation);
+        let read_refs = || self.run_checked(&self.refs_command(worktree), cancellation);
+        let permits = self
+            .executor
+            .supports_concurrent_reads()
+            .then(|| &*side_reads::PERMITS);
+
+        let (status, status_hash, files, remotes, refs, operation) =
+            std::thread::scope(|scope| -> Result<_, RepositoryError> {
+                let status = SideRead::begin(scope, permits, &read_status);
+                let files = include_files.then(|| SideRead::begin(scope, permits, &list_files));
+                let remotes = SideRead::begin(scope, permits, &read_remotes);
+                let refs = SideRead::begin(scope, permits, &read_refs);
+                let operation = status.has_begun().then(read_operation);
+
+                let (status, status_hash) = status.finish()?;
+                let files = match files {
+                    None => {
+                        if status.dirty.conflicted == 0
+                            && let Some(count) = read_index_tracked_count(worktree)
+                        {
+                            SnapshotFiles::TrackedCount(count)
+                        } else {
+                            SnapshotFiles::Listed(tracked_files()?)
+                        }
+                    }
+                    Some(files) if !status.untracked_overflow => {
+                        SnapshotFiles::Listed(files.finish()?.0)
+                    }
+                    Some(files) => {
+                        SnapshotFiles::Listed(match files.has_begun().then(|| files.finish()) {
+                            Some(Ok((tracked, true))) => tracked,
+                            _ => tracked_files()?,
+                        })
+                    }
+                };
+                let remotes = remotes.finish()?;
+                let refs = refs.finish()?;
+                let operation = operation.unwrap_or_else(read_operation)?;
+                Ok((status, status_hash, files, remotes, refs, operation))
+            })?;
         Ok(SnapshotListing {
             status,
             status_hash,
@@ -1284,6 +1428,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             ..
         } = listing;
         for (staged, area) in [(true, ChangeArea::Staged), (false, ChangeArea::Unstaged)] {
+            if !status.entries.iter().any(|entry| entry.area == area) {
+                continue;
+            }
             // The unstaged diff compares the working tree against the index,
             // so it hashes racily clean files too unless it reads the copy
             // the status above refreshed.
@@ -1298,8 +1445,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         measure_untracked(worktree, &mut status.entries, cancellation);
 
-        let parsed = parse_working_files(&files.stdout);
-        let files = invalid_output(parsed, files)?;
+        let files = match files {
+            SnapshotFiles::Listed(files) => {
+                let parsed = parse_working_files(&files.stdout);
+                invalid_output(parsed, files)?
+            }
+            SnapshotFiles::TrackedCount(tracked_count) => WorkingFiles {
+                tracked_count,
+                ..WorkingFiles::default()
+            },
+        };
         let recorded_base = status
             .branch()
             .and_then(|branch| created_base::recorded_base(&remotes.stdout, branch));
@@ -5128,6 +5283,43 @@ fn here_and_brief(command: CommandSpec) -> CommandSpec {
     command
         .env("GIT_NO_LAZY_FETCH", "1")
         .timeout(Duration::from_secs(2))
+}
+
+/// Reads the tracked entry count directly from a standard v2/v3/v4 Git index
+/// header when the worktree has no split index or sparse checkout. Returns
+/// `None` for any non-standard index so the caller falls back to `git ls-files`.
+fn read_index_tracked_count(worktree: &Path) -> Option<usize> {
+    use std::io::Read;
+
+    let dirs = crate::project_location::git_directories(worktree)?;
+    if dirs.private.join("info/sparse-checkout").exists()
+        || dirs.common.join("info/sparse-checkout").exists()
+    {
+        return None;
+    }
+    let entries = fs::read_dir(&dirs.private).ok()?;
+    for entry in entries {
+        let entry = entry.ok()?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"sharedindex.")
+        {
+            return None;
+        }
+    }
+    let mut file = fs::File::open(dirs.private.join("index")).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    if !matches!(version, 2..=4) {
+        return None;
+    }
+    let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    usize::try_from(count).ok()
 }
 
 fn empty_repository_base_error(remotes: &[RemoteRecord]) -> ValidationError {

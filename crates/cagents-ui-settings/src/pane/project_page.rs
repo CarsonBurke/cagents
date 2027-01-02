@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use cagents_ui_kit::{
     code_fence,
     repository_widget::agent_instructions::{Follows, Holds, InstructionFile},
+    ui_controls::CommonAction,
 };
 use cosmic::widget::markdown;
 
@@ -150,7 +151,6 @@ fn layout<'a>(page: &Page<'a>, width: f32) -> Element<'a, Action> {
         design::scrollbar(),
     ))
     .id(settings_widgets::content_id())
-    .class(cosmic::style::iced::Scrollable::Minimal)
     .width(Length::Fill)
     .height(Length::Fill);
     widget::column::with_children([
@@ -178,9 +178,11 @@ fn instructions<'a>(read: &Instructions<'a>, device: Option<&str>) -> Element<'a
                 design::announced(design::description(format!(
                     "Couldn’t read the project’s folder: {reason}"
                 ))),
-                [ui_controls::button::secondary("Try again")
-                    .on_press(press(Command::ReadAgain))
-                    .into()],
+                [
+                    ui_controls::button::secondary(CommonAction::TryAgain.label())
+                        .on_press(press(Command::ReadAgain))
+                        .into(),
+                ],
             )
             .min_label(PROJECT_LABEL_MIN_WIDTH)
             .label_gap(space::S)
@@ -323,10 +325,7 @@ fn setting_row<'a>(
 }
 
 fn location<'a>(page: &Page<'a>) -> Element<'a, Action> {
-    let folder = match page.device {
-        Some(device) => format!("Browse files on {device}"),
-        None => "Show in file manager".to_owned(),
-    };
+    let folder = ui_controls::CommonAction::folder_label(page.device);
     let mut rows = vec![setting_row(
         "Folder",
         Some(page.folder.clone()),

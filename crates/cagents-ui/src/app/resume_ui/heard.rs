@@ -52,6 +52,9 @@ pub(super) struct Listening {
     asked: Option<Instant>,
     /// How many questions in a row it couldn't answer.
     failures: u32,
+    /// Monotonic counter incremented whenever `conversations` or `answered`
+    /// changes, so search-prefix caches know when heard results changed.
+    revision: u64,
     /// The search the answer is to, as [`Query::text`] has it.
     answered: String,
     conversations: HashMap<String, HeardConversation>,
@@ -76,11 +79,23 @@ impl Listening {
     /// Forgets what was heard, and takes no more answers.
     pub(super) fn clear(&mut self) {
         self.next();
+        let revision = self.revision.wrapping_add(1);
         *self = Self {
             latest: Arc::clone(&self.latest),
             turn: Arc::clone(&self.turn),
+            revision,
             ..Self::default()
         };
+    }
+
+    pub(super) fn cache_revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether a strictly monotonic query extension from `prev_whole` to
+    /// `new_whole` produces a subset of matches under [`Self::told`].
+    pub(super) fn can_narrow_query(&self, prev_whole: &str, new_whole: &str) -> bool {
+        self.conversations.is_empty() || (self.answered != prev_whole && self.answered != new_whole)
     }
 
     /// Whether the search may yet find more.
@@ -152,6 +167,7 @@ impl Listening {
 
     fn take(&mut self, query_text: &str, answer: Answer) {
         self.waiting = false;
+        self.revision = self.revision.wrapping_add(1);
         self.failures = match answer {
             Err(Unheard::Failed) => self.failures.saturating_add(1),
             _ => 0,

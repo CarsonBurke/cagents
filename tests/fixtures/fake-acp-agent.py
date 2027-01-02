@@ -2328,6 +2328,64 @@ def antigravity_usage():
     return 0
 
 
+def signed_in_as():
+    """Who is signed in, invented: the state's `sign-in-address`, or a name of
+    the fixture's own."""
+    if marked("sign-in-address"):
+        return (Path(MARKS) / "sign-in-address").read_text().strip()
+    return f"reader@{SHAPE}.example"
+
+
+def antigravity_sign_in():
+    """`agy login --status`, as Antigravity 1.6.7 prints it. Each time it is
+    asked adds a line to the state's `status-asked`, where there is one."""
+    asked = Path(MARKS) / "status-asked"
+    if asked.exists():
+        with open_fixture_write("FAKE_ACP_STATE", asked, "a") as count:
+            count.write("asked\n")
+    if AUTH or logged_out():
+        print("Error: not signed in; run 'agy login' to sign in", file=sys.stderr)
+        return 1
+    if marked("status-fails"):
+        print("Error: could not verify saved credentials: offline", file=sys.stderr)
+        return 1
+    address = signed_in_as()
+    print(f"Signed in as {address} (Google OAuth)." if address else "Signed in (Google OAuth).")
+    return 0
+
+
+def muse_server():
+    """`muse serve`, as far as Muse 1.5.5 says who is signed in over it."""
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request.get("method") == "initialize":
+            reply(request["id"], {"serverInfo": {"name": "muse", "version": version()}})
+        elif request.get("method") == "account/read":
+            if AUTH or marked("signed-out"):
+                reply(request["id"], {"state": "loggedOut"})
+            else:
+                reply(request["id"], {"state": "accountLogin", "label": signed_in_as(),
+                                      "credentialRequired": True})
+        elif "id" in request:
+            fail(request["id"], -32601, "Method not found")
+    return 0
+
+
+def opencode_logins(signed_out):
+    """`opencode auth list`, as OpenCode 1.17 prints it: the services that the
+    state's `services` names, one to a line, or two of them."""
+    services = ["Anthropic", "OpenAI"]
+    if signed_out:
+        services = []
+    elif marked("services"):
+        services = (Path(MARKS) / "services").read_text().splitlines()
+    print("┌  Credentials \x1b[90m~/fixture\n│")
+    for service in services:
+        print(f"●  {service} \x1b[90moauth\n│")
+    print(f"└  {len(services)} credentials")
+    return 0
+
+
 def command_line(arguments):
     """Answer the agent's account commands; anything else serves ACP."""
     if SHAPE == "agy":
@@ -2340,6 +2398,8 @@ def command_line(arguments):
                 token.write("{}")
             print("Signed in to Antigravity (fixture).")
             return 0
+        if arguments == ["login", "--status"]:
+            return antigravity_sign_in()
         if arguments[:2] in (["--print", "/usage"], ["-p", "/usage"]):
             if arguments[2:4] != ["--output-format", "json"]:
                 print("Pass --output-format json to read the quota fixture.", file=sys.stderr)
@@ -2369,11 +2429,7 @@ def command_line(arguments):
             print("Logged out of OpenCode.")
             return 0
         if arguments[:2] in (["auth", "list"], ["auth", "ls"]):
-            if AUTH or marker.exists():
-                print("0 credentials")
-            else:
-                print("1 credentials")
-            return 0
+            return opencode_logins(AUTH or marker.exists())
         return None
     if SHAPE == "vibe":
         if arguments in (["--version"], ["-v"]):
@@ -2395,8 +2451,10 @@ def command_line(arguments):
             print("Logged out of Mistral Vibe.")
             return 0
         return None
-    if SHAPE != "muse" or not arguments or arguments[0] not in ("usage", "login", "logout"):
+    if SHAPE != "muse" or not arguments or arguments[0] not in ("usage", "login", "logout", "serve"):
         return None
+    if arguments[0] == "serve":
+        return muse_server()
     marker = Path(STATE) / "signed-out"
     record = os.environ.get("FAKE_ACP_AUTH_FILE")
     if arguments[0] == "logout":

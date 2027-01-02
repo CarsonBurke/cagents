@@ -1950,7 +1950,7 @@ impl Client {
                 }
                 NoBrowser::Unexpected(error) => {
                     tracing::error!(error, "the browser couldn't start for an import");
-                    "The in-app browser couldn't start, so nothing was imported. Retry in a moment."
+                    "The in-app browser couldn't start, so nothing was imported. Try again in a moment."
                         .to_owned()
                 }
             }));
@@ -4092,12 +4092,12 @@ mod tests {
         for (message, said) in [
             (
                 wire::STILL_CLOSING,
-                "The browser couldn't start: the one that ran before is still closing. Retry in a moment.",
+                "The browser couldn't start: the one that ran before is still closing. Try again in a moment.",
             ),
             // For the log.
             (
                 "use the profile /home/me/browser-cef: Permission denied (os error 13)",
-                "The browser couldn't start. Retry, or open the page in your system browser.",
+                "The browser couldn't start. Try again, or open the page in your system browser.",
             ),
         ] {
             assert_eq!(reason_after(message).as_deref(), Some(said));

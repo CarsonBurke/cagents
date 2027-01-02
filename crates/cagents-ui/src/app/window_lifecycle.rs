@@ -555,10 +555,6 @@ impl WindowGeometry {
                 ..controls
             })
     }
-
-    pub(super) fn content_width(&self, ui_scale: f32) -> f32 {
-        (self.width - self.edge_inset(ui_scale)).max(0.0)
-    }
 }
 
 impl Cagents {
@@ -594,11 +590,8 @@ impl Cagents {
     fn close_kept_condition_holds(&self, card: CardId, condition: CloseKeptCondition) -> bool {
         match condition {
             CloseKeptCondition::Transferring => self.pane_transfer_pending(card),
-            CloseKeptCondition::TerminalStarting => self.pending_terminal_spawn(card),
             CloseKeptCondition::ReviewCheckout => self.has_review_checkout_blocker(card),
-            CloseKeptCondition::ViewsConnecting => {
-                self.shared_views_unanswered() || self.shared_views.held_ended.contains(&card)
-            }
+            CloseKeptCondition::ViewsConnecting => self.terminal_views_unanswered(card),
             CloseKeptCondition::UpdatePrepared => self.window_exit.update_prepared,
         }
     }
@@ -828,7 +821,6 @@ impl Cagents {
     /// start, once it has started or reconnected: neither holds any more.
     pub(super) fn resolve_terminal_notices(&mut self, card: CardId) {
         self.resolve_notice(NoticeKey::TerminalStart(card));
-        self.resolve_close_kept_if(card, CloseKeptCondition::TerminalStarting);
         for topic in TerminalTopic::RECOVERABLE {
             self.resolve_notice(NoticeKey::Terminal(card, topic));
         }
@@ -2190,6 +2182,9 @@ impl Cagents {
                 "This project is now {} on GitHub. Cancel, then open Create pull request again. What you wrote is kept.",
                 repository_key.gh_selector()
             ),
+            Some(availability) if availability.needs_setup() => {
+                github_sign_in::guidance(availability)
+            }
             Some(availability) => availability.label().to_owned(),
             None if self.sidebar_model.project(project).is_none() => {
                 device_github::PROJECT_CLOSED.to_owned()
@@ -2326,7 +2321,6 @@ mod exit_state_tests {
         assert!(!geom.fill.any());
         assert!(geom.right_edge_tiled);
         assert_eq!(geom.edge_inset(1.0), 0.0);
-        assert_eq!(geom.content_width(1.0), geom.width);
     }
 
     #[test]
