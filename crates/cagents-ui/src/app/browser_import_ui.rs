@@ -636,11 +636,14 @@ mod tests {
         ));
         let generation = app.browser_import.generation;
         drop(app.update_browser_import(Action::Finished(generation, Err("Gone".into()))));
-        // It stays to be tried again, and goes with the dialog.
-        drop(app.update_browser_import(Action::LetGo));
+        // It stays to be tried again, and goes a while after the dialog.
+        let held = app.browser_import.held;
+        drop(app.update_browser_import(Action::LetGo(held)));
         assert!(app.browser_import.browser.is_some());
         drop(app.update_browser_import(Action::Cancel));
-        drop(app.update_browser_import(Action::LetGo));
+        drop(app.update_browser_import(Action::LetGo(held)));
+        assert!(app.browser_import.browser.is_some());
+        drop(app.update_browser_import(Action::LetGo(held + 1)));
         assert!(app.browser_import.browser.is_none());
     }
 
@@ -691,11 +694,15 @@ mod tests {
         };
         drop(app.update_browser_import(Action::Finished(generation, Ok(report))));
         assert!(app.browser_import.offer.is_none());
+        // A failure's own hold, over by now, doesn't cut this one short.
+        let held = app.browser_import.held;
+        drop(app.update_browser_import(Action::LetGo(held - 1)));
         assert!(app.browser_import.browser.is_some());
         drop(app.update_browser_import(Action::Cancel));
         assert!(app.browser_import.found.is_empty());
         assert!(app.browser_import.browser.is_some());
-        drop(app.update_browser_import(Action::LetGo));
+        let held = app.browser_import.held;
+        drop(app.update_browser_import(Action::LetGo(held)));
         assert!(app.browser_import.browser.is_none());
     }
 
@@ -891,8 +898,9 @@ pub enum Action {
     Finished(u64, Result<crate::browser::ImportReport, String>),
     /// How many open tabs of the imported sites were left as they are.
     Reopened(u64, usize),
-    /// The engine of an import that ended is no longer needed.
-    LetGo,
+    /// The engine of an import that ended is no longer needed, unless it was
+    /// held again since.
+    LetGo(u64),
     /// Back to the sites chosen for an import that failed.
     Choose,
     Cancel,
@@ -909,6 +917,8 @@ pub(super) struct State {
     /// The engine the import runs in, a browser with no page and no tab, so
     /// that it needs none of the person's to be open or started.
     pub(super) browser: Option<BrowserHandle>,
+    /// The last time the engine was held for a while, see [`ENGINE_HELD`].
+    held: u64,
     phase: Phase,
     generation: u64,
     /// The profile the scan is reading and how many there are, from 1.
@@ -1193,19 +1203,12 @@ fn in_site(host: &str, site: &str) -> bool {
 /// starting.
 const ENGINE_WAIT: Duration = Duration::from_millis(200);
 
-/// How long an import's engine stays once it ended. An import that started the
+/// How long an import's engine stays once it ended or its dialog closed. An import that started the
 /// browser can be over before the browser has found out, within eight seconds,
 /// whether this desktop takes the frames the GPU draws. With no engine left to
 /// ask, it would draw every later page in software. One that failed waits with
 /// the dialog, for the browser may start only as what it failed for passes.
 const ENGINE_HELD: Duration = Duration::from_secs(10);
-
-fn let_engine_go_later() -> Task<Message> {
-    cosmic::task::future(async {
-        tokio::time::sleep(ENGINE_HELD).await;
-        message(Action::LetGo)
-    })
-}
 
 /// The sites of every browser profile on this computer, telling `reading` of
 /// each profile, from 1, and how many there are, before it is read.
@@ -1653,7 +1656,7 @@ impl Cagents {
                     } else {
                         Task::none()
                     },
-                    let_engine_go_later(),
+                    self.hold_engine(),
                 ]);
             }
             Action::Reopened(generation, kept)
@@ -1663,11 +1666,11 @@ impl Cagents {
                     outcome.details.push(kept_tabs(kept));
                 }
             }
-            Action::LetGo if self.browser_import.browser.is_some() => {
-                // The open dialog may import with it yet.
-                if !self.browser_import.over() {
-                    return let_engine_go_later();
-                }
+            // A dialog with more to do may import with it yet, and holds it
+            // anew as it closes.
+            Action::LetGo(held)
+                if held == self.browser_import.held && self.browser_import.over() =>
+            {
                 if let Some(browser) = self.browser_import.browser.take() {
                     self.begin_browser_teardown(browser);
                 }
@@ -1688,6 +1691,7 @@ impl Cagents {
                         self.browser_import.found.clear();
                     }
                     self.browser_import.phase = Phase::Closed;
+                    return self.hold_engine();
                 }
             }
             Action::KeepWorking => self.browser_import.confirm_cancel = false,
@@ -1706,6 +1710,19 @@ impl Cagents {
     /// Shows how the import ended. Its engine goes later, see [`ENGINE_HELD`].
     fn end_browser_import(&mut self, outcome: Outcome) {
         self.browser_import.phase = Phase::Finished(outcome);
+    }
+
+    /// Lets the import's engine go after [`ENGINE_HELD`] from now.
+    fn hold_engine(&mut self) -> Task<Message> {
+        if self.browser_import.browser.is_none() {
+            return Task::none();
+        }
+        self.browser_import.held += 1;
+        let held = self.browser_import.held;
+        cosmic::task::future(async move {
+            tokio::time::sleep(ENGINE_HELD).await;
+            message(Action::LetGo(held))
+        })
     }
 
     /// Loads the person's open tabs of the imported sites again, except any
