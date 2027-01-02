@@ -377,17 +377,11 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
     .width(Length::Fill)
     .max_width(super::layout::READING_COLUMN)
     .max_height(CEILING)
-    .class(cosmic::theme::Container::custom(|theme| {
-        widget::container::Style {
-            background: Some(iced::Background::Color(design::raised(theme))),
-            border: iced::Border {
-                color: design::hairline(theme),
-                width: design::BORDER_WIDTH,
-                radius: design::RADIUS_S.into(),
-            },
-            ..Default::default()
-        }
-    }));
+    .class(design::surface(
+        Some(design::raised),
+        [design::RADIUS_S; 4],
+        true,
+    ));
     crate::app::dialog_ui::inline_question(
         QUESTION,
         widget::container(panel).center_x(Length::Fill),

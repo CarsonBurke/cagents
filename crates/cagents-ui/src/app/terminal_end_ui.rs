@@ -676,17 +676,7 @@ fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
         // What a very narrow card has no room for is clipped rather than
         // spilled over its neighbour.
         .clip(true)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(iced::Background::Color(design::raised(theme))),
-                border: iced::Border {
-                    color: design::hairline(theme),
-                    width: design::BORDER_WIDTH,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
+        .class(design::surface(Some(design::raised), [0.0; 4], true))
         .into()
 }
 

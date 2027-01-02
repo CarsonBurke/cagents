@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::model::TerminalId;
-use crate::ui_controls::{ReferenceKind, ReferenceState, WorktreePullRequestState};
+use crate::ui_controls::{ReferenceKind, ReferenceState, WorktreePullRequestState, among_rows};
 
 /// What the chat of a run worked on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -85,30 +85,30 @@ impl State {
         };
         let mut list = widget::column::with_capacity(work.items.len() + work.issues.len() + 5);
         if !work.items.is_empty() || !work.unknown || work.issues.is_empty() {
-            list = list.push(crate::design::caption(heading));
+            list = list.push(among_rows(crate::design::caption(heading)));
         }
         for item in &work.items {
             list = list.push(work_row(item));
         }
         if work.items.is_empty() && !work.unknown {
-            list = list.push(crate::design::caption(
+            list = list.push(among_rows(crate::design::caption(
                 "No pull requests or edited worktrees found",
-            ));
+            )));
         }
         if !work.issues.is_empty() {
-            list = list.push(crate::design::caption(issues_heading));
+            list = list.push(among_rows(crate::design::caption(issues_heading)));
         }
         for issue in &work.issues {
             list = list.push(issue_row(issue));
         }
         if work.more_issues > 0 {
-            list = list.push(crate::design::caption(format!(
+            list = list.push(among_rows(crate::design::caption(format!(
                 "{} more in its chat",
                 work.more_issues
-            )));
+            ))));
         }
         if let Some(note) = &work.note {
-            list = list.push(crate::design::caption(note.as_str()));
+            list = list.push(among_rows(crate::design::caption(note.as_str())));
         }
         Some(list.spacing(space::XXS).into())
     }

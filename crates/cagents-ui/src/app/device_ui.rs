@@ -4009,29 +4009,29 @@ impl Cagents {
                 .into(),
             );
         }
-        rows.extend([
-            widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(crate::ui_controls::pointer_moves_focus(
-                    widget::column::with_children(choices)
-                        .spacing(space::XXS)
-                        .padding(design::with_vertical_rail(Padding::ZERO)),
-                ))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(Length::Shrink),
-                // The chooser is a popover, on the elevated surface.
-                design::floating_fill,
-            ))
-            .max_height(280)
-            .into(),
+        let part = |rows| {
+            crate::ui_controls::popover_part(
+                widget::column::with_children(rows).spacing(space::XS),
+                crate::ui_controls::SCROLLING_FRAME,
+            )
+        };
+        let above = part(rows);
+        let list = crate::ui_controls::popover_list(
+            crate::ui_controls::pointer_moves_focus(
+                widget::column::with_children(choices).spacing(space::XXS),
+            ),
+            widget::Id::new("device.menu.list"),
+            280.0,
+            crate::ui_controls::SCROLLING_FRAME,
+        );
+        let mut rows = vec![
             design::horizontal_rule(),
             crate::ui_controls::list_row(Some(Icon::Plus), "Connect to a device")
                 .dense()
                 .menu()
                 .on_press_maybe(enabled.then_some(Message::Device(Action::Configure)))
                 .into(),
-        ]);
+        ];
         if crate::device::is_remote() {
             rows.push(
                 crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files")
@@ -4041,9 +4041,11 @@ impl Cagents {
                     .into(),
             );
         }
-        widget::container(widget::column::with_children(rows).spacing(space::XS))
-            .width(POPOVER_WIDTH)
-            .into()
+        crate::ui_controls::popover_parts(
+            widget::column::with_children(vec![above, list, part(rows)]).spacing(space::XS),
+            POPOVER_WIDTH,
+            crate::ui_controls::SCROLLING_FRAME,
+        )
     }
 
     pub(super) fn device_dialog(&self) -> Element<'_, Message> {

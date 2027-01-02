@@ -33,8 +33,9 @@ build custom ones where they don't.
 - Build a row, or a line between rows, from `ui_controls` (`list_row`, `row_button`,
   `leading`, `file_line`, `among_rows`, `on_label_column`) and never from a padding
   that looks right: `design::list` holds the columns, and the `space` sizes say how
-  big a gap is, not where a thing stands. A surface whose parts come from several
-  modules has a test that lays them out and compares where they start.
+  big a gap is, not where a thing stands. In a popover, a list that scrolls
+  beside a search or a button goes in `popover_parts`. A surface whose parts come
+  from several modules has a test that lays them out and compares where they start.
 - Use words where there is room, and an icon alone only in a bar, with a tooltip.
 - End a list row in one mark at most, the most pressing, with no words beside it.
   Its tooltip and accessible name say the rest.

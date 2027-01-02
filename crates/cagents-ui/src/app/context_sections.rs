@@ -3405,9 +3405,9 @@ pub(super) mod tests {
         let (bot, bot_card) = crate::app::bot_inspector::tests::paused_bot();
         let (editor, editor_card) = crate::app::tests::editor_with_language_results();
         let mut apps = vec![(chat, chat_card), (bot, bot_card), (editor, editor_card)];
-        let inspect = |view, tab, mode| {
+        let inspect_model = |model, view, tab, mode| {
             let mut app = crate::app::tests::context_inspector_test_app(true);
-            app.sidebar_model = sidebar::test_support::compared_panel_model();
+            app.sidebar_model = model;
             app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
             let key = sidebar::test_support::main_key();
             for choice in [
@@ -3431,6 +3431,20 @@ pub(super) mod tests {
             app.open_pane_inspector_now(card);
             (app, card)
         };
+        let inspect = |view, tab, mode| {
+            inspect_model(
+                sidebar::test_support::compared_panel_model(),
+                view,
+                tab,
+                mode,
+            )
+        };
+        apps.push(inspect_model(
+            sidebar::test_support::open_commit_panel_model(),
+            WorkspaceView::SourceControl,
+            sidebar::ChangesTab::History,
+            sidebar::FileListMode::Flat,
+        ));
         for mode in [sidebar::FileListMode::Flat, sidebar::FileListMode::Tree] {
             for tab in sidebar::ChangesTab::ALL {
                 apps.push(inspect(WorkspaceView::SourceControl, tab, mode));

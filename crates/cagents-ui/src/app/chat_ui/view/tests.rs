@@ -8470,7 +8470,8 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
             // and renders at the list's own width plus the inner inset.
             assert_eq!(
                 node.size().width,
-                design::MODEL_POPUP_WIDTH + 2.0 * space::XXS
+                crate::ui_controls::popover_parts_width(design::MODEL_POPUP_WIDTH, PICKER_INSET)
+                    - 2.0 * design::BORDER_WIDTH
             );
             let choices = operated(
                 &mut menu,
