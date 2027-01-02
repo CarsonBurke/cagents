@@ -147,6 +147,9 @@ pub mod prompt_data;
 pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_checkout;
+#[cfg(any(feature = "ui", feature = "host"))]
+#[doc(hidden)]
+pub mod read_only_database;
 pub use cagents_os::recovery_authority;
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod repository;
