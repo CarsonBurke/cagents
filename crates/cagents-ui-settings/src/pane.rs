@@ -25,12 +25,14 @@ use super::{
     form::{SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField},
 };
 
+mod daemon_settings;
 mod device_trust;
 mod font_picker;
 mod keyboard_page;
 pub mod project_page;
 mod worktree_cleanup;
 
+pub use daemon_settings::{DaemonSettings, DeviceDaemonSettings};
 pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
 pub use font_picker::{FontFocus, FontPicker, FontPickerAction, FontPickerEffect};
 pub use keyboard_page::{
@@ -68,6 +70,8 @@ pub enum Action {
     Project(project_page::Command),
     /// Asks the window's device again which projects it trusts.
     ReadDeviceTrust,
+    /// Asks the window's device again about what its background service goes by.
+    ReadDeviceDaemonSettings,
     /// Asks the window's device again about automatic finished-worktree deletion.
     ReadDeviceWorktreeCleanup,
     /// Checks automatic finished-worktree deletion on other saved computers.
@@ -833,16 +837,6 @@ fn project_answer<'a>(answer: &ProjectAnswer, label: &str, enabled: bool) -> Ele
     .into()
 }
 
-/// `setting`, which the daemon reads from the settings of the computer it runs
-/// on. A window that works with `device` can't change it there, so it says
-/// where to.
-fn daemon_setting<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Setting<'a, Action> {
-    match device {
-        Some(device) => setting.set_elsewhere(chosen_on(device)),
-        None => setting,
-    }
-}
-
 /// What a reset leaves as it is. A window that works with `device` doesn't
 /// show this computer's trusted projects, so it doesn't reset them.
 fn reset_detail(device: Option<&str>, trust_unreadable: bool) -> Cow<'static, str> {
@@ -1004,6 +998,8 @@ pub struct SettingsContext<'a> {
     pub project_trust: Trust<'a>,
     /// This computer's settings file can't say which projects chats trust.
     pub trust_unreadable: bool,
+    /// What the background service goes by, here or on the window's device.
+    pub daemon_settings: DaemonSettings<'a>,
     /// Automatic finished-worktree deletion for this computer or the window's device.
     pub worktree_cleanup: WorktreeCleanup<'a>,
     pub updates: UpdateSummary,
@@ -1113,14 +1109,12 @@ fn settings_category_controls<'a>(
                             draft.notifications.get(Field::MessagePreviews),
                         )
                         .keywords("show message previews message_previews"),
-                        daemon_setting(
-                            toggle(
-                                SettingsField::NotifyMergedWorktrees,
-                                "",
-                                draft.notify_merged_worktrees,
-                            )
-                            .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete uncommitted ignored .env"),
-                            context.device,
+                        context.daemon_settings.switch(
+                            draft,
+                            SettingsField::NotifyMergedWorktrees,
+                            "",
+                            |draft| draft.notify_merged_worktrees,
+                            "notify about merged worktrees merged_worktrees notify_merged_worktrees delete uncommitted ignored .env",
                         ),
                     ],
                 ),
@@ -1468,14 +1462,30 @@ vec![settings_group("", "", fields),            settings_group(
                     .map(|mode| (mode.label(), mode.key(), draft.sidebar_worktrees == mode)),
             )
             .keywords("checkouts in sidebar sidebar_worktrees");
-            let stale_after = setting_amount(
-                "Without a commit, a change or an agent at work.",
-                &draft.work_stale_after_days,
-                "days",
+            let stale_after = context.daemon_settings.setting(
+                draft,
                 SettingsField::WorkStaleAfterDays,
-                invalid,
-            )
-            .keywords("stale after (days) work_stale_after_days");
+                |draft, _| {
+                    setting_amount(
+                        "Without a commit, a change or an agent at work.",
+                        &draft.work_stale_after_days,
+                        "days",
+                        SettingsField::WorkStaleAfterDays,
+                        invalid,
+                    )
+                    .keywords("stale after (days) work_stale_after_days")
+                },
+            );
+            // A device too old to change it still says it with its work.
+            let stale_after = match context.device.zip(context.device_stale_after_days) {
+                Some((device, days)) if context.daemon_settings.outdated() => stale_after
+                    .set_elsewhere(format!(
+                        "{days} {}. {}",
+                        if days == 1 { "day" } else { "days" },
+                        chosen_on(device)
+                    )),
+                _ => stale_after,
+            };
             vec![
                 settings_group(
                     "New channels and worktrees",
@@ -1488,15 +1498,18 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.default_worktree_pane,
                         )
                         .keywords("default worktree pane native chat default_worktree_pane"),
-                        daemon_setting(
-                            setting_input(
-                                "Inside the project, or a full path.",
-                                &draft.managed_worktree_directory,
-                                SettingsField::ManagedWorktreeDirectory,
-                                invalid,
-                            )
-                            .keywords("managed worktree directory folder location managed_worktree_directory"),
-                            context.device,
+                        context.daemon_settings.setting(
+                            draft,
+                            SettingsField::ManagedWorktreeDirectory,
+                            |draft, _| {
+                                setting_input(
+                                    "Inside the project, or a full path.",
+                                    &draft.managed_worktree_directory,
+                                    SettingsField::ManagedWorktreeDirectory,
+                                    invalid,
+                                )
+                                .keywords("managed worktree directory folder location managed_worktree_directory")
+                            },
                         ),
                         settings_choice(
                             "",
@@ -1533,16 +1546,7 @@ vec![settings_group("", "", fields),            settings_group(
                 settings_group(
                     "Work",
                     "",
-                    std::iter::once(
-                        match context.device.zip(context.device_stale_after_days) {
-                            Some((device, days)) => stale_after.set_elsewhere(format!(
-                                "{days} {}. {}",
-                                if days == 1 { "day" } else { "days" },
-                                chosen_on(device)
-                            )),
-                            None => daemon_setting(stale_after, context.device),
-                        },
-                    )
+                    std::iter::once(stale_after)
                     .chain(context.worktree_cleanup.settings(draft))
                     .collect(),
                 ),
@@ -1550,14 +1554,12 @@ vec![settings_group("", "", fields),            settings_group(
                     "Commits",
                     "",
                     vec![
-                        daemon_setting(
-                            toggle(
-                                SettingsField::CreditCagentsInCommits,
-                                "Adds a Co-authored-by line, from an agent’s next start. Needs Git 2.54.",
-                                draft.credit_cagents_in_commits,
-                            )
-                            .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
-                            context.device,
+                        context.daemon_settings.switch(
+                            draft,
+                            SettingsField::CreditCagentsInCommits,
+                            "Adds a Co-authored-by line, from an agent’s next start. Needs Git 2.54.",
+                            |draft| draft.credit_cagents_in_commits,
+                            "co-author coauthor attribution trailer git commit credit_cagents_in_commits",
                         ),
                     ],
                 ),
@@ -1565,14 +1567,12 @@ vec![settings_group("", "", fields),            settings_group(
                     "Pull requests",
                     "",
                     vec![
-                        daemon_setting(
-                            toggle(
-                                SettingsField::SendProblemsBack,
-                                "Conflicts, failed checks and requested changes in work started from the command line or your phone. Uses your usage limit.",
-                                draft.send_problems_back,
-                            )
-                            .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
-                            context.device,
+                        context.daemon_settings.switch(
+                            draft,
+                            SettingsField::SendProblemsBack,
+                            "Conflicts, failed checks and requested changes in work started from the command line or your phone. Uses your usage limit.",
+                            |draft| draft.send_problems_back,
+                            "PR merge conflict failed check CI review changes requested send_problems_back",
                         ),
                     ],
                 ),
@@ -1600,14 +1600,12 @@ vec![settings_group("", "", fields),            settings_group(
                 },
                 "",
                 vec![
-                    daemon_setting(
-                        toggle(
-                            SettingsField::ResumeSessionsAfterReboot,
-                            "Tasks from another agent, the command line or a phone go on either way. Agents in terminals stay closed.",
-                            draft.resume_sessions_after_reboot,
-                        )
-                        .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
-                        context.device,
+                    context.daemon_settings.switch(
+                        draft,
+                        SettingsField::ResumeSessionsAfterReboot,
+                        "Tasks from another agent, the command line or a phone go on either way. Agents in terminals stay closed.",
+                        |draft| draft.resume_sessions_after_reboot,
+                        "resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot",
                     ),
                 ],
             )
@@ -1868,7 +1866,13 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("interface scale zoom text ui_scale"),
                     toggle(
                         SettingsField::ShowStatusBar,
-                        "Usage limits, this computer’s load and your devices.",
+                        // Saved here, so it doesn't name the device, as those
+                        // that are saved there do.
+                        if context.device.is_some() {
+                            "Usage limits, the load of this window’s device and your devices."
+                        } else {
+                            "Usage limits, this computer’s load and your devices."
+                        },
                         draft.show_status_bar,
                     )
                     .keywords("show the status bar usage limits accounts cpu memory phone computers show_status_bar"),
@@ -2612,23 +2616,25 @@ fn settings_layout<'a>(
             );
         }
         // Said once for the rows that have nothing to press.
-        let chosen_there = format!(
-            "To change a setting that says \u{201c}{}\u{201d}, use cagents on {device} or its settings.toml.",
-            chosen_on(device)
-        );
+        let mut there = format!("A setting that names {device} is saved there.");
+        if context.daemon_settings.outdated() {
+            there = format!(
+                "{there} To change one that says “{}”, update cagents on {device}, or use it there.",
+                chosen_on(device)
+            );
+        }
         let accounts = "Preferences are saved on this computer. Sign-ins, and the accounts new chats use, are on";
-        let trust = format!("Trust is saved on {device}.");
         let scope = if searching {
-            format!("{accounts} {device}. {trust} {chosen_there}")
+            format!("{accounts} {device}. {there}")
         } else if category == SettingsCategory::Accounts {
             format!("{accounts} {device}.")
-        } else if category == SettingsCategory::Projects {
-            format!("{chosen_there} {trust} Other settings are saved on this computer.")
         } else if matches!(
             category,
-            SettingsCategory::General | SettingsCategory::Notifications
+            SettingsCategory::General
+                | SettingsCategory::Notifications
+                | SettingsCategory::Projects
         ) {
-            format!("{chosen_there} Other settings are saved on this computer.")
+            format!("{there} Other settings are saved on this computer.")
         } else {
             "Settings are saved on this computer.".into()
         };
@@ -3546,6 +3552,10 @@ mod keyboard_table_tests {
                 device,
                 status: DeviceWorktreeCleanup::Unreached { again: false },
             };
+            context.daemon_settings = DaemonSettings::Device {
+                device,
+                status: DeviceDaemonSettings::Outdated,
+            };
         }
         let mut element = settings_layout(category, &draft, query, &context, width);
         let mut tree = Tree::new(element.as_widget());
@@ -3590,6 +3600,7 @@ mod keyboard_table_tests {
                 .collect(),
             project_trust: Trust::Here(Vec::new()),
             trust_unreadable: false,
+            daemon_settings: DaemonSettings::Here,
             worktree_cleanup: WorktreeCleanup::Here {
                 other_computers: OtherComputers::None,
             },
@@ -4527,31 +4538,25 @@ mod keyboard_table_tests {
                     "default accounts",
                     "Sign-ins, and the accounts new chats use, are on amd.",
                 ),
-                (SettingsCategory::Projects, "", "Trust is saved on amd."),
-                (
-                    SettingsCategory::Appearance,
-                    "trust",
-                    "Trust is saved on amd.",
-                ),
                 (
                     SettingsCategory::General,
                     "",
-                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                    "A setting that names amd is saved there. To change one that says “Chosen on amd”, update cagents on amd, or use it there.",
                 ),
                 (
                     SettingsCategory::Projects,
                     "",
-                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                    "A setting that names amd is saved there. To change one that says “Chosen on amd”, update cagents on amd, or use it there.",
                 ),
                 (
                     SettingsCategory::Notifications,
                     "",
-                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                    "A setting that names amd is saved there. To change one that says “Chosen on amd”, update cagents on amd, or use it there.",
                 ),
                 (
                     SettingsCategory::Appearance,
                     "send_problems_back",
-                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                    "A setting that names amd is saved there. To change one that says “Chosen on amd”, update cagents on amd, or use it there.",
                 ),
             ] {
                 let scope_is_visible = |device| {
@@ -4566,9 +4571,9 @@ mod keyboard_table_tests {
         }
     }
 
-    /// What only the daemon reads is set on the computer it runs on, so a
-    /// device's window says where instead of offering a control, and a search
-    /// still finds it.
+    /// A device too old to be asked has its settings changed there, so its
+    /// window says where instead of offering a control, and a search still
+    /// finds it.
     #[test]
     fn a_device_window_says_where_what_its_daemon_reads_is_set() {
         const CHOSEN: &str = "Chosen on amd";
@@ -4602,8 +4607,8 @@ mod keyboard_table_tests {
         }
     }
 
-    /// A device says after how long it calls work stale, so its window shows
-    /// that rather than this computer's own number.
+    /// An older device still says after how long it calls work stale, so its
+    /// window shows that rather than this computer's own number.
     #[test]
     fn a_device_window_shows_when_the_device_calls_work_stale() {
         let draft = SettingsDraft::from_settings(&AppSettings::default());
@@ -4612,6 +4617,10 @@ mod keyboard_table_tests {
             let mut context = test_context(&invalid, DictationSettings::default());
             context.device = Some("amd");
             context.device_stale_after_days = Some(days);
+            context.daemon_settings = DaemonSettings::Device {
+                device: "amd",
+                status: DeviceDaemonSettings::Outdated,
+            };
             let work =
                 settings_category_controls(SettingsCategory::Projects, &draft, &context, false)
                     .into_iter()
@@ -4623,6 +4632,142 @@ mod keyboard_table_tests {
                 "{:?}",
                 found.1
             );
+        }
+    }
+
+    /// The settings a device's background service goes by are shown as the
+    /// device has them, and wait while it takes a change.
+    #[test]
+    fn a_device_window_shows_and_changes_what_its_daemon_goes_by() {
+        let here = SettingsDraft::from_settings(&AppSettings::default());
+        let there = SettingsDraft::from_settings(&AppSettings {
+            notify_merged_worktrees: true,
+            managed_worktree_directory: "../trees".into(),
+            work_stale_after_days: 30,
+            credit_cagents_in_commits: true,
+            send_problems_back: false,
+            resume_sessions_after_reboot: true,
+            ..AppSettings::default()
+        });
+        let invalid = HashMap::new();
+        let shown = |category, saving, error| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.device = Some("amd");
+            context.daemon_settings = DaemonSettings::Device {
+                device: "amd",
+                status: DeviceDaemonSettings::Known {
+                    draft: &there,
+                    saving,
+                    error,
+                },
+            };
+            let page = settings_category_controls(category, &here, &context, false);
+            let (mut texts, mut controls) = (Vec::new(), Vec::new());
+            for group in page {
+                texts.extend(laid_out_group(group).1.into_iter().map(|(text, _)| text));
+            }
+            for group in settings_category_controls(category, &here, &context, false) {
+                if let Some(view) = group.view(category.label(), "") {
+                    controls.extend(announced_in(view));
+                }
+            }
+            (texts, controls)
+        };
+        for (category, fields) in [
+            (
+                SettingsCategory::Notifications,
+                vec![SettingsField::NotifyMergedWorktrees],
+            ),
+            (
+                SettingsCategory::General,
+                vec![SettingsField::ResumeSessionsAfterReboot],
+            ),
+            (
+                SettingsCategory::Projects,
+                vec![
+                    SettingsField::CreditCagentsInCommits,
+                    SettingsField::SendProblemsBack,
+                ],
+            ),
+        ] {
+            for saving in [false, true] {
+                let (texts, controls) = shown(category, saving, None);
+                assert!(
+                    texts.iter().any(|text| text.contains("Saved on amd.")),
+                    "{texts:?}"
+                );
+                assert!(!texts.contains(&chosen_on("amd")), "{texts:?}");
+                for field in &fields {
+                    assert_eq!(
+                        controls
+                            .iter()
+                            .find(|control| control.name == field.label())
+                            .map(|control| control.enabled),
+                        Some(!saving),
+                        "{}: {controls:#?}",
+                        field.label()
+                    );
+                }
+            }
+        }
+        let failed = Some((SettingsField::SendProblemsBack, "amd is full."));
+        let (texts, _) = shown(SettingsCategory::Projects, false, failed);
+        assert_eq!(
+            texts.iter().filter(|text| *text == "amd is full.").count(),
+            1,
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_device_that_does_not_say_what_it_goes_by_gets_words_instead_of_controls() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        for (status, expected, controls) in [
+            (DeviceDaemonSettings::Reading, "Reading from amd…", 0),
+            (
+                DeviceDaemonSettings::Unreached { again: true },
+                "Couldn’t reach amd.",
+                1,
+            ),
+            (
+                DeviceDaemonSettings::Unreached { again: false },
+                "Couldn’t reach amd. This is read again once it’s connected.",
+                0,
+            ),
+            (DeviceDaemonSettings::Outdated, "Chosen on amd", 0),
+            (
+                DeviceDaemonSettings::Refused("Not from here."),
+                "Not from here.",
+                0,
+            ),
+            (
+                DeviceDaemonSettings::Unusable,
+                "The settings.toml on amd can’t be read. Fix the file on amd.",
+                1,
+            ),
+        ] {
+            let settings = DaemonSettings::Device {
+                device: "amd",
+                status,
+            };
+            let found = laid_out_group(settings_group(
+                "",
+                "",
+                vec![settings.switch(
+                    &draft,
+                    SettingsField::SendProblemsBack,
+                    "",
+                    |draft| draft.send_problems_back,
+                    "",
+                )],
+            ));
+            assert!(
+                found.1.iter().any(|(text, _)| text == expected),
+                "{expected}: {:?}",
+                found.1
+            );
+            // The one control is Try again.
+            assert_eq!(found.0.len(), controls, "{expected}");
         }
     }
 
@@ -4945,7 +5090,8 @@ mod keyboard_table_tests {
                 .any(|(text, _)| text.contains(expected))
         };
         let again = "Chats trust your projects again.";
-        let stays = "stays as it is, on this computer and on amd.";
+        let stays =
+            "What is saved on amd stays, and so does which projects chats trust on this computer.";
         assert!(says(None, again) && !says(None, stays));
         assert!(says(Some("amd"), stays) && !says(Some("amd"), again));
 

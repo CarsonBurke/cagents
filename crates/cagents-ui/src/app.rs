@@ -48,7 +48,9 @@ mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
 mod decision_inbox;
+mod device_asking;
 mod device_copy;
+mod device_daemon_settings;
 mod device_github;
 mod device_health;
 mod device_keys;
@@ -1750,6 +1752,8 @@ impl Application for Cagents {
             .map(|device| device_project_trust::State::new(device.name.clone()));
         settings_ui.device_worktree_cleanup = crate::device::selected()
             .map(|device| device_worktree_cleanup::State::new(device.name.clone()));
+        settings_ui.device_daemon_settings = crate::device::selected()
+            .map(|device| device_daemon_settings::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(

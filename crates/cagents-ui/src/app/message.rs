@@ -937,6 +937,7 @@ pub enum Message {
     ProjectPage(project_page::Action),
     DeviceProjectTrust(device_project_trust::Action),
     DeviceWorktreeCleanup(device_worktree_cleanup::Action),
+    DeviceDaemonSettings(device_daemon_settings::Action),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

@@ -1689,6 +1689,9 @@ impl Cagents {
         if let Some(cleanup) = &mut self.settings_ui.device_worktree_cleanup {
             cleanup.reconnected();
         }
+        if let Some(settings) = &mut self.settings_ui.device_daemon_settings {
+            settings.asking.reconnected();
+        }
         let old_seed_refusals = self.join_workspace_model(model.identity);
         if old_seed_refusals.is_some()
             && let Some(report) = registry_report()
