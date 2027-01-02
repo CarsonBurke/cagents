@@ -5155,6 +5155,7 @@ impl Cagents {
                 .row_schedule_changes_at_by_row
                 .values()
                 .copied()
+                .chain(self.window_facts_change_at(now))
                 .min();
         }
         true

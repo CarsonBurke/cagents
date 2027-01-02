@@ -3329,3 +3329,152 @@ fn channel_context_menu_new_chat_and_new_terminal_open_channel_and_create_panes(
         .expect("created terminal card");
     assert!(matches!(terminal_card.kind, CardKind::Terminal(_)));
 }
+
+/// Updating one channel chat's schedule via the incremental single-card fast
+/// path preserves the midnight wakeup for another chat's per-chat usage limit.
+#[test]
+fn single_card_schedule_refresh_preserves_midnight_usage_wakeup() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    use crate::chat::client::Wake;
+    use crate::model::WorktreeId;
+    use crate::sidebar::{SidebarFilter, SidebarWorktree};
+
+    let midnight = || {
+        let midnight = jiff::Zoned::now().tomorrow().unwrap().start_of_day();
+        u64::try_from(midnight.unwrap().timestamp().as_millisecond()).unwrap()
+    };
+    let in_days = |days: u64| crate::chat::now_ms().unwrap() + days * 86_400_000;
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let limited_dir = std::path::PathBuf::from("/workspace/limited-project");
+    let other_dir = std::path::PathBuf::from("/workspace/other-project");
+    let limited_card =
+        super::super::chat_ui::tests::live_chat_in(&mut app, Provider::Codex, &limited_dir, None);
+    let other_card =
+        super::super::chat_ui::tests::live_chat_in(&mut app, Provider::Codex, &other_dir, None);
+    let other_target = super::super::chat_ui::Target {
+        card: other_card,
+        generation: app.card_state(other_card).unwrap().generation,
+    };
+    let other_handle = super::super::chat_ui::tests::chat_runtime(&app, other_card)
+        .handle()
+        .unwrap()
+        .clone();
+
+    let (limited_project, other_project) = (ProjectId::new(), ProjectId::new());
+    app.sidebar_model.projects.push(SidebarProject::new(
+        limited_project,
+        RepositoryId::new(),
+        "limited".into(),
+        limited_dir.clone(),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            limited_dir.clone(),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    app.sidebar_model.projects.push(SidebarProject::new(
+        other_project,
+        RepositoryId::new(),
+        "other".into(),
+        other_dir.clone(),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            other_dir.clone(),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.card_scopes.insert(limited_card, limited_dir);
+        durable.card_scopes.insert(other_card, other_dir);
+        durable.channels = vec![
+            ProjectChannel {
+                id: ChannelId::new(),
+                project_id: limited_project,
+                title: "Limited".into(),
+                title_source: Default::default(),
+                ordinal: 0,
+                shared: false,
+                cards: vec![limited_card],
+                focused: Some(limited_card),
+                checkout: None,
+            },
+            ProjectChannel {
+                id: ChannelId::new(),
+                project_id: other_project,
+                title: "Other".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                shared: false,
+                cards: vec![other_card],
+                focused: Some(other_card),
+                checkout: None,
+            },
+        ];
+    }
+    drop(app.update(Message::Sidebar(SidebarAction::SetFilter(
+        SidebarFilter::All,
+    ))));
+    app.observe_agent_activity_for_card(
+        other_card,
+        Some(Activity::new(Provider::Codex, ActivityState::Idle)),
+    );
+    drop(app.project_workspace(false));
+
+    // Set a per-chat usage limit (no daemon `waiting_facts`) on `limited_card`,
+    // which needs a midnight wakeup in `row_schedule_changes_at`.
+    let before = midnight();
+    super::super::chat_ui::tests::tell_usage_limit(&mut app, limited_card, in_days(3) / 1_000);
+    drop(app.project_workspace(false));
+
+    let due_at_midnight = |app: &Cagents| {
+        let due = app.channel_ui.schedules_change_at().unwrap();
+        assert!(
+            due + 5_000 > before && due <= midnight(),
+            "{due} isn't the midnight after {before}"
+        );
+    };
+    due_at_midnight(&app);
+
+    // Directly exercise `try_refresh_sidebar_status_for_cards` (so the debug
+    // projection oracle does not mask a stale `row_schedule_changes_at` after
+    // `update` returns) for both setting and clearing a far-future schedule on
+    // `other_card`.
+    let now = crate::chat::now_ms().unwrap();
+    let far_wakeup = crate::chat::Schedule {
+        wakeup: Some(crate::chat::Wakeup {
+            at: in_days(5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for schedule in [far_wakeup.clone(), crate::chat::Schedule::default()] {
+        assert!(app.sidebar_state.set_card_schedule(other_card, schedule));
+        assert!(app.try_refresh_sidebar_status_for_cards(&[other_card], now));
+        due_at_midnight(&app);
+    }
+
+    // Also verify the full `Wake::Schedule` update path takes the incremental
+    // fast path and preserves the midnight wakeup.
+    let mut generation = 1_u64 << 40;
+    for schedule in [far_wakeup, crate::chat::Schedule::default()] {
+        generation += 1;
+        assert!(other_handle.observe_schedule_for_test(generation, schedule));
+        let before_inc = super::super::terminal_output_tests::incremental_sidebar_refreshes();
+        drop(
+            app.update(Message::ChatUi(super::super::chat_ui::Action::Wake(
+                other_target,
+                Wake::Schedule,
+            ))),
+        );
+        assert_eq!(
+            super::super::terminal_output_tests::incremental_sidebar_refreshes(),
+            before_inc + 1,
+            "single-card schedule update must take the incremental fast path"
+        );
+        due_at_midnight(&app);
+    }
+}
