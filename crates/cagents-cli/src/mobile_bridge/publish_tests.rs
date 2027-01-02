@@ -7,11 +7,11 @@ use cagents::{
     github_identity::PullRequestKey,
     process::{CancellationToken, CommandSpec, ProcessFailureKind, process_failure},
     repository::{GitHubRead, HeadState, RepositoryReply, RepositoryService, git_failure},
-    work::{Forge, Item},
+    work::{self, Forge, Item},
 };
 
 use super::*;
-use crate::mobile_bridge::board::tests::{Computer, git};
+use crate::mobile_bridge::board::tests::{Computer, git, pull_request};
 
 /// A computer whose `feature` branch can be pushed to a bare repository,
 /// with Git's answers for real and GitHub's given.
@@ -1108,6 +1108,31 @@ fn what_was_left_on_the_default_branch_is_committed_and_not_pushed() {
     let next = desk.next_of(&main);
     assert_eq!((next.commit, next.push), (None, None));
     assert!(next.blocked.unwrap().contains("lands on"));
+}
+
+/// The main checkout stays on a branch that was merged until somebody switches
+/// it, and is listed for what was changed there since.
+#[test]
+fn a_merged_branch_is_neither_pushed_nor_opened_again() {
+    // Without the branch on the remote, as GitHub can delete it, and with it.
+    for mut desk in [Desk::new(), Desk::on_github()] {
+        desk.computer.write("count", "1\n2\n3\n");
+        let merged = Item {
+            pull_request: Some(work::PullRequest {
+                state: PullRequestState::Merged,
+                ..pull_request()
+            }),
+            ..desk.computer.item()
+        };
+
+        let next = desk.next_of(&merged);
+
+        assert!(next.commit.is_some());
+        assert_eq!(
+            (next.push, next.pull_request, next.blocked),
+            (None, None, None)
+        );
+    }
 }
 
 #[test]

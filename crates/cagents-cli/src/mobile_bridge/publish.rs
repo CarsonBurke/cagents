@@ -389,6 +389,18 @@ impl<R: Repository + Change> Steps<'_, R> {
         })
     }
 
+    /// Whether the branch's pull request was merged or closed with all of its
+    /// commits. The main checkout stays on such a branch until somebody
+    /// switches it.
+    fn is_finished(&self, head: &Oid) -> bool {
+        let item = self.reader.item;
+        let here = item.head.as_ref().map(|here| here.oid.as_str());
+        here == Some(head.as_str())
+            && item.pull_request.as_ref().is_some_and(|pull_request| {
+                pull_request.state != PullRequestState::Open && pull_request.contains_local_head
+            })
+    }
+
     /// The push that would bring the remote's branch up to this one.
     fn push_offer(&mut self, standing: &Standing) -> Result<Offered<Push>, api::Error> {
         let Some(head) = standing.head.clone() else {
@@ -402,6 +414,9 @@ impl<R: Repository + Change> Steps<'_, R> {
             } else {
                 Ok(None)
             });
+        }
+        if self.is_finished(&head) {
+            return Ok(Ok(None));
         }
         let destination = match self.destination(standing, &head)? {
             Ok(destination) => destination,
@@ -618,6 +633,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         };
         if matches!(project.forge, Forge::NotGitHub)
             || self.lands_here(standing)
+            || self.is_finished(&head)
             || item
                 .pull_request
                 .as_ref()

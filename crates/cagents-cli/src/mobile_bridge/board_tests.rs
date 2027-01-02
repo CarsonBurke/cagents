@@ -236,7 +236,7 @@ fn changes_that_leave_out_untracked_files_are_not_shown_as_everything() {
     assert!(error.message.contains("too many untracked files"));
 }
 
-fn pull_request() -> work::PullRequest {
+pub(in crate::mobile_bridge) fn pull_request() -> work::PullRequest {
     work::PullRequest {
         number: 7,
         title: "Count in digits everywhere".into(),

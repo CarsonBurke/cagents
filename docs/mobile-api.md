@@ -1418,6 +1418,8 @@ when there is nothing to do or it can't be done yet:
   `more_commits` says older ones go too, or may where nothing says what the
   remote has. `earlier_commits` says how many, and is absent when that isn't
   known or there are more than 10,000 commits.
+  Neither it nor `pull_request` is offered for a branch whose pull request was
+  merged or closed with all of its commits.
 - `pull_request` is offered once the branch is pushed and has no open one. It
   has the `repository` it is opened in, its `base` and `head`, and a `title`
   and `body` to begin with from the commits.
