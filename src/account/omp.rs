@@ -416,7 +416,7 @@ pub use reader::{History, read};
 mod reader {
     use std::path::Path;
 
-    use rusqlite::{Connection, types::ValueRef};
+    use rusqlite::types::ValueRef;
 
     use super::{Brokered, Row, accounts};
     #[cfg(feature = "host")]
