@@ -2466,8 +2466,7 @@ cagents work steward remove fix/login
 
 cagents ships ready-made automations you can add and adjust. Each starts off;
 turn it on, edit it, run it or remove it like any automation you wrote. They are added on
-a provider you have: the one your new agents start with, or else another that is on
-and installed.
+Codex if you use it, or else on the provider your new agents start with.
 
 - **Permission reviewer** answers permission prompts for you, in every project. It
   denies what's plainly harmful and leaves to you resetting a project's main checkout

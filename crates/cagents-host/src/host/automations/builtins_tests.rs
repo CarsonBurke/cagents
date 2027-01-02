@@ -1,7 +1,7 @@
 use super::*;
 
-fn codex() -> Provider {
-    Provider::Codex
+fn codex() -> Result<Option<Provider>, String> {
+    Ok(Some(Provider::Codex))
 }
 
 /// The Permission reviewer's file as its last release wrote it.
@@ -907,7 +907,11 @@ fn a_built_in_is_added_on_the_provider_the_person_has_and_stays_there() {
             .iter()
             .map(|key| built_in(&host, key).unwrap())
     };
-    assert!(seed_from(&host, None, &|| Provider::Claude));
+    // Not before it is known what they have.
+    assert!(!seed_from(&host, None, &|| Ok(None)));
+    assert!(!seed_from(&host, None, &|| Err("unreadable".into())));
+    assert_eq!(built_in(&host, builtin::PR_MERGER), None);
+    assert!(seed_from(&host, None, &|| Ok(Some(Provider::Claude))));
     let first: Vec<_> = added().collect();
     for bot in &first {
         assert_eq!(bot.definition.agent.provider, Provider::Claude);
