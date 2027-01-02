@@ -760,30 +760,34 @@ impl Adapter for Acp {
                 Some(UnshownAnswer::TellAt(at)) => Some(at),
                 _ => None,
             });
-        [self.subagents.next_look(), tell]
+        [self.subagents.next_look(), tell, self.queue_goes_at()]
             .into_iter()
             .flatten()
             .min()
     }
 
     fn observe(&mut self, now: Instant) -> Option<Step> {
-        let mut events = self.subagents.look(now, self.session.as_deref());
-        if !events.is_empty() {
+        let mut step = Step {
+            events: self.subagents.look(now, self.session.as_deref()),
+            ..Step::default()
+        };
+        if !step.events.is_empty() {
             // The last subagent at work may have finished, leaving the turn
             // waiting only on background commands.
-            self.awaits_background(&mut events);
-            self.publish_background(&mut events);
+            self.awaits_background(&mut step.events);
         }
+        if self.queue_goes_at().is_some_and(|at| at <= now) {
+            let queued = self.queue.take_all();
+            self.steer(queued, false, &mut step);
+        }
+        self.publish_background(&mut step.events);
         if let Some(turn) = &mut self.turn
             && matches!(turn.unshown_answer, Some(UnshownAnswer::TellAt(at)) if at <= now)
         {
             turn.unshown_answer = Some(UnshownAnswer::Told);
-            events.push(Event::Waiting(true));
+            step.events.push(Event::Waiting(true));
         }
-        (!events.is_empty()).then(|| Step {
-            events,
-            ..Step::default()
-        })
+        (!step.events.is_empty()).then_some(step)
     }
 
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {

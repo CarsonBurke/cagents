@@ -21,7 +21,10 @@
 //! to start: their next message goes after it. One written while the stop is
 //! under way is such a message, and the queue goes once the turn has stopped.
 //! An agent whose profile [steers](Profile::steers) also takes a message
-//! mid-turn:
+//! mid-turn, and is given the queue once its turn waits only on commands it
+//! left running in the background, which can take hours: Antigravity 1.6.7,
+//! given a prompt then, begins a response to it at once, the command still
+//! running.
 //! Antigravity 1.5.17 answers the running `session/prompt` at once, as
 //! `end_turn`, and carries on with its work, background commands included,
 //! under the new one, whose reply then ends the turn. The model reads such a
@@ -100,6 +103,10 @@ const FIRST_MODEL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(8);
 /// answer, before the reader is told. It still says so for a moment after a
 /// request was answered, by the reader or for them.
 const UNSHOWN_ANSWER_GRACE: Duration = Duration::from_secs(5);
+/// How long the turn waits only on background commands before the queue goes
+/// in. Antigravity reports a response's calls right after its usage, so until
+/// then the agent may be about to go on by itself.
+const QUEUE_BACKGROUND_GRACE: Duration = Duration::from_secs(1);
 
 fn title_text(value: &Value) -> Option<&str> {
     let title = value.as_str()?;
@@ -610,6 +617,8 @@ struct Turn {
     queue_blocked_at: Option<(u64, QueueHold)>,
     key: String,
     phase: TurnPhase,
+    /// When [`TurnPhase::WaitingOnBackground`] began, while it lasts.
+    background_since: Option<Instant>,
     /// The reader wrote another message since they stopped the turn, so the
     /// queue goes once it has stopped rather than wait for them.
     goes_after_stop: bool,
@@ -2104,6 +2113,7 @@ impl Acp {
             queue_blocked_at: None,
             key: format!("acp-prompt:{}:{}:{id}", self.session_id(), self.process_tag),
             phase: TurnPhase::Working,
+            background_since: None,
             goes_after_stop: false,
             run: RunSlot::default(),
             command: false,
@@ -2312,6 +2322,7 @@ impl Acp {
             .filter(|turn| turn.phase == TurnPhase::WaitingOnBackground)
         {
             turn.phase = TurnPhase::Working;
+            turn.background_since = None;
             events.push(self.activity.status("Working"));
         }
     }
@@ -2339,8 +2350,30 @@ impl Acp {
             && turn.phase == TurnPhase::Working
         {
             turn.phase = TurnPhase::WaitingOnBackground;
+            turn.background_since = Some(Instant::now());
             events.push(self.activity.status(chat::WAITING_ON_BACKGROUND_WORK));
         }
+    }
+
+    /// When the queue goes into the running turn by itself: once the agent,
+    /// having said all it will, waits only on commands it left running. What a
+    /// refusal holds waits for the reader, and a mode or model chosen
+    /// meanwhile goes first, as it does for the next turn.
+    fn queue_goes_at(&self) -> Option<Instant> {
+        let turn = self
+            .turn
+            .as_ref()
+            .filter(|turn| turn.phase == TurnPhase::WaitingOnBackground)?;
+        let goes = self.profile.steers
+            && !self.queue.is_empty()
+            && !self.queue.is_held()
+            && !turn.command
+            && turn.queue_blocked_at.is_none()
+            && !self.awaits_answer()
+            && !self.setting_in_flight
+            && self.settings.is_empty()
+            && self.restart_to.is_none();
+        goes.then_some(turn.background_since? + QUEUE_BACKGROUND_GRACE)
     }
 
     /// Reports which commands the turn waits on, once they change.

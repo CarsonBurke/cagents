@@ -526,6 +526,14 @@ impl Actor {
                     .is_some_and(|at| at <= now)
                     && let Some(step) = self.adapter.observe(now)
                 {
+                    // Messages the adapter held go to the account they were
+                    // written for, as those that begin a turn do.
+                    if step.held_prompt.is_some()
+                        && let Some(scope) = &self.launch_account_scope
+                        && !self.stop.load(Ordering::Acquire)
+                    {
+                        scope.revalidate()?;
+                    }
                     self.provider_step(step)?;
                 }
             }

@@ -130,6 +130,9 @@ impl Runtime {
                 && !self.snapshot.stopping()
                 && self.stop_on_return.is_none()
             {
+                // The agent takes what is queued too, so there is one way
+                // to send, until a mode chosen for the next turn has it wait.
+                true if self.queue_goes_now() => &[PromptMode::Steer],
                 // A message taken back from the queue goes back the way it
                 // was queued unless the other chord says otherwise.
                 true if self.resend == Some(PromptMode::Queue) => {
@@ -141,6 +144,14 @@ impl Runtime {
         } else {
             &[PromptMode::Send]
         }
+    }
+
+    /// Whether the agent takes even what is queued for when it's done: it has
+    /// said all it will until the commands it left running end.
+    pub(super) fn queue_goes_now(&self) -> bool {
+        self.snapshot.waits_on_background_work()
+            && self.snapshot.capabilities.steer
+            && self.permission_mode_from_next_turn().is_none()
     }
 
     /// The control that stops the turn.
