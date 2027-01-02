@@ -217,8 +217,11 @@ impl Cagents {
             sidebar::SelectionRow::Worktree(project, worktree) => {
                 self.row_unfinished_cards(sidebar::ChatRow::Worktree(project, worktree))
             }
+            // A tab speaks for its own chat alone, which may have no row.
             sidebar::SelectionRow::Card(card) => {
-                self.row_unfinished_cards(sidebar::ChatRow::Card(card))
+                let mut cards = self.row_unfinished_cards(sidebar::ChatRow::Card(card));
+                cards.insert(card);
+                cards
             }
             _ => return Task::none(),
         };
@@ -229,6 +232,12 @@ impl Cagents {
             .collect();
         self.settle_cards(&cards);
         self.mark_cards_read(done)
+    }
+
+    /// Whether the chat of `card` left something the person can settle.
+    pub(in crate::app) fn can_mark_done(&self, card: CardId) -> bool {
+        self.unfinished_cards()
+            .any(|(left, fact)| left == card && sidebar::can_be_settled(fact))
     }
 
     /// The person says the chats `cards` show left nothing to do.

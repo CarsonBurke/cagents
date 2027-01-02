@@ -87,21 +87,20 @@ pub use state::ChatPlaces;
 mod worktree_panel;
 #[cfg(test)]
 use context_menus::{file_row_key, new_entry_commands};
-pub use project_list::MARK_DONE_LABEL;
 #[cfg(test)]
 use project_list::{
-    CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand,
-    END_CONTROLS_LEAD, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails,
-    RowStatus, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph, WorktreeIndicator,
-    attention_status, body, build_project_list, card_view, channel_ink, channel_status,
-    channel_view, checkouts_toggle_tooltip, compact_project_identity, context_controls, empty,
-    end_controls_width, error, file_commands, focused_row_probe, folded_contents, header,
-    header_selection, in_progress_section, names_alike_at_the_start, project_channel_command_label,
-    project_grip, project_header_row, project_heading_action, project_identity_row,
-    project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
-    search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
-    worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
-    worktree_status, worktree_tooltip, worktree_view,
+    ChannelContextCommand, ChannelMenuCommand, ContextCommand, END_CONTROLS_LEAD, GlyphTone,
+    NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails, RowStatus, SidebarProjectsProps,
+    StatusTooltip, WorkspaceGlyph, WorktreeIndicator, attention_status, body, build_project_list,
+    card_view, channel_ink, channel_status, channel_view, checkouts_toggle_tooltip,
+    compact_project_identity, context_controls, empty, end_controls_width, error, file_commands,
+    focused_row_probe, folded_contents, header, header_selection, in_progress_section,
+    names_alike_at_the_start, project_channel_command_label, project_grip, project_header_row,
+    project_heading_action, project_identity_row, project_menu_commands, project_scroll,
+    project_view, rail_deletion_badges, row_open, search, search_toggle_lit, titled_label,
+    undrawn_attention, utilities, view_inner, with_new_slot_hint, worktree_accessible_name,
+    worktree_glyph_tone, worktree_group_row, worktree_indicator, worktree_status, worktree_tooltip,
+    worktree_view,
 };
 use project_list::{
     ChannelOffers, FileMenus, Listing, OTHER_FOLDERS, ProjectMenus, WorktreeRowState,
@@ -120,6 +119,7 @@ pub use project_list::{
     push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
+pub use project_list::{MARK_DONE_LABEL, NEW_SLOT_LABEL};
 use project_list::{
     RowGrid, pane_fill, project_identity, window_gestures, with_controls_before_end,
     with_end_controls,
@@ -4276,6 +4276,8 @@ struct NavigationListState {
     /// When the chats of each row outside the channels were last at work, in
     /// Unix milliseconds, once none is.
     row_last_active: BTreeMap<ChatRow, u64>,
+    /// Which pane's row a menu is about; see [`SidebarState::pane_menu`].
+    pane_menu: crate::interaction::MenuSubject<CardId>,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.

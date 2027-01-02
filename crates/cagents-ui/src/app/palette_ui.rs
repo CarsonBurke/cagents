@@ -1,3 +1,4 @@
+use super::pane_actions::PaneAction;
 use super::*;
 use crate::interaction::{Ends, ListStep};
 use cagents_ui_settings::{KeyListener, Listening, PressedKey, Recording};
@@ -2653,6 +2654,14 @@ impl Cagents {
                     {
                         "Remove from workspace"
                     }
+                    Command::ClonePane
+                        if self
+                            .workspace
+                            .focused()
+                            .is_some_and(|card| self.copies_as_new_chat(card)) =>
+                    {
+                        pane_actions::NEW_CHAT_LIKE_THIS
+                    }
                     Command::ToggleTabFocus if self.tab_moves_focus => "Turn off Tab moves focus",
                     Command::ToggleTabFocus => "Turn on Tab moves focus",
                     command if command.assigned_slot().is_some() && !self.slots_shown() => {
@@ -2937,60 +2946,54 @@ impl Cagents {
     /// What the tab menu of `card`, the pane in front, offers that no
     /// shortcut does, while it would do something.
     fn pane_menu_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
-        let mut entries = Vec::new();
-        if let Some(path) = self.pane_path(card) {
-            entries.push((
-                "Copy path".into(),
-                // The folder or file by name: a row has no room for all of it.
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-                    .into(),
-                Message::ChromeUi(chrome_ui::Action::CopyPath(card)),
-            ));
-        }
-        // In the workspace the other panes belong to other places, and the
-        // tab menu doesn't offer to close them either.
         let others = self
-            .workspace
-            .shown()
-            .filter(|other| *other != card)
-            .count();
-        if others > 0 && !self.is_workspace_slot(card) {
-            entries.push((
-                "Close other panes".into(),
+            .strip_place(card)
+            .map_or(0, |(_, shown)| shown.saturating_sub(1));
+        let listed = [
+            (
+                Some(PaneAction::CopyPath),
+                // The folder or file by name: a row has no room for all of it.
+                self.pane_path(card).map_or_else(String::new, |path| {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+            ),
+            (
+                Some(PaneAction::CloseOthers),
                 if others == 1 {
                     "1 pane".to_owned()
                 } else {
                     format!("{others} panes")
-                }
-                .into(),
-                Message::ChromeUi(chrome_ui::Action::CloseOthers(card)),
-            ));
-        }
-        if self.is_workspace_slot(card) {
-            entries.push((
-                "Choose another pane for this slot".into(),
-                "Replace this slot in the workspace".into(),
-                Message::Slots(slots::Action::Pick(slots::Pick::Replace(card))),
-            ));
-            if let Some(label) = self.slot_home_label(card) {
-                entries.push((
-                    label.into(),
-                    "Leave workspace for this pane".into(),
-                    Message::Slots(slots::Action::OpenInChannel(card)),
-                ));
-            }
-        }
-        if let Some(target) = self.chat_fork_target(card) {
-            entries.push((
-                "Fork chat".into(),
-                "Choose where to branch off".into(),
-                Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
-            ));
-        }
-        entries
+                },
+            ),
+            (
+                Some(PaneAction::ChooseAnother),
+                "For this slot of the workspace".to_owned(),
+            ),
+            (
+                Some(PaneAction::OpenInChannel),
+                "Leave workspace for this pane".to_owned(),
+            ),
+            (
+                self.chat_fork_target(card).map(PaneAction::Fork),
+                "Choose where to branch off".to_owned(),
+            ),
+        ];
+        listed
+            .into_iter()
+            .filter_map(|(action, detail)| {
+                let entry = self.pane_entry(card, action?)?;
+                entry.refusal.is_none().then(|| {
+                    (
+                        entry.label.into_owned(),
+                        detail.into(),
+                        widget::menu::Action::message(&entry.does),
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Whether `command` would do something now. One that would not is left
@@ -2999,14 +3002,8 @@ impl Cagents {
     /// [`workspace_widget::ShortcutScope`].
     fn command_can_run(&self, command: Command) -> bool {
         let focused = self.workspace.focused();
-        // Where the pane in front is among those shown, and how many are.
-        let place = || {
-            let position = self
-                .workspace
-                .shown()
-                .position(|card| Some(card) == focused)?;
-            Some((position, self.workspace.shown().count()))
-        };
+        let place = || self.strip_place(focused?);
+        let does = |action| focused.is_some_and(|card| self.can_do(card, action));
         match command {
             Command::ChatAccount | Command::ChatModel | Command::ChatPermissions => {
                 focused.is_some_and(|card| self.chat_control_opens(card, command))
@@ -3017,11 +3014,10 @@ impl Cagents {
             Command::FocusProjectSearch => {
                 sidebar::search_is_reachable(&self.sidebar_model, self.projects_sidebar_mode())
             }
-            Command::RenamePane | Command::CloseFocusedCard => focused.is_some(),
-            Command::EndChat => focused.is_some_and(|card| self.holds_agent(card)),
-            Command::ClonePane => focused
-                .and_then(|card| self.card_state(card))
-                .is_some_and(|card| card.existence.is_open() && !card.kind.is_utility()),
+            Command::RenamePane => does(PaneAction::Rename),
+            Command::CloseFocusedCard => does(PaneAction::Close),
+            Command::EndChat => does(PaneAction::EndChat),
+            Command::ClonePane => does(PaneAction::Duplicate),
             Command::MovePaneLeft
             | Command::FocusAdjacent(crate::workspace::FocusDirection::Left) => {
                 place().is_some_and(|(position, _)| position > 0)

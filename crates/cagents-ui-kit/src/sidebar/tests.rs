@@ -18588,6 +18588,34 @@ fn quiet_pane() -> SidebarCard {
     )
 }
 
+/// The row of a pane in no channel says whose menu a right click asks for;
+/// the window around the sidebar, which knows the pane, answers.
+#[test]
+fn a_right_click_on_a_loose_pane_names_it_for_its_menu() {
+    use cosmic::iced::{Point, advanced::mouse};
+    let pane = quiet_pane();
+    let mut sidebar = Sidebar::roomy();
+    sidebar.model.projects[0].panes.push(pane.clone());
+    // The list draws the panes of a checkout whose row is hidden.
+    sidebar
+        .state
+        .set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
+    let menu = sidebar.state.pane_menu();
+    let (rows, _) = sidebar.attention_frame();
+    let middle = |name: &str| {
+        let [left, top, right, bottom] = rows
+            .iter()
+            .find(|(row, _)| row.contains(name))
+            .unwrap_or_else(|| panic!("{name} in {rows:?}"))
+            .1;
+        Point::new((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0)
+    };
+    sidebar.click(mouse::Button::Left, middle("Fix login"));
+    assert_eq!(menu.get(), None);
+    sidebar.click(mouse::Button::Right, middle("Fix login"));
+    assert_eq!(menu.get(), Some(pane.id));
+}
+
 #[test]
 fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
@@ -25475,7 +25503,6 @@ fn channel_and_pane_rows_open_in_a_new_slot_only_while_the_workspace_shows() {
 #[test]
 fn a_row_says_how_to_open_it_in_a_new_slot_and_its_menu_does_so() {
     let channel = ChannelId::new();
-    let card = CardId::new();
     assert_eq!(with_new_slot_hint(Cow::Borrowed("First"), false), "First");
     assert_eq!(
         with_new_slot_hint(Cow::Borrowed("First"), true),
@@ -25486,10 +25513,6 @@ fn a_row_says_how_to_open_it_in_a_new_slot_and_its_menu_does_so() {
     assert_eq!(
         ChannelContextCommand(channel, false, ChannelMenuCommand::OpenInNewSlot).message(),
         SidebarAction::OpenInNewSlot(SelectionRow::Channel(channel))
-    );
-    assert_eq!(
-        CardContextCommand::OpenInNewSlot(card).message(),
-        SidebarAction::OpenInNewSlot(SelectionRow::Card(card))
     );
 }
 
