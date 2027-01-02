@@ -1318,6 +1318,45 @@ pub(in crate::app) mod tests {
         }
     }
 
+    /// A row that stays, and could go by the time the last editor is resolved,
+    /// still stays: the person confirmed without it.
+    #[test]
+    fn a_row_that_clears_while_an_editor_is_resolved_still_stays() {
+        let (mut app, _, ids) = fixture();
+        let durable = Arc::make_mut(&mut app.durable);
+        let template = durable.cards[0].clone();
+        let [editor, moving] = [CardId::new(), CardId::new()];
+        for (index, card) in [(0, editor), (2, moving)] {
+            let mut state = template.clone();
+            state.id = card;
+            durable.cards.push(state);
+            durable.channels[index].cards.push(card);
+        }
+        app.cards.insert(
+            editor,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(editor))),
+        );
+        app.mark_pane_moving(moving);
+        select(&mut app, &ids[..3]);
+        drop(app.begin_sidebar_group_delete());
+        assert_eq!(staying(&app), 1);
+        drop(app.confirm_sidebar_selection());
+        assert!(app.dialogs.dirty_repository_close.is_some());
+
+        app.shared_views.requested_transfers.clear();
+        drop(app.update(Message::DiscardAndCloseRepository(editor)));
+
+        assert!(app.sidebar_selection_ui.dialog.is_none());
+        assert!(app.sidebar_selection_ui.resolving.is_none());
+        assert!(app.channel_deletion_started(ids[0]));
+        assert!(app.channel_deletion_started(ids[1]));
+        assert!(!app.channel_deletion_started(ids[2]));
+        assert!(
+            (app.durable.channels.iter()).any(|channel| channel.id == ids[2]),
+            "it was listed as staying"
+        );
+    }
+
     #[test]
     fn model_refresh_prunes_removed_rows_without_another_sidebar_click() {
         let (mut app, _, ids) = fixture();
