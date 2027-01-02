@@ -52,6 +52,16 @@ fn tex_delimiters_are_typeset_and_copy_as_written() {
             false
         )]
     );
+    // A price before one is no part of any math.
+    assert_eq!(
+        answer("It costs $5 for \\(x_1\\) of them."),
+        [(
+            "It costs $5 for x_1 of them.".to_owned(),
+            "It costs $5 for \\(x_1\\) of them.".to_owned(),
+            1,
+            false
+        )]
+    );
     assert_eq!(
         answer("The sum\n\\[\n\\sum_{i=1}^n i\n\\]\nis quadratic."),
         [
@@ -125,7 +135,7 @@ fn display_math_over_lines_is_not_read_as_markdown_blocks() {
 #[test]
 fn streamed_tex_delimiters_end_as_the_whole_answer_does() {
     use super::super::markdown_source::Source;
-    let body = "Intro with \\(x_1\\) and a regex \\(.*\\).\n\nThen\n\\[\n- a \\\\\n+ b\n\\]\nafter \\(y\\) end\n\n$$\n# c\n$$\n";
+    let body = "Intro with \\(x_1\\) and a regex \\(.*\\).\n\nThen\n\\[\n- a \\\\\n+ b\n\\]\nafter \\(y\\) end\n\n$$\n# c\n$$\n\nAt $5, \\(z_1\\) too.\n";
     let whole = answer(body);
     for step in [1, 2, 3, 5, 8] {
         let mut source = Source::default();

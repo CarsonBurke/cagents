@@ -508,6 +508,19 @@ fn tex_delimiters_are_handed_over_as_math() {
         ),
         ("\\[ x \\]\n", "$$\\[ x \\]$$\n"),
         ("$5 and $6, then \\(x\\).", "\\$5 and \\$6, then $\\(x\\)$."),
+        // One price alone is closed by no dollar sign after white space.
+        (
+            "At $5 each, \\(r = 5q\\)\n\\(q\\) being how many.",
+            "At $5 each, $\\(r = 5q\\)$\n$\\(q\\)$ being how many.",
+        ),
+        (
+            "It costs $5:\n\\[\na = b\n\\]\n",
+            "It costs $5:\n$$\\[\u{2028}a = b\u{2028}\\]$$\n",
+        ),
+        (
+            "| $5 | \\(x\\) |\n| - | - |\n",
+            "| $5 | $\\(x\\)$ |\n| - | - |\n",
+        ),
     ] {
         assert_eq!(rewrite(body), expected, "{body:?}");
     }
@@ -532,6 +545,7 @@ fn tex_delimiters_are_handed_over_as_math() {
         "See [Avatar](https://en.wikipedia.org/wiki/Avatar_\\(2009_film\\)) now",
         "Open https://x.org/wiki/F_\\(2009_film\\) or [a](\\(x_1\\)).",
         "Costs $5 (\\(x\\)) and more",
+        "Costs $$5 or \\[ x = 1 \\] and more",
         "Match \\([a-z]+\\) or \\(a.*b\\).",
     ] {
         assert_eq!(rewrite(body), body, "{body:?}");

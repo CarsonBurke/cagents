@@ -418,6 +418,8 @@ struct Blocks {
 struct Dollars {
     /// Whether one is left that may yet pair with another.
     open: bool,
+    /// Whether two together are, which pair with any other two.
+    open_display: bool,
     /// How many of those to come belong to math that one of them opened.
     within: usize,
     /// Whether one was escaped. Those after it that open nothing are too, so
@@ -429,10 +431,14 @@ struct Dollars {
 }
 
 impl Dollars {
-    /// Whether math written in TeX's delimiters, handed over in dollar signs,
-    /// could pair with one of them.
-    fn pair(&self) -> bool {
-        self.open || self.within > 0
+    /// Whether math written in TeX's delimiters after `before`, handed over in
+    /// dollar signs, could pair with one of them. The parser closes a single
+    /// one with no sign that starts its line or follows white space.
+    fn pair(&self, before: &str) -> bool {
+        let closes = |last: &u8| !last.is_ascii_whitespace();
+        self.within > 0
+            || self.open_display
+            || (self.open && before.as_bytes().last().is_some_and(closes))
     }
 
     /// Escapes those in `out` that open nothing, so that none of them pairs
@@ -1106,7 +1112,7 @@ fn inline(
                 } else {
                     Closer::Bracket
                 };
-                match math(text, at, closer, prose, dollars.pair()) {
+                match math(text, at, closer, prose, dollars.pair(&text[..at])) {
                     Math::Inline(end) => {
                         // `$\(…\)$` or `$$\[…\]$$`: math, which the parser
                         // knows was written in TeX's delimiters.
@@ -1154,7 +1160,7 @@ fn inline(
                     && bytes.get(at + 1) == Some(&b'$')
                     && bytes.get(at + 2) != Some(&b'$')
                 {
-                    match math(text, at, Closer::Dollars, prose, dollars.pair()) {
+                    match math(text, at, Closer::Dollars, prose, dollars.pair(&text[..at])) {
                         Math::Lines => {
                             out.push_str(&text[copied..]);
                             *display = Some(Display {
@@ -1198,6 +1204,7 @@ fn inline(
                         dollars.escaped = true;
                     } else {
                         dollars.open = true;
+                        dollars.open_display |= bytes.get(at + 1) == Some(&b'$');
                     }
                 }
                 at += 1;
