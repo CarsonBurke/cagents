@@ -236,6 +236,8 @@ mod tests {
             event: crate::github::ReviewEvent::Comment,
             unknown: Some("unresolved receipt".into()),
             sent: None,
+            sending: None,
+            missed: Vec::new(),
             comment: String::new(),
             summary_by: None,
             comment_by: None,

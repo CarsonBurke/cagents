@@ -135,6 +135,30 @@ pub enum Sent {
     Comment,
 }
 
+/// By whom, and when, a write was sent to GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sending {
+    /// The account on GitHub.
+    pub by: String,
+    /// In milliseconds since the Unix epoch, by this computer's clock.
+    pub at_ms: u64,
+    /// It may have been any time before that: an older version sent it, which
+    /// didn't keep when.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undated: bool,
+}
+
+/// A write that turned out not to be on GitHub, whose draft is still here.
+/// GitHub is asked for it once more before the draft is sent again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Missed {
+    pub sent: Sent,
+    pub sending: Sending,
+    /// Whether the person said so, where GitHub didn't tell.
+    #[serde(default)]
+    pub told: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drafts {
     pub composer: Option<Draft>,
@@ -147,6 +171,12 @@ pub struct Drafts {
     /// The draft the write in `unknown` carried, if it did and is known.
     #[serde(default)]
     pub sent: Option<Sent>,
+    /// Of the write in `unknown`. Absent for one a version without this sent.
+    #[serde(default)]
+    pub sending: Option<Sending>,
+    /// One of each draft at most, kept while that says what was sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missed: Vec<Missed>,
     /// What is written in the comment box beneath the description.
     #[serde(default)]
     pub comment: String,
@@ -485,6 +515,8 @@ mod tests {
                 event: crate::github::ReviewEvent::Comment,
                 unknown: None,
                 sent: None,
+                sending: None,
+                missed: Vec::new(),
                 comment: "a".repeat(length),
                 summary_by: None,
                 comment_by: None,
@@ -518,6 +550,8 @@ mod tests {
                 event: crate::github::ReviewEvent::Comment,
                 unknown: None,
                 sent: None,
+                sending: None,
+                missed: Vec::new(),
                 comment: String::new(),
                 summary_by: None,
                 comment_by: None,
@@ -737,6 +771,8 @@ mod draft_durability_tests {
                 event: crate::github::ReviewEvent::Comment,
                 unknown: None,
                 sent: None,
+                sending: None,
+                missed: Vec::new(),
                 comment: text.into(),
                 summary_by: None,
                 comment_by: None,
@@ -774,6 +810,8 @@ mod draft_durability_tests {
             event: crate::github::ReviewEvent::Comment,
             unknown: Some("unresolved receipt".into()),
             sent: None,
+            sending: None,
+            missed: Vec::new(),
             comment: String::new(),
             summary_by: None,
             comment_by: None,
@@ -813,6 +851,8 @@ pub fn assert_draft_protection(store: &dyn Store) {
             event: crate::github::ReviewEvent::Comment,
             unknown: Some("unresolved receipt".into()),
             sent: None,
+            sending: None,
+            missed: Vec::new(),
             comment: String::new(),
             summary_by: None,
             comment_by: None,

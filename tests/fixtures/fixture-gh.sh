@@ -92,7 +92,8 @@
 #   home/.config/fixture-forge-viewed-error  GitHub's words as it refuses to
 #       mark any file viewed or not viewed.
 #   home/.config/fixture-forge-comment-lost  The connection breaks as a comment
-#       on a pull request is sent, and GitHub doesn't get it.
+#       on a pull request is sent. GitHub doesn't get it, unless this says
+#       "made": then only its answer is lost.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
@@ -849,10 +850,12 @@ add_comment() {
         printf 'gh: %s\n' "$refusal" >&2
         exit 1
     fi
-    if [ -f "$config/fixture-forge-comment-lost" ]; then
+    comment_lost() {
         printf 'error connecting to api.github.com: connection reset by peer\n' >&2
         exit 1
-    fi
+    }
+    lost=$config/fixture-forge-comment-lost
+    if [ -f "$lost" ] && ! grep -qw made "$lost"; then comment_lost; fi
     exec 9>>"$config/fixture-forge-create.lock"
     flock 9
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -869,6 +872,7 @@ add_comment() {
                 createdAt: $now, url: "\(.url)#issuecomment-\($count)"}]
             else . end)' "$commented" > "$next"
     mv -- "$next" "$commented"
+    [ ! -f "$lost" ] || comment_lost
     printf '%s\n' '{"data":{"addComment":{"clientMutationId":null}}}'
 }
 

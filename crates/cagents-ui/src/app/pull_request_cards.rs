@@ -417,6 +417,7 @@ impl Cagents {
                             | Discussion::Send
                             | Discussion::HandedOver(_)
                             | Discussion::Finished { .. }
+                            | Discussion::Found { .. }
                             | Discussion::Settle { .. }
                     ),
                 )

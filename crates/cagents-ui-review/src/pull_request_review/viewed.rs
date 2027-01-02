@@ -442,6 +442,7 @@ impl Sender {
                 discussion::Outcome::Refused(message)
                 | discussion::Outcome::Declined(message)
                 | discussion::Outcome::Unsent(message)
+                | discussion::Outcome::Unclear(message)
                 | discussion::Outcome::Unknown(message) => message,
                 discussion::Outcome::Applied => unreachable!(),
             });

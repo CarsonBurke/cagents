@@ -1,6 +1,6 @@
 use super::test_support::*;
 use super::*;
-use crate::github::ReviewDiffSide;
+use crate::github::{ActivityEntry, Happened, PullRequestActivity, ReviewDiffSide};
 use crate::pull_request_review::test_support::{entry, loaded, target};
 
 #[tokio::test]
@@ -314,10 +314,14 @@ mod reanchor_receipt_tests {
     const BODY: &str = "Keep this saved line draft";
 
     pub(super) async fn outputs(task: ActionTask) -> Vec<ReviewAction> {
+        outputs_within(Duration::from_secs(10), task).await
+    }
+
+    pub(super) async fn outputs_within(limit: Duration, task: ActionTask) -> Vec<ReviewAction> {
         let Some(mut stream) = iced::runtime::task::into_stream(task) else {
             return Vec::new();
         };
-        tokio::time::timeout(Duration::from_secs(10), async move {
+        tokio::time::timeout(limit, async move {
             let mut outputs = Vec::new();
             while let Some(effect) = stream.next().await {
                 if let iced::runtime::Action::Output(action) = effect {
@@ -1591,6 +1595,7 @@ fn a_draft_that_was_not_sent_takes_the_keyboard_back() {
         }
         state.discussion.busy = true;
         state.discussion.sent = Some(sent);
+        state.discussion.sending = Some(sending());
         drop(state.update_discussion(Action::Finished {
             generation: state.generation,
             outcome: Outcome::Unknown("reply lost".into()),
@@ -1674,6 +1679,8 @@ fn unknown_write_does_not_offer_an_automatic_retry() {
     let mut state = ready();
     drop(state.update_discussion(Action::Begin(anchor())));
     state.discussion.busy = true;
+    state.discussion.sent = Some(cache::Sent::Composer);
+    state.discussion.sending = Some(sending());
     drop(state.update_discussion(Action::Finished {
         generation: state.generation,
         outcome: Outcome::Unknown("reply lost".into()),
@@ -2984,35 +2991,316 @@ async fn a_refused_edit_keeps_its_text_and_takes_the_comment_as_it_is_now() {
     assert_eq!(state.notice.as_deref(), Some("Comment updated."));
 }
 
-#[test]
-fn an_unanswered_edit_settles_when_github_shows_it() {
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_edit_settles_when_github_shows_it() {
     for (body, arrived) in [("Rename this too\r\n", true), ("Rename this", false)] {
-        let (mut state, _) = editing(" too");
+        let (mut state, api) = editing(" too");
         drop(state.update_discussion(Action::Save));
-        drop(state.update_discussion(Action::Finished {
-            generation: state.generation,
-            outcome: Outcome::Unknown("The connection was lost.".into()),
-        }));
-        let asks = |state: &State| {
-            (state.discussion_notice(false))
-                .map(crate::pull_request_review::tests::element_texts)
-                .is_some_and(|texts| {
-                    (texts.iter()).any(|text| text.starts_with("Your edit may have been saved."))
-                })
-        };
-        assert!(asks(&state));
+        api.conversation.lock().unwrap().threads[0].comments[0].body = body.into();
+        let looking = lose_answer(&mut state);
+        assert!(!asks(&state), "GitHub knows");
 
         state.discussion.drafts_saved = true;
         drop(state.take_effects());
-        let mut read = published_comment();
-        read.threads[0].comments[0].body = body.into();
-        read_discussion(&mut state, read);
+        found(&mut state, looking).await;
+        read_discussion(&mut state, api.conversation.lock().unwrap().clone());
         // The box went from under the keyboard, which goes back to Edit.
         let back = Effect::CatchKeyboard(Some(state.edit_id("comment")));
         assert_eq!(state.take_effects().contains(&back), arrived, "{body}");
-        assert_eq!(asks(&state), !arrived, "{body}");
+        assert!(!asks(&state), "{body}");
         assert_eq!(draft(&state).is_none(), arrived, "{body}");
-        assert_eq!(state.drafts_need_save(), arrived, "{body}");
+        assert!(state.drafts_need_save(), "{body}");
+        let said = state.notice.as_deref().unwrap();
+        assert_eq!(said.contains("your edit is there"), arrived, "{said}");
+        assert_eq!(said.contains("save it again"), !arrived, "{said}");
+    }
+}
+
+fn sending() -> cache::Sending {
+    cache::Sending {
+        by: ready().context.clone().unwrap().viewer,
+        at_ms: crate::live_read::now_ms(),
+        undated: false,
+    }
+}
+
+/// The looking that a lost answer starts.
+fn lose_answer(state: &mut State) -> ActionTask {
+    state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Unknown("The connection was lost.".into()),
+    })
+}
+
+async fn found(state: &mut State, looking: ActionTask) {
+    let found = reanchor_receipt_tests::outputs_within(Duration::from_secs(300), looking)
+        .await
+        .pop();
+    let Some(super::super::Action::Discussion(found @ Action::Found { .. })) = found else {
+        panic!("what GitHub shows: {found:?}");
+    };
+    drop(state.update_discussion(found));
+}
+
+fn notice_texts(state: &State) -> Vec<String> {
+    (state.discussion_notice(false))
+        .map(crate::pull_request_review::tests::element_texts)
+        .unwrap_or_default()
+}
+
+/// Whether the person is asked what became of a write.
+fn asks(state: &State) -> bool {
+    notice_texts(state).iter().any(|text| text == "It's there")
+}
+
+/// Everything that happened on the pull request: each comment by who wrote
+/// it, and how many seconds after `since`.
+fn activity(since: &cache::Sending, comments: &[(&str, i64, &str)]) -> PullRequestActivity {
+    let sent = jiff::Timestamp::from_millisecond(since.at_ms as i64).unwrap();
+    let entries = comments.iter().map(|(by, seconds, body)| ActivityEntry {
+        by: Some((*by).into()),
+        at: (sent + jiff::SignedDuration::from_secs(*seconds)).to_string(),
+        what: Happened::Commented {
+            id: "comment".into(),
+            body: (*body).into(),
+            url: "https://github.com/o/r/pull/1#issuecomment-1".into(),
+            hidden: false,
+        },
+    });
+    PullRequestActivity {
+        head_oid: "a".repeat(40),
+        labels: Vec::new(),
+        assignees: Vec::new(),
+        milestone: None,
+        reviewers: Vec::new(),
+        closes: Vec::new(),
+        checks: Vec::new(),
+        unlisted_checks: 0,
+        entries: entries.collect(),
+        earlier: false,
+    }
+}
+
+/// "Reads well.", posted as the pull request's own comment without an answer
+/// since, and the GitHub it may be on.
+fn lost_comment() -> (State, Arc<ScriptedApi>, ActionTask, cache::Sending) {
+    let (mut state, api) = commented("Reads well.");
+    drop(state.update_discussion(Action::PostComment));
+    assert!(state.discussion.busy);
+    let looking = lose_answer(&mut state);
+    let sending = state.discussion.sending.clone().unwrap();
+    (state, api, looking, sending)
+}
+
+fn answers(api: &ScriptedApi, answers: Vec<Result<PullRequestActivity, &str>>) {
+    *api.activities.lock().unwrap() = (answers.into_iter())
+        .map(|answer| answer.map_err(str::to_owned))
+        .collect();
+    api.activity_calls
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn reads(api: &ScriptedApi) -> usize {
+    api.activity_calls.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_github_lists_late_is_found_and_gone_from_the_box() {
+    let (mut state, api, looking, sending) = lost_comment();
+    let viewer = sending.by.clone();
+    answers(
+        &api,
+        vec![
+            Ok(activity(&sending, &[("someone", 1, "Reads well.")])),
+            Ok(activity(
+                &sending,
+                &[
+                    ("someone", 1, "Reads well."),
+                    (&viewer, 1, "Reads well.\r\n"),
+                ],
+            )),
+        ],
+    );
+    assert!(!asks(&state));
+    assert!(!state.can_mutate_discussion(), "it isn't sent meanwhile");
+    found(&mut state, looking).await;
+    assert_eq!(reads(&api), 2);
+    assert_eq!(state.discussion.comment.text(), "");
+    assert!(state.drafts_need_save());
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("GitHub’s answer was lost, but your comment is there.")
+    );
+}
+
+/// Presses Post once the review is read again, and takes GitHub's answer.
+async fn post_again(state: &mut State, api: &ScriptedApi) {
+    read_discussion(state, api.conversation.lock().unwrap().clone());
+    state.git = Arc::new(RemoteOnly);
+    state.load = LoadState::Ready;
+    let post = state.update_discussion(Action::PostComment);
+    assert!(state.discussion.busy);
+    for answer in reanchor_receipt_tests::outputs(post).await {
+        drop(state.update_inner(answer));
+    }
+}
+
+/// However often it is pressed, and in whichever window, the one before is
+/// looked for, and what GitHub doesn't tell is asked about.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_posted_again_until_it_is_known_not_to_be_there() {
+    let (mut state, api, looking, sending) = lost_comment();
+    answers(&api, vec![Ok(activity(&sending, &[]))]);
+    found(&mut state, looking).await;
+    let drafts = serde_json::to_string(&state.local_drafts()).unwrap();
+    let parked = std::mem::take(&mut state.discussion).into_draft_state();
+    assert_eq!(parked.missed.len(), 1, "gone to another pull request");
+
+    let (mut state, api) = commented("");
+    state.restore_drafts(serde_json::from_str(&drafts).unwrap(), None);
+    for _ in 0..2 {
+        answers(&api, vec![Err("No route to GitHub")]);
+        post_again(&mut state, &api).await;
+        assert_eq!(reads(&api), 1);
+        let said = state.discussion.comment_error.as_deref().unwrap();
+        assert!(said.contains("No route to GitHub"), "{said}");
+    }
+
+    let hour_later = activity(&sending, &[(&sending.by, 3600, "Reads well.")]);
+    answers(&api, vec![Ok(hour_later)]);
+    post_again(&mut state, &api).await;
+    assert!(asks(&state));
+    assert_eq!(state.discussion.sending, Some(sending));
+    assert!(api.comments.lock().unwrap().is_empty());
+    assert_eq!(state.discussion.comment.text(), "Reads well.");
+
+    drop(state.update_discussion(Action::Settle { arrived: false }));
+    post_again(&mut state, &api).await;
+    assert_eq!(api.comments.lock().unwrap().len(), 1);
+    assert_eq!(state.discussion.comment.text(), "");
+    assert!(state.discussion.missed.is_empty());
+}
+
+/// Whoever looked on GitHub, as it can't be read here, isn't held up by that.
+#[tokio::test(start_paused = true)]
+async fn what_the_person_says_is_not_there_is_posted_though_github_cannot_be_read() {
+    let (mut state, api, looking, _) = lost_comment();
+    answers(&api, vec![Err("No route to GitHub")]);
+    found(&mut state, looking).await;
+    assert!(asks(&state));
+    assert!(api.comments.lock().unwrap().is_empty());
+
+    drop(state.update_discussion(Action::Settle { arrived: false }));
+    post_again(&mut state, &api).await;
+    assert_eq!(api.comments.lock().unwrap().len(), 1);
+    assert_eq!(state.discussion.comment.text(), "");
+    assert!(state.discussion.missed.is_empty());
+}
+
+/// It is posted again only when the person says so, and not if it has turned
+/// up by then.
+#[tokio::test(start_paused = true)]
+async fn a_comment_that_is_not_there_can_be_posted_again_but_never_twice() {
+    for turned_up in [false, true] {
+        let (mut state, api, looking, sending) = lost_comment();
+        let viewer = sending.by.clone();
+        answers(&api, vec![Ok(activity(&sending, &[]))]);
+        found(&mut state, looking).await;
+        assert_eq!(reads(&api), 2, "GitHub may list it late");
+        assert_eq!(state.discussion.comment.text(), "Reads well.");
+        assert!(state.notice.as_deref().unwrap().contains("post it again"));
+        assert!(!asks(&state));
+        assert!(api.comments.lock().unwrap().is_empty());
+
+        if turned_up {
+            let late = activity(&sending, &[(&viewer, 2, "Reads well.")]);
+            answers(&api, vec![Ok(late)]);
+        }
+        post_again(&mut state, &api).await;
+        assert_eq!(api.comments.lock().unwrap().len(), usize::from(!turned_up));
+        assert_eq!(state.discussion.comment.text(), "");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_github_that_cannot_be_read_is_said_and_tried_again() {
+    let (mut state, api, looking, sending) = lost_comment();
+    answers(&api, vec![Err("No route to GitHub")]);
+    found(&mut state, looking).await;
+    assert_eq!(reads(&api), 2, "no loop");
+    assert!(asks(&state));
+    let texts = notice_texts(&state);
+    assert!(
+        (texts.iter())
+            .any(|text| text.starts_with("GitHub can’t be read")
+                && text.contains("No route to GitHub")),
+        "{texts:?}"
+    );
+    assert_eq!(state.discussion.comment.text(), "Reads well.");
+
+    let viewer = sending.by.clone();
+    let there = activity(&sending, &[(&viewer, 0, "Reads well.")]);
+    answers(&api, vec![Ok(there)]);
+    let again = state.update_discussion(Action::LookAgain);
+    assert!(!asks(&state), "it is being looked for");
+    found(&mut state, again).await;
+    assert_eq!(reads(&api), 1);
+    assert_eq!(state.discussion.comment.text(), "");
+}
+
+/// A window opened later, or beside the one that sent it, looks once it has
+/// read the review.
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_is_looked_for_once_the_review_is_read_again() {
+    let (state, _, _, sending) = lost_comment();
+    let drafts: Option<cache::Drafts> =
+        serde_json::from_str(&serde_json::to_string(&state.local_drafts()).unwrap()).unwrap();
+    for (secs_ago, older, reads_made) in [(0, false, 2), (600, false, 1), (600, true, 1)] {
+        let (mut restored, api) = commented("");
+        let mut drafts = drafts.clone().unwrap();
+        let mut sending = sending.clone();
+        sending.at_ms -= secs_ago * 1000;
+        // Released versions saved neither who sent it nor when.
+        drafts.sending = (!older).then(|| sending.clone());
+        sending.undated = older;
+        restored.restore_drafts(Some(drafts), None);
+        restored.date_lost_write(&sending.by, sending.at_ms);
+        assert_eq!(restored.discussion.sending.as_ref(), Some(&sending));
+        answers(&api, vec![Ok(activity(&sending, &[]))]);
+        let looking = restored.look_for_lost_write();
+        drop(restored.look_for_lost_write());
+        found(&mut restored, looking).await;
+        assert_eq!(reads(&api), reads_made, "{secs_ago}");
+        assert_eq!(restored.discussion.unknown, None);
+        assert_eq!(restored.discussion.comment.text(), "Reads well.");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_approval_is_found_and_only_its_kind_counts() {
+    for (state_there, arrived) in [("APPROVED", true), ("COMMENTED", false)] {
+        let (mut state, api) = commented("");
+        write_summary(&mut state, "Good");
+        drop(state.update_discussion(Action::Event(ReviewEvent::Approve)));
+        drop(state.update_discussion(Action::PrepareSubmit));
+        drop(state.update_discussion(Action::ConfirmSubmit));
+        let looking = lose_answer(&mut state);
+        let sending = state.discussion.sending.clone().unwrap();
+        let mut there = activity(&sending, &[(&sending.by, 1, "")]);
+        there.entries[0].what = Happened::Reviewed {
+            id: "review".into(),
+            state: crate::github::RemoteValue(state_there.into()),
+            body: "Good".into(),
+            url: "https://github.com/o/r/pull/1#pullrequestreview-1".into(),
+            comments: 0,
+            hidden: false,
+        };
+        answers(&api, vec![Ok(there)]);
+        found(&mut state, looking).await;
+        assert_eq!(state.discussion.summary.text().is_empty(), arrived);
+        assert!(state.discussion.confirmation.is_none());
+        let said = state.notice.as_deref().unwrap();
+        assert_eq!(said.contains("your review is there"), arrived, "{said}");
     }
 }
 
@@ -3336,6 +3624,8 @@ fn a_lost_submission_closes_the_popover_over_its_warning() {
     drop(state.update_discussion(Action::ToggleReview));
     state.discussion.busy = true;
     state.discussion.submitting = true;
+    state.discussion.sent = Some(cache::Sent::Summary);
+    state.discussion.sending = Some(sending());
     drop(state.update_discussion(Action::Finished {
         generation: state.generation,
         outcome: Outcome::Unknown("lost".into()),
@@ -4004,6 +4294,10 @@ fn a_comment_that_was_not_posted_stays_in_the_box() {
     assert!(!state.discussion.asking);
     assert_eq!(state.discussion.comment.text(), "Reads well.");
 
+    drop(state.update_discussion(Action::Found {
+        generation: state.generation,
+        found: Found::Unread("No route to GitHub".into()),
+    }));
     // It isn't on GitHub, so it is still here to post.
     let pressed = crate::pull_request_review::tests::press_named(
         || state.discussion_notice(false).expect("a lost answer"),
@@ -4043,12 +4337,13 @@ fn checking_github_clears_only_the_draft_that_was_sent() {
     let mut restored = ready();
     restored.restore_drafts(drafts, None);
     assert!(!restored.can_mutate_discussion());
+    restored.discussion.lookup = Lookup::Unread("No route to GitHub".into());
     let notice = || restored.discussion_notice(false).expect("a lost answer");
     let texts = crate::pull_request_review::tests::element_texts(notice());
     assert!(
         texts
             .iter()
-            .any(|text| text.starts_with("Your comment may have been posted.")),
+            .any(|text| text.contains("whether your comment was posted")),
         "{texts:?}"
     );
     let pressed = crate::pull_request_review::tests::press_named(notice, "Open on GitHub");

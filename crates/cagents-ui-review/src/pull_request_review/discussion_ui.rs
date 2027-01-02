@@ -1,5 +1,6 @@
 //! Shared discussion state and widgets for the workspace and standalone editor.
 use super::discussion::{Anchor, Authority, Mutation, Outcome};
+use super::lost_answer::{self, Found, Lookup, Missed, Search, Sought};
 use super::*;
 use crate::github::{
     PullRequestConversation, PullRequestReviewThread, ReviewEvent, SubmitReviewRequest,
@@ -116,8 +117,14 @@ pub enum Action {
         generation: u64,
         outcome: Outcome,
     },
-    /// The person looked for the write GitHub never answered, and whether it
-    /// is there.
+    /// What GitHub shows of the write whose answer was lost.
+    Found {
+        generation: u64,
+        found: Found,
+    },
+    /// Looks for it once more.
+    LookAgain,
+    /// The person says whether it is there, which GitHub couldn't.
     Settle {
         arrived: bool,
     },
@@ -238,7 +245,8 @@ struct FileThreads {
     unresolved: usize,
 }
 
-const COMMENT_UPDATED: &str = "Comment updated.";
+const AS_IT_IS: &str =
+    "GitHub didn’t confirm your last review change. This is the review as GitHub has it now.";
 
 /// What a write to GitHub tells the reader.
 #[derive(Clone, Copy)]
@@ -290,7 +298,7 @@ impl From<&Mutation> for Write {
             ),
             Mutation::Edit { .. } => (
                 "Your edited comment is still being saved. Try again once it's done.",
-                COMMENT_UPDATED,
+                "Comment updated.",
             ),
             Mutation::Delete { .. } => (
                 "Your comment is still being deleted. Try again once it's gone.",
@@ -321,8 +329,11 @@ impl From<&Mutation> for Write {
 
 // What something else has to wait for. Each of these is also said away from
 // the review, whose files can be hidden, and the button it names with them.
+/// Waits for [`Action::Found`].
+const LOOKING: &str =
+    "cagents is checking whether your last review change reached GitHub. Try again once it's done.";
 /// Waits for [`Action::Settle`].
-const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question on the pull request's page.";
+const UNCONFIRMED: &str = "It isn't known whether your last review change reached GitHub. The pull request's page says more, and can check again.";
 /// What to say when the pull request changed under a draft at `destination`,
 /// and the button that brings the draft up to the latest changes.
 fn moved_draft(destination: &Destination) -> (&'static str, &'static str) {
@@ -426,6 +437,17 @@ pub(super) struct DiscussionState {
     /// The write in flight, or the last one.
     write: Write,
     unknown: Option<String>,
+    /// Who sent that write, and when.
+    sending: Option<cache::Sending>,
+    /// What it asked for, where that is none of the drafts.
+    asked: Option<Sought>,
+    /// How far finding out what became of `unknown` is.
+    lookup: Lookup,
+    /// Whether this window sent the last write, and so knows that nothing
+    /// waits for its answer any more once it is `unknown`.
+    sent_here: bool,
+    /// The writes that turned out not to be on GitHub.
+    missed: Vec<Missed>,
     pub(super) loading: bool,
     /// A write may have changed the pending comments since they were read.
     rewritten: bool,
@@ -522,6 +544,11 @@ impl Default for DiscussionState {
             discard_from_composer: false,
             write: Write::default(),
             unknown: None,
+            sending: None,
+            asked: None,
+            lookup: Lookup::default(),
+            sent_here: false,
+            missed: Vec::new(),
             loading: false,
             rewritten: false,
             drafts_saved: true,
@@ -557,6 +584,7 @@ impl DiscussionState {
             review_open: self.review_open,
             drafts_saved: self.drafts_saved,
             parked_draft,
+            missed: self.missed,
             cache_version: self.cache_version,
             cache_text: self.cache_text,
             ..Self::default()
@@ -823,6 +851,9 @@ impl State {
             event: self.discussion.event,
             unknown: self.discussion.unknown.clone(),
             sent: self.discussion.unknown.as_ref().and(self.discussion.sent),
+            sending: (self.discussion.unknown.as_ref())
+                .and_then(|_| self.discussion.sending.clone()),
+            missed: self.missed_drafts(),
             comment: self.discussion.comment.text(),
             summary_by: written_by(&self.discussion.summary, &self.discussion.summary_by)
                 .map(str::to_owned),
@@ -856,6 +887,7 @@ impl State {
         self.discussion.event = drafts.event;
         self.discussion.unknown = drafts.unknown;
         self.discussion.sent = drafts.sent;
+        self.discussion.sending = drafts.sending;
         self.discussion.composer = drafts.composer.map(|draft| Composer {
             authority: Authority {
                 target,
@@ -871,6 +903,16 @@ impl State {
             markdown: Arc::default(),
             fences: crate::code_fence::Fences::default(),
         });
+        self.discussion.sent_here = false;
+        self.discussion.lookup = Lookup::Due;
+        self.discussion.missed = (drafts.missed.into_iter())
+            .filter_map(|missed| {
+                Some(Missed {
+                    search: self.search(self.drafted(missed.sent)?, missed.sending)?,
+                    told: missed.told,
+                })
+            })
+            .collect();
     }
 
     /// Takes a summary or comment without an account for `viewer`'s, and has
@@ -896,8 +938,8 @@ impl State {
             Some("A pull request is still being checked out. Try again once it's done.")
         } else if self.discussion.busy {
             Some(self.discussion.write.sending)
-        } else if self.discussion.unknown.is_some() {
-            Some(UNCONFIRMED)
+        } else if let Some(unsettled) = self.unsettled() {
+            Some(unsettled)
         } else if (self.discussion.has_local_work() && self.cache.is_none())
             || self.waits_for_draft()
             || self.parked_discussions.iter().any(|(_, discussion)| {
@@ -999,8 +1041,8 @@ impl State {
         }
         let message = if self.discussion.busy {
             Some(self.discussion.write.sending)
-        } else if self.discussion.unknown.is_some() {
-            Some(UNCONFIRMED)
+        } else if let Some(unsettled) = self.unsettled() {
+            Some(unsettled)
         } else if self.waits_for_draft() {
             Some(self.unsaved_draft())
         } else {
@@ -1299,32 +1341,220 @@ impl State {
         !text.trim().is_empty() && !discussion::same_text(&text, original)
     }
 
-    /// Whether GitHub shows the edit whose answer was lost.
-    fn edit_arrived(&self) -> bool {
-        let discussion = &self.discussion;
-        discussion.unknown.is_some()
-            && discussion.sent == Some(cache::Sent::Composer)
-            && (discussion.composer.as_ref()).is_some_and(|composer| {
-                matches!(&composer.destination, Destination::Edit(id)
-                if self.comment(id).is_some_and(|(_, comment)| {
-                    discussion::same_text(&comment.body, &composer.content.text())
-                }))
-            })
+    /// Why something else has to wait while it isn't known what became of the
+    /// last write.
+    fn unsettled(&self) -> Option<&'static str> {
+        self.discussion.unknown.as_ref()?;
+        Some(match self.discussion.lookup {
+            Lookup::Due | Lookup::Looking => LOOKING,
+            Lookup::Unread(_) | Lookup::Unclear(_) => UNCONFIRMED,
+        })
     }
 
-    /// Takes the answer to a write GitHub never confirmed.
-    fn settle_write(&mut self, arrived: bool) {
+    /// What the last write would have put on GitHub, if that is still known.
+    fn sought(&self) -> Option<Sought> {
+        match self.discussion.sent {
+            Some(draft) => self.drafted(draft),
+            None => self.discussion.asked.clone(),
+        }
+    }
+
+    /// What sending `draft` as it is now would put on GitHub.
+    fn drafted(&self, draft: cache::Sent) -> Option<Sought> {
+        let discussion = &self.discussion;
+        Some(match draft {
+            cache::Sent::Comment => Sought::Comment {
+                body: discussion.comment.text(),
+            },
+            cache::Sent::Summary => Sought::Review {
+                id: match &discussion.asked {
+                    Some(Sought::Review { id, .. }) => id.clone(),
+                    _ => None,
+                },
+                event: discussion.event,
+                body: discussion.summary.text(),
+            },
+            cache::Sent::Composer => {
+                let composer = discussion.composer.as_ref()?;
+                let body = composer.content.text();
+                match composer.destination.clone() {
+                    Destination::Line(anchor) => Sought::Thread {
+                        path: anchor.path,
+                        on: Some((anchor.side, anchor.line)),
+                        body,
+                    },
+                    Destination::File(path) => Sought::Thread {
+                        path,
+                        on: None,
+                        body,
+                    },
+                    Destination::Reply(thread) => Sought::Reply { thread, body },
+                    Destination::Edit(comment) => Sought::Edit { comment, body },
+                }
+            }
+        })
+    }
+
+    fn search(&self, sought: Sought, sending: cache::Sending) -> Option<Search> {
+        let target = self.target.as_ref()?;
+        Some(Search {
+            key: PullRequestKey::new(target.repository.clone(), target.pull_request.number).ok()?,
+            sought,
+            sending,
+        })
+    }
+
+    fn lost_write(&self) -> Option<Search> {
+        self.search(self.sought()?, self.discussion.sending.clone()?)
+    }
+
+    /// Whether `missed` is the write last sent, or the one being sent.
+    fn is_missed(&self, missed: &Missed) -> bool {
+        (self.sought()).is_some_and(|sought| sought.is_same(&missed.search.sought))
+    }
+
+    /// What is saved of the writes that weren't on GitHub.
+    fn missed_drafts(&self) -> Vec<cache::Missed> {
+        let mut saved: Vec<cache::Missed> = Vec::new();
+        for missed in &self.discussion.missed {
+            let Some(sent) = missed.search.sought.draft() else {
+                continue;
+            };
+            let unchanged =
+                (self.drafted(sent)).is_some_and(|sought| sought.is_same(&missed.search.sought));
+            if unchanged && !saved.iter().any(|saved| saved.sent == sent) {
+                saved.push(cache::Missed {
+                    sent,
+                    sending: missed.search.sending.clone(),
+                    told: missed.told,
+                });
+            }
+        }
+        saved
+    }
+
+    /// Looks on GitHub for the write whose answer was lost.
+    fn look_for_write(&mut self) -> ActionTask {
+        let Some(search) = self.lost_write() else {
+            if self.discussion.sent.is_some() {
+                let why = "When it was sent isn’t known any more. Is it there?";
+                self.discussion.lookup = Lookup::Unclear(why.into());
+                return ActionTask::none();
+            }
+            // No text goes with it, and the review was just read: whatever
+            // became of it shows.
+            self.settle_write(false, false);
+            self.mark_draft_cache_dirty();
+            self.notice = Some(AS_IT_IS.into());
+            return ActionTask::none();
+        };
+        self.discussion.lookup = Lookup::Looking;
+        let turns_up = search.may_turn_up_for(self.discussion.sent_here);
+        let generation = self.generation;
+        let found = lost_answer::search(
+            search,
+            turns_up,
+            Arc::clone(&self.api),
+            self.cancellation.clone(),
+        );
+        ActionTask::perform(
+            async move {
+                super::Action::Discussion(Action::Found {
+                    generation,
+                    found: found.await,
+                })
+            },
+            |action| action,
+        )
+    }
+
+    /// Looks for a write whose answer was lost, now that GitHub answers. Once
+    /// that failed it waits for the person, whose buttons would go each time.
+    pub(super) fn look_for_lost_write(&mut self) -> ActionTask {
+        if self.discussion.lookup == Lookup::Due
+            && self.discussion.unknown.is_some()
+            && !self.discussion.busy
+        {
+            self.look_for_write()
+        } else {
+            ActionTask::none()
+        }
+    }
+
+    /// Takes a write whose sender and time weren't saved with it as sent by
+    /// `viewer` some time before the drafts were last saved.
+    pub(super) fn date_lost_write(&mut self, viewer: &str, saved_ms: u64) {
+        if self.discussion.unknown.is_some() && self.discussion.sending.is_none() {
+            self.discussion.sending = Some(cache::Sending {
+                by: viewer.to_owned(),
+                at_ms: saved_ms,
+                undated: true,
+            });
+        }
+    }
+
+    /// What GitHub turned out to have of a write, in the words of what it was.
+    fn said_of_write(&self, arrived: bool) -> Option<String> {
+        let (what, again) = match self.sought()? {
+            Sought::Comment { .. } | Sought::Thread { .. } => ("comment", "post"),
+            Sought::Reply { .. } => ("reply", "post"),
+            Sought::Edit { .. } => ("edit", "save"),
+            Sought::Review { .. } => ("review", "submit"),
+            // The offer to undo it says so.
+            Sought::Delete { .. } if arrived => return None,
+            Sought::Delete { .. } | Sought::Discard { .. } | Sought::Resolve { .. } => {
+                return Some(if arrived {
+                    self.discussion.write.applied.into()
+                } else {
+                    "GitHub doesn’t have your last review change. Try it again.".into()
+                });
+            }
+        };
+        Some(if arrived {
+            format!("GitHub’s answer was lost, but your {what} is there.")
+        } else {
+            format!("Your {what} isn’t on GitHub. It’s still here, so you can {again} it again.")
+        })
+    }
+
+    /// Takes the answer to a write GitHub never confirmed, which the person
+    /// may have `told`.
+    fn settle_write(&mut self, arrived: bool, told: bool) {
         self.discussion.unknown = None;
+        self.discussion.lookup = Lookup::Due;
+        let mut missed = std::mem::take(&mut self.discussion.missed);
+        if arrived {
+            missed.retain(|missed| !self.is_missed(missed));
+        } else if let Some(search) = self.lost_write() {
+            let mut same = false;
+            for missed in &mut missed {
+                if missed.search.sought.is_same(&search.sought) {
+                    missed.told = told;
+                    // The first of several that were lost may still turn up.
+                    same |= !missed.search.sought.is_moved(&search.sought);
+                }
+            }
+            if !same {
+                missed.push(Missed { search, told });
+            }
+        }
+        self.discussion.missed = missed;
+        self.discussion.sending = None;
+        let asked = self.discussion.asked.take();
         // Only the draft that was sent can be on GitHub.
         match self.discussion.sent.take().filter(|_| arrived) {
             Some(cache::Sent::Composer) => self.discussion.composer = None,
             Some(cache::Sent::Summary) => {
                 self.discussion.summary = text_editor::Content::new();
+                self.discussion.event = ReviewEvent::Comment;
             }
             Some(cache::Sent::Comment) => {
                 self.discussion.comment = text_editor::Content::new();
             }
             None => {}
+        }
+        if arrived && matches!(asked, Some(Sought::Review { .. })) {
+            self.discussion.event = ReviewEvent::Comment;
         }
         self.discussion.confirmation = None;
     }
@@ -1356,8 +1586,8 @@ impl State {
             Some("Wait for the review to finish loading")
         } else if self.discussion.busy {
             Some(self.discussion.write.sending)
-        } else if self.discussion.unknown.is_some() {
-            Some("Check the last review change on GitHub and continue first")
+        } else if let Some(unsettled) = self.unsettled() {
+            Some(unsettled)
         } else {
             None
         }
@@ -1392,6 +1622,7 @@ impl State {
         let drafts = snapshot.drafts.as_mut()?;
         drafts.unknown = Some("GitHub hadn't answered yet.".into());
         drafts.sent = self.discussion.sent;
+        drafts.sending = self.discussion.sending.clone();
         snapshot.drafts_changed = true;
         snapshot.drafts_version = Some(uuid::Uuid::new_v4().to_string());
         Some((cache, snapshot))
@@ -1416,6 +1647,23 @@ impl State {
             }
             Mutation::Delete { .. } | Mutation::Discard { .. } | Mutation::Resolve { .. } => None,
         };
+        self.discussion.asked = Sought::besides_drafts(&mutation);
+        self.discussion.sending = Some(cache::Sending {
+            by: authority.context.viewer.clone(),
+            at_ms: crate::live_read::now_ms(),
+            undated: false,
+        });
+        self.discussion.sent_here = true;
+        let sought = self.sought();
+        // Each with whether it was sent on another line.
+        let missed: Vec<(Missed, bool)> = (self.discussion.missed.iter())
+            .filter(|missed| self.is_missed(missed))
+            .map(|missed| {
+                let moved =
+                    (sought.as_ref()).is_some_and(|sought| sought.is_moved(&missed.search.sought));
+                (missed.clone(), moved)
+            })
+            .collect();
         let receipt = self.discussion.sent.and_then(|_| self.receipt());
         if let Some((_, snapshot)) = &receipt {
             self.discussion.receipt = snapshot.drafts_version.clone();
@@ -1449,6 +1697,24 @@ impl State {
                             .and_then(|order| cache.save(&snapshot, &order))
                     {
                         return Outcome::Unsent(error);
+                    }
+                    for (missed, moved) in missed {
+                        let unclear = match missed.search.look(api.as_ref(), &cancellation) {
+                            Found::There if !moved => return Outcome::Applied,
+                            Found::There => lost_answer::ELSEWHERE.into(),
+                            Found::Unclear(why) => why,
+                            Found::Absent => continue,
+                            // The person has looked for themselves.
+                            Found::Unread(_) if missed.told => continue,
+                            Found::Unread(why) => {
+                                return Outcome::Refused(format!(
+                                    "GitHub can’t be read to make sure this isn’t there already, so it wasn’t sent again. {why}"
+                                ));
+                            }
+                        };
+                        if !missed.told {
+                            return Outcome::Unclear(unclear);
+                        }
                     }
                     discussion::execute(
                         api.as_ref(),
@@ -1610,13 +1876,6 @@ impl State {
                             // Else it would be refused once more after a restart.
                             self.mark_draft_cache_dirty();
                         }
-                        if self.edit_arrived() {
-                            let opener = self.writing_opener();
-                            self.settle_write(true);
-                            self.effects.push(Effect::CatchKeyboard(opener));
-                            self.mark_draft_cache_dirty();
-                            self.notice = Some(COMMENT_UPDATED.into());
-                        }
                         self.effects.extend(self.discussion.returns_to.take());
                         // GitHub never said whether this one was deleted.
                         if !self.discussion.busy
@@ -1673,6 +1932,9 @@ impl State {
                     && !matches!(outcome, Outcome::Applied);
                 match outcome {
                     Outcome::Applied => {
+                        let mut missed = std::mem::take(&mut self.discussion.missed);
+                        missed.retain(|missed| !self.is_missed(missed));
+                        self.discussion.missed = missed;
                         if self.discussion.sent == Some(cache::Sent::Composer) {
                             self.discussion.composer = None;
                         }
@@ -1744,11 +2006,23 @@ impl State {
                         }
                         self.notice = Some(message)
                     }
-                    // Every review write is blocked until this is resolved,
-                    // and its resolution lives in the pane's notice slot.
+                    // Every review write is blocked until GitHub says what
+                    // became of it, and the pane's notice slot says so.
                     Outcome::Unknown(message) => {
                         self.discussion.review_open = false;
                         self.discussion.unknown = Some(message);
+                        self.discussion.lookup = Lookup::Due;
+                    }
+                    // What is asked about is the one sent before.
+                    Outcome::Unclear(why) => {
+                        self.discussion.review_open = false;
+                        self.discussion.unknown = Some(why.clone());
+                        self.discussion.lookup = Lookup::Unclear(why);
+                        let missed = (self.discussion.missed.iter())
+                            .find(|missed| !missed.told && self.is_missed(missed));
+                        self.discussion.sending =
+                            missed.map(|missed| missed.search.sending.clone());
+                        self.mark_draft_cache_dirty();
                     }
                 }
                 if writing
@@ -1762,6 +2036,11 @@ impl State {
                     // The question it was confirmed in is answered.
                     let submit = self.question_ids.submit.clone();
                     self.effects.push(Effect::CatchKeyboard(Some(submit)));
+                }
+                // The review is read again once this is settled.
+                if self.discussion.unknown.is_some() {
+                    self.effects.extend(returns_to);
+                    return self.look_for_lost_write();
                 }
                 let shown = if commented {
                     self.follow_comment()
@@ -1787,11 +2066,71 @@ impl State {
                 self.load_started = None;
                 return shown;
             }
+            Action::Found { generation, found } => {
+                if generation != self.generation || self.discussion.lookup != Lookup::Looking {
+                    return ActionTask::none();
+                }
+                let arrived = match found {
+                    Found::There => true,
+                    Found::Absent => false,
+                    Found::Unclear(why) => {
+                        self.discussion.lookup = Lookup::Unclear(why);
+                        return ActionTask::none();
+                    }
+                    Found::Unread(why) => {
+                        self.discussion.lookup = Lookup::Unread(why);
+                        return ActionTask::none();
+                    }
+                };
+                self.mark_draft_cache_dirty();
+                let commented = arrived && self.discussion.sent == Some(cache::Sent::Comment);
+                let opener = self.writing_opener();
+                let said = self.said_of_write(arrived);
+                let writing = self.discussion.composer.is_some();
+                self.settle_write(arrived, false);
+                // Nobody pressed anything, so nothing is gone to.
+                let returns_to = (writing && self.discussion.composer.is_none())
+                    .then_some(Effect::CatchKeyboard(opener));
+                let shown = if commented {
+                    self.follow_comment()
+                } else {
+                    ActionTask::none()
+                };
+                let load = self.refresh();
+                if self.is_reading() {
+                    self.discussion.returns_to = returns_to;
+                } else {
+                    self.effects.extend(returns_to);
+                }
+                if said.is_some() {
+                    self.notice = said;
+                    self.notice_survives_load = Some(self.load_generation);
+                }
+                return ActionTask::batch([shown, load]);
+            }
+            Action::LookAgain if !self.discussion.busy && self.discussion.unknown.is_some() => {
+                // The button goes while it is looked for.
+                self.effects.push(Effect::ReturnKeyboard(None));
+                if self.discussion.sent.is_some() || self.discussion.asked.is_some() {
+                    return self.look_for_write();
+                }
+                // The review itself shows whatever became of it.
+                let load = self.refresh();
+                self.discussion.lookup = if self.is_reading() {
+                    Lookup::Due
+                } else {
+                    Lookup::Unread((self.read_limit()).map_or_else(
+                        || "Try again in a moment.".to_owned(),
+                        |limit| limit.to_string(),
+                    ))
+                };
+                return load;
+            }
             Action::Settle { arrived } if !self.discussion.busy => {
                 self.mark_draft_cache_dirty();
                 let opener = self.writing_opener();
                 let sent = self.discussion.sent;
-                self.settle_write(arrived);
+                self.settle_write(arrived, true);
                 let returns_to = (arrived && sent == Some(cache::Sent::Composer))
                     .then(|| Effect::CatchKeyboard(opener.clone()));
                 let mut shown = ActionTask::none();
@@ -2443,6 +2782,7 @@ impl State {
                             Outcome::Refused(message)
                             | Outcome::Declined(message)
                             | Outcome::Unsent(message)
+                            | Outcome::Unclear(message)
                             | Outcome::Unknown(message),
                         ) => {
                             return self.reread_pending(message);
@@ -2462,6 +2802,7 @@ impl State {
                 }
             }
             Action::Settle { .. }
+            | Action::LookAgain
             | Action::ToggleReview
             | Action::CloseReview
             | Action::DismissReview(_)
@@ -3651,60 +3992,68 @@ impl State {
     }
 
     /// A write whose outcome was lost blocks every other review write until
-    /// the reader has compared the draft with GitHub, so it is shown with the
-    /// pane's notices rather than inside a surface that may be closed.
+    /// it is known, so it is shown with the pane's notices rather than inside
+    /// a surface that may be closed. The person is asked only for what GitHub
+    /// doesn't say.
     pub(super) fn discussion_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
-        let message = self.discussion.unknown.as_ref()?;
-        let what = match self.discussion.sent {
-            Some(cache::Sent::Comment) => "Your comment may have been posted. Is it on GitHub?",
-            Some(cache::Sent::Composer)
-                if (self.discussion.composer.as_ref()).is_some_and(|composer| {
-                    matches!(composer.destination, Destination::Edit(_))
-                }) =>
-            {
-                "Your edit may have been saved. Is it on GitHub?"
-            }
-            Some(cache::Sent::Composer) => {
-                "Your review comment may have been posted. Is it on GitHub?"
-            }
-            Some(cache::Sent::Summary) => "Your review may have been submitted. Is it on GitHub?",
-            None => "Your last review change may have reached GitHub. Check there, then continue.",
+        self.discussion.unknown.as_ref()?;
+        let what = match self.sought() {
+            Some(Sought::Comment { .. } | Sought::Thread { .. }) => "your comment was posted",
+            Some(Sought::Reply { .. }) => "your reply was posted",
+            Some(Sought::Edit { .. }) => "your edit was saved",
+            Some(Sought::Review { .. }) => "your review was submitted",
+            _ => "your last review change reached GitHub",
         };
-        // What isn't there stays here, to be sent again.
-        let answers: &[(&str, bool)] = match self.discussion.sent {
-            Some(_) => &[("It's there", true), ("It isn't there", false)],
-            None => &[("I checked GitHub; continue", true)],
+        let unread = match (&self.load, &self.discussion.lookup) {
+            (_, Lookup::Unread(why)) => Some(why),
+            (LoadState::Failed(why), Lookup::Due) => Some(why),
+            (_, Lookup::Due) if !self.is_reading() => self.read_error.as_ref(),
+            _ => None,
         };
-        let on_github = self.target.as_ref().map(|target| {
-            crate::ui_controls::button::quiet("Open on GitHub").on_press_maybe(
-                (!modal_open)
-                    .then(|| Action::OpenLink(target.pull_request.url.as_str().to_owned())),
-            )
-        });
-        let element: Element<'_, Action> = widget::column::with_children(vec![
-            design::caption(format!("{what}\n{message}"))
-                .live(Live::Polite)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into(),
-            widget::row::with_capacity(3)
-                .push_maybe(on_github)
-                .extend(answers.iter().map(|(label, arrived)| {
-                    crate::ui_controls::button::quiet(*label)
-                        .on_press_maybe(
-                            (!modal_open && !self.discussion.busy)
-                                .then_some(Action::Settle { arrived: *arrived }),
-                        )
-                        .into()
+        let said = match (unread, &self.discussion.lookup) {
+            (Some(why), _) => format!(
+                "GitHub can’t be read, so cagents doesn’t know whether {what}. Is it there?\n{why}"
+            ),
+            (None, Lookup::Unclear(why)) => {
+                format!("cagents can’t tell whether {what}. {why}")
+            }
+            (None, _) => format!("GitHub’s answer was lost. Checking whether {what}…"),
+        };
+        let asks = unread.is_some() || matches!(self.discussion.lookup, Lookup::Unclear(_));
+        let ready = |action| (!modal_open && !self.discussion.busy).then_some(action);
+        let quiet = crate::ui_controls::button::quiet::<Action>;
+        let answers = asks.then(|| {
+            widget::row::with_capacity(4)
+                .push(quiet("Check again").on_press_maybe(ready(Action::LookAgain)))
+                .push_maybe(self.target.as_ref().map(|target| {
+                    let url = target.pull_request.url.as_str().to_owned();
+                    quiet("Open on GitHub").on_press_maybe(ready(Action::OpenLink(url)))
                 }))
+                .push(quiet("It's there").on_press_maybe(ready(Action::Settle { arrived: true })))
+                .push(
+                    quiet("It isn't there")
+                        .on_press_maybe(ready(Action::Settle { arrived: false })),
+                )
                 .spacing(space::S)
                 .wrap()
-                .into(),
-        ])
-        .spacing(space::XS)
-        .padding(Padding::from([space::XS, list::icon_x()]))
-        .into();
+        });
+        let class = if asks {
+            design::warning_text
+        } else {
+            design::secondary_text
+        };
+        let element: Element<'_, Action> = widget::column::with_capacity(2)
+            .push(
+                design::caption(said)
+                    .live(Live::Polite)
+                    .class(cosmic::theme::Text::Custom(class))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .width(Length::Fill),
+            )
+            .push_maybe(answers)
+            .spacing(space::XS)
+            .padding(Padding::from([space::XS, list::icon_x()]))
+            .into();
         Some(element.map(|action| self.review_action(action)))
     }
 
@@ -4864,6 +5213,7 @@ pub mod test_support {
     pub fn unconfirm(state: &mut State) {
         state.discussion.sent = Some(cache::Sent::Comment);
         state.discussion.unknown = Some("The connection was lost.".into());
+        state.discussion.lookup = Lookup::Unread("The connection was lost.".into());
     }
 }
 
