@@ -1017,9 +1017,10 @@ impl Cagents {
         typed: impl Fn(SettingsField) -> bool,
     ) {
         let (before, after) = (
-            previous.keyboard_shortcuts.actions(),
-            self.settings.keyboard_shortcuts.actions(),
+            previous.keyboard_shortcuts.as_listed(),
+            self.settings.keyboard_shortcuts.as_listed(),
         );
+        let (before, after) = (before.actions(), after.actions());
         for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
             if before[index] != after[index]
                 && !typed(field)

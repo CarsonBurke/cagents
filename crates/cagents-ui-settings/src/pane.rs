@@ -3379,7 +3379,10 @@ mod keyboard_table_tests {
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         for width in [360.0, 640.0] {
             let mut heights = std::collections::BTreeSet::new();
-            for field in SettingsField::SHORTCUTS {
+            for field in SettingsField::SHORTCUTS
+                .into_iter()
+                .filter(|field| *field != SettingsField::ShortcutOpenWorktrees)
+            {
                 let action = field.shortcut_action().unwrap();
                 let value = draft.shortcut_value(action).unwrap();
                 let row = keyboard_page::shortcut_row(value, field, None, &KeyListener::default());
@@ -4212,31 +4215,35 @@ mod keyboard_table_tests {
         assert!(!shown(&settings));
     }
 
-    /// Candidates has two shortcuts, each a row whose keys can be changed or
-    /// removed, one under the other.
+    /// Candidates is one row with every key that opens it, those the settings
+    /// file has under either name.
     #[test]
-    fn both_candidates_shortcuts_are_listed_together() {
-        let names = announced(SettingsCategory::Keyboard, "", DictationSettings::default())
-            .into_iter()
-            .map(|control| control.name)
-            .collect::<Vec<_>>();
-        let second = names
-            .iter()
-            .position(|name| name.contains("Candidates, second shortcut"))
-            .unwrap_or_else(|| panic!("{names:#?}"));
-        let first = names
-            .iter()
-            .position(|name| {
-                name.contains("Candidates") && !name.contains("Candidates, second shortcut")
-            })
-            .unwrap_or_else(|| panic!("{names:#?}"));
-        assert!(first < second, "{names:#?}");
-        let listed = SettingsField::shortcuts_in_display_order().collect::<Vec<_>>();
-        let at = listed
-            .iter()
-            .position(|field| *field == SettingsField::ShortcutOpenCandidates)
-            .unwrap();
-        assert_eq!(listed[at + 1], SettingsField::ShortcutOpenWorktrees);
+    fn candidates_has_one_row_with_all_its_keys() {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.open_candidates = vec!["Ctrl+Alt+J".into()];
+        settings.keyboard_shortcuts.open_worktrees = vec!["Ctrl+Alt+L".into()];
+        let names: Vec<_> = announced_from(
+            &settings,
+            SettingsCategory::Keyboard,
+            "",
+            DictationSettings::default(),
+        )
+        .into_iter()
+        .map(|control| control.name)
+        .collect();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| *name == "Add shortcut for Candidates")
+                .count(),
+            1,
+            "{names:#?}"
+        );
+        let draft = SettingsDraft::from_settings(&settings);
+        assert_eq!(
+            draft.shortcut_value(workspace_widget::GlobalShortcut::OpenCandidates),
+            Some("Ctrl+Alt+J, Ctrl+Alt+L")
+        );
     }
 
     /// Someone who knows a row by its older name still finds it.
@@ -4249,7 +4256,7 @@ mod keyboard_table_tests {
             ("Don't ask", "Choose chat permissions"),
             ("don’t ask", "Choose chat permissions"),
             ("dontAsk", "Choose chat permissions"),
-            ("open worktrees", "Candidates, second shortcut"),
+            ("open worktrees", "Candidates"),
         ] {
             let controls = announced(
                 SettingsCategory::Keyboard,
