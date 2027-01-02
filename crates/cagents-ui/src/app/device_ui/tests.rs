@@ -4053,7 +4053,11 @@ fn a_commit_message_from_the_old_dialog_moves_to_source_control() {
         5,
         "one may be for the project that wasn't read yet"
     );
-    read(&mut app, nested, "/remote/project/nested");
+    drop(app.device_project_loaded(nested, 1, Err(disconnected("reset"))));
+    assert_eq!(app.unsent_text().device_commits.len(), 5, "nor while lost");
+    // One that can't be read keeps its own.
+    let failed = ReadFailure::Failed("No permission".into());
+    drop(app.device_project_loaded(nested, 1, Err(failed)));
     let back = app.unsent_text();
     let waiting = [
         elsewhere,

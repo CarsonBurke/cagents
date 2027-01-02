@@ -1055,12 +1055,17 @@ impl Cagents {
             if project.kind != ProjectKind::Git || self.project_elsewhere(project.id) {
                 continue;
             }
-            // Until a project is read, its rows are only what was saved.
             if project.primary.is_none() {
-                if project.unreachable.is_none() {
+                if project.unreachable.is_none()
+                    || self.device_ui.disconnected.contains(&project.id)
+                {
                     return Task::none();
                 }
-                continue;
+                // It can't be read, so it has the checkouts last known, and
+                // a message for one of them isn't another project's.
+                if project.worktrees.is_empty() {
+                    checkouts.push(worktree_ui::project_main_checkout(project));
+                }
             }
             checkouts.extend(project.worktrees.iter().map(|row| row.path.clone()));
         }
