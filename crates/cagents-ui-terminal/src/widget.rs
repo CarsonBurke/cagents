@@ -788,6 +788,13 @@ impl<'a> SelectionGrid<'a> {
             .is_some_and(|row| row.wrapped)
     }
 
+    /// Whether a cell is the one [`blank_before_wide`] tells of.
+    fn blank_before_wide(self, row: u64, column: usize) -> bool {
+        row.checked_sub(self.offset)
+            .and_then(|index| usize::try_from(index).ok())
+            .is_some_and(|index| blank_before_wide(self.rows, index, column))
+    }
+
     /// Last occupied display cell, including the tail of a wide grapheme.
     fn content_end(self, row: u64) -> Option<u16> {
         let cells = self.cells(row)?;
@@ -944,6 +951,23 @@ impl<'a> SelectionGrid<'a> {
     }
 }
 
+/// Whether a cell is the last of a broken line's row, left blank because the
+/// wide character that goes on in the next row needed two: nothing the program
+/// printed, so neither a space to copy nor the end of a link.
+fn blank_before_wide(rows: &[Arc<RowSnapshot>], row: usize, column: usize) -> bool {
+    let wide = |cell: &CellSnapshot| unicode_width::UnicodeWidthStr::width(cell.text.as_str()) > 1;
+    let Some(broken) = rows.get(row).filter(|row| row.wrapped) else {
+        return false;
+    };
+    column + 1 == broken.cells.len()
+        && broken.cells[column].text.is_empty()
+        // That of a wide character's second half is blank too.
+        && !(column > 0 && wide(&broken.cells[column - 1]))
+        && rows
+            .get(row + 1)
+            .is_none_or(|next| next.cells.first().is_some_and(wide))
+}
+
 /// The punctuation a double click keeps inside one word. What a user reaches
 /// for in an agent's terminal is a path, a flag, a package name or a
 /// `file:line` reference, none of which survive a word rule that stops at
@@ -1083,10 +1107,11 @@ fn selection_text(grid: SelectionGrid<'_>, span: (SelectionCell, SelectionCell))
                 text.push_str(cell.text.as_str());
                 covered_until =
                     column + unicode_width::UnicodeWidthStr::width(cell.text.as_str()).max(1);
-            } else if column >= covered_until {
+            } else if column >= covered_until && !grid.blank_before_wide(row, column) {
                 // Cursor-addressed TUIs can leave untouched cells between
-                // words. Those are spaces; only wide-grapheme tails are
-                // omitted, otherwise copying would join separate words.
+                // words. Those are spaces; only wide-grapheme tails, and the
+                // cell one that didn't fit left behind, are omitted, otherwise
+                // copying would join separate words.
                 text.push(' ');
             }
         }

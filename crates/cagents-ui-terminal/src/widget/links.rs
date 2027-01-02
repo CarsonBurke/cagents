@@ -1,5 +1,5 @@
 //! Hit testing reads only the hovered token, never the terminal history or disk.
-use super::{RenderSnapshot, RowSnapshot};
+use super::{RenderSnapshot, RowSnapshot, blank_before_wide};
 use cagents::document_link::{RANGE_DASHES, line_fragment, names_file, range_start};
 use std::{path::Path, sync::Arc};
 
@@ -91,10 +91,12 @@ fn next(rows: &[Arc<RowSnapshot>], (row, column): Position) -> Option<Position> 
     }
 }
 
-fn boundary(row: &RowSnapshot, column: usize) -> bool {
+fn boundary(rows: &[Arc<RowSnapshot>], (at, column): Position) -> bool {
+    let row = &rows[at];
     let cell = &row.cells[column];
     cell.style.invisible
         || (cell.text.is_empty()
+            && !blank_before_wide(rows, at, column)
             && !(column > 0
                 && unicode_width::UnicodeWidthStr::width(row.cells[column - 1].text.as_str()) > 1))
         || cell
@@ -367,13 +369,13 @@ pub(super) fn at(snapshot: &RenderSnapshot, row: usize, column: u16, cwd: &Path)
             }
         }
     }
-    if boundary(line, hovered.1) {
+    if boundary(rows, hovered) {
         return None;
     }
     let mut first = hovered;
     let mut length = 1;
     while let Some(position) = previous(rows, first) {
-        if boundary(&rows[position.0], position.1) {
+        if boundary(rows, position) {
             break;
         }
         length += 1;
@@ -390,7 +392,7 @@ pub(super) fn at(snapshot: &RenderSnapshot, row: usize, column: u16, cwd: &Path)
             return None;
         }
         match next(rows, position) {
-            Some(next) if !boundary(&rows[next.0], next.1) => position = next,
+            Some(next) if !boundary(rows, next) => position = next,
             _ => break,
         }
     }
