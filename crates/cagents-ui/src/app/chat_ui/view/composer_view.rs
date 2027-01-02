@@ -130,8 +130,8 @@ impl Runtime {
                 && !self.snapshot.stopping()
                 && self.stop_on_return.is_none()
             {
-                // The agent takes what is queued too, so there is one way
-                // to send, until a mode chosen for the next turn has it wait.
+                // The agent takes what is queued too, so one way to send is
+                // offered, until a mode chosen for the next turn has it wait.
                 true if self.queue_goes_now() => &[PromptMode::Steer],
                 // A message taken back from the queue goes back the way it
                 // was queued unless the other chord says otherwise.

@@ -619,6 +619,9 @@ struct Turn {
     phase: TurnPhase,
     /// When [`TurnPhase::WaitingOnBackground`] began, while it lasts.
     background_since: Option<Instant>,
+    /// Only messages steered into the turn ended that wait, and the agent has
+    /// shown no work since: if it refuses them, the turn still waits.
+    steered_from_wait: bool,
     /// The reader wrote another message since they stopped the turn, so the
     /// queue goes once it has stopped rather than wait for them.
     goes_after_stop: bool,
@@ -2114,6 +2117,7 @@ impl Acp {
             key: format!("acp-prompt:{}:{}:{id}", self.session_id(), self.process_tag),
             phase: TurnPhase::Working,
             background_since: None,
+            steered_from_wait: false,
             goes_after_stop: false,
             run: RunSlot::default(),
             command: false,
@@ -2176,7 +2180,13 @@ impl Acp {
         } else {
             self.queue_changed(step);
         }
+        let from_wait = self.turn.as_ref().is_some_and(|turn| {
+            turn.steered_from_wait || turn.phase == TurnPhase::WaitingOnBackground
+        });
         self.at_work(&mut step.events);
+        if let Some(turn) = &mut self.turn {
+            turn.steered_from_wait = from_wait;
+        }
     }
 
     /// A model response began after the messages steered into the turn
@@ -2316,11 +2326,11 @@ impl Acp {
     /// for an answer.
     fn at_work(&mut self, events: &mut Vec<Event>) {
         self.clear_unshown_answer(events);
-        if let Some(turn) = self
-            .turn
-            .as_mut()
-            .filter(|turn| turn.phase == TurnPhase::WaitingOnBackground)
-        {
+        let Some(turn) = &mut self.turn else {
+            return;
+        };
+        turn.steered_from_wait = false;
+        if turn.phase == TurnPhase::WaitingOnBackground {
             turn.phase = TurnPhase::Working;
             turn.background_since = None;
             events.push(self.activity.status("Working"));
@@ -2675,6 +2685,7 @@ impl Acp {
                 UnshownAnswer::TellAt(Instant::now() + UNSHOWN_ANSWER_GRACE)
             });
         }
+        let still_waits = turn.steered_from_wait && refused_steer && !waiting_answer;
         // Antigravity may answer only one of several prompts after
         // session/cancel. The first exact cancellation confirms the Stop.
         if cancelling && outcome_kind == Kind::Cancelled {
@@ -2699,6 +2710,8 @@ impl Acp {
         }) && let Some(result) = turn.latest_result.take()
         {
             self.end_turn(result.request, result.outcome, step);
+        } else if still_waits && self.steered.is_empty() {
+            self.awaits_background(&mut step.events);
         }
     }
 

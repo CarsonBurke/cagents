@@ -3734,12 +3734,14 @@ impl Runtime {
         // A composer that can't send now keeps the binding too: Enter then
         // says why at the composer, rather than break the line of a draft
         // that is waiting, or do nothing.
+        // The Shift chord queues also where the agent takes the queue at
+        // once: the host knows what may still hold it.
         let key_submit = (
             modes.first().copied(),
             modes
                 .get(1)
-                .or_else(|| modes.first().filter(|_| self.queue_goes_now()))
                 .copied()
+                .or_else(|| self.queue_goes_now().then_some(PromptMode::Queue))
                 .filter(|_| !changes_plan),
         );
         // The composer grows with the draft rather than holding a fixed pane:

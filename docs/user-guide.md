@@ -3090,7 +3090,8 @@ older one they wait and are sent together when the turn ends.
 
 When Antigravity has nothing left to do but wait for a command it runs in the
 background, it takes every message at once, also what you queued for when it's done.
-The command keeps running.
+The command keeps running. If you've changed its permissions for the next turn, what
+you queued waits for that turn.
 
 From Claude Code 2.1.354, a message sent this way doesn't wait for one long shell
 command either: after a few seconds the command goes on in the background, Claude

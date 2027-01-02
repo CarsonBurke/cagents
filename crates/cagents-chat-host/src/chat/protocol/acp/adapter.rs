@@ -776,7 +776,7 @@ impl Adapter for Acp {
             // waiting only on background commands.
             self.awaits_background(&mut step.events);
         }
-        if self.queue_goes_at().is_some_and(|at| at <= now) {
+        if self.queue_goes_midturn(now) {
             let queued = self.queue.take_all();
             self.steer(queued, false, &mut step);
         }
@@ -788,6 +788,18 @@ impl Adapter for Acp {
             step.events.push(Event::Waiting(true));
         }
         (!step.events.is_empty()).then_some(step)
+    }
+
+    fn queue_goes_midturn(&self, now: Instant) -> bool {
+        self.queue_goes_at().is_some_and(|at| at <= now)
+    }
+
+    fn hold_midturn_queue(&mut self) {
+        if let Some(turn) = &mut self.turn {
+            let latest = turn.requests.last().copied();
+            turn.queue_blocked_at
+                .get_or_insert((latest.unwrap_or(turn.first_request), QueueHold::Other));
+        }
     }
 
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {

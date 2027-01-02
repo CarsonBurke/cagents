@@ -4188,7 +4188,11 @@ fn a_queue_refused_while_the_turn_waits_is_not_sent_again_by_itself() {
         &session,
         json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
     );
-    acp.receive(usage.clone()).unwrap();
+    assert_eq!(
+        statuses(&refused),
+        [(true, chat::WAITING_ON_BACKGROUND_WORK)],
+        "the turn still waits on the command alone"
+    );
     acp.command(send("and the size?", PromptMode::Queue))
         .unwrap();
     assert_eq!(acp.observation_deadline(), None);
@@ -4211,6 +4215,30 @@ fn a_queue_refused_while_the_turn_waits_is_not_sent_again_by_itself() {
     says(&mut acp, &session, "Going on.");
     acp.receive(usage).unwrap();
     assert_eq!(prompt_texts(only_write(&queue_goes(&mut acp))), ["status?"]);
+}
+
+/// Messages that may not go to the account stay queued for the reader, and the
+/// turn runs on to its own reply.
+#[test]
+fn a_queue_held_back_while_the_turn_waits_stays_for_the_reader() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (run, asked) = run_turn(&mut acp);
+    acp.command(send("status?", PromptMode::Queue)).unwrap();
+    waits_on_a_command(&mut acp, &session);
+    let due = acp.observation_deadline().unwrap();
+    assert!(!acp.queue_goes_midturn(due - Duration::from_millis(1)));
+    assert!(acp.queue_goes_midturn(due));
+    acp.hold_midturn_queue();
+    assert!(!acp.queue_goes_midturn(due));
+    assert!(acp.observe(due).is_none());
+    assert_eq!(acp.observation_deadline(), None);
+    let ended = acp
+        .receive(reply(&asked, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(run_ends(&[&ended], run), [Kind::Succeeded]);
+    assert_eq!(queue_texts(&acp), ["status?"]);
+    assert!(!acp.queued_turn_pending());
 }
 
 /// The queue stays where it is while the turn is stopped, runs a command or

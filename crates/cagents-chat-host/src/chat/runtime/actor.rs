@@ -520,20 +520,15 @@ impl Actor {
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
+                if self.adapter.queue_goes_midturn(now) {
+                    self.admit_midturn_queue(stdin_closed.is_some());
+                }
                 if self
                     .adapter
                     .observation_deadline()
                     .is_some_and(|at| at <= now)
                     && let Some(step) = self.adapter.observe(now)
                 {
-                    // Messages the adapter held go to the account they were
-                    // written for, as those that begin a turn do.
-                    if step.held_prompt.is_some()
-                        && let Some(scope) = &self.launch_account_scope
-                        && !self.stop.load(Ordering::Acquire)
-                    {
-                        scope.revalidate()?;
-                    }
                     self.provider_step(step)?;
                 }
             }
@@ -2576,6 +2571,23 @@ impl Actor {
                 receipts.outcomes.pop_front();
             }
             receipts.outcomes.push_back((request, outcome));
+        }
+    }
+
+    /// Checks that queued messages may go into the running turn, as those that
+    /// begin one are checked. What may not go stays queued for the reader, and
+    /// the turn, with the commands it waits on, runs on.
+    fn admit_midturn_queue(&mut self, stdin_closed: bool) {
+        if stdin_closed || self.stop.load(Ordering::Acquire) {
+            self.adapter.hold_midturn_queue();
+        } else if let Some(scope) = &self.launch_account_scope
+            && let Err(message) = scope.revalidate()
+        {
+            self.adapter.hold_midturn_queue();
+            self.apply(Event::Error {
+                message,
+                fatal: false,
+            });
         }
     }
 
