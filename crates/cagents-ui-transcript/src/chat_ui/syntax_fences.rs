@@ -757,7 +757,7 @@ impl WorkerFences {
         }
         // Reopening a suffix may leave some of its earlier keys in the new
         // suffix. Keep their blocks, and any still used by the prefix.
-        for key in removed {
+        for &key in &removed {
             if index.occurrences.get(&key) == Some(&0) {
                 index.occurrences.remove(&key);
                 Arc::make_mut(&mut self.blocks).remove(&key);
