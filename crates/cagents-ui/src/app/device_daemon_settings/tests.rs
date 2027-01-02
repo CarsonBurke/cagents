@@ -316,6 +316,44 @@ fn only_what_the_device_made_is_called_saved() {
     assert!(app.settings_ui.feedback.is_none());
 }
 
+/// What is entered while the device is read again after an unconfirmed change
+/// is not "saved" before it was asked for, and isn't dropped on leaving.
+#[test]
+fn text_entered_while_the_device_is_read_again_is_still_asked_for() {
+    let (mut app, _directory) = device_window();
+    answered(&mut app, &there());
+    let field = SettingsField::WorkStaleAfterDays;
+    enter(&mut app, field, "8");
+    answer(&mut app, Err(Unanswered::Unreached("slow".into())));
+    enter(&mut app, field, "9");
+    assert_eq!(asked(&app), Some(&Request::Read));
+    assert!(matches!(
+        app.settings_ui.feedback,
+        Some(SettingsFeedback::Pending)
+    ));
+    drop(app.update(Message::SelectSettingsCategory(
+        SettingsCategory::Appearance,
+    )));
+    answered(&mut app, &there());
+    assert_eq!(
+        asked(&app),
+        Some(&Request::Change(Change::WorkStaleAfterDays(9)))
+    );
+    assert!(
+        state(&app).asking.failed.is_none(),
+        "what became of the earlier value is of no interest"
+    );
+
+    // Where it can't be asked, the text stays and its row says so.
+    enter(&mut app, field, "10");
+    answer(&mut app, Err(Unanswered::Unreached("slow".into())));
+    answer(&mut app, Err(Unanswered::Unreached("gone".into())));
+    assert!(app.settings_ui.invalid[&field].contains("wasn’t saved on amd"));
+    drop(app.update(Message::SelectSettingsCategory(SettingsCategory::Projects)));
+    answered(&mut app, &there());
+    assert!(shows(&app, "../there", "10"));
+}
+
 #[test]
 fn a_device_too_old_to_be_asked_changes_nothing_here() {
     let (mut app, _directory) = device_window();

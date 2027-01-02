@@ -30,6 +30,11 @@ pub(super) trait Question: Clone + PartialEq + std::fmt::Debug + Send + 'static 
 
     fn answered(number: u64, result: Result<Self::Reply, Unanswered>) -> Message;
 
+    /// Whether making this change settles what became of `earlier`.
+    fn replaces(&self, _earlier: &Self) -> bool {
+        false
+    }
+
     /// What is said of a change that `device` refused.
     fn refused(_device: &str, refusal: String) -> String {
         refusal
@@ -44,6 +49,8 @@ pub(super) struct Asking<Q: Question> {
     pub(super) pending: Option<(Q, CancellationToken)>,
     /// Changes asked for while another was under way.
     next: VecDeque<Q>,
+    /// Those of them that the device can no longer be asked for.
+    dropped: Vec<Q>,
     pub(super) failed: Option<Failed<Q>>,
 }
 
@@ -77,6 +84,7 @@ impl<Q: Question> Asking<Q> {
             number: 0,
             pending: None,
             next: VecDeque::new(),
+            dropped: Vec::new(),
             failed: None,
         }
     }
@@ -192,12 +200,22 @@ impl<Q: Question> Asking<Q> {
     /// Asks for the next change, as far as the device still takes any.
     fn go_on(&mut self) -> Task<Message> {
         if !matches!(self.shown, Shown::Known(_)) {
-            self.next.clear();
+            self.dropped.extend(self.next.drain(..));
         }
         match self.next.pop_front() {
-            Some(request) => self.ask(request),
+            Some(request) => {
+                self.failed
+                    .take_if(|failed| request.replaces(&failed.request));
+                self.ask(request)
+            }
             None => Task::none(),
         }
+    }
+
+    /// The changes that were to follow and that the device was never asked
+    /// for, once.
+    pub(super) fn take_dropped(&mut self) -> Vec<Q> {
+        std::mem::take(&mut self.dropped)
     }
 
     fn fail(&mut self, request: Q, message: String) {
@@ -225,22 +243,23 @@ impl<Q: Question> Asking<Q> {
 
     fn abandon(&mut self) {
         self.cancel();
-        self.next.clear();
+        self.dropped.extend(self.next.drain(..));
     }
 
+    /// Whether a change is under way or still to be asked for.
     pub(super) fn changing(&self) -> bool {
-        matches!(&self.pending, Some((request, _)) if *request != Q::READ)
+        self.unconfirmed_changes().next().is_some()
     }
 
     /// Reads it when it comes into view, and drops it when it can no longer be
     /// vouched for.
     pub(super) fn settle(&mut self, visible: bool, out_of_reach: bool) -> Task<Message> {
         if out_of_reach {
-            if self.changing()
-                && let Some((request, cancel)) = self.pending.take()
-            {
+            if let Some((request, cancel)) = self.pending.take() {
                 cancel.cancel();
-                self.unconfirmed(request);
+                if request != Q::READ {
+                    self.unconfirmed(request);
+                }
             }
             self.abandon();
             self.shown = Shown::Lost;

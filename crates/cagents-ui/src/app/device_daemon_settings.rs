@@ -39,6 +39,10 @@ impl Question for Request {
         }
     }
 
+    fn replaces(&self, earlier: &Self) -> bool {
+        field_of(self) == field_of(earlier)
+    }
+
     fn answered(number: u64, result: Result<Reply, Unanswered>) -> Message {
         Message::DeviceDaemonSettings(Action::Answered { number, result })
     }
@@ -57,6 +61,14 @@ impl State {
             asking: Asking::new(device),
             draft: SettingsDraft::from_settings(&AppSettings::default()),
         }
+    }
+
+    /// What is said of text that the device was never asked to save.
+    fn not_saved(&self) -> String {
+        format!(
+            "This wasn’t saved on {}. Enter it again.",
+            self.asking.device()
+        )
     }
 
     /// The device's settings once it has made the changes it was asked for.
@@ -141,6 +153,7 @@ impl Cagents {
             Action::Retry => state.asking.retry(),
         };
         let saved = state.asking.failed.is_none() && matches!(state.asking.shown, Shown::Known(_));
+        self.keep_dropped_text();
         self.redraft_device_daemon_settings();
         self.refresh_settings_feedback();
         if !saved {
@@ -174,12 +187,30 @@ impl Cagents {
         };
         let changing = state.asking.changing();
         let task = state.asking.settle(visible, out_of_reach);
-        if changing && !state.asking.changing() {
+        let lost = changing && !state.asking.changing();
+        self.keep_dropped_text();
+        if lost {
             // The device went out of reach with the change.
             self.refresh_settings_feedback();
             self.settings_ui.dismiss_saved();
         }
         task
+    }
+
+    /// Keeps text that was to be saved after another change, when the device
+    /// could no longer be asked, and says so on its row.
+    fn keep_dropped_text(&mut self) {
+        let Some(state) = &mut self.settings_ui.device_daemon_settings else {
+            return;
+        };
+        for request in state.asking.take_dropped() {
+            if let Some(field) = field_of(&request)
+                // What is typed since is still to be saved.
+                && !self.settings_ui.pending.contains_key(&field)
+            {
+                self.settings_ui.invalid.insert(field, state.not_saved());
+            }
+        }
     }
 
     /// Whether the device this window works with holds `field`, which is then
@@ -205,11 +236,7 @@ impl Cagents {
         let Some(wanted) = state.wanted() else {
             // The device was lost while this was typed. The text stays, and
             // its row says so once there is one again.
-            let reason = format!(
-                "This wasn’t saved on {}. Enter it again.",
-                state.asking.device()
-            );
-            self.settings_ui.invalid.insert(field, reason);
+            self.settings_ui.invalid.insert(field, state.not_saved());
             self.refresh_settings_feedback();
             return Some(Task::none());
         };

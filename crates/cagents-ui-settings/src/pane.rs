@@ -1866,11 +1866,12 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("interface scale zoom text ui_scale"),
                     toggle(
                         SettingsField::ShowStatusBar,
-                        match context.device {
-                            Some(device) => {
-                                format!("Usage limits, the load of {device} and your devices.")
-                            }
-                            None => "Usage limits, this computer’s load and your devices.".into(),
+                        // Saved here, so it doesn't name the device, as those
+                        // that are saved there do.
+                        if context.device.is_some() {
+                            "Usage limits, the load of this window’s device and your devices."
+                        } else {
+                            "Usage limits, this computer’s load and your devices."
                         },
                         draft.show_status_bar,
                     )
