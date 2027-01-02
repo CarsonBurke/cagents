@@ -14,6 +14,7 @@ use crate::model::{CardId, ProjectId, ProjectState, WorkspaceState, WorktreeStat
 use crate::session::SessionRuntime;
 use crate::settings::{self, AppSettings};
 use crate::sidebar::{self, ActiveWorktreeKey};
+use crate::workspace::StripPlace;
 
 use super::{
     DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, WindowFrame, context_sections,
@@ -320,6 +321,15 @@ pub(super) struct WindowView {
     /// the one that shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) slots_offset: Option<f32>,
+    /// The places of the offsets above by their panes, as the widths can
+    /// differ when they are read. Absent from a window saved before this was
+    /// kept. See [`strip_place`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) worktree_places: HashMap<PathBuf, StripPlace>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) channel_places: HashMap<crate::model::ChannelId, StripPlace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) slots_place: Option<StripPlace>,
     /// What only another version of cagents knows of this view; see
     /// [`Whole`].
     #[serde(skip)]
@@ -343,22 +353,66 @@ impl WindowView {
     }
 
     /// Has the strip it shows, that of the `slots` or else the channel's or the
-    /// worktree's, scrolled to `offset`.
+    /// worktree's, resting at `place`.
     pub(super) fn scroll_strip(
         &mut self,
         slots: bool,
         channel: Option<crate::model::ChannelId>,
         worktree: Option<&Path>,
-        offset: f32,
+        place: StripPlace,
     ) {
         if slots {
-            self.slots_offset = Some(offset);
+            self.slots_offset = Some(place.offset);
+            self.slots_place = Some(place);
         } else if let Some(channel) = channel {
-            self.channel_offsets.insert(channel, offset);
+            self.channel_offsets.insert(channel, place.offset);
+            self.channel_places.insert(channel, place);
         } else if let Some(worktree) = worktree {
-            self.worktree_offsets.insert(worktree.to_owned(), offset);
+            self.worktree_offsets
+                .insert(worktree.to_owned(), place.offset);
+            self.worktree_places.insert(worktree.to_owned(), place);
         }
     }
+}
+
+/// The place saved with `offset`. An earlier version moves the offset alone and
+/// leaves the place it doesn't know, which then is of another offset and out
+/// of date.
+pub(super) fn strip_place(offset: f32, saved: Option<&StripPlace>) -> StripPlace {
+    saved
+        .copied()
+        .filter(|place| place.offset == offset)
+        .unwrap_or(StripPlace { offset, pane: None })
+}
+
+/// [`strip_place`] for each of `offsets`.
+pub(super) fn strip_places<K: Clone + Eq + std::hash::Hash>(
+    offsets: &HashMap<K, f32>,
+    saved: &HashMap<K, StripPlace>,
+) -> HashMap<K, StripPlace> {
+    offsets
+        .iter()
+        .map(|(key, &offset)| (key.clone(), strip_place(offset, saved.get(key))))
+        .collect()
+}
+
+/// The offsets of `places`, which earlier versions read.
+pub(super) fn strip_offsets<K: Clone + Eq + std::hash::Hash>(
+    places: &HashMap<K, StripPlace>,
+) -> HashMap<K, f32> {
+    places
+        .iter()
+        .map(|(key, place)| (key.clone(), place.offset))
+        .collect()
+}
+
+pub(super) fn hash_strip_place(place: &StripPlace, stamp: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    place.offset.to_bits().hash(stamp);
+    place
+        .pane
+        .map(|pane| (pane.card, pane.fraction.to_bits(), pane.whole))
+        .hash(stamp);
 }
 
 /// A view as it is saved: with what an earlier or a later version wrote in it

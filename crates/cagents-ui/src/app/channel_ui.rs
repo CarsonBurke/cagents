@@ -4191,8 +4191,59 @@ impl Cagents {
         }
         let withdrawn = self.withdrawn_channel_automation_panes(id, &self.workspace_model);
         self.detach_withdrawn_channel_automation_panes(id, &withdrawn);
+        if removal == Removal::Unused {
+            self.keep_shown_new_chat(id);
+        }
         let outliving = self.panes_outliving_channel(id, &self.workspace_model, removal);
         self.retire_peer_channel(id, outliving, removal)
+    }
+
+    /// Goes on in a channel like `id`, which another window found empty and
+    /// retired, where this window shows a new chat in it. Such a chat is
+    /// published nowhere until something is written, so no other window can
+    /// tell that someone is there. Nothing on screen changes.
+    fn keep_shown_new_chat(&mut self, id: ChannelId) {
+        if self.durable.active_channel != Some(id)
+            || self.channel_retiring(id)
+            || self.slots_shown()
+            || self.workspace_write_held()
+        {
+            return;
+        }
+        let Some(left) = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            // One of a linked worktree may have gone with the worktree.
+            .filter(|channel| {
+                channel.checkout.is_none()
+                    && channel
+                        .cards
+                        .iter()
+                        .any(|&card| self.chat_is_unused_default(card))
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let Some(next) = self.create_channel(left.project_id, left.title, left.title_source, None)
+        else {
+            return;
+        };
+        if let Some(place) = self.channel_places.remove(&id) {
+            self.channel_places.insert(next, place);
+        }
+        let durable = Arc::make_mut(&mut self.durable);
+        for channel in &mut durable.channels {
+            if channel.id == id {
+                channel.cards.clear();
+            } else if channel.id == next {
+                channel.cards.clone_from(&left.cards);
+                channel.focused = left.focused;
+            }
+        }
+        durable.active_channel = Some(next);
     }
 
     fn retire_channel(&mut self, id: ChannelId, removal: Removal) -> Task<Message> {
@@ -4224,7 +4275,7 @@ impl Cagents {
             }
             // After the reselection: leaving a scope records its camera
             // against the channel it is leaving, including this one.
-            self.channel_offsets.remove(&id);
+            self.channel_places.remove(&id);
         }
         if !retired {
             return Task::none();

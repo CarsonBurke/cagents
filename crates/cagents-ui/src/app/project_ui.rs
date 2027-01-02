@@ -1688,7 +1688,7 @@ impl Cagents {
             }));
         }
         for root in &roots {
-            self.worktree_offsets.remove(root);
+            self.worktree_places.remove(root);
             self.worktree_focus.remove(root);
         }
         let select = if active_here {
@@ -2662,7 +2662,7 @@ impl Cagents {
                             &ids,
                             same_device,
                         );
-                        self.worktree_offsets.remove(&target.path);
+                        self.worktree_places.remove(&target.path);
                         self.worktree_focus.remove(&target.path);
                         let removed =
                             self.sidebar_model

@@ -580,6 +580,58 @@ fn an_empty_channel_is_not_retired_under_a_conversation_it_has_not_published() {
     }
 }
 
+/// A new chat nobody has written in is published nowhere, so another window
+/// takes its channel for empty and retires it, as it does when it starts or
+/// leaves that channel. The window showing the chat stays on it.
+#[test]
+fn a_new_chat_on_screen_stays_when_another_window_retires_its_channel() {
+    use crate::workspace_model::ChannelIncarnation;
+    let mut world = world();
+    while world.published.try_recv().is_ok() {}
+    let id = world.channel;
+    let model = &world.app.workspace_model;
+    let retired = test_server::observed(
+        model,
+        model.sequence + 1,
+        ModelEdit::RetireEmptyChannel {
+            home: ChannelIncarnation {
+                registry: model.identity,
+                channel: id,
+                creation_ordinal: 1,
+            },
+            expected_view_revision: 1,
+        },
+        EditEffects {
+            views: vec![ViewRevision {
+                scope: Scope::Channel(id),
+                before: Some(1),
+                after: None,
+            }],
+            removed_channels: vec![id],
+            ..EditEffects::default()
+        },
+    );
+    drop(world.app.apply_workspace_model_update(retired));
+
+    let app = &world.app;
+    let shown = app.durable.active_channel.expect("a channel stays shown");
+    assert!(shown != id && shown != world.other);
+    let channel = |id| app.durable.channels.iter().find(|channel| channel.id == id);
+    assert!(channel(id).is_none());
+    assert_eq!(channel(shown).unwrap().cards, vec![world.card]);
+    assert!(app.card_state(world.card).unwrap().existence.is_open());
+    assert_eq!(app.workspace.focused(), Some(world.card));
+    assert!(
+        app.chat_is_unused_default(world.card),
+        "leaving it unwritten still retires its channel"
+    );
+    assert!(
+        std::iter::from_fn(|| world.published.try_recv().ok())
+            .any(|edit| matches!(edit, ModelEdit::CreateChannel { id, .. } if id == shown)),
+        "the other windows get the channel"
+    );
+}
+
 /// A worktree strip has no channel; the same absence must mean the same thing,
 /// including when the reader moves to another worktree mid-send.
 #[test]
