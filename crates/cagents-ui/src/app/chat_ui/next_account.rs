@@ -403,8 +403,10 @@ impl Cagents {
             && !matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
                 if runtime.would_lose_schedule())
             // The daemon can stop an idle Codex and open its chat again only
-            // on Linux.
+            // on Linux. Which system a linked computer has isn't known here,
+            // so its daemon answers for itself.
             && (cfg!(target_os = "linux")
+                || crate::device::is_remote()
                 || session.launch.provider != Provider::Codex
                 || !matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
                     if runtime.handle().is_some_and(|handle| !handle.snapshot().exited)))
