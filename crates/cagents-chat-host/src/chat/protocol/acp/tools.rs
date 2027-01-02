@@ -863,13 +863,23 @@ impl Call {
                     _ if self.title == command => String::new(),
                     _ => self.title.clone(),
                 };
+                let exit_code = exit_code(&raw_output_value);
+                let status = match (action, status, exit_code) {
+                    // OpenCode reports a finished bash call as `completed`
+                    // even when it ended non-zero, so align live ACP with
+                    // the saved transcript reader and treat non-zero as failed.
+                    (CommandAction::Run, ToolStatus::Succeeded, Some(code)) if code != 0 => {
+                        ToolStatus::Failed
+                    }
+                    _ => status,
+                };
                 ItemContent::Command {
                     label,
                     command,
                     working_directory: input["cwd"].as_str().unwrap_or_default().to_owned(),
                     action,
                     status,
-                    exit_code: exit_code(&raw_output_value),
+                    exit_code,
                     duration_ms: None,
                     output: match action {
                         CommandAction::Run => super::super::terminal_output::display(output),
@@ -1475,10 +1485,17 @@ fn raw_output(raw: &Value) -> String {
     bounded(text)
 }
 
+/// The code a command ended with. OpenCode 1.17.13 gives it among the tool's
+/// `metadata`, and says that the call completed whatever the code.
 fn exit_code(raw: &Value) -> Option<i32> {
     ["exitCode", "exit_code"]
         .iter()
         .find_map(|key| raw[*key].as_i64())
+        .or_else(|| {
+            ["exit", "exitCode", "exit_code"]
+                .iter()
+                .find_map(|key| raw["metadata"][*key].as_i64())
+        })
         .and_then(|code| i32::try_from(code).ok())
 }
 

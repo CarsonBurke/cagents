@@ -4620,6 +4620,68 @@ fn paired_live_and_saved_history_preserves_command_and_answer_through_store() {
     );
 }
 
+/// OpenCode 1.17.13 reports every command that ran as completed, with the code
+/// it ended with in the tool's metadata.
+#[test]
+fn a_command_shows_the_exit_code_opencode_gives() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Run the tests");
+    // One that was cut short has none.
+    for (index, (raw_output, shown, expected_status)) in [
+        (
+            json!({"output": "1 failed",
+                "metadata": {"output": "1 failed", "exit": 101, "truncated": false}}),
+            Some(101),
+            ToolStatus::Failed,
+        ),
+        (
+            json!({"output": "1 failed",
+                "metadata": {"output": "1 failed", "exitCode": 2, "truncated": false}}),
+            Some(2),
+            ToolStatus::Failed,
+        ),
+        (
+            json!({"output": "1 failed",
+                "metadata": {"output": "1 failed", "exit": 0, "truncated": false}}),
+            Some(0),
+            ToolStatus::Succeeded,
+        ),
+        (
+            json!({"output": "1 failed",
+                "metadata": {"output": "1 failed", "exit": null, "truncated": false}}),
+            None,
+            ToolStatus::Succeeded,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("call_{index}");
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": "cargo test",
+                "kind": "execute", "status": "pending", "locations": [{"path": "/work/project"}],
+                "rawInput": {"command": "cargo test", "cwd": "/work/project"}}),
+        ))
+        .unwrap();
+        let step = acp
+            .receive(update(
+                &session,
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+                    "status": "completed", "title": "cargo test",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "1 failed"}}],
+                    "rawOutput": raw_output}),
+            ))
+            .unwrap();
+        assert!(
+            matches!(&items(&step)[0].content, ItemContent::Command { exit_code, status, output, .. }
+                if *exit_code == shown && *status == expected_status && output == "1 failed"),
+            "{step:?}"
+        );
+    }
+}
+
 #[test]
 fn a_resumed_conversation_replays_into_one_bounded_history() {
     let mut acp = adapter(&[], Some("01a1f155-1f9e-7081-b35f-88ead0a9187d"));
