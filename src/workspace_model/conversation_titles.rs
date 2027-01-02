@@ -12,8 +12,9 @@
 //!    calls every new conversation, or picks at random, is not one: see
 //!    [`crate::agent::muse::Opening`] and the ACP adapter's placeholders;
 //! 5. a short form of the first thing asked in it ([`request_title`]): what
-//!    was asked without its reasons, links or afterthoughts. Where it shows,
-//!    what doesn't fit fades rather than ending in an ellipsis;
+//!    was asked without who the agent is, what to read first, its reasons,
+//!    links or afterthoughts. Where it shows, what doesn't fit fades rather
+//!    than ending in an ellipsis;
 //! 6. [`NEW_CHAT`].
 //!
 //! A given name stays until whoever gave it changes or clears it. The
@@ -532,6 +533,158 @@ fn without_courtesy(line: &str) -> Cow<'_, str> {
     Cow::Owned(raised)
 }
 
+/// What an agent was told before its task, in the same line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    None,
+    /// What to read first.
+    Reading,
+    /// Who it is, and perhaps what to read.
+    Role,
+}
+
+/// `line` after the sentences that say nothing of its task: who the agent is
+/// and which files to read first. `None` where nothing else is in it.
+fn without_opening(line: &str) -> Option<(&str, Opening)> {
+    let mut rest = line;
+    let mut opening = Opening::None;
+    loop {
+        let end = rest
+            .match_indices(['.', '!', '?'])
+            .map(|(at, _)| at + 1)
+            .find(|end| rest[*end..].starts_with(char::is_whitespace));
+        let sentence = &rest[..end.unwrap_or(rest.len())];
+        if gives_role(sentence) {
+            opening = Opening::Role;
+        } else if only_says_what_to_read(sentence) {
+            opening = match opening {
+                Opening::None => Opening::Reading,
+                said => said,
+            };
+        } else if opening == Opening::None || !goes_on_about_it(sentence) {
+            return Some((rest, opening));
+        }
+        rest = rest[end?..].trim_start();
+    }
+}
+
+/// Whether `sentence` says who the agent is or where it works. "You are still
+/// showing the old name" is about what it did.
+fn gives_role(sentence: &str) -> bool {
+    let sentence = sentence.to_ascii_lowercase();
+    if ["you review ", "you work ", "act as "]
+        .iter()
+        .any(|opening| sentence.starts_with(opening))
+    {
+        return true;
+    }
+    ["you are ", "you're ", "you\u{2019}re "]
+        .iter()
+        .find_map(|opening| sentence.strip_prefix(opening))
+        .and_then(|role| role.split_whitespace().next())
+        .is_some_and(|word| {
+            matches!(
+                word,
+                "a" | "an"
+                    | "the"
+                    | "my"
+                    | "our"
+                    | "now"
+                    | "one"
+                    | "in"
+                    | "on"
+                    | "part"
+                    | "acting"
+                    | "continuing"
+                    | "replacing"
+                    | "responsible"
+                    | "taking"
+                    | "working"
+            )
+        })
+}
+
+/// Whether a sentence after an opening one is still about what that named.
+fn goes_on_about_it(sentence: &str) -> bool {
+    let word = sentence.split([' ', '\'', '\u{2019}']).next();
+    word.is_some_and(|word| {
+        ["it", "its", "that", "this", "they", "these", "those"]
+            .iter()
+            .any(|pronoun| word.eq_ignore_ascii_case(pronoun))
+    })
+}
+
+/// Whether `sentence` only names files to read or follow, as in "Read first:
+/// /srv/brief.md" and "First read CLAUDE.md in full and follow it". What else
+/// it asks for, as in "Read notes.md and fix what it lists", is a task.
+fn only_says_what_to_read(sentence: &str) -> bool {
+    let sentence = strip_prefix(
+        sentence,
+        &["before anything else, ", "first, ", "first ", "start by "],
+    );
+    let lower = sentence.to_ascii_lowercase();
+    let Some(object) = ["read first:", "read ", "reading ", "follow "]
+        .iter()
+        .find_map(|verb| lower.strip_prefix(verb))
+    else {
+        return false;
+    };
+    let is_file = |word: &str| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '/' && c != '~');
+        !word.contains("://") && (word.contains('/') || word.ends_with(".md"))
+    };
+    let mut words = object.split_whitespace().peekable();
+    if !words.clone().take(3).any(is_file) {
+        return false;
+    }
+    while let Some(word) = words.next() {
+        let joins = matches!(word, "and" | "then") || word.ends_with([',', ';', ':']);
+        let Some(next) = words.peek().filter(|_| joins) else {
+            continue;
+        };
+        if !is_file(next) && !matches!(*next, "and" | "then" | "follow" | "obey" | "apply" | "it") {
+            return false;
+        }
+    }
+    true
+}
+
+/// `line` less the shell command it only introduces, as in "Lean check:
+/// timeout 115 bash /srv/check.sh", or `None` for a command alone.
+fn without_shell_command(line: &str) -> Option<&str> {
+    fn is_command(text: &str) -> bool {
+        let text = text.trim_start_matches(['`', '$', ' ']);
+        let mut words = text.split_whitespace();
+        let (Some(program), Some(argument)) = (words.next(), words.next()) else {
+            return false;
+        };
+        match program {
+            "timeout" => argument.starts_with(|c: char| c.is_ascii_digit()),
+            "bash" | "sh" | "zsh" => argument.starts_with('-') || argument.contains('/'),
+            _ => false,
+        }
+    }
+
+    if is_command(line) {
+        return None;
+    }
+    Some(match line.split_once(": ") {
+        Some((label, command)) if is_command(command) => label,
+        _ => line,
+    })
+}
+
+/// Whether the short form of a request says nothing of what was asked: it
+/// only says who an agent is, what to read first or which command to run.
+pub fn names_nothing(title: &str) -> bool {
+    match without_opening(strip_courtesy(strip_marks(title))) {
+        None => true,
+        Some((rest, opening)) => {
+            without_shell_command(rest).is_none() || opening != Opening::None && !names_task(title)
+        }
+    }
+}
+
 /// `line` less its list, heading or quotation marks.
 fn strip_marks(line: &str) -> &str {
     let line = line.trim_start_matches(['#', '*', '-', ' ', '"', '“', '”']);
@@ -546,6 +699,9 @@ fn strip_courtesy(line: &str) -> &str {
         &[
             "task:",
             "request:",
+            "brief:",
+            "your task is to ",
+            "your job is to ",
             "please ",
             "can you ",
             "could you ",
@@ -568,7 +724,9 @@ fn candidate(
     unlinked: Option<&str>,
 ) -> Option<(usize, String)> {
     let line = without_courtesy(strip_marks(line));
-    let line = line.as_ref();
+    let (line, opening) = without_opening(&line)?;
+    let line = without_courtesy(line);
+    let line = without_shell_command(&line)?;
     if line.is_empty() || line.starts_with(['$', '@']) {
         return None;
     }
@@ -580,8 +738,6 @@ fn candidate(
         return None;
     }
     if [
-        "you are ",
-        "act as ",
         "context:",
         "instructions:",
         "hello",
@@ -600,6 +756,10 @@ fn candidate(
     // a pull request, the command and PR together say what was requested.
     let unlinked =
         unlinked.map(|text| strip_courtesy(strip_marks(text.trim_start_matches(['>', ' ']))));
+    let unlinked = match unlinked {
+        Some(text) => Some(strip_courtesy(without_opening(text)?.0)),
+        None => None,
+    };
     let mut command = None;
     let line = if let Some(invocation) = line.strip_prefix('/') {
         let (name, arguments) = invocation.split_once(char::is_whitespace)?;
@@ -706,6 +866,11 @@ fn candidate(
                 | "wget"
         )
     }) {
+        return None;
+    }
+    // What follows who the agent is, in the same line, is as often more about
+    // its place as its task.
+    if opening == Opening::Role && !task {
         return None;
     }
     let meaningful = words
@@ -1236,6 +1401,100 @@ mod tests {
             assert_eq!(request_title(prompt).as_deref(), Some(title), "{prompt:?}");
         }
         assert_eq!(request_title("Hello **you**").as_deref(), Some("Hello you"));
+    }
+
+    /// Agents are often told who they are and what to read before what to do,
+    /// in the same words as every other agent of their kind.
+    #[test]
+    fn a_title_skips_what_an_agent_is_told_before_its_task() {
+        for (prompt, title) in [
+            (
+                "Read first: /srv/briefs/gate.md\n\nCheck the landing of pull request 12",
+                "Check the landing of pull request 12",
+            ),
+            (
+                "First read /srv/brief.md and follow it. It is your complete set of rules.\n\nYour stream: terminal panes",
+                "Your stream: terminal panes",
+            ),
+            (
+                "Read CLAUDE.md and docs/development.md in full first, then follow them. Fix the saved rows",
+                "Fix the saved rows",
+            ),
+            (
+                "You review pull requests for the editor. Review the paging change",
+                "Review the paging change",
+            ),
+            (
+                "You are the release reviewer. Read docs/release.md first. Please check the notes",
+                "Check the notes",
+            ),
+            // What else the line says of its place is not its task.
+            (
+                "You are taking over the list work. The last agent ran out of usage.\n- Fix the saved rows",
+                "Fix the saved rows",
+            ),
+            (
+                "Lean check: timeout 115 bash /srv/check.sh --quick",
+                "Lean check",
+            ),
+            (
+                "timeout 115 bash /srv/check.sh\nReport the slowest tests",
+                "Report the slowest tests",
+            ),
+            (
+                "# Brief: rank the candidates again",
+                "Rank the candidates again",
+            ),
+            ("Your task is to fix the saved rows", "Fix the saved rows"),
+            // A task of its own, if one that begins with a file.
+            (
+                "Read docs/design.md and fix the picker",
+                "Read docs/design.md and fix the picker",
+            ),
+            (
+                "Read docs/design.md first: the picker wraps",
+                "Read docs/design.md first: the picker wraps",
+            ),
+            (
+                "Read the release notes and the open issues",
+                "Read the release notes and the open issues",
+            ),
+            (
+                "You are still showing the old name",
+                "You are still showing the old name",
+            ),
+            (
+                "Explain this: cargo test fails",
+                "Explain this: cargo test fails",
+            ),
+            (
+                "timeout is too low for uploads",
+                "timeout is too low for uploads",
+            ),
+        ] {
+            let short = request_title(prompt);
+            assert_eq!(short.as_deref(), Some(title), "{prompt:?}");
+            assert_eq!(request_title(title).as_deref(), Some(title), "{title:?}");
+            assert!(!names_nothing(title), "{title:?}");
+        }
+        // With nothing else to go by, a chat is still called by its words,
+        // until a message names a task.
+        let mut title = request_title("Read first: /srv/briefs/gate.md");
+        assert_eq!(title.as_deref(), Some("Read first: /srv/briefs/gate.md"));
+        assert!(title.as_deref().is_some_and(names_nothing));
+        title_from_next_request(&mut title, "Fix the saved rows", false);
+        assert_eq!(title.as_deref(), Some("Fix the saved rows"));
+        for nothing in [
+            "You are the release reviewer",
+            "You are the release reviewer. The last one left",
+            "Read CLAUDE.md first",
+            "timeout 115 bash /srv/check.sh",
+        ] {
+            assert!(names_nothing(nothing), "{nothing:?}");
+        }
+        for words in ["Continue", "correctness", "Browser", "Hello"] {
+            assert!(!names_nothing(words), "{words:?}");
+        }
     }
 
     #[test]

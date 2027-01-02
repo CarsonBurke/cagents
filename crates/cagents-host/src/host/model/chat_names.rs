@@ -7,7 +7,8 @@ use crate::{
     agent_execution::{agent_label, console_agent, mailbox::opens_with_heading},
     model::{TerminalId, TerminalSession},
     workspace_model::{
-        ChatNames, UNNAMED_CONVERSATION, channel_title, image_placeholder_prompt, request_title,
+        ChatNames, UNNAMED_CONVERSATION, channel_title, image_placeholder_prompt, names_nothing,
+        request_title,
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -55,7 +56,8 @@ pub(super) fn bot_named(
     name: &str,
     task: Option<&str>,
 ) -> rusqlite::Result<Option<String>> {
-    if !name.trim().is_empty() || task.and_then(request_title).is_some() {
+    let says = |task| request_title(task).is_some_and(|title| !names_nothing(&title));
+    if !name.trim().is_empty() || task.is_some_and(says) {
         return Ok(None);
     }
     let name = db
