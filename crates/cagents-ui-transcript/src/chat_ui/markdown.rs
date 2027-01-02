@@ -2997,7 +2997,7 @@ fn parse_with<'a>(
             pulldown_cmark::Event::Text(text) if !metadata => {
                 if code_block {
                     if indented_code {
-                        code.push_str(&unescaped(&text));
+                        code.push_str(&math_source(&text));
                     } else {
                         code.push_str(&text);
                     }
@@ -3204,10 +3204,10 @@ fn push_formula(
     }
 }
 
-/// `tex` as it was written, from source as [`super::markdown_source`] hands
-/// it over: with the line ends of display math it put on one line back,
-/// and without the backslash it escapes each `<` outside code with, which
-/// math, read verbatim, would otherwise keep.
+/// `tex`, or indented code, as it was written, from source as
+/// [`super::markdown_source`] hands it over: with the line ends of display
+/// math it put on one line back, and without the backslash it escapes each
+/// `<` outside code with, which either, read verbatim, would otherwise keep.
 fn math_source(tex: &str) -> Cow<'_, str> {
     math::lines(unescaped(tex))
 }

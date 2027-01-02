@@ -123,6 +123,10 @@ fn indented_code_in_a_list_or_a_quote_keeps_its_text() {
         shown("> Run:\n>\n>     make <all>\n"),
         ("make <all>\n".to_owned(), vec![])
     );
+    // The rewrite puts what reads as display math on one line.
+    let (code, rest) = shown("- Run:\n\n      $$\n      a <- b\n      $$\n");
+    let lines: Vec<_> = code.lines().map(str::trim).collect();
+    assert_eq!((lines, rest), (vec!["$$", "a <- b", "$$"], vec![]));
 }
 
 /// Lines inside display math that Markdown would read as a list item,
