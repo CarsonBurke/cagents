@@ -79,8 +79,13 @@ impl ToolText {
         }
     }
     pub(super) fn from_prepared(previous: Option<Self>, prepared: &PreparedText) -> Self {
+        // Each preparation copies every text of its step, so a command is the
+        // same words in a new allocation whenever it prints more. The text
+        // kept has its colours, or waits for a worker to read them.
         if previous.as_ref().is_some_and(|previous| {
-            previous.language == prepared.language && Arc::ptr_eq(&previous.text, &prepared.text)
+            previous.language == prepared.language
+                && (Arc::ptr_eq(&previous.text, &prepared.text)
+                    || (previous.key == prepared.key && previous.text == prepared.text))
         }) {
             return previous.unwrap();
         }
@@ -1301,6 +1306,29 @@ mod tests {
         assert!(!text.take_colours(&[]), "it no longer waits");
         let mut plain = ToolText::update(None, "nothing to colour", Language::Plain);
         assert!(plain.await_colours(theme).is_none());
+    }
+
+    #[test]
+    fn a_command_keeps_its_colours_while_its_output_arrives() {
+        let (runtime, _handle) = view::prepared_runtime_for_test(&[]);
+        let theme = crate::settings::SyntaxTheme::Auto;
+        let command = "echo one && echo two\n".repeat(200);
+        let prepare = || PreparedText::new(&command, Language::Shell);
+        let mut text = ToolText::from_prepared(None, &prepare());
+        let read = text.await_colours(theme).unwrap().colour();
+        // More output prepares the step again before the colours are read.
+        let mut text = ToolText::from_prepared(Some(text), &prepare());
+        assert!(text.take_colours(&[read]));
+        let colours = text.colours().expect("they are this text's");
+        // And again after.
+        let text = ToolText::from_prepared(Some(text), &prepare());
+        assert!(!text.needs_async_colours(theme));
+        drop(text.view(theme, None, runtime.target, None));
+        assert!(Arc::ptr_eq(&colours, &text.colours().unwrap()));
+
+        let longer = PreparedText::new(&format!("{command}echo three"), Language::Shell);
+        let text = ToolText::from_prepared(Some(text), &longer);
+        assert!(text.colours().is_none(), "another text has its own");
     }
 
     #[test]

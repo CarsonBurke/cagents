@@ -5480,14 +5480,26 @@ impl Runtime {
                             carried.contains(key) && cached.prose_start == prose_start
                         });
                     if replaced && !exact && !proven_from_cache && !superseded {
-                        let replacement = CachedItem::preparing_replacement(
-                            item,
-                            theme,
-                            cache
-                                .get(key)
-                                .filter(|cached| cached.reader_context == context),
-                        );
-                        cache.insert(key.to_owned(), replacement);
+                        // A step that printed more, or ended, shows what it
+                        // had until the worker finishes, so its texts keep
+                        // their colours and places.
+                        let same_call = current.is_some_and(|cached| {
+                            cached.reader_context == context
+                                && matching_context(cached)
+                                && cached.shows_call_of(item)
+                        });
+                        if same_call {
+                            cache.get_mut(key).unwrap().revision = CachedItem::next_revision();
+                        } else {
+                            let replacement = CachedItem::preparing_replacement(
+                                item,
+                                theme,
+                                cache
+                                    .get(key)
+                                    .filter(|cached| cached.reader_context == context),
+                            );
+                            cache.insert(key.to_owned(), replacement);
+                        }
                         presentation_changed = true;
                         if is_parent {
                             dirty_parent_items.push(index);

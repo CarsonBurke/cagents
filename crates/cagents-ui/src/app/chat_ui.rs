@@ -2861,6 +2861,34 @@ impl CachedItem {
         })
     }
 
+    /// Whether this was formed from an earlier state of the very command or
+    /// tool call `item` is, so all but its result is still right. One about
+    /// another agent is not: what it says and groups with is its result.
+    fn shows_call_of(&self, item: &chat::Item) -> bool {
+        !self.placeholder
+            && self.coordination.is_none()
+            && self
+                .item
+                .as_deref()
+                .is_some_and(|formed| match (&formed.content, &item.content) {
+                    (
+                        ItemContent::Command {
+                            command: formed, ..
+                        },
+                        ItemContent::Command { command, .. },
+                    ) => formed == command,
+                    (
+                        ItemContent::Tool {
+                            name: formed_name,
+                            input: formed_input,
+                            ..
+                        },
+                        ItemContent::Tool { name, input, .. },
+                    ) => formed_name == name && formed_input == input,
+                    _ => false,
+                })
+    }
+
     fn preparing(item: &Arc<chat::Item>, theme: crate::settings::SyntaxTheme) -> Self {
         let empty = ItemContent::Text {
             text: String::new(),
@@ -2995,6 +3023,25 @@ impl CachedItem {
     #[cfg(test)]
     fn new(content: &ItemContent, theme: crate::settings::SyntaxTheme) -> Self {
         Self::updated(content, theme, None, false, false, None)
+    }
+
+    /// The row of `item`, whose texts are formed or dropped here as it is
+    /// opened or closed. Its worker still owes it what it did before.
+    fn reopened(
+        item: Arc<chat::Item>,
+        theme: crate::settings::SyntaxTheme,
+        previous: Option<Self>,
+        open: bool,
+    ) -> Self {
+        let (preparing, prepared_while_growing) =
+            previous.as_ref().map_or_else(Default::default, |cached| {
+                (cached.preparing, cached.prepared_while_growing)
+            });
+        let mut cached = Self::updated(&item.content, theme, previous, open, false, None);
+        cached.preparing = preparing;
+        cached.prepared_while_growing = prepared_while_growing;
+        cached.item = Some(item);
+        cached
     }
 
     /// `growing` is whether the item's text may still be appended to, and

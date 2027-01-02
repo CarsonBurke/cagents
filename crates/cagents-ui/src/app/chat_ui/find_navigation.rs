@@ -3155,10 +3155,7 @@ impl Runtime {
             prepare_reports |= changed && child.is_none() && self.reports.contains_key(&item.id);
             let cache_key = self.cache_key(&item);
             if changed
-                && !self
-                    .presentation_cache()
-                    .get(cache_key)
-                    .is_some_and(|cached| cached.preparing)
+                && !self.awaits_worker(cache_key, &item)
                 && (CachedItem::prose(&item.content).is_none()
                     || self
                         .presentation_cache()
@@ -3169,10 +3166,7 @@ impl Runtime {
                 let cache_key = cache_key.to_owned();
                 let cache = self.presentation_cache_mut();
                 let previous = cache.remove(&cache_key);
-                let mut cached =
-                    CachedItem::updated(&item.content, theme, previous, true, false, None);
-                cached.item = Some(item);
-                cache.insert(cache_key, cached);
+                cache.insert(cache_key, CachedItem::reopened(item, theme, previous, true));
             }
         }
         if prepare_reports {

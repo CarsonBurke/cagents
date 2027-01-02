@@ -5547,6 +5547,18 @@ impl<T: 'static> iced::advanced::widget::Operation<T> for FocusNearest {
     }
 }
 
+impl Runtime {
+    /// Whether the row at `key`, which `item` is opened or closed in, is its
+    /// worker's to form. A running step stays with its worker for what it
+    /// prints next, and between its prints has nothing to wait for.
+    pub(super) fn awaits_worker(&self, key: &str, item: &chat::Item) -> bool {
+        self.presentation_cache()
+            .get(key)
+            .is_some_and(|cached| cached.preparing)
+            && (CachedItem::prose(&item.content).is_some() || !self.preparation.is_idle(key))
+    }
+}
+
 /// Rebuilds the cached detail for `item` to match `open` without discarding a
 /// placeholder that is still being prepared in the background. An opened step
 /// whose colours need grammars that aren't loaded opens plain, and the task
@@ -5562,16 +5574,12 @@ fn refresh_item_detail_cache(
         // replace that owner with an unverified cold reader;
         // completion installs using the current disclosure.
         let key = runtime.cache_key(&item).to_owned();
-        if runtime
-            .presentation_cache()
-            .get(&key)
-            .is_some_and(|cached| {
-                cached.preparing
-                    || cached
-                        .item
-                        .as_ref()
-                        .is_some_and(|owner| !Arc::ptr_eq(owner, &item))
-            })
+        if runtime.awaits_worker(&key, &item)
+            || runtime
+                .presentation_cache()
+                .get(&key)
+                .and_then(|cached| cached.item.as_ref())
+                .is_some_and(|owner| !Arc::ptr_eq(owner, &item))
         {
             return Task::none();
         }
@@ -5579,15 +5587,7 @@ fn refresh_item_detail_cache(
             runtime.ensure_cache_synced();
         }
         let previous = runtime.presentation_cache_mut().remove(&key);
-        let mut cached = CachedItem::updated(
-            &item.content,
-            runtime.syntax_theme,
-            previous,
-            open,
-            false,
-            None,
-        );
-        cached.item = Some(item);
+        let mut cached = CachedItem::reopened(item, runtime.syntax_theme, previous, open);
         let colours = if open {
             colour_detail(
                 runtime.target,
