@@ -576,12 +576,15 @@ impl PaneInspectors {
             let from = self.progress(card, frame);
             let restored = self.restored.remove(&card);
             let pane = self.panes.entry(card).or_default();
-            if pane.chosen && pane.open == open && restored.is_none() {
+            // A deferred inspector docks when asked to as soon as it fits,
+            // without the room to spare it waits for by itself.
+            let same = pane.open == open && !(open && !narrow && pane.narrowed);
+            if pane.chosen && same && restored.is_none() {
                 continue;
             }
             changed = true;
             pane.chosen = true;
-            if pane.open == open {
+            if same {
                 continue;
             }
             pane.open = open;
@@ -1592,7 +1595,7 @@ impl Cagents {
     /// Closes every pane's inspector if any pane in the strip shows one, and
     /// opens every one otherwise; see [`Self::set_every_inspector`]. Where
     /// every pane there is too narrow to dock its inspector, the focused one,
-    /// or the first beside a focused page, shows its over the content, so the
+    /// or the first in view beside a focused page, shows its over the content, so the
     /// press is seen to do something.
     pub(super) fn toggle_all_pane_inspectors(&mut self) -> Task<Message> {
         match self.strip_inspectors_state() {
@@ -1605,7 +1608,10 @@ impl Cagents {
                 if !none_docks {
                     return every;
                 }
-                let first = self.strip_inspector_panes().next();
+                let first = self
+                    .strip_inspector_panes()
+                    .find(|card| self.workspace.rests_in_view(*card))
+                    .or_else(|| self.strip_inspector_panes().next());
                 let over = match self.focused_inspector_pane() {
                     Some(card) => self.set_pane_inspector_open(card, true),
                     // The page keeps the keyboard, as nothing covers it.

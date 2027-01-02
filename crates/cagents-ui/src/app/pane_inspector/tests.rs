@@ -1422,6 +1422,44 @@ fn showing_every_inspector_shows_one_even_where_none_can_dock() {
     assert!(!app.pane_inspectors.keeps_open(narrow) && !app.pane_inspectors.keeps_open(terminal));
 }
 
+/// A pane widened to just enough room leaves its inspector deferred, and one
+/// press docks it there, as the pane's own toggle does.
+#[test]
+fn showing_every_inspector_docks_one_deferred_where_it_just_fits() {
+    let panes = cards(1);
+    let pane = panes[0];
+    let sync = |inspectors: &mut PaneInspectors, narrow: bool| {
+        inspectors.sync(
+            &panes,
+            Some(pane),
+            |_| Availability::Available,
+            |_| narrow,
+            |_| true,
+        );
+    };
+    for chosen in [false, true] {
+        let mut inspectors = PaneInspectors::default().with_default(true);
+        sync(&mut inspectors, false);
+        if chosen {
+            close(&mut inspectors, pane);
+            let now = Instant::now();
+            assert!(inspectors.set_all_open([(pane, true)], true, None, now));
+        }
+        sync(&mut inspectors, true);
+        assert!(inspectors.is_deferred(pane) && !inspectors.is_open(pane));
+
+        let now = Instant::now();
+        assert!(inspectors.set_all_open([(pane, false)], true, None, now));
+        inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+        sync(&mut inspectors, false);
+        assert!(inspectors.is_open(pane) && !inspectors.is_deferred(pane));
+        assert!(
+            !inspectors.opened_narrow(pane),
+            "docked, not over the content"
+        );
+    }
+}
+
 /// Beside a focused page, where no other pane has room either, the first of
 /// them shows its inspector.
 #[test]
