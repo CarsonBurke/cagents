@@ -115,7 +115,7 @@ where
                 ime_state: None,
                 #[cfg(target_os = "macos")]
                 option_is_alt: false,
-                prev_dnd_destination_rectangles_count: 0,
+                dnd_rectangles_cache: crate::dnd_cache::DndRectanglesCache::new(),
                 viewport_version: 0,
                 redraw_requested: false,
                 pending: Cause::Content,
@@ -255,7 +255,7 @@ where
     /// Whether the cursor shown is not the widgets' last, as after the
     /// pointer leaves the resize border.
     cursor_stale: bool,
-    pub prev_dnd_destination_rectangles_count: usize,
+    pub dnd_rectangles_cache: crate::dnd_cache::DndRectanglesCache,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
     /// `None` while its graphics device is being replaced.

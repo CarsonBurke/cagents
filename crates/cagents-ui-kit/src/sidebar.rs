@@ -4372,10 +4372,8 @@ impl NavigationListState {
             let prepared = crate::search_match::PreparedQuery::new(&query);
             let whole = project.search_rank_prepared(&query, &prepared).is_some();
             return self
-                .drawn_worktrees_ranked(project, &query, &prepared, whole)
-                .into_iter()
-                .map(|(worktree, _)| worktree)
-                .collect();
+                .drawn_worktrees_ranked_sorted(project, &query, &prepared, whole)
+                .0;
         }
         self.drawn_unfiltered_worktrees(project)
     }
@@ -4409,33 +4407,60 @@ impl NavigationListState {
             .collect()
     }
 
-    fn drawn_worktrees_ranked<'a>(
+    fn drawn_unfiltered_worktrees_in_display_order<'a>(
+        &self,
+        project: &'a SidebarProject,
+    ) -> Vec<&'a SidebarWorktree> {
+        use crate::settings::SidebarWorktrees;
+        if self.filter != SidebarFilter::All
+            || !self.shows_checkouts(project.id)
+            || project.stand_in().is_some()
+            || !self.project_expanded(project.id)
+        {
+            return Vec::new();
+        }
+        if self.worktree_display(project.id) == SidebarWorktrees::Expanded
+            || self.worktree_group_expanded(project)
+        {
+            return chrome::all_worktrees_in_display_order(project, self.worktree_sort);
+        }
+        // Collapsed group draws at most `[primary, selected]`, which is already
+        // in display order because the primary checkout is pinned first.
+        let primary = project.primary_row();
+        let selected = self
+            .selected_worktree(project)
+            .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
+            .filter(|selected| primary != Some(*selected));
+        [primary, selected]
+            .into_iter()
+            .flatten()
+            .map(|row| &project.worktrees[row])
+            .collect()
+    }
+
+    fn drawn_worktrees_ranked_sorted<'a>(
         &self,
         project: &'a SidebarProject,
         query: &str,
         prepared: &crate::search_match::PreparedQuery<'_>,
         project_matches: bool,
-    ) -> Vec<(&'a SidebarWorktree, usize)> {
+    ) -> (Vec<&'a SidebarWorktree>, Vec<usize>) {
         if self.filter != SidebarFilter::All
             || !self.shows_checkouts(project.id)
             || project.stand_in().is_some()
         {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let selected = self.selected_worktree(project);
         // What a search finds shows even in a folded project.
-        project
-            .worktrees
-            .iter()
-            .filter_map(|worktree| {
-                let rank = worktree.search_rank_prepared(query, prepared);
-                if project_matches || selected == Some(worktree.id) || rank.is_some() {
-                    Some((worktree, rank.unwrap_or(usize::MAX)))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        chrome::rank_worktrees_in_display_order(
+            project,
+            self.worktree_sort,
+            query,
+            prepared,
+            selected,
+            project_matches,
+        )
     }
 
     /// The checkout row marked as the one in use, if any.

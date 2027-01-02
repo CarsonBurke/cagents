@@ -3743,6 +3743,13 @@ impl Cagents {
             ),
         )
     }
+    pub(in crate::app) fn device_switching_label(&self) -> Option<String> {
+        self.device_ui
+            .switching
+            .as_deref()
+            .map(|target| device_label(target).to_owned())
+    }
+
     pub(super) fn device_status_control(&self) -> Element<'_, Message> {
         let selected = crate::device::selected()
             .map(|device| device.name.as_str())
