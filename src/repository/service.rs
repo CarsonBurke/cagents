@@ -1391,9 +1391,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             SnapshotFiles::Listed(tracked_files()?)
                         }
                     }
-                    Some(files) if !unlistable(&status) => {
-                        SnapshotFiles::Listed(files.finish()?.0)
-                    }
+                    Some(files) if !unlistable(&status) => SnapshotFiles::Listed(files.finish()?.0),
                     Some(files) => {
                         SnapshotFiles::Listed(match files.has_begun().then(|| files.finish()) {
                             Some(Ok((tracked, true))) => tracked,
