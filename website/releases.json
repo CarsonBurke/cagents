@@ -1,5 +1,26 @@
 [
   {
+    "tag": "v0.2.28",
+    "date": "2027-01-02",
+    "headline": "Bots stop repeating their instructions, your messages reach an Antigravity agent that is busy, and a chat you close stays closed.",
+    "new": [
+      "A bot that keeps one chat gets its instructions once, and each later run sends only what is new. Its row shows whether it is working, needs you or is held up.",
+      "Claude chats get a title of their own after the first reply, so you can tell them apart.",
+      "Remove an account with one question; write in one of its chats and it goes on at another account of the same agent.",
+      "The button in a pane shows or hides that pane's inspector, and the one in the title bar does it for all of them. The side buttons of your mouse go back and forward.",
+      "In a window that works with another computer, sign in to GitHub there, add a bot and change that computer's own settings."
+    ],
+    "fixed": [
+      "Closing a chat that waits for you ends it, so Next decision no longer brings it back, and a bot's chat closes the first time.",
+      "Your messages go to an Antigravity agent that works for another agent, or only waits for a command, instead of staying in the queue.",
+      "A Claude bot can start its next run while a command still runs in its chat.",
+      "The time, Edit and Copy are in one place beneath every message, scrollbars stay off the text, and lists and popovers line up."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.27",
     "date": "2027-01-01",
     "headline": "Chat with OpenCode and Mistral Vibe, and open a page for each project with its agent instructions.",
