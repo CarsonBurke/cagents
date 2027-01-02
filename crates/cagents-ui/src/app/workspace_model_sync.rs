@@ -2290,6 +2290,9 @@ fn checkout_refusal(repository: &Path, checkout: Option<&Path>, error: String) -
         _ => CheckoutRefusal::Failed {
             error,
             present: found.is_some(),
+            registered: found.is_some_and(|checkout| {
+                crate::workspace_model::registered_linked_worktree(repository, checkout).is_some()
+            }),
         },
     }
 }

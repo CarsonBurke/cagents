@@ -224,8 +224,13 @@ pub enum CheckoutRefusal {
     Occupied,
     /// The checkout couldn't be confirmed, here or by the daemon, for
     /// `error`, the most precise reason known. `present` when something
-    /// is at the saved path, which then wasn't removed.
-    Failed { error: String, present: bool },
+    /// is at the saved path, which then wasn't removed, and `registered` when
+    /// Git still records it as a worktree of the project.
+    Failed {
+        error: String,
+        present: bool,
+        registered: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
