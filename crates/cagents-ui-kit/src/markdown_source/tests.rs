@@ -316,6 +316,8 @@ const CORPUS: &[&str] = &[
     "Then\n\\[\n\\begin{cases}\n- x & x < 0 \\\\\n+ x & x \\ge 0\n\\end{cases}\n\\]\nafter <b>\r\n",
     "> Quoted\n> \\[\n> a = \\frac{1}{2}\n> \\]\n\n$$\n1. x\n# y\n$$ done\n\n\\[\nnever\n\nclosed \\]\n",
     "Inline \\[ \\sum_i i \\] mid, \\[1\\] cites, \\[x\\] boxes, and \\[\\frac{a}{b\\]x.\n",
+    "$x + `a$` and $5 to **$10**.\nFrom $5 to **$10**.\n```\ncode\n```\nAnd $6\n",
+    "$x + <https://a.test/?q=$> and $5 to **$10**.\nFrom $5.\n```\ncode\n```\nAnd \\(x\\)\n",
 ];
 
 /// The whole of `body`, an answer that may still grow, as the parser is
@@ -580,6 +582,33 @@ fn prices_and_shell_variables_are_not_handed_over_as_math() {
         ),
         // One left as it is could pair with the math.
         ("$3 and $5-$6, so a=$x$.", "\\$3 and \\$5-\\$6, so a=$x$."),
+        // Backticks and `<...>` inside `$...$` math are part of the math, so
+        // they never skip past its closing `$` or escape `<`.
+        (
+            "$x + `a$` and $5 to **$10**.",
+            "$x + `a$` and \\$5 to **\\$10**.",
+        ),
+        (
+            "$x + `a$ and `b` and $5 to **$10**.",
+            "$x + `a$ and `b` and \\$5 to **\\$10**.",
+        ),
+        (
+            "$x + <https://a.test/?q=$> and $5 to **$10**.",
+            "$x + <https://a.test/?q=$> and \\$5 to **\\$10**.",
+        ),
+        (
+            "$a < b$ and $5 to **$10**.",
+            "$a < b$ and \\$5 to **\\$10**.",
+        ),
+        // A fenced code block interrupting a paragraph resets `dollars`.
+        (
+            "From $5 to **$10**.\n```\ncode\n```\nAnd $6",
+            "From \\$5 to **\\$10**.\n```\ncode\n```\nAnd $6",
+        ),
+        (
+            "From $5.\n```\ncode\n```\nAnd \\(x\\)",
+            "From $5.\n```\ncode\n```\nAnd $\\(x\\)$",
+        ),
     ] {
         assert_eq!(rewrite(body), expected, "{body:?}");
     }

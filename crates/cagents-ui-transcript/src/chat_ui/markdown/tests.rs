@@ -333,6 +333,46 @@ fn text_between_prices_is_still_markdown() {
 }
 
 #[test]
+fn math_with_backticks_or_autolinks_and_fences_keep_following_prices_markdown() {
+    for (body, strong) in [
+        ("$x + `a$` and $5 to **$10**.", "$10"),
+        ("$x + `a$ and `b` and $5 to **$10**.", "$10"),
+        ("$x + <https://a.test/?q=$> and $5 to **$10**.", "$10"),
+    ] {
+        let content = Content::parse(&super::super::markdown_source::rewrite(body));
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        let actual: String = text
+            .spans
+            .iter()
+            .filter(|span| span.run.attributes.strong)
+            .map(|span| span.text)
+            .collect();
+        assert_eq!(actual, strong, "{body:?}");
+    }
+    assert_eq!(
+        answer("From $5 to **$10**.\n```\ncode\n```\nAnd $6"),
+        [
+            (
+                "From $5 to $10.".to_owned(),
+                "From $5 to $10.".to_owned(),
+                0,
+                false,
+            ),
+            ("And $6".to_owned(), "And $6".to_owned(), 0, false),
+        ]
+    );
+    assert_eq!(
+        answer("From $5.\n```\ncode\n```\nAnd \\(x\\)"),
+        [
+            ("From $5.".to_owned(), "From $5.".to_owned(), 0, false),
+            ("And x".to_owned(), "And \\(x\\)".to_owned(), 1, false),
+        ]
+    );
+}
+
+#[test]
 fn a_formula_streams_in_as_source_until_it_closes() {
     let mut content = Content::parse("Area is $\\pi r");
     assert_eq!(
