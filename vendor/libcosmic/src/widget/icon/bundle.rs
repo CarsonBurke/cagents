@@ -22,6 +22,7 @@ macro_rules! own_icons {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 own_icons! {
+    "application-x-executable-symbolic" => "freedesktop/scalable/mimetypes",
     "document-properties-symbolic" => "freedesktop/scalable/actions",
     "edit-clear-symbolic" => "freedesktop/scalable/actions",
     "edit-copy-symbolic" => "freedesktop/scalable/actions",
@@ -56,6 +57,14 @@ fn bytes(icon_name: &str) -> Option<&'static [u8]> {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn has(icon_name: &str) -> bool {
     bytes(icon_name).is_some()
+}
+
+/// What draws in place of an icon found nowhere.
+pub fn stand_in() -> super::Handle {
+    super::Handle {
+        symbolic: true,
+        data: get("application-x-executable-symbolic").expect("the stand-in is embedded"),
+    }
 }
 
 /// Get an embedded icon.

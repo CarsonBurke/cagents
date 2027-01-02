@@ -2437,6 +2437,24 @@ fn the_window_controls_say_what_they_do() {
     assert_eq!(names(true), named(["Minimize", "Restore", "Close"]));
 }
 
+/// An icon found nowhere left an empty space where it stood.
+#[test]
+fn an_icon_found_nowhere_still_draws() {
+    use cosmic::widget::icon::{Data, from_name};
+
+    let named = || from_name("cagentsneverinstalled");
+    assert!(named().found().is_none());
+    let icon = named().handle();
+    assert!(icon.symbolic, "it takes the color of the text beside it");
+    assert!(matches!(
+        icon.data,
+        Data::Svg(svg) if matches!(
+            svg.data(),
+            iced::advanced::svg::Data::Bytes(bytes) if !bytes.is_empty()
+        )
+    ));
+}
+
 /// A computer without the COSMIC icons drew the window's close button empty.
 #[test]
 fn the_widgets_icons_need_no_icon_theme() {
@@ -2478,14 +2496,17 @@ fn the_widgets_icons_need_no_icon_theme() {
     found.remove("link-symbolic");
     assert!(found.contains("window-close-symbolic"), "{found:?}");
 
+    // `found`, because what stands in for a missing one would hide it here.
     let missing: Vec<_> = found
         .into_iter()
-        .filter(|name| match from_name(name.as_str()).handle().data {
-            Data::Svg(handle) => {
-                !matches!(handle.data(), svg::Data::Bytes(bytes) if !bytes.is_empty())
-            }
-            Data::Image(_) => true,
-        })
+        .filter(
+            |name| match from_name(name.as_str()).found().map(|icon| icon.data) {
+                Some(Data::Svg(handle)) => {
+                    !matches!(handle.data(), svg::Data::Bytes(bytes) if !bytes.is_empty())
+                }
+                Some(Data::Image(_)) | None => true,
+            },
+        )
         .collect();
     assert!(missing.is_empty(), "not embedded: {missing:?}");
 }

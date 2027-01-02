@@ -215,7 +215,9 @@ empty circle under the pointer and invisible otherwise. The icons these widgets
 name themselves are now embedded there too. They are COSMIC's own, so they are
 drawn straight away under that theme, the default; under another, that theme's
 come first. A name found in no theme also takes its embedded icon before its
-shortened names are tried, which are other icons.
+shortened names are tried, which are other icons. One found nowhere at all, such
+as an installed program's, draws COSMIC's icon for a program; `Named::found`
+tells a caller that has a better one.
 
 `the_widgets_icons_need_no_icon_theme` in
 `crates/cagents-ui/src/app/chrome_ui/tests.rs` reads the names out of the
