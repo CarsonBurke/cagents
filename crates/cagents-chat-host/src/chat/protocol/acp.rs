@@ -395,7 +395,7 @@ fn create_antigravity(
             launch,
             &spec.arguments,
             previous.and_then(|policy| policy.bypass.clone()),
-        );
+        )?;
     } else {
         adapter.permission_settings = Some(antigravity::permission_settings(
             launch,
@@ -903,8 +903,7 @@ struct Acp {
     /// place: the transcript already shows what `session/load` replays.
     resumed_in_place: bool,
     /// The private settings the conversation last asked under, which a
-    /// return from Always proceed keeps rather than reading the account's
-    /// settings again.
+    /// return from Always proceed keeps, with what the account restricts since.
     asking_settings: Option<std::sync::Arc<antigravity::SettingsDocument>>,
     calls: tools::Calls,
     timers: timers::Timers,
@@ -1364,12 +1363,16 @@ impl Acp {
         )?;
         fresh.asking_settings = self.asking_settings.clone();
         if bypass {
-            fresh.pin_bypass_settings(&launch, &fresh_spec.arguments, None);
+            fresh.pin_bypass_settings(&launch, &fresh_spec.arguments, None)?;
         } else {
+            let asked_under = self
+                .asking_settings
+                .clone()
+                .map(|kept| antigravity::with_account_restrictions(&launch, kept));
             let settings = antigravity::permission_settings(
                 &launch,
                 &fresh_spec.arguments,
-                self.asking_settings.as_deref(),
+                asked_under.as_deref(),
             )?;
             fresh.asking_settings = Some(settings.document.clone());
             fresh.permission_settings = Some(settings);
@@ -1430,13 +1433,14 @@ impl Acp {
         launch: &Launch,
         arguments: &[String],
         previous: Option<std::sync::Arc<antigravity::SettingsDocument>>,
-    ) {
-        self.permission_settings = antigravity::bypass_settings(launch, arguments, previous);
+    ) -> Result<(), String> {
+        self.permission_settings = antigravity::bypass_settings(launch, arguments, previous)?;
         self.bypass_restrictions = if self.permission_settings.is_some() {
             Vec::new()
         } else {
             antigravity::bypass_restrictions(launch, arguments)
         };
+        Ok(())
     }
 
     /// Writes the settings this conversation's process is to read, and gives

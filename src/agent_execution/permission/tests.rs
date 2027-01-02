@@ -1627,8 +1627,13 @@ fn a_bypassed_antigravity_terminal_follows_its_account_settings() {
     );
     // The account's always-proceed is its bypass where the command line
     // names no mode, and settings cagents can't read may be.
-    std::fs::write(&settings, r#"{"toolPermission": "always-proceed"}"#).unwrap();
-    assert!(asking.terminal_child(&recipe(&[])).is_err());
+    for always in [
+        r#"{"toolPermission": "always-proceed"}"#,
+        r#"{"ToolPermission": "always-proceed"}"#,
+    ] {
+        std::fs::write(&settings, always).unwrap();
+        assert!(asking.terminal_child(&recipe(&[])).is_err(), "{always}");
+    }
     assert_eq!(
         asking.terminal_child(&recipe(&["--mode", "default"])),
         Ok(())

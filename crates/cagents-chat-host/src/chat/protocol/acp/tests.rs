@@ -11889,7 +11889,7 @@ fn a_bypassed_conversation_in_another_mode_is_not_put_away() {
     let home = tempfile::tempdir().unwrap();
     let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
     let launch = acp.antigravity_launch.clone().unwrap();
-    acp.pin_bypass_settings(&launch, &[], None);
+    acp.pin_bypass_settings(&launch, &[], None).unwrap();
     acp.antigravity_startup_policy = Some(acp.permission_policy(BYPASS.into()));
     let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
     assert!(acp.can_reopen_after_idle_retirement());
@@ -11940,10 +11940,12 @@ fn a_bypassed_conversation_with_rules_outside_its_settings_is_not_put_away() {
     assert_eq!(policy(resumed.as_ref()).bypass, kept.bypass);
     let (mut acp, _) = bypassed_at_rest(home.path(), &[]);
     acp.antigravity_startup_policy = Some(kept.clone());
-    acp.pin_bypass_settings(&launch, &[], kept.bypass.clone());
+    acp.pin_bypass_settings(&launch, &[], kept.bypass.clone())
+        .unwrap();
     assert!(!acp.can_reopen_after_idle_retirement());
     std::fs::remove_dir_all(home.path().join(".agents")).unwrap();
-    acp.pin_bypass_settings(&launch, &[], kept.bypass.clone());
+    acp.pin_bypass_settings(&launch, &[], kept.bypass.clone())
+        .unwrap();
     assert!(acp.can_reopen_after_idle_retirement());
 
     let added = tempfile::tempdir().unwrap();
@@ -11961,7 +11963,8 @@ fn a_bypassed_conversation_with_rules_outside_its_settings_is_not_put_away() {
             &launch,
             &["--add-dir".into(), directory.clone()],
             kept.bypass.clone(),
-        );
+        )
+        .unwrap();
         assert!(!acp.can_reopen_after_idle_retirement(), "{directory}");
     }
     // A bare tilde names the launch home, even when the chat itself is
@@ -11979,7 +11982,8 @@ fn a_bypassed_conversation_with_rules_outside_its_settings_is_not_put_away() {
             "~".into(),
         ],
         kept.bypass.clone(),
-    );
+    )
+    .unwrap();
     assert!(!acp.can_reopen_after_idle_retirement());
 }
 

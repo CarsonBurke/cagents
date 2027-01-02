@@ -436,12 +436,37 @@ impl ToolPermission {
         self == Self::AlwaysProceed
     }
 
+    /// What `settings` say, or the default when they say nothing. `None` when
+    /// what they mean isn't known: a value Antigravity doesn't document, or
+    /// `always-proceed` under another spelling of the name or beside one.
+    /// Antigravity may take either, so that neither grants anything nor counts
+    /// as asking.
     pub fn from_settings(settings: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
-        match settings.get("toolPermission") {
-            None => Some(Self::RequestReview),
-            Some(value) => Self::parse(value.as_str()?),
+        let said = spelled(settings, TOOL_PERMISSION)
+            .map(|value| Self::parse(value.as_str()?))
+            .collect::<Option<Vec<_>>>()?;
+        let Some(&first) = said.first() else {
+            return Some(Self::RequestReview);
+        };
+        if said.contains(&Self::AlwaysProceed) {
+            let plain = said.len() == 1 && settings.contains_key(TOOL_PERMISSION);
+            plain.then_some(Self::AlwaysProceed)
+        } else if said.contains(&Self::Strict) {
+            Some(Self::Strict)
+        } else {
+            Some(first)
         }
     }
+}
+
+/// The setting that [`ToolPermission`] is the value of.
+#[cfg(any(feature = "ui", feature = "host", test))]
+const TOOL_PERMISSION: &str = "toolPermission";
+
+/// Whether `settings` say `strict` in any spelling, whatever another one says.
+#[cfg(any(feature = "ui", feature = "host", test))]
+fn reviews_strictly(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    spelled(settings, TOOL_PERMISSION).any(|value| value.as_str() == Some("strict"))
 }
 
 /// The folders of a directory that Antigravity takes customizations from.
@@ -483,7 +508,9 @@ pub fn spelled<'a>(
 /// terminals; strict review or permission rules are reported alongside it so a
 /// sandboxed session with additional rules still caps at asking (#7872). Strict
 /// review counts only where the settings decide approvals, `reviewed`, as they
-/// don't once its bypass switch approves everything.
+/// don't once its bypass switch approves everything. Antigravity takes the names
+/// of rule lists in any case, and may take the others so, so whatever any
+/// spelling restricts counts.
 #[cfg(any(feature = "ui", feature = "host", test))]
 pub fn restrictions(
     arguments: &[String],
@@ -493,22 +520,20 @@ pub fn restrictions(
     use crate::agent_execution::permission::Restriction;
     let mut active = Vec::new();
     if names_sandbox(arguments)
-        || settings
-            .get("enableTerminalSandbox")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
+        || spelled(settings, "enableTerminalSandbox").any(|value| value.as_bool() == Some(true))
     {
         active.push(Restriction::Sandbox);
     }
-    if reviewed && ToolPermission::from_settings(settings) == Some(ToolPermission::Strict) {
+    if reviewed && reviews_strictly(settings) {
         active.push(Restriction::StrictReview);
-    } else if let Some(rules) = settings.get("permissions")
-        && let Some(rules) = rules.as_object()
-        // Antigravity takes these names in any case.
-        && ["ask", "deny"].into_iter().any(|kind| {
-            spelled(rules, kind)
-                .filter_map(serde_json::Value::as_array)
-                .any(|rules| !rules.is_empty())
+    } else if spelled(settings, "permissions")
+        .filter_map(serde_json::Value::as_object)
+        .any(|rules| {
+            ["ask", "deny"].into_iter().any(|kind| {
+                spelled(rules, kind)
+                    .filter_map(serde_json::Value::as_array)
+                    .any(|rules| !rules.is_empty())
+            })
         })
     {
         active.push(Restriction::PermissionRules);
@@ -552,9 +577,17 @@ pub fn settings_proceed_without_asking(path: &std::path::Path) -> bool {
     settings_permission(path).is_some_and(ToolPermission::proceeds_without_asking)
 }
 
+/// The permission of the settings at `path`, which is `strict` if any spelling
+/// of the name says so.
 #[cfg(any(feature = "ui", feature = "host", test))]
 pub fn settings_permission(path: &Path) -> Option<ToolPermission> {
-    ToolPermission::from_settings(&read_settings(path).ok()??)
+    let settings = read_settings(path).ok()??;
+    // A terminal's review policy is pinned over the settings by this, and may
+    // not loosen them.
+    if reviews_strictly(&settings) {
+        return Some(ToolPermission::Strict);
+    }
+    ToolPermission::from_settings(&settings)
 }
 
 /// A settings document whose opened target is a regular file owned by this
@@ -943,6 +976,77 @@ mod tests {
                 &[]
             };
             assert_eq!(restrictions(&[], &settings, false), expected, "{rules}");
+        }
+    }
+
+    /// What another spelling restricts counts, and what it may approve is
+    /// neither granted nor taken to ask.
+    #[test]
+    fn a_setting_counts_however_its_name_is_spelled() {
+        use crate::agent_execution::permission::Restriction::{
+            PermissionRules, Sandbox, StrictReview,
+        };
+        use ToolPermission::{RequestReview, Strict};
+        for (settings, restricted, permission) in [
+            (
+                r#"{"EnableTerminalSandbox":true}"#,
+                &[Sandbox][..],
+                Some(RequestReview),
+            ),
+            (
+                r#"{"enableTerminalSandbox":false,"enable_terminal_sandbox":true}"#,
+                &[Sandbox],
+                Some(RequestReview),
+            ),
+            (
+                r#"{"ToolPermission":"strict"}"#,
+                &[StrictReview],
+                Some(Strict),
+            ),
+            (
+                r#"{"toolPermission":"request-review","tool_permission":"strict"}"#,
+                &[StrictReview],
+                Some(Strict),
+            ),
+            (
+                r#"{"toolPermission":"strict","ToolPermission":"always-proceed"}"#,
+                &[StrictReview],
+                None,
+            ),
+            (r#"{"ToolPermission":"always-proceed"}"#, &[], None),
+            (
+                r#"{"toolPermission":"always-proceed","ToolPermission":"request-review"}"#,
+                &[],
+                None,
+            ),
+            (
+                r#"{"toolPermission":"strict","ToolPermission":1}"#,
+                &[StrictReview],
+                None,
+            ),
+            (
+                r#"{"Permissions":{"Deny":["command(rm)"]}}"#,
+                &[PermissionRules],
+                Some(RequestReview),
+            ),
+        ] {
+            let read = parse_settings(settings.as_bytes()).unwrap();
+            assert_eq!(restrictions(&[], &read, true), restricted, "{settings}");
+            assert_eq!(
+                ToolPermission::from_settings(&read),
+                permission,
+                "{settings}"
+            );
+
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("settings.json");
+            std::fs::write(&path, settings).unwrap();
+            assert!(!settings_proceed_without_asking(&path), "{settings}");
+            assert_eq!(
+                settings_permission(&path) == Some(Strict),
+                restricted.contains(&StrictReview),
+                "{settings}"
+            );
         }
     }
 
