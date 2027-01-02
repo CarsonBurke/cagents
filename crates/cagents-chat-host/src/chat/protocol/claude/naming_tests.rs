@@ -152,6 +152,23 @@ fn no_title_is_asked_for_where_none_is_needed_or_known() {
     assert!(asked(&turn(&mut greeted, "fix the login bug", "Done.")).is_some());
 }
 
+/// The first words of such an agent name no task, so its chat has the most to
+/// gain from a title.
+#[test]
+fn an_agent_told_only_what_to_read_is_titled_by_what_it_answers() {
+    for brief in [
+        "Read first: /srv/briefs/gate.md",
+        "You review pull requests for the editor.",
+    ] {
+        let mut adapter = connected("2.1.354");
+        let ended = turn(&mut adapter, brief, "Pull request 12 is ready to land.");
+        assert_eq!(
+            asked(&ended).unwrap()["request"]["description"],
+            format!("{brief}\n\nPull request 12 is ready to land.")
+        );
+    }
+}
+
 #[test]
 fn a_chat_with_a_title_is_not_asked_for_another() {
     let directory = tempfile::tempdir().unwrap();

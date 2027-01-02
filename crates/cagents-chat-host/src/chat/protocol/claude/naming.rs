@@ -28,7 +28,7 @@ pub(super) struct Naming {
     /// A title was asked of this process for this conversation, whatever
     /// came of it.
     asked: bool,
-    /// The start of the first message that names a task.
+    /// The start of the first message that [`begins_work`].
     request: Option<String>,
 }
 
@@ -43,9 +43,7 @@ impl Naming {
         }
         let words = crate::agent_execution::mailbox::naming_words(text).trim();
         // A command of Claude Code's own, such as `/model`, asks for nothing.
-        if !words.starts_with('/')
-            && crate::workspace_model::channel_title_from_prompt(words).is_some()
-        {
+        if !words.starts_with('/') && begins_work(words) {
             self.request = Some(start(words, REQUEST_BYTES).to_owned());
         }
     }
@@ -60,6 +58,14 @@ impl Naming {
         self.asked = false;
         self.request = None;
     }
+}
+
+/// Whether `words` ask for something, rather than greet. An agent told only who
+/// it is or what to read was asked for what its answer is about.
+fn begins_work(words: &str) -> bool {
+    use crate::workspace_model::{channel_title_from_prompt, names_nothing, request_title};
+    channel_title_from_prompt(words).is_some()
+        || request_title(words).is_some_and(|title| names_nothing(&title))
 }
 
 fn start(text: &str, bytes: usize) -> &str {
