@@ -1301,13 +1301,20 @@ fn pattern(source: &str) -> bool {
 /// option or a placeholder such as `--output=FILE`, `<path>` or `MAX_SIZE`,
 /// rather than TeX: it has two dashes together, or a word longer than TeX's
 /// usual one or two letter names outside braces, and neither a superscript
-/// nor a command.
+/// nor a command. An equation in words, as `Profit = Revenue - Cost`, is TeX:
+/// it has space around its signs, which an option's value is joined by.
 fn option(source: &str) -> bool {
     let command = |(at, _): (usize, &str)| {
         let after = source.as_bytes().get(at + 1);
         after.is_some_and(u8::is_ascii_alphabetic)
     };
     if source.contains('^') || source.match_indices('\\').any(command) {
+        return false;
+    }
+    if source.contains("--") {
+        return true;
+    }
+    if [" = ", " + "].iter().any(|sign| source.contains(sign)) {
         return false;
     }
     let mut depth = 0i32;
@@ -1319,7 +1326,7 @@ fn option(source: &str) -> bool {
         }
         depth > 0 || !character.is_alphabetic()
     });
-    source.contains("--") || words.any(|word| word.chars().nth(2).is_some())
+    words.any(|word| word.chars().nth(2).is_some())
 }
 
 /// Whether `source` is nothing but words, at least one of them longer than

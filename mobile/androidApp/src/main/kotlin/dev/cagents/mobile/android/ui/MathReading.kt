@@ -271,9 +271,13 @@ private fun isWords(tex: String): Boolean =
  * Whether [tex] reads as what a command's usage puts in brackets, such as
  * `--output=FILE` or `<path>`: it has two dashes together, or a word longer than
  * TeX's usual names outside braces, and neither a superscript nor a command.
+ * An equation in words, as `Profit = Revenue - Cost`, has space around its signs,
+ * which an option's value is joined by.
  */
 private fun isOption(tex: String): Boolean {
     if ('^' in tex || tex.zipWithNext().any { (c, next) -> c == '\\' && (next in 'a'..'z' || next in 'A'..'Z') }) return false
+    if ("--" in tex) return true
+    if (" = " in tex || " + " in tex) return false
     var depth = 0
     var letters = 0
     for (c in tex) {
@@ -281,7 +285,7 @@ private fun isOption(tex: String): Boolean {
         letters = if (depth <= 0 && c.isLetter()) letters + 1 else 0
         if (letters > 2) return true
     }
-    return "--" in tex
+    return false
 }
 
 /** What a regular expression has and TeX doesn't. */

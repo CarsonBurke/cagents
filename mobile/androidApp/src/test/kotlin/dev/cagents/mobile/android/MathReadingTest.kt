@@ -101,13 +101,14 @@ class MathReadingTest {
         assertEquals(listOf("E = mc^2", " \\alpha_i "), tex("Energy \\(E = mc^2\\) and \\( \\alpha_i \\)."))
         assertEquals(listOf(MathSource(" \\sum_i i ", true, "\\[ \\sum_i i \\]")), math("Sum \\[ \\sum_i i \\] here."))
         assertEquals(listOf("a + b = c", "v_{max} = 5", "loss = e^x", "\\text{rate} = r"), tex("So \\[a + b = c\\], \\[v_{max} = 5\\], \\[loss = e^x\\] and \\[\\text{rate} = r\\]."))
+        assertEquals(listOf("Profit = Revenue - Cost"), tex("So \\[Profit = Revenue - Cost\\]."))
         assertEquals(listOf("x"), tex("\$5 and \$6, then \\(x\\)."))
         for (text in listOf(
             "Call f\\(x\\) or \\(x\\)y.",
             "Match \\(.*\\) or \\([^)]*\\) or \\([a-z]+\\) or \\(a.*b\\).",
             "Escape \\( and \\) like \\(foo\\).",
             "See \\[1\\], \\[x\\] done, \\[WIP\\], \\[0, 1\\] and \\[a\\](b).",
-            "Run tool \\[--output=FILE\\] \\[-o <file>\\] \\[--dry\\_run\\] \\[--n=1\\] path.",
+            "Run tool \\[--output=FILE\\] \\[-o <file>\\] \\[--dry\\_run\\] \\[--n=1\\] \\[--level = 2\\] path.",
             "Set \\[MAX_SIZE=10\\] here.",
             "A literal \\\\(x\\\\) backslash.",
             "Braces \\(\\frac{1}{\\) and \\(a \$ b\\).",
