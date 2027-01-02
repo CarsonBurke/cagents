@@ -689,11 +689,6 @@ impl State {
         }
     }
 
-    /// Whether the registry changed since this was last asked.
-    pub(super) fn take_registry_changed(&mut self) -> bool {
-        std::mem::take(&mut self.registry_changed)
-    }
-
     pub(super) fn display_address<'a>(&self, address: &'a str) -> std::borrow::Cow<'a, str> {
         self.address_display.address(address)
     }
@@ -4464,6 +4459,13 @@ impl Accounts {
     /// Differs whenever the accounts may have changed.
     pub(super) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Whether the registry changed since this was last asked. Every update
+    /// asks, so unlike other changes to the state this one keeps the revision
+    /// and the choices, which don't depend on it.
+    pub(super) fn take_registry_changed(&mut self) -> bool {
+        std::mem::take(&mut self.state.registry_changed)
     }
 
     fn choices(&self, display: AccountUsageDisplay) -> &Choices {
