@@ -51,15 +51,8 @@ impl Acp {
                             "{label} cannot take a message mid-turn; queue it for the next turn."
                         ));
                     }
-                    // Steered into a turn that answers a correlated run, it
-                    // would change the reply the run's caller waits for; it
-                    // waits for the next turn instead. So it does where the
-                    // turn waits for an answer and would refuse it.
-                    (Some(turn), PromptMode::Steer)
-                        if turn.run.is_active() || self.awaits_answer() =>
-                    {
-                        PromptMode::Queue
-                    }
+                    // A turn that waits for an answer would refuse it.
+                    (Some(_), PromptMode::Steer) if self.awaits_answer() => PromptMode::Queue,
                     (Some(_), mode) => mode,
                 };
                 if mode == PromptMode::Send {
@@ -436,9 +429,6 @@ impl Acp {
                     }
                     Some(_) if !self.profile.steers => {
                         return Err(format!("{label} cannot take a message mid-turn."));
-                    }
-                    Some(turn) if turn.run.is_active() => {
-                        return Err(RUN_TURN_REFUSAL.into());
                     }
                     Some(_) if self.awaits_answer() => {
                         return Err(format!(
@@ -894,8 +884,6 @@ impl Adapter for Acp {
             .ok_or("The prompt did not start a turn")?;
         turn.run.start(run, ());
         run_execution::publish_started(run, turn.key.clone(), &mut step.events);
-        // While it answers the run, the turn takes nothing steered into it.
-        step.events.push(self.capabilities());
         Ok(step)
     }
 
@@ -1033,10 +1021,11 @@ impl Adapter for Acp {
                 id: Some(id),
                 outcome,
             } => {
-                scoped = self
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.requests.contains(&id));
+                // A message the agent refused is no part of the run it was
+                // sent into, and why it was refused is not why the run ends.
+                scoped = self.turn.as_ref().is_some_and(|turn| {
+                    turn.requests.contains(&id) && !turn.refused_steer(id, &outcome)
+                });
                 self.respond(id, outcome, &mut step);
             }
         }
