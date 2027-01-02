@@ -308,3 +308,35 @@ fn a_subagents_conversation_is_read_without_a_trace() {
     assert_eq!(rows(&step.events), ["All of it passes."]);
     assert_eq!(files(), before);
 }
+
+/// Its conversation can have the end of a refused call before the stream.
+#[test]
+fn a_refused_call_ends_as_the_stream_says() {
+    let home = tempfile::tempdir().unwrap();
+    let mut acp = antigravity(home.path(), None);
+    let (session, _turn) = with_a_subagent(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    records.spawn(3, "call_1", Some(CHILD));
+    let asked = acp
+        .receive(asks(
+            &session,
+            "approval",
+            child_command(CHILD, "a", "make check", "pending"),
+        ))
+        .unwrap();
+    acp.command(Command::Answer {
+        request_id: request(&asked).id.clone(),
+        action: "deny".into(),
+        answers: Vec::new(),
+    })
+    .unwrap();
+    write(&records, 0, runs("a", "make check", "", 7), true);
+    looked(&mut acp);
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "a", "make check", "failed"),
+        ))
+        .unwrap();
+    assert_eq!(rows(&step.events), ["make check Failed"]);
+}

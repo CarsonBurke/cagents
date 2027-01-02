@@ -996,12 +996,18 @@ impl Subagents {
         stop_background: bool,
     ) -> Vec<Event> {
         let mut events = Vec::new();
-        self.reconcile(session, &mut events);
-        // One may have finished since the last look.
+        // Its parent may have named a child since the last look, and one may
+        // have finished.
         if let Some(session) = session
             && let Some(records) = self.records.take()
         {
             self.find_children(&records, session);
+            self.records = Some(records);
+        }
+        self.reconcile(session, &mut events);
+        if let Some(session) = session
+            && let Some(records) = self.records.take()
+        {
             self.read_steps(&records, session, false, &mut events);
             self.records = Some(records);
         }
@@ -1440,12 +1446,22 @@ impl Subagents {
         }
         let mut items = Vec::new();
         for Shown { mut item, ended } in news.rows {
-            if let Some(calls) = &mut streamed {
-                let told = match &ended {
-                    Some(update) => calls.saved(update),
-                    None => item.id.strip_prefix("tool:").and_then(|id| calls.shown(id)),
-                };
-                if let Some((_, content)) = told {
+            if let Some(call) = item.id.strip_prefix("tool:").map(str::to_owned) {
+                let calls = streamed
+                    .as_deref_mut()
+                    .filter(|calls| calls.contains(&call));
+                let streams = calls.is_some();
+                let (saved, told) = calls.map_or((None, None), |calls| {
+                    let saved = ended.as_ref().and_then(|update| calls.saved(update));
+                    (saved, calls.shown(&call))
+                });
+                if ended.is_some()
+                    && (saved.is_some() || !streams)
+                    && let Some(watch) = self.watch.get_mut(id)
+                {
+                    watch.steps.end(&call);
+                }
+                if let Some((_, content)) = saved.or(told) {
                     item.content = content;
                 }
             }

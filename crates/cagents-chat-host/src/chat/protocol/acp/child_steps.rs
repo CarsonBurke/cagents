@@ -56,6 +56,14 @@ impl Reading {
         .collect()
     }
 
+    /// Notes that the transcript shows how the call `id` ended as it has it.
+    pub fn end(&mut self, id: &str) {
+        if self.ended.len() == MOST_STEPS {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(id.to_owned());
+    }
+
     /// Whether it showed how the call `id` ended, which has all of the call.
     pub fn has_ended(&self, id: &str) -> bool {
         self.ended.iter().any(|ended| ended == id)
@@ -185,13 +193,6 @@ impl Records {
         reading.open = open;
         reading.through = through;
         reading.stamp = Some(stamp);
-        reading.ended.extend(
-            news.rows
-                .iter()
-                .filter_map(|row| Some(row.ended.as_ref()?["toolCallId"].as_str()?.to_owned())),
-        );
-        let past = reading.ended.len().saturating_sub(MOST_STEPS);
-        reading.ended.drain(..past);
         Some(news)
     }
 
