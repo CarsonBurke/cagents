@@ -1623,8 +1623,8 @@ impl Cagents {
             .all(|account| {
                 // One that refilled since it was read has only limits that are over.
                 let refilled = || {
-                    let windows = &account.usage().snapshot.as_ref()?.windows;
-                    windows.iter().max_by_key(|window| window.span_secs)
+                    let snapshot = account.usage().snapshot.as_ref()?;
+                    snapshot.ordered_windows().into_iter().next()
                 };
                 account
                     .headline(now)
