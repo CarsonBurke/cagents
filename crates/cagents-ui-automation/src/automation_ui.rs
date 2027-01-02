@@ -5690,10 +5690,15 @@ impl State {
                     {
                         self.manual_requests.remove(&firing.automation);
                     }
-                    // A run that waits says what holds it.
+                    // A run that waits says what holds it, in full where its note
+                    // opens with that.
                     self.requested_run = Some(firing.id);
                     self.notice = Some(match firing.note() {
-                        Some(why) if firing.waits_for().is_some() => {
+                        Some(why)
+                            if firing
+                                .waits_for()
+                                .is_some_and(|waits| why.starts_with(waits)) =>
+                        {
                             format!("Run requested. {why}")
                         }
                         _ => format!("Run requested: {}", cagents_ui_kit::bot::run_label(&firing)),

@@ -31,7 +31,7 @@ const REFUSED: &str =
 const AWAITING_ANSWER: &str =
     "The run before it was waiting for your answer. Open the automation to find that run.";
 
-const AWAITING_START: &str = "The run before it is still waiting to start, and does this one's work once it starts. Open the automation to see what that run waits for.";
+const AWAITING_START: &str = "The run before it is still waiting to start.";
 
 const FAILED: &str = "Its run failed before its agent started. Its history says why.";
 

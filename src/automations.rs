@@ -515,8 +515,7 @@ pub const WAITED_FOR_ANSWER: &str = "The run before it was waiting for your answ
 /// Said of a scheduled run skipped because the one before it, scheduled as
 /// well, hadn't started yet. Neither was given anything but the instructions, so
 /// the one that waits does what this one would have.
-pub const WAITED_TO_START: &str =
-    "The run before it was still waiting to start, and does this one's work once it starts.";
+pub const WAITED_TO_START: &str = "The run before it was still waiting to start.";
 
 /// The receipt with which the system paused the automation last, of `events`
 /// newest first; `None` when its owner paused it, or enabled it again since.
@@ -2557,21 +2556,16 @@ impl Firing {
                 .is_some_and(|diagnostic| diagnostic.starts_with(SUBAGENTS_AT_WORK))
     }
 
-    /// What there is to say of it, from its diagnostic. A release that doesn't
+    /// What there is to say of it beside its state, from its diagnostic: for one
+    /// that waits for its chat, only what ends that sooner. A release that doesn't
     /// know that a run waits for its subagents lets go of the run and leaves
     /// that it does there.
     pub fn note(&self) -> Option<&str> {
         match self.waits_for() {
             Some(AWAITING_COMMAND) => {
-                return Some(
-                    "Its chat is still running a command. You used the chat since the last run, so this one waits for the command to end, and then starts with its own permissions. To start it sooner, stop the command there.",
-                );
+                return Some("Stop the command there to start this run sooner.");
             }
-            Some(AWAITING_CHAT) => {
-                return Some(
-                    "Its chat is still at work, waits for your answer or has messages of yours queued. This run starts once that is done.",
-                );
-            }
+            Some(AWAITING_CHAT) => return None,
             _ => {}
         }
         let says = self.diagnostic.as_deref()?;
@@ -2718,10 +2712,14 @@ mod tests {
             (
                 CHAT_RUNS_COMMAND,
                 AWAITING_COMMAND,
-                "Its chat is still running a command.",
+                Some("Stop the command there to start this run sooner."),
             ),
-            (CHAT_AT_WORK, AWAITING_CHAT, "Its chat is still at work"),
-            ("out of memory", AWAITING_RETRY, "Trying again: out of"),
+            (CHAT_AT_WORK, AWAITING_CHAT, None),
+            (
+                "out of memory",
+                AWAITING_RETRY,
+                Some("Trying again: out of memory"),
+            ),
         ] {
             let diagnostic = format!("{AWAITING_RETRY}: {cause}");
             assert!(diagnostic.starts_with("Trying again:"));
@@ -2729,8 +2727,7 @@ mod tests {
             assert_eq!(firing.waits_for(), Some(label));
             assert_eq!(firing.state_label(), label);
             assert_eq!(firing.retry_cause(), Some(cause));
-            let said = firing.note().unwrap();
-            assert!(said.starts_with(note), "{said}");
+            assert_eq!(firing.note(), note);
         }
         // What stopped one that is over is as it was saved.
         firing.diagnostic = Some(format!("{AWAITING_RETRY}: {CHAT_RUNS_COMMAND}"));
