@@ -2087,7 +2087,7 @@ mod tests {
         let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 100.0));
 
         // 1. Empty subtree walks once and fast-skips all subsequent frames.
-        let mut empty = view(1u64, || {
+        let mut empty: Element<'_, ()> = view(1u64, || {
             cosmic::iced::widget::Space::new()
                 .width(100.0)
                 .height(40.0)

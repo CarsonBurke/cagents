@@ -2103,6 +2103,8 @@ fn retained_status_bar_skips_rebuilds_when_unchanged_and_invalidates_on_change()
         "unchanged status bar frames must reuse the retained subtree"
     );
 
+    drop(element);
+
     // Changing status bar state invalidates and rebuilds once.
     account(&mut app, Provider::Codex, 2, 0.50);
     element = app.status_bar().expect("status bar shown");
@@ -2116,6 +2118,8 @@ fn retained_status_bar_skips_rebuilds_when_unchanged_and_invalidates_on_change()
         "account state change must invalidate retained status bar"
     );
 
+    drop(element);
+
     // Opening and closing a popover transitions cleanly to live and back to retained.
     drop(app.update(Message::AccountUi(Action::AccountList(PopupScope::All))));
     element = app.status_bar().expect("status bar shown");
@@ -2125,6 +2129,7 @@ fn retained_status_bar_skips_rebuilds_when_unchanged_and_invalidates_on_change()
         .layout(&mut tree, &renderer, &limits);
     assert_eq!(STATUS_BAR_BUILDS.with(std::cell::Cell::get) - before, 2);
 
+    drop(element);
     drop(app.update(Message::ChromeUi(chrome_ui::Action::Close)));
     element = app.status_bar().expect("status bar shown");
     tree.diff(element.as_widget_mut());

@@ -3247,7 +3247,7 @@ mod tests {
         let theme = crate::settings::SyntaxTheme::Mocha;
         let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 400.0));
         let mut source = String::new();
-        for i in 0..80 {
+        for i in 0..120 {
             source.push_str(&format!("let line_{i:03} = {i}usize;\n"));
         }
         assert!(source.len() > CodeBlock::PARAGRAPH);

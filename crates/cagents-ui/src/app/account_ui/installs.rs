@@ -87,8 +87,7 @@ impl Cagents {
     /// Follows the installs whose tabs are open, at the end of an update.
     pub(in crate::app) fn sync_installs(&mut self) -> Task<Message> {
         let cards_revision = self.durable.cards.revision();
-        if self.account_ui.installs_cards_revision != Some(cards_revision) {
-            self.account_ui.installs_cards_revision = Some(cards_revision);
+        if self.account_ui.note_installs_cards_revision(cards_revision) {
             for card in &self.durable.cards {
                 if card.existence.is_open()
                     && let CardKind::Terminal(session) = &card.kind

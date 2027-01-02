@@ -4541,6 +4541,8 @@ fn retained_workspace_chrome_header_skips_unchanged_frames_and_invalidates_on_ch
         "unchanged workspace_chrome frames must reuse retained header"
     );
 
+    drop(element);
+
     // Hovering a tab invalidates and rebuilds the header once.
     drop(app.update_chrome(Action::HoverTab(Some(card))));
     element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
@@ -4554,6 +4556,8 @@ fn retained_workspace_chrome_header_skips_unchanged_frames_and_invalidates_on_ch
         "tab hover change must invalidate retained header"
     );
 
+    drop(element);
+
     // Opening and closing NewTab popup transitions cleanly to live and back to retained.
     drop(app.update_chrome(Action::ToggleNewTab));
     element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
@@ -4566,6 +4570,7 @@ fn retained_workspace_chrome_header_skips_unchanged_frames_and_invalidates_on_ch
         2
     );
 
+    drop(element);
     drop(app.update_chrome(Action::Close));
     element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
     tree.diff(element.as_widget_mut());
