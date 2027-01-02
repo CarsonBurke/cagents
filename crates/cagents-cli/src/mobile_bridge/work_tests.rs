@@ -3022,3 +3022,57 @@ fn a_start_runs_on_the_account_the_phone_named_and_reads_its_policy_and_models()
         assert!(only_reads(&asked));
     }
 }
+
+#[test]
+fn work_options_marks_dated_models_that_repeat_an_alias() {
+    let mut computer = Computer::new();
+    computer.accounts = json!({
+        "installed": {"Claude": false, "Codex": false, "Antigravity": false, "Muse": false, "Omp": true, "OpenCode": false, "Vibe": false},
+        "registry": cagents::account::registry::Registry::default(),
+        "homes": null,
+        "catalogs": {
+            "Omp": {
+                "models": [
+                    {"id": "anthropic/claude-opus-4-5", "label": "Claude Opus 4.5", "reasoning": ["low", "high"]},
+                    {"id": "anthropic/claude-opus-4-5-20251101", "label": "Claude Opus 4.5", "reasoning": ["low", "high"]},
+                    {"id": "anthropic/claude-sonnet-4-0", "label": "Claude Sonnet 4", "reasoning": []},
+                    {"id": "anthropic/claude-sonnet-4-20250514", "label": "Claude Sonnet 4", "reasoning": []},
+                    {"id": "anthropic/claude-3-opus-20240229", "label": "Claude Opus 3", "reasoning": []},
+                ],
+                "observed_at": 1,
+                "probed": true,
+            }
+        }
+    });
+    let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+    let Done::Options(options) = done.unwrap() else {
+        panic!("options");
+    };
+    let omp = options
+        .providers
+        .iter()
+        .find(|provider| provider.id == "omp")
+        .expect("Oh My Pi provider");
+    let repeats: Vec<_> = omp
+        .offer
+        .models
+        .iter()
+        .map(|model| (model.id.as_str(), model.repeats.as_deref()))
+        .collect();
+    assert_eq!(
+        repeats,
+        [
+            ("anthropic/claude-opus-4-5", None),
+            (
+                "anthropic/claude-opus-4-5-20251101",
+                Some("anthropic/claude-opus-4-5")
+            ),
+            ("anthropic/claude-sonnet-4-0", None),
+            (
+                "anthropic/claude-sonnet-4-20250514",
+                Some("anthropic/claude-sonnet-4-0")
+            ),
+            ("anthropic/claude-3-opus-20240229", None),
+        ]
+    );
+}

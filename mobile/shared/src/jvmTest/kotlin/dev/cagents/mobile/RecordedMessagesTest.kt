@@ -1032,6 +1032,19 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun aRepeatedDatedModelNamesTheAliasItRepeats() {
+        val update = event<Event.Conversation>("event conversation repeated dated model").update
+        val models = assertNotNull(update.catalog).models
+        assertEquals(
+            listOf(
+                ModelChoice("anthropic/claude-opus-4-5", "Claude Opus 4.5", listOf("low", "high")),
+                ModelChoice("anthropic/claude-opus-4-5-20251101", "Claude Opus 4.5", listOf("low", "high"), repeats = "anthropic/claude-opus-4-5"),
+            ),
+            models,
+        )
+    }
+
+    @Test
     fun queueTimingDecodesKnownUnknownAndNullWireValues() {
         val decode = { wire: String -> LenientJson.decodeFromString<dev.cagents.mobile.protocol.QueuedMessage>(wire).timing }
         assertEquals(QueueTiming.NextStep, decode("""{"id":"q1","text":"hi","timing":"next_step"}"""))

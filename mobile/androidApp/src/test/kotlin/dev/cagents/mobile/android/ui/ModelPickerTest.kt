@@ -73,4 +73,20 @@ class ModelPickerTest {
         assertEquals(listOf("sonnet" to "high", "haiku" to null, "opus" to "low"), asked)
         assertEquals(emptyList(), chatModels(Catalog(), state) { _, _ -> })
     }
+
+    @Test
+    fun aChatListsEachRepeatedDatedModelOnceAndKeepsTheDatedOneWhenInUse() {
+        val alias = ModelChoice("anthropic/claude-opus-4-5", "Claude Opus 4.5", listOf("low", "high"))
+        val dated = ModelChoice("anthropic/claude-opus-4-5-20251101", "Claude Opus 4.5", listOf("low", "high"), repeats = alias.id)
+        val sonnet = ModelChoice("anthropic/claude-sonnet-4-0", "Claude Sonnet 4", listOf("high"))
+        val catalog = Catalog(models = listOf(alias, dated, sonnet))
+
+        val onSonnet = chatModels(catalog, ConversationState(model = sonnet.id)) { _, _ -> }
+        assertEquals(listOf(alias.id, sonnet.id), onSonnet.single().options.map { it.key })
+
+        val onDated = chatModels(catalog, ConversationState(model = dated.id, reasoning = "high")) { _, _ -> }
+        assertEquals(listOf(dated.id, sonnet.id), onDated.single().options.map { it.key })
+        assertEquals(listOf(dated.id), onDated.selected())
+        assertEquals(listOf("Low", "High"), chatEfforts(catalog, ConversationState(model = dated.id, reasoning = "high")) { _, _ -> }.map { it.label })
+    }
 }

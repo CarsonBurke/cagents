@@ -885,6 +885,23 @@ data class ModelRow(
 )
 
 /**
+ * The models of [this] to show a person choosing among them.
+ *
+ * A dated entry that [ModelChoice.repeats] an alias in the same list is hidden
+ * unless it is among [inUse]; when it is, the alias it repeats is hidden in its
+ * place so the model still appears once.
+ */
+fun List<ModelChoice>.withoutRepeats(vararg inUse: String?): List<ModelChoice> {
+    val ids = mapTo(HashSet()) { it.id }
+    val used = inUse.filterNotNullTo(HashSet())
+    val replaced = mapNotNullTo(HashSet()) { model -> model.repeats?.takeIf { model.id in used && it in ids } }
+    return filter { model ->
+        val repeats = model.repeats?.takeIf { it in ids }
+        model.id in used || (repeats == null && model.id !in replaced)
+    }
+}
+
+/**
  * The model list: the provider's default first, saying what it is where the
  * provider has, then its other models. The model the default already names
  * isn't listed twice, unless it is the one [chosen]. One chosen that the
@@ -909,7 +926,9 @@ fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
         if (alias != null && defaultModel == null) {
             add(ModelRow(null, "Set in Claude's settings", reasoning = alias.reasoning, defaultReasoning = alias.defaultReasoning))
         }
-        models.filter { it != alias && (it.id == chosen || "Default (${it.label})" != label) }.mapTo(this, ::row)
+        models.withoutRepeats(chosen)
+            .filter { it != alias && (it.id == chosen || (it.id != default?.repeats && "Default (${it.label})" != label)) }
+            .mapTo(this, ::row)
         if (chosen != null && none { it.id == chosen }) add(ModelRow(chosen, chosen))
     }.distinctBy { it.id }.map { row ->
         val remembered = reasoning?.takeIf { it !in row.reasoning && if (model == null) row.isDefault else row.id == model }

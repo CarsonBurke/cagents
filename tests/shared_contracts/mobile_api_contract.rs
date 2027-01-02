@@ -1168,6 +1168,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         label: "Opus".into(),
                         reasoning: vec!["low".into(), "high".into()],
                         default_reasoning: None,
+                        repeats: None,
                     }],
                     permission_modes: vec![PermissionMode {
                         id: "default".into(),
@@ -2318,12 +2319,14 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                         label: "GPT-5.5".into(),
                                         reasoning: vec!["low".into(), "high".into()],
                                         default_reasoning: Some("low".into()),
+                                        repeats: None,
                                     },
                                     ModelChoice {
                                         id: "gpt-5.5-mini".into(),
                                         label: "GPT-5.5 mini".into(),
                                         reasoning: Vec::new(),
                                         default_reasoning: None,
+                                        repeats: None,
                                     },
                                 ],
                                 default_model: Some("gpt-5.5".into()),
@@ -2358,6 +2361,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                             label: "GPT-5.5 mini".into(),
                                             reasoning: Vec::new(),
                                             default_reasoning: None,
+                                            repeats: None,
                                         }],
                                         ..StartOffer::default()
                                     }),
@@ -4029,6 +4033,48 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     queued: Vec::new(),
                     finished: None,
                     last_active: Some(1_700_000_000_000),
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
+            "event conversation repeated dated model",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: Some(Catalog {
+                    models: vec![
+                        ModelChoice {
+                            id: "anthropic/claude-opus-4-5".into(),
+                            label: "Claude Opus 4.5".into(),
+                            reasoning: vec!["low".into(), "high".into()],
+                            default_reasoning: None,
+                            repeats: None,
+                        },
+                        ModelChoice {
+                            id: "anthropic/claude-opus-4-5-20251101".into(),
+                            label: "Claude Opus 4.5".into(),
+                            reasoning: vec!["low".into(), "high".into()],
+                            default_reasoning: None,
+                            repeats: Some("anthropic/claude-opus-4-5".into()),
+                        },
+                    ],
+                    permission_modes: Vec::new(),
+                    commands: Vec::new(),
+                    skills: Vec::new(),
+                }),
+                session: session(),
+                reset: true,
+                read_checkpoint: None,
+                state: ConversationState {
+                    activity: Activity::Idle,
+                    busy: false,
+                    error: None,
+                    requests: Vec::new(),
+                    queued: Vec::new(),
+                    finished: None,
+                    model: Some("anthropic/claude-opus-4-5-20251101".into()),
                     ..state()
                 },
                 order: None,

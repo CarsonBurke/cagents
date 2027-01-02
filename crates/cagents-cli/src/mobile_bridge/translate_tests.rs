@@ -1394,6 +1394,61 @@ fn the_catalog_names_permission_modes_as_the_desktop_does_and_omits_what_cant_be
 }
 
 #[test]
+fn the_catalog_marks_dated_models_that_repeat_an_alias_under_one_name() {
+    let mut snapshot = snapshot(Vec::new());
+    snapshot.capabilities.model_selection = true;
+    snapshot.models = vec![
+        chat::Model {
+            id: "anthropic/claude-opus-4-5".into(),
+            label: "Claude Opus 4.5".into(),
+            reasoning: vec!["low".into(), "high".into()],
+        },
+        chat::Model {
+            id: "anthropic/claude-opus-4-5-20251101".into(),
+            label: "Claude Opus 4.5".into(),
+            reasoning: vec!["low".into(), "high".into()],
+        },
+        chat::Model {
+            id: "anthropic/claude-opus-4-1".into(),
+            label: "Claude Opus 4.1".into(),
+            reasoning: Vec::new(),
+        },
+        chat::Model {
+            id: "anthropic/claude-opus-4-1-20250805".into(),
+            label: "Claude 4.1 Opus".into(),
+            reasoning: Vec::new(),
+        },
+        chat::Model {
+            id: "anthropic/claude-3-opus-20240229".into(),
+            label: "Claude Opus 3".into(),
+            reasoning: Vec::new(),
+        },
+    ];
+    let catalog = catalog(&snapshot, cagents::agent::Provider::Omp);
+    let repeats: Vec<_> = catalog
+        .models
+        .iter()
+        .map(|model| (model.id.as_str(), model.repeats.as_deref()))
+        .collect();
+    assert_eq!(
+        repeats,
+        [
+            ("anthropic/claude-opus-4-5", None),
+            (
+                "anthropic/claude-opus-4-5-20251101",
+                Some("anthropic/claude-opus-4-5")
+            ),
+            ("anthropic/claude-opus-4-1", None),
+            (
+                "anthropic/claude-opus-4-1-20250805",
+                Some("anthropic/claude-opus-4-1")
+            ),
+            ("anthropic/claude-3-opus-20240229", None),
+        ]
+    );
+}
+
+#[test]
 fn the_catalog_is_sent_with_a_reset_and_again_only_when_it_changes() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let mut held = snapshot(vec![text("a", "Hello")]);

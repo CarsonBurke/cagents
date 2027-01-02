@@ -1306,6 +1306,7 @@ fn offer(
                     .and_then(|catalog| catalog.reasoning_defaults.get(&model.id))
                     .filter(|effort| model.reasoning.contains(effort))
                     .cloned(),
+                repeats: model.repeated_alias(listed).map(str::to_owned),
             })
             .collect(),
         default_model: default_model.map(str::to_owned),
