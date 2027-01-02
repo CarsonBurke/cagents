@@ -5832,6 +5832,8 @@ fn real_git_repo_caps_twelve_thousand_untracked_files_while_keeping_tracked_chan
             .as_os_str(),
         "tracked.txt"
     );
+    // The list of files still has those Changes leaves out.
+    assert_eq!(snapshot.files.paths.len(), total_untracked + 1);
 }
 
 #[test]

@@ -20324,7 +20324,7 @@ fn a_file_changed_in_several_ways_shows_the_most_telling_one() {
 }
 
 #[test]
-fn the_files_tree_marks_untracked_files_a_collapsed_section_left_out() {
+fn the_files_tree_marks_untracked_files_the_status_left_out() {
     let mut snapshot = snapshot();
     snapshot.status.entries = vec![
         changed(
@@ -20340,36 +20340,40 @@ fn the_files_tree_marks_untracked_files_a_collapsed_section_left_out() {
             None,
         ),
     ];
-    snapshot.status.untracked_omitted = true;
     snapshot.files.paths = ["docs/draft.md", "src/lib.rs", "src/new.rs"]
         .map(repo_path)
         .to_vec();
     snapshot.files.untracked = vec![0];
-    let model = SourceControlModel::ready(main_key(), &snapshot);
-    let rows: Vec<_> = model
-        .files
-        .iter()
-        .map(|row| (&*row.chrome.accessible_name, row.git_status))
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            (
-                "Folder docs, contains untracked files",
-                Some(TreeGitStatus::Untracked)
-            ),
-            (
-                "Open file docs/draft.md, untracked",
-                Some(TreeGitStatus::Untracked)
-            ),
-            (
-                "Folder src, contains changes",
-                Some(TreeGitStatus::Modified)
-            ),
-            ("Open file src/lib.rs", None),
-            ("Open file src/new.rs, added", Some(TreeGitStatus::Added)),
-        ]
-    );
+    // Their section is folded, or has too many to show.
+    for folded in [true, false] {
+        snapshot.status.untracked_omitted = folded;
+        snapshot.status.untracked_overflow = !folded;
+        let model = SourceControlModel::ready(main_key(), &snapshot);
+        let rows: Vec<_> = model
+            .files
+            .iter()
+            .map(|row| (&*row.chrome.accessible_name, row.git_status))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Folder docs, contains untracked files",
+                    Some(TreeGitStatus::Untracked)
+                ),
+                (
+                    "Open file docs/draft.md, untracked",
+                    Some(TreeGitStatus::Untracked)
+                ),
+                (
+                    "Folder src, contains changes",
+                    Some(TreeGitStatus::Modified)
+                ),
+                ("Open file src/lib.rs", None),
+                ("Open file src/new.rs, added", Some(TreeGitStatus::Added)),
+            ]
+        );
+    }
 }
 
 #[test]

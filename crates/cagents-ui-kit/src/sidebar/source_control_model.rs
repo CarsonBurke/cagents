@@ -1222,9 +1222,10 @@ impl<'a> TreeGitStatuses<'a> {
                 statuses.folders_above(source, status);
             }
         }
-        // A collapsed Untracked section leaves its files out of the status;
-        // the listing still told them apart.
-        if snapshot.status.untracked_omitted {
+        // A collapsed Untracked section leaves its files out of the status, and
+        // one with too many leaves out the rest; the listing still told them
+        // apart.
+        if snapshot.status.untracked_omitted || snapshot.status.untracked_overflow {
             let paths = &snapshot.files.paths;
             for path in snapshot
                 .files

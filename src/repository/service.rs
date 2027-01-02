@@ -1334,6 +1334,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             )
         };
+        // Changes shows only so many untracked files, but the list of files
+        // holds every one Git could list.
+        let unlistable = |status: &StatusSnapshot| {
+            status.untracked_overflow
+                && (status.untracked_omitted || status.untracked_overflow_at_least)
+        };
         let read_operation = || -> Result<Option<InProgressOperation>, RepositoryError> {
             // The panel is still worth showing without it: a failure to read
             // the operation only costs its banner.
@@ -1385,9 +1391,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             SnapshotFiles::Listed(tracked_files()?)
                         }
                     }
-                    Some(files) if !status.untracked_overflow => {
-                        SnapshotFiles::Listed(files.finish()?.0)
-                    }
+                    Some(files) if !unlistable(&status) => SnapshotFiles::Listed(files.finish()?.0),
                     Some(files) => {
                         SnapshotFiles::Listed(match files.has_begun().then(|| files.finish()) {
                             Some(Ok((tracked, true))) => tracked,
