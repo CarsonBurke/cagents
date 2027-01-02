@@ -467,7 +467,7 @@ impl ProbeOwner {
             }
         }
         let catalog = match &mut reading.outcome {
-            Outcome::Answered { catalog, .. } => catalog.take(),
+            Outcome::Answered { catalog, .. } => catalog.take().map(|catalog| *catalog),
             Outcome::Failed(failure) => failure
                 .learned
                 .as_mut()

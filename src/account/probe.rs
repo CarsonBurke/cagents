@@ -496,7 +496,7 @@ async fn run_reading(
             snapshot: UsageSnapshot::clone(snapshot),
             inventory_observed_at: Some(snapshot.observed_at),
         };
-        let catalog = catalog.clone();
+        let catalog = catalog.as_deref().cloned();
         if background {
             // Provider work has stopped. Cache publication orders writes by
             // observation time and must not delay an urgent reader on disk I/O.
@@ -812,7 +812,7 @@ impl Probed {
         Outcome::Answered {
             identity: self.identity,
             snapshot: Box::new(self.snapshot),
-            catalog: self.catalog,
+            catalog: self.catalog.map(Box::new),
         }
     }
 }

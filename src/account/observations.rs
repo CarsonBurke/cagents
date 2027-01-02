@@ -254,7 +254,7 @@ pub enum Outcome {
         snapshot: Box<UsageSnapshot>,
         /// The models the CLI listed while it was asked, which a cached
         /// answer does not repeat: the cache holds its own list.
-        catalog: Option<CatalogObservation>,
+        catalog: Option<Box<CatalogObservation>>,
     },
     /// The CLI gave no usable answer about the account's usage.
     Failed(Failure),

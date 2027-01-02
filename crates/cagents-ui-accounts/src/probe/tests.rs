@@ -652,7 +652,7 @@ fn an_older_full_reply_preserves_live_rejection_and_its_catalog_still_arrives() 
         Outcome::Answered {
             identity: Some(identity),
             snapshot: Box::new(ok(NOW + 1)),
-            catalog: Some(catalog.clone()),
+            catalog: Some(Box::new(catalog.clone())),
         },
         false,
     );
@@ -764,7 +764,7 @@ fn catalog_and_usage_compare_their_own_times_to_the_codex_login_change() {
                 Outcome::Answered {
                     identity: None,
                     snapshot: Box::new(ok(usage_at)),
-                    catalog: Some(catalog.into()),
+                    catalog: Some(Box::new(catalog.into())),
                 },
                 false,
             ),
