@@ -11906,6 +11906,34 @@ fn file_change_rename_points_at_the_destination_and_keeps_the_source() {
     assert_eq!(changes[0].kind, ChangeKind::Updated);
 }
 
+/// Codex repeats where a file moved at the end of its patch, which its rollout
+/// doesn't.
+#[test]
+fn a_moved_files_patch_ends_with_its_last_hunk() {
+    let patch = "@@ -1 +1 @@\n-old\n+new\n";
+    let moved = |diff: &str| json!({"path":"/work/old.rs","kind":{"type":"update","move_path":"/work/new.rs"},"diff":diff});
+    let edited = format!("{patch}\n\nMoved to: /work/new.rs");
+    // One that says something else is left as it is.
+    let other = format!("{patch}\n\nMoved to: /work/other.rs");
+    let unmoved = json!({"path":"/work/new.rs","kind":{"type":"update"},"diff":&edited});
+    let item = json!({"id":"0","type":"fileChange","status":"completed","changes":[
+        moved(&edited), moved("\n\nMoved to: /work/new.rs"), moved(&other), unmoved]});
+    let items = parse_item(&item, true, "turn").unwrap();
+    let ItemContent::Changes { changes, .. } = &items[0].content else {
+        panic!("A Codex fileChange is a change");
+    };
+    let diffs: Vec<&str> = changes.iter().map(|change| change.diff.as_str()).collect();
+    assert_eq!(diffs, [patch, "", other.as_str(), edited.as_str()]);
+
+    let request = asks_to_change(json!([moved(&edited)]), json!({}));
+    assert!(
+        !request.description.contains("Moved to:"),
+        "{}",
+        request.description
+    );
+    assert_eq!(request.subject.unwrap().changes[0].diff, patch);
+}
+
 #[test]
 fn an_added_or_deleted_file_given_as_its_content_becomes_its_patch() {
     let item = json!({"id":"0","type":"fileChange","status":"completed","changes":[

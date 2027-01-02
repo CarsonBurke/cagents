@@ -2901,6 +2901,14 @@ fn unknown_kinds(value: &Value) -> Vec<(usize, String)> {
         })
         .collect()
 }
+/// The patch of a file moved to `path`. Codex ends it with a line that says
+/// where to, for clients that don't read `move_path`. It is no part of the
+/// patch, and the thread's record has the patch without it.
+fn without_destination<'a>(diff: &'a str, path: &str) -> &'a str {
+    diff.strip_suffix(path)
+        .and_then(|diff| diff.strip_suffix("\n\nMoved to: "))
+        .unwrap_or(diff)
+}
 /// Codex keys a patch by the file it read, so an update's `move_path` is where
 /// the file ended up while the entry's own `path` is where it came from.
 fn file_changes(value: &Value) -> Result<Vec<FileChange>, String> {
@@ -2930,7 +2938,10 @@ fn file_changes(value: &Value) -> Result<Vec<FileChange>, String> {
         };
         // Reporting an absent patch as an empty one would render a real
         // edit as a change that touched nothing.
-        let diff = string(change, "diff")?;
+        let mut diff = string(change, "diff")?;
+        if matches!(kind, ChangeKind::Renamed { .. }) {
+            diff = without_destination(diff, &path);
+        }
         overhead = overhead
             .saturating_add(path.len())
             .saturating_add(match &kind {
