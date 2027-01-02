@@ -538,8 +538,7 @@ fn former_shortcut_words(field: SettingsField) -> &'static str {
         SettingsField::ShortcutOpenProject => "new project add project",
         SettingsField::ShortcutPreviousWorkspace => "previous workspace",
         SettingsField::ShortcutNextWorkspace => "next workspace",
-        SettingsField::ShortcutOpenCandidates => "open candidates",
-        SettingsField::ShortcutOpenWorktrees => "open worktrees",
+        SettingsField::ShortcutOpenCandidates => "open candidates open worktrees second shortcut",
         _ => "",
     }
 }
@@ -581,7 +580,8 @@ pub(super) fn shortcut_row<'a>(
         .position(|candidate| *candidate == field)
         .expect("shortcut index");
     let chords = settings::parse_chords(value);
-    let default = workspace_widget::shortcut_chords(action, &KeyboardShortcuts::default());
+    let default =
+        workspace_widget::shortcut_chords(action, &KeyboardShortcuts::default().as_listed());
     let changed = value != default;
     let recording = match &keys.listening {
         Some(Listening::Shortcut(recording)) if recording.field == field => Some(recording),

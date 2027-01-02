@@ -1999,16 +1999,17 @@ impl Cagents {
                 self.palette.recording_error = Some(reason);
                 if let Ok(binding) = settings::parse_shortcut(&chord)
                     && settings::shortcut_chord_refusal(binding).is_none()
-                    && let Some(owner) =
-                        self.settings
-                            .keyboard_shortcuts
-                            .actions()
-                            .iter()
-                            .position(|chords| {
-                                chords.iter().any(|candidate| {
-                                    settings::parse_shortcut(candidate).ok() == Some(binding)
-                                })
+                    && let Some(owner) = self
+                        .settings
+                        .keyboard_shortcuts
+                        .as_listed()
+                        .actions()
+                        .iter()
+                        .position(|chords| {
+                            chords.iter().any(|candidate| {
+                                settings::parse_shortcut(candidate).ok() == Some(binding)
                             })
+                        })
                     && SettingsField::SHORTCUTS[owner] != field
                 {
                     self.palette.reassign = Some((chord, owner));
@@ -2041,13 +2042,13 @@ impl Cagents {
         let mut next = self.settings.clone();
         let mut remaining = self.drafted_chords(owner_field);
         remaining.retain(|chord| settings::parse_shortcut(chord).ok() != Some(binding));
-        next.keyboard_shortcuts.set_action(owner, remaining.clone());
+        next.keyboard_shortcuts.set_listed(owner, remaining.clone());
         let index = SettingsField::SHORTCUTS
             .iter()
             .position(|candidate| *candidate == field)
             .expect("shortcut");
         let (mine, place) = recording.record(self.drafted_chords(field), &chord);
-        next.keyboard_shortcuts.set_action(index, mine.clone());
+        next.keyboard_shortcuts.set_listed(index, mine.clone());
         let attempted = next.clone();
         match next.validate() {
             Ok(next) => {
@@ -2645,7 +2646,7 @@ impl Cagents {
                     // Offered where there is a worktree to open; the New tab
                     // menu says what it needs otherwise.
                     Command::NewEditor if self.editor_worktree().is_none() => return None,
-                    // The second shortcut to what `OpenCandidates` lists.
+                    // The same as `OpenCandidates`, which is listed.
                     Command::OpenWorktrees => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",

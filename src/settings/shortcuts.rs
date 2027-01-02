@@ -61,7 +61,8 @@ pub struct KeyboardShortcuts {
     pub toggle_projects: Vec<String>,
     pub rename_pane: Vec<String>,
     /// Opens the Candidates pane, as `open_candidates` does: the shortcut of
-    /// the Worktrees view it replaced, which files still bind.
+    /// the Worktrees view it replaced, which files still bind. Settings lists
+    /// the two as one; see [`Self::as_listed`].
     pub open_worktrees: Vec<String>,
     /// Starts or stops dictating into a chat's composer; held, it dictates
     /// until it is let go.
@@ -473,6 +474,46 @@ pub const CHORD_SEPARATOR: &str = ", ";
 impl KeyboardShortcuts {
     pub fn action_names() -> &'static [&'static str] {
         &SHORTCUT_ACTIONS
+    }
+
+    /// The table as Settings lists it: the chords of `open_worktrees`, which
+    /// shows Candidates too, after those of `open_candidates`, as one list.
+    /// The file keeps the two apart, as versions that know both read and
+    /// check them.
+    pub fn as_listed(&self) -> Self {
+        let mut listed = self.clone();
+        listed.open_candidates.append(&mut listed.open_worktrees);
+        listed
+    }
+
+    /// Binds the action at `index` as Settings lists it. Of the chords for
+    /// Candidates, those `open_worktrees` has, or has by default, stay there.
+    pub fn set_listed(&mut self, index: usize, chords: Vec<String>) {
+        if SHORTCUT_ACTIONS[index] != "open_candidates" {
+            self.set_action(index, chords);
+            return;
+        }
+        let parsed = |chords: &[String]| -> Vec<ShortcutBinding> {
+            chords
+                .iter()
+                .filter_map(|chord| parse_shortcut(chord).ok())
+                .collect()
+        };
+        let mut theirs = parsed(&self.open_worktrees);
+        theirs.extend(parsed(&Self::default().open_worktrees));
+        self.open_worktrees.clear();
+        self.open_candidates.clear();
+        for chord in chords {
+            // One listed twice stays twice in the table, which refuses it.
+            let stays = parse_shortcut(&chord).is_ok_and(|binding| {
+                theirs.contains(&binding) && !parsed(&self.open_worktrees).contains(&binding)
+            });
+            if stays {
+                self.open_worktrees.push(chord);
+            } else {
+                self.open_candidates.push(chord);
+            }
+        }
     }
 
     /// Every action's chord list, in the order the dialog presents them.

@@ -350,7 +350,7 @@ impl SettingsField {
 
     /// Actions listed right after the one they belong with, rather than where
     /// the stored order has them.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 11] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 10] = [
         (
             Self::ShortcutReviewPreviousChange,
             Self::ShortcutReviewNextPullRequest,
@@ -368,7 +368,6 @@ impl SettingsField {
         ),
         (Self::ShortcutNewThread, Self::ShortcutQuickChat),
         (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
-        (Self::ShortcutOpenCandidates, Self::ShortcutOpenWorktrees),
         (Self::ShortcutNewTerminal, Self::ShortcutNewEditor),
         (
             Self::ShortcutToggleInspector,
@@ -450,8 +449,7 @@ impl SettingsField {
             Self::ShortcutAssignSlot8 => "Put in workspace slot 8",
             Self::ShortcutAssignSlot9 => "Put in workspace slot 9",
             Self::ShortcutOpenSettings => "Open settings",
-            Self::ShortcutOpenWorktrees => "Candidates, second shortcut",
-            Self::ShortcutOpenCandidates => "Candidates",
+            Self::ShortcutOpenWorktrees | Self::ShortcutOpenCandidates => "Candidates",
             Self::ShortcutEndChat => "End chat",
             Self::ShortcutNextDecision => "Next agent to look at",
             Self::ShortcutPreviousDecision => "Previous agent to look at",
@@ -1004,6 +1002,8 @@ impl SettingsDraft {
             }
             SettingsField::PaneHighlightActive => self.pane_outline_width.trim() != "0",
             SettingsField::DeleteFinishedWorktreesAfterHours => self.delete_finished_worktrees,
+            // Candidates' own row has its keys.
+            SettingsField::ShortcutOpenWorktrees => false,
             // A shortcut the window does not offer either.
             field => SettingsField::SHORTCUTS
                 .iter()
@@ -1157,7 +1157,9 @@ impl SettingsDraft {
             link_open_destination: settings.link_open_destination,
             link_open_gesture: settings.link_open_gesture,
             pull_request_open_target: settings.pull_request_open_target,
-            keyboard_shortcuts: ShortcutDraft::from_shortcuts(&settings.keyboard_shortcuts),
+            keyboard_shortcuts: ShortcutDraft::from_shortcuts(
+                &settings.keyboard_shortcuts.as_listed(),
+            ),
         }
     }
 
@@ -1575,7 +1577,8 @@ pub fn settings_update(
             Ok(())
         }
         SettingsField::ShortcutOpenCandidates => {
-            next.keyboard_shortcuts.open_candidates = settings::parse_chords(value);
+            next.keyboard_shortcuts
+                .set_listed(shortcut_index(field), settings::parse_chords(value));
             Ok(())
         }
         SettingsField::ShortcutNextDecision => {
@@ -2261,12 +2264,25 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
             "That folder’s name has characters a path can’t use.".to_owned()
         }
         field => {
+            // Their keys are one list.
+            let listed = match field {
+                SettingsField::ShortcutOpenWorktrees => SettingsField::ShortcutOpenCandidates,
+                field => field,
+            };
             let action = SettingsField::SHORTCUTS
                 .iter()
-                .position(|shortcut| *shortcut == field)?;
-            shortcut_refusal(action, &attempted.keyboard_shortcuts)?
+                .position(|shortcut| *shortcut == listed)?;
+            shortcut_refusal(action, &attempted.keyboard_shortcuts.as_listed())?
         }
     })
+}
+
+/// Where the shortcut `field` is in the table.
+fn shortcut_index(field: SettingsField) -> usize {
+    SettingsField::SHORTCUTS
+        .iter()
+        .position(|shortcut| *shortcut == field)
+        .expect("shortcut field")
 }
 
 /// Why the shortcut table cannot take the edit to `action`.

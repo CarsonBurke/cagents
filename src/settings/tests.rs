@@ -5226,6 +5226,63 @@ fn both_candidates_shortcuts_have_chords_and_keep_changed_ones() {
     ));
 }
 
+/// Settings lists the two Candidates shortcuts as one, and an edit there
+/// leaves each chord under the name that has it, so a version that lists both
+/// reads the same keys from the file.
+#[test]
+fn candidates_keys_are_edited_as_one_list_and_kept_under_both_names() {
+    let index = KeyboardShortcuts::action_names()
+        .iter()
+        .position(|name| *name == "open_candidates")
+        .unwrap();
+    let own = |chords: &[&str]| -> Vec<String> {
+        chords.iter().map(|chord| (*chord).to_owned()).collect()
+    };
+    let stock = KeyboardShortcuts::default();
+    let (first, second) = (
+        stock.open_candidates[0].clone(),
+        stock.open_worktrees[0].clone(),
+    );
+    assert_eq!(
+        stock.as_listed().open_candidates,
+        [first.clone(), second.clone()]
+    );
+    assert!(stock.as_listed().open_worktrees.is_empty());
+
+    // Listing the table and setting what was listed changes nothing.
+    let mut changed = stock.clone();
+    changed.open_worktrees = own(&["Ctrl+Alt+J"]);
+    for table in [&stock, &changed] {
+        let mut again = (*table).clone();
+        again.set_listed(index, table.as_listed().open_candidates);
+        assert_eq!(again, *table);
+    }
+
+    // One more, and one fewer.
+    let mut edited = changed.clone();
+    edited.set_listed(index, vec![first.clone(), "Ctrl+Alt+J".into(), "F7".into()]);
+    assert_eq!(edited.open_candidates, [first.clone(), "F7".into()]);
+    assert_eq!(edited.open_worktrees, ["Ctrl+Alt+J"]);
+    edited.set_listed(index, own(&["F7"]));
+    assert_eq!(edited.open_candidates, ["F7"]);
+    assert!(edited.open_worktrees.is_empty());
+
+    // Undo gives the file back what it had.
+    edited.set_listed(index, stock.as_listed().open_candidates);
+    assert_eq!(edited, stock);
+
+    // The same key twice is refused, as in any other row.
+    edited.set_listed(index, vec![second.clone(), second]);
+    assert!(edited.fault().is_some());
+    assert_eq!(
+        edited
+            .as_listed()
+            .fault()
+            .and_then(|fault| fault.conflicts_with),
+        Some(index)
+    );
+}
+
 /// A table from before Open candidates existed keeps a chord it bound to
 /// something else, and takes the new default only where it is free.
 #[test]
