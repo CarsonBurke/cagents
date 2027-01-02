@@ -1442,7 +1442,6 @@ fn linked_administration_reuses_unchanged_worktrees_dir_and_invalidates_on_chang
 #[test]
 fn corrupt_index_with_huge_entry_count_falls_back_without_oom() {
     let directory = tempfile::tempdir().unwrap();
-    let fake_head = "0".repeat(40);
     for version in [2u32, 3u32, 4u32] {
         let index_path = directory.path().join(format!("corrupt-v{version}.index"));
         let mut bytes = Vec::new();
@@ -1459,7 +1458,7 @@ fn corrupt_index_with_huge_entry_count_falls_back_without_oom() {
             index::read_census(
                 &index_path,
                 identity,
-                Some(&fake_head),
+                20,
                 None,
                 &mut dirs,
                 Directories::default,
@@ -1489,7 +1488,6 @@ fn measure_index_census_reads() {
     }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-m", "initial 4000 files"]);
-    let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
     let index_path = repo.join(".git/index");
     let system = RepositoryService::system("git");
     let cancellation = CancellationToken::default();
@@ -1517,7 +1515,7 @@ fn measure_index_census_reads() {
             match index::read_census(
                 &index_path,
                 identity,
-                Some(&head),
+                20,
                 None,
                 &mut dirs,
                 Directories::default,
@@ -1537,7 +1535,7 @@ fn measure_index_census_reads() {
                 index::read_census(
                     &index_path,
                     identity,
-                    Some(&head),
+                    20,
                     Some(&built),
                     &mut dirs,
                     Directories::default,
@@ -1559,6 +1557,30 @@ fn measure_index_census_reads() {
 }
 
 #[test]
+fn an_object_format_written_some_other_way_is_left_to_git() {
+    let directory = tempfile::tempdir().unwrap();
+    let common = directory.path();
+    let width = |config: &str| {
+        std::fs::write(common.join("config"), config).unwrap();
+        index::oid_bytes(None, common)
+    };
+    assert_eq!(width("[core]\n\tbare = false\n"), Some(20));
+    assert_eq!(width("[extensions]\n\tobjectFormat = sha256\n"), Some(32));
+    assert_eq!(width("[extensions]\n\tobjectformat = sha1\n"), Some(20));
+    for unusual in [
+        "[extensions] objectformat = sha256\n",
+        "[extensions]\n\tobjectformat = \"sha256\"\n",
+        "[extensions]\n\tobjectformat = sha256 ; why\n",
+        "[extensions]\n\tobjectformat = sha1\n\tobjectformat = sha256\n",
+        "[extensions]\n\tobjectformat = sha256\n\tcompatobjectformat = sha1\n",
+    ] {
+        assert_eq!(width(unusual), None, "{unusual}");
+    }
+    std::fs::remove_file(common.join("config")).unwrap();
+    assert_eq!(index::oid_bytes(None, common), None);
+}
+
+#[test]
 fn extended_and_sha256_indexes_keep_their_census_unless_conflicted() {
     for object_format in ["sha1", "sha256"] {
         let directory = tempfile::tempdir().unwrap();
@@ -1570,6 +1592,22 @@ fn extended_and_sha256_indexes_keep_their_census_unless_conflicted() {
         let read = reader(&service, magic::EXT4, &common, &records);
         let initial = read(None).unwrap();
         recording.take();
+
+        // A checkout found by its marker alone has no commit to go by.
+        let unasked = records
+            .iter()
+            .cloned()
+            .map(|record| WorktreeRecord {
+                head_oid: None,
+                ..record
+            })
+            .collect::<Vec<_>>();
+        let found = reader(&service, magic::EXT4, &common, &unasked)(None).unwrap();
+        assert!(recording.take().is_empty(), "{object_format}");
+        for (found, initial) in found.worktrees.iter().zip(&initial.worktrees) {
+            assert!(found.census == initial.census, "{object_format}");
+        }
+
         let replan = |before: &Project, git_reads: &[&str]| {
             let after = read(Some(before)).unwrap();
             assert_eq!(recording.take(), git_reads, "{object_format}");
