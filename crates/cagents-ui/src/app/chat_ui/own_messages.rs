@@ -67,7 +67,7 @@ enum Onward {
 }
 
 /// The item a transcript row belongs to, as the daemon knows it.
-fn stored_id(id: &str) -> &str {
+pub(super) fn stored_id(id: &str) -> &str {
     chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
 }
 

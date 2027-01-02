@@ -136,6 +136,11 @@ impl NextAccount {
         &self.label
     }
 
+    /// What tells one pick from another.
+    pub(super) fn mark(&self) -> (&Account, bool) {
+        (&self.account, self.chosen)
+    }
+
     /// The reader stopped `turn`, which leaves the queue to them, whatever the
     /// move held it for before. Whether it did.
     pub(super) fn yield_hold_to_stop(&mut self, turn: u64) -> bool {
@@ -167,6 +172,65 @@ impl Runtime {
         self.next_account
             .as_ref()
             .map_or(&self.session.launch.recipe, NextAccount::recipe)
+    }
+
+    /// What the person chose for the next message, for the window to keep. An
+    /// account the chat goes on with because its own was removed is found
+    /// again.
+    pub(super) fn next_choices_to_save(&self) -> Option<ChatNextChoices> {
+        let account = self
+            .next_account
+            .as_ref()
+            .filter(|next| next.chosen)
+            .map(|next| ChatNextAccount {
+                account: next.account.clone(),
+                label: next.label.clone(),
+            });
+        let settings = self.held_choices.to_save();
+        if account.is_none() && settings.is_empty() {
+            return None;
+        }
+        let (after, over) = if settings.is_empty() {
+            (None, None)
+        } else if let Some(saved) = self.held_choices.saved_at() {
+            // Not looked at here yet.
+            (saved.message.clone(), saved.mode.clone())
+        } else {
+            let anchor = self.held_prompt_anchor();
+            let mode = self.snapshot.permission_mode_ahead();
+            (
+                anchor.and_then(|anchor| anchor.last_user),
+                mode.map(str::to_owned),
+            )
+        };
+        Some(ChatNextChoices {
+            provider: self.session.launch.provider,
+            conversation: self.session.launch.session_id.clone()?,
+            after,
+            over,
+            account,
+            settings,
+        })
+    }
+
+    /// Takes up what was `saved` for the next message, unless another
+    /// conversation took this one's place. The chat can be on the account by
+    /// now. Whether that was removed meanwhile is looked up once the accounts
+    /// are read.
+    pub(super) fn restore_next_choices(&mut self, saved: ChatNextChoices) {
+        if self.is_draft() || !saved.applies_to(&self.session) {
+            return;
+        }
+        if let Some(ChatNextAccount { account, label }) = saved.account {
+            self.next_account = NextAccount::of(self, account, Some(label), true)
+                .ok()
+                .filter(|next| next.is_ahead_of(&self.session));
+        }
+        let at = held_choice::SavedAt {
+            message: saved.after,
+            mode: saved.over,
+        };
+        self.held_choices.restore(saved.settings, at);
     }
 
     /// Whether nothing is under way, asked or waiting in this conversation,
@@ -339,7 +403,8 @@ impl Cagents {
                 runtime.next_account = next;
                 runtime.drop_attempt_note();
                 // What waits here goes where the footer now says.
-                return self.dispatch_queued(target);
+                let sent = self.dispatch_queued(target);
+                return Task::batch([sent, self.save_durable_snapshot_soon()]);
             }
             Some(Err(refusal)) => runtime.note_attempt(refusal),
             None => {}
@@ -600,6 +665,9 @@ impl Cagents {
         {
             return None;
         }
+        if self.picked_account_unread(target) {
+            return Some(self.decline_unread_account(target));
+        }
         let account = next.account.clone();
         let revision = runtime.revision;
         let chosen = next.chosen;
@@ -617,6 +685,31 @@ impl Cagents {
             }
         };
         Some(self.decline_send(target, SendRefusal::AccountUnavailable, refusal))
+    }
+
+    /// Whether the account picked for `target` can't be told from one that was
+    /// removed: a window that just opened has yet to read the added accounts.
+    fn picked_account_unread(&self, target: Target) -> bool {
+        !self.account_ui.registry_ready
+            && self
+                .chat_runtime(target)
+                .and_then(|runtime| runtime.next_account.as_ref())
+                .is_some_and(|next| self.known_account(&next.account.id()).is_none())
+    }
+
+    /// Keeps `target`'s message in its composer while the account picked for it
+    /// is unread. Where that can't be read at all the chat stays on its own,
+    /// which the next send goes ahead on.
+    fn decline_unread_account(&mut self, target: Target) -> Task<Message> {
+        let note = if self.account_ui.reading_registry() {
+            "Your accounts are still being read. Send again in a moment."
+        } else {
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.forget_next_account();
+            }
+            "Couldn't read your added accounts, so this chat stays on the account it has. Send again to go ahead."
+        };
+        self.decline_send(target, SendRefusal::AccountUnavailable, note)
     }
 
     /// What the composer calls the accounts `target`'s queue moves between.
@@ -720,6 +813,10 @@ impl Cagents {
         let names = self.queue_move(target)?;
         if self.own_account_removed(self.chat_runtime(target)?) {
             return None;
+        }
+        // Looked at again once the accounts are read.
+        if self.picked_account_unread(target) && self.account_ui.reading_registry() {
+            return Some(Task::none());
         }
         let runtime = self.chat_card_runtime_mut(target)?;
         let latest = runtime.handle()?.snapshot();
@@ -831,7 +928,8 @@ impl Cagents {
             .is_some_and(|next| {
                 self.listed_provider_account(next.account.provider, &next.account.id())
                     .is_none()
-            });
+            })
+            && !self.picked_account_unread(target);
         if !gone {
             return false;
         }
@@ -897,9 +995,9 @@ impl Cagents {
             }
         }
         for target in picked {
-            if self.leave_removed_choice(target) {
-                tasks.push(self.dispatch_queued(target));
-            }
+            self.leave_removed_choice(target);
+            // What waits may have waited for the picked account to be read.
+            tasks.push(self.dispatch_queued(target));
         }
         let waiting: Vec<CardId> = self.chat_ui.removed_accounts.iter().copied().collect();
         for card in waiting {

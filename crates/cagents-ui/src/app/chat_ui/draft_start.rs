@@ -2061,8 +2061,13 @@ impl Cagents {
         if !runtime.commands.is_idle() || runtime.disconnected || runtime.resume_failed {
             return Task::none();
         }
-        // What the person chose is set before what they wrote goes.
-        if let Some(choosing) = self.apply_held_choice(target) {
+        // What the person chose is set before what they wrote goes. What an
+        // earlier window saved waits until this chat shows that it still is
+        // for the next message, or until one is sent here.
+        runtime.leave_outrun_choices(&handle.snapshot());
+        if runtime.held_choices.saved_at().is_none()
+            && let Some(choosing) = self.apply_held_choice(target)
+        {
             return choosing;
         }
         let Some(runtime) = self.chat_card_runtime_mut(target) else {

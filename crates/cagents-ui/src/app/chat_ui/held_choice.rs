@@ -6,7 +6,15 @@
 //! brought the chat back: [`Cagents::next_chat_command`], which every command
 //! passes, sends no message while one is held. Where the agent refuses it, the
 //! message stays unsent, as it was written to be answered with that choice.
+//!
+//! It is saved with the window, as the composer shows it. A window that opens
+//! with one gives it up where the chat went on meanwhile, from the phone or
+//! another window, or has other permissions: see
+//! [`Runtime::leave_outrun_choices`].
 use super::*;
+use crate::model::ChatNextSetting;
+pub(super) use crate::model::ChatSettingTerms as Terms;
+use std::hash::{Hash, Hasher};
 
 /// What was chosen, in the order it is set.
 #[derive(Debug, Default)]
@@ -14,31 +22,24 @@ pub(super) struct HeldChoices {
     choices: Vec<HeldChoice>,
     /// The command that sets one of them now.
     going: Option<(u64, Command)>,
+    /// Where the chat stood when an earlier window saved these, until this one
+    /// has seen whether it went on since.
+    saved_at: Option<SavedAt>,
+}
+
+/// What a window saves of a chat beside the settings held for it.
+#[derive(Debug)]
+pub(super) struct SavedAt {
+    /// The person's last message there. `None` where that wasn't in view.
+    pub(super) message: Option<String>,
+    /// The permission mode it had.
+    pub(super) mode: Option<String>,
 }
 
 #[derive(Debug)]
 struct HeldChoice {
     command: Command,
     terms: Terms,
-}
-
-/// What a choice was made with.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Terms {
-    #[default]
-    Plain,
-    /// New chats start in it too, once the agent takes it.
-    Remember,
-    /// Chosen as "Allow edits", so only where that changes nothing else about
-    /// the permissions the chat comes back with.
-    OnlyEdits,
-    /// A model chosen before the chat's agent told its settings. What was saved
-    /// of the effort can be wrong, so the agent's own stays, where the model
-    /// offers it.
-    KeepsEffort,
-    /// An effort chosen before the agent told its settings, for the model the
-    /// chat really has, where that offers it.
-    KeepsModel,
 }
 
 impl HeldChoice {
@@ -73,6 +74,52 @@ impl HeldChoice {
 impl HeldChoices {
     pub(super) fn is_empty(&self) -> bool {
         self.choices.is_empty()
+    }
+
+    pub(super) fn to_save(&self) -> Vec<ChatNextSetting> {
+        self.choices
+            .iter()
+            .map(|held| ChatNextSetting {
+                command: held.command.clone(),
+                terms: held.terms,
+            })
+            .collect()
+    }
+
+    pub(super) fn saved_at(&self) -> Option<&SavedAt> {
+        self.saved_at.as_ref()
+    }
+
+    /// Holds what an earlier window, or the chat's last runtime, saved with
+    /// the chat `at` that point. What new chats start in can have been chosen
+    /// anew since, so that stays.
+    pub(super) fn restore(&mut self, saved: Vec<ChatNextSetting>, at: SavedAt) {
+        for ChatNextSetting { command, terms } in saved {
+            if matches!(
+                command,
+                Command::SetModel { .. }
+                    | Command::SetFastMode { .. }
+                    | Command::SetPermissionMode { .. }
+            ) {
+                let terms = match terms {
+                    Terms::Remember => Terms::Plain,
+                    terms => terms,
+                };
+                self.hold(command, terms);
+            }
+        }
+        let looks = at.message.is_some() || self.permission_mode().is_some();
+        self.saved_at = Some(at).filter(|_| looks && !self.is_empty());
+    }
+
+    /// Tells `mark` what [`Self::to_save`] says.
+    pub(super) fn mark(&self, mark: &mut impl Hasher) {
+        self.model().hash(mark);
+        self.permission_mode().hash(mark);
+        self.fast_mode().hash(mark);
+        for held in &self.choices {
+            (std::mem::discriminant(&held.command), held.terms).hash(mark);
+        }
     }
 
     /// The setting being changed now.
@@ -187,6 +234,94 @@ impl Runtime {
             _ => false,
         }
     }
+
+    /// Gives up the settings an earlier window saved for the next message once
+    /// `snapshot` shows that one went without them, from the phone or another
+    /// window. The person may have chosen others there, and where the agent
+    /// still runs these would be set at once, with nothing sent from here.
+    /// Permissions that allow more are given up as well unless the chat still
+    /// has those they were chosen over, as they can be changed elsewhere
+    /// without a message. What is already on its way here was sent with these
+    /// in view.
+    pub(super) fn leave_outrun_choices(&mut self, snapshot: &Snapshot) {
+        let Some(saved) = self.held_choices.saved_at() else {
+            return;
+        };
+        let sent_here = self.idle_resume.is_some()
+            || self.commands.outgoing().next().is_some()
+            || (!self.followups_stopped && self.going_followups().next().is_some());
+        let gives_up = if sent_here {
+            None
+        } else {
+            match self.outran_choices(saved, snapshot) {
+                Some(Ok(())) => None,
+                Some(Err(why)) => Some(why),
+                None => return,
+            }
+        };
+        self.held_choices.saved_at = None;
+        if let Some(why) = gives_up
+            && !self.held_choices.is_empty()
+            && self.held_choices.going.is_none()
+        {
+            self.held_choices = HeldChoices::default();
+            self.note_waiting_message(why);
+        }
+    }
+
+    /// `Err` says why the settings held here, [`saved`](SavedAt) by an earlier
+    /// window, are given up, by what `snapshot` shows. `None` until it tells.
+    fn outran_choices(
+        &self,
+        saved: &SavedAt,
+        snapshot: &Snapshot,
+    ) -> Option<Result<(), &'static str>> {
+        use crate::agent_execution::permission::allows_no_more;
+        let wrote = match saved.message.as_deref() {
+            Some(last) => went_on_since(snapshot, last),
+            None => Some(false),
+        };
+        if wrote == Some(true) {
+            return Some(Err(OUTRUN));
+        }
+        if let Some(chosen) = self.held_choices.permission_mode() {
+            // Before that, it can show the mode it was launched with.
+            if !snapshot.ready {
+                return None;
+            }
+            let provider = self.session.launch.provider;
+            let now = snapshot.permission_mode_ahead();
+            let widens = now.is_none_or(|now| !allows_no_more(provider, now, chosen));
+            let chosen_over_it = saved.message.is_some()
+                && now.zip(saved.mode.as_deref()).is_some_and(|(now, then)| {
+                    chat::permission_mode::same_mode(provider, now, then)
+                });
+            if widens && !chosen_over_it {
+                return Some(Err(OTHER_PERMISSIONS));
+            }
+        }
+        wrote.map(|_| Ok(()))
+    }
+}
+
+const OUTRUN: &str = "This chat went on without the settings you chose for your next message, so it keeps those it has. Choose again if you still want them.";
+/// The same where only the permissions tell, or nothing does.
+const OTHER_PERMISSIONS: &str = "This chat's permissions may have changed since you chose settings for your next message, so it keeps those it has. Choose again if you still want them.";
+
+/// Whether the person wrote in the conversation `snapshot` shows after their
+/// message `last`. `None` while its latest messages aren't in view.
+fn went_on_since(snapshot: &Snapshot, last: &str) -> Option<bool> {
+    if snapshot.history_loading || snapshot.has_later {
+        return None;
+    }
+    let last = own_messages::stored_id(last);
+    let mut messages = user_messages(snapshot).map(|(id, _)| own_messages::stored_id(id));
+    if messages.next_back()? == last {
+        return Some(false);
+    }
+    // With all of it in view and `last` nowhere, its provider names messages
+    // anew, which says nothing.
+    Some(snapshot.has_earlier || messages.any(|id| id == last))
 }
 
 impl Cagents {
@@ -201,6 +336,8 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // What an earlier window saved shows beside what is chosen now.
+        runtime.held_choices.saved_at = None;
         if runtime.has_choice(&command) && runtime.held_choices.going.is_none() {
             // Chosen back to what the chat has.
             let setting = std::mem::discriminant(&command);
@@ -211,7 +348,8 @@ impl Cagents {
         } else {
             runtime.held_choices.hold(command, terms);
         }
-        self.apply_held_choice(target).unwrap_or_else(Task::none)
+        let set = self.apply_held_choice(target).unwrap_or_else(Task::none);
+        Task::batch([set, self.save_durable_snapshot_soon()])
     }
 
     /// Whether what waits to go to `target` has to wait on for a choice held

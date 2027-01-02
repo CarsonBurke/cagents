@@ -122,6 +122,7 @@ impl Runtime {
         self.observe_stopped_followups(&snapshot);
         self.time_send_now(&snapshot);
         self.observe_access_failure(&snapshot);
+        self.leave_outrun_choices(&snapshot);
         self.reveal_draft(&snapshot);
         self.follow_placed_offer(&snapshot);
         // The turn that was told to stop has ended. An agent started again

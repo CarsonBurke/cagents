@@ -221,6 +221,103 @@ fn the_next_message_takes_a_chat_to_the_account_picked_for_it() {
     assert_eq!(chat.shown().as_ref(), Some(&other));
 }
 
+/// The window that opens next has the account picked for a chat's next message
+/// too, from before it has read its accounts, and the message goes there.
+#[test]
+fn a_window_opened_again_keeps_the_account_picked_for_the_next_message() {
+    use crate::persistence::{SnapshotBase, StateStore};
+
+    let mut chat = Healthy::new();
+    let (card, other) = (chat.card, chat.other.clone());
+    chat.pick(&other);
+    let saved = chat.app.persistent_workspace();
+    let kept = |workspace: &crate::model::WorkspaceState| {
+        let account = workspace.chat_next_choices[&card].account.clone();
+        account.map(|next| next.account.id())
+    };
+    assert_eq!(kept(&saved), Some(other.clone()));
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = StateStore::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("picked-account"),
+    )
+    .unwrap();
+    store
+        .save_workspace(
+            &saved,
+            SnapshotBase {
+                workspace: 0,
+                cards: &Default::default(),
+            },
+        )
+        .unwrap();
+    let loaded = store.load_workspace(saved.id, None).unwrap().unwrap();
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.chat_ui = State::for_workspace(&loaded);
+    let Some(CardKind::Chat(session)) = loaded
+        .cards
+        .iter()
+        .find(|state| state.id == card)
+        .map(|state| state.kind.clone())
+    else {
+        panic!("the saved card holds a chat");
+    };
+    app.workspace = Cagents::rebuild_workspace(&loaded);
+    app.durable = Arc::new(loaded);
+    // Its saved conversation shows while the agent is being reached.
+    let target = app.chat_ui.next_target(card);
+    app.open_unconnected_chat(target, session);
+    let picked = |app: &Cagents| {
+        chat_runtime(app, card)
+            .next_account
+            .as_ref()
+            .map(|next| (next.account.id(), next.chosen))
+    };
+    assert_eq!(picked(&app), Some((other.clone(), true)));
+    assert!(!app.leave_removed_choice(target), "nothing says it is gone");
+    assert_eq!(
+        app.account_ui.add_managed_fixture(Provider::Codex, 105),
+        other
+    );
+    drop(app.leave_removed_choices());
+    assert_eq!(picked(&app), Some((other.clone(), true)));
+
+    // Nor does a pane built anew, or another save, lose it.
+    app.stash_unsent_chat(card);
+    app.cards.remove(&card);
+    assert_eq!(kept(&app.persistent_workspace()), Some(other.clone()));
+    let CardKind::Chat(session) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("the card still holds a chat");
+    };
+    let target = app.chat_ui.next_target(card);
+    app.open_unconnected_chat(target, session);
+    assert_eq!(picked(&app), Some((other, true)));
+}
+
+/// An account taken back, or one the chat has moved to, isn't saved as the
+/// next one.
+#[test]
+fn only_an_account_the_chat_has_yet_to_reach_is_saved() {
+    let mut chat = Healthy::new();
+    let (own, other) = (chat.own.clone(), chat.other.clone());
+    let saved = |chat: &mut Healthy| {
+        let workspace = chat.app.persistent_workspace();
+        workspace.chat_next_choices.contains_key(&chat.card)
+    };
+    chat.pick(&other);
+    assert!(saved(&mut chat));
+    chat.pick(&own);
+    assert!(!saved(&mut chat));
+
+    chat.pick(&other);
+    write(&mut chat.app, chat.card, "Carry on there");
+    chat.send();
+    chat.arrive();
+    assert!(!saved(&mut chat));
+}
+
 #[test]
 fn picking_the_account_a_chat_runs_on_takes_the_choice_back() {
     let mut chat = Healthy::new();

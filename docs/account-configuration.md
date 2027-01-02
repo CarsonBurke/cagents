@@ -300,7 +300,8 @@ see below.
 To move a started Claude or Codex chat, pick the account in the same menu under
 its message box. Nothing happens until your next message, which takes the chat
 there with its history, model and permissions. Pick its last account again to
-take the choice back. A message sent while the agent works still belongs to that
+take the choice back. The choice stays when the window closes or cagents
+updates. A message sent while the agent works still belongs to that
 turn, and one you queue goes to the new account. The chat can't move while a
 subagent works or while its provider holds a wakeup or job for it. If the move
 would end commands left running in the background, the composer says so, and

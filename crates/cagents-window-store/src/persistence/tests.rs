@@ -161,6 +161,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         chat_draft_deliveries: HashMap::new(),
         chat_drafts_sending: HashMap::new(),
         chat_draft_models: HashMap::new(),
+        chat_next_choices: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         chat_update_held: HashMap::new(),
         chat_unconfirmed: HashMap::new(),
@@ -2076,10 +2077,11 @@ fn workspace_chat_drafts_commit_and_restore_with_terminal_cards() {
 /// a store holds something typed in a chat, so a new one belongs in a list.
 #[test]
 fn every_saved_chat_field_says_whether_it_holds_what_was_typed() {
-    const WITHOUT_TEXT: [&str; 8] = [
+    const WITHOUT_TEXT: [&str; 9] = [
         "chat_draft_deliveries",
         "chat_drafts_sending",
         "chat_draft_models",
+        "chat_next_choices",
         "stopping_chats",
         "pending_chat_close_acknowledgements",
         "pending_chat_pane_removals",
@@ -3638,6 +3640,55 @@ fn chat_draft_models_are_saved_for_unstarted_chats_and_absent_keys_read_empty() 
                 .chat_draft_models
                 .is_empty()
         );
+    }
+}
+
+/// What was chosen for a chat's next message is saved with the window, but not
+/// for another conversation than the one it was chosen in.
+#[test]
+fn choices_for_a_chats_next_message_are_saved_with_its_conversation() {
+    for same_conversation in [true, false] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("next-choices.sqlite3");
+        let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+        let (mut workspace, mut source) = agent_workspace(crate::agent::Provider::Claude);
+        source.terminal = None;
+        let next = crate::model::ChatNextChoices {
+            provider: crate::agent::Provider::Claude,
+            conversation: if same_conversation {
+                source.launch.session_id.clone().unwrap()
+            } else {
+                "another".into()
+            },
+            after: Some("message".into()),
+            over: Some("manual".into()),
+            account: Some(crate::model::ChatNextAccount {
+                account: crate::account::Account::system(crate::agent::Provider::Claude),
+                label: "Work".into(),
+            }),
+            settings: vec![crate::model::ChatNextSetting {
+                command: crate::chat::Command::SetPermissionMode {
+                    mode: "plan".into(),
+                },
+                terms: crate::model::ChatSettingTerms::Remember,
+            }],
+        };
+        let chat = workspace.cards[0].id;
+        workspace.cards[0].kind = CardKind::Chat(source);
+        workspace.chat_next_choices.insert(chat, next.clone());
+        SaveLane::default().save(&store, &workspace).unwrap();
+        drop(store);
+        let reopened = StateStore::open(&path, boot("chat-boot")).unwrap();
+        let saved = reopened
+            .load_workspace(workspace.id, None)
+            .unwrap()
+            .unwrap();
+        let expected = if same_conversation {
+            HashMap::from([(chat, next)])
+        } else {
+            HashMap::new()
+        };
+        assert_eq!(saved.chat_next_choices, expected);
     }
 }
 

@@ -373,6 +373,25 @@ pub(super) fn save_workspace_transaction_cached(
             &unrestored,
         )?;
     }
+    let next_choices = state
+        .chat_next_choices
+        .iter()
+        .filter(|(id, next)| {
+            open_chats
+                .get(id)
+                .is_some_and(|session| next.applies_to(session))
+        })
+        .map(|(id, next)| (*id, next.clone()))
+        .collect::<HashMap<_, _>>();
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_next_choices != next_choices) {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_next_choices"),
+            &next_choices,
+            &unrestored,
+        )?;
+    }
     let waiting = state
         .chat_waiting_messages
         .iter()
@@ -841,6 +860,7 @@ pub(super) fn save_workspace_transaction_cached(
         chat_draft_deliveries: folded.deliveries.into_owned(),
         chat_drafts_sending: folded.sending.into_owned(),
         chat_draft_models: models,
+        chat_next_choices: next_choices,
         chat_waiting_messages: waiting,
         chat_update_held: folded.held,
         chat_reader_held: folded.reader_held,
