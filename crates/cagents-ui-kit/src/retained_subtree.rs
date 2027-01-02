@@ -251,7 +251,7 @@ where
     }
 
     fn make_holder_and_child(&self) -> (Holder, Tree) {
-        let typography = crate::design::typography_epoch();
+        let look = crate::design::Look::current();
         let (state, child) = match &self.source {
             Source::Retained { dependency, build } => {
                 let dep = dependency
@@ -268,7 +268,7 @@ where
                     State {
                         retained: Some((Rc::new(dep), element)),
                         layout: None,
-                        typography,
+                        look,
                         stale: false,
                         parked_released: false,
                     },
@@ -282,7 +282,7 @@ where
                     State {
                         retained: Some((Rc::clone(props), element)),
                         layout: None,
-                        typography,
+                        look,
                         stale: false,
                         parked_released: false,
                     },
@@ -302,7 +302,7 @@ where
                     State {
                         retained: Some((Rc::new(dep), element)),
                         layout: None,
-                        typography,
+                        look,
                         stale: false,
                         parked_released: false,
                     },
@@ -315,7 +315,7 @@ where
                     State {
                         retained: None,
                         layout: None,
-                        typography,
+                        look,
                         stale: false,
                         parked_released: false,
                     },
@@ -385,9 +385,10 @@ struct State<D, Message> {
     retained: Option<(Rc<D>, Element<'static, Message>)>,
     /// The subtree's kept layout, until rebuilt or invalidated.
     layout: Option<Kept>,
-    /// The typography the retained element was built in. Any text in it may
-    /// be set in the chosen fonts, whatever its dependency says.
-    typography: u64,
+    /// The look the retained element was built in. Any text in it may be set in
+    /// the chosen fonts, and any gap or icon in it be the desktop's, whatever
+    /// its dependency says.
+    look: crate::design::Look,
     /// A descendant asked for a new layout. Until the window lays out again,
     /// passes keep using the kept layout, as the window keeps using its own.
     stale: bool,
@@ -427,14 +428,14 @@ impl Kept {
 }
 
 impl<D, Message> State<D, Message> {
-    /// Whether what is retained was built for `dependency`, in the typography
-    /// now set.
+    /// Whether what is retained was built for `dependency`, in the look
+    /// now chosen.
     fn keeps(&self, dependency: &D) -> bool
     where
         D: PartialEq,
     {
         !self.parked_released
-            && self.typography == crate::design::typography_epoch()
+            && self.look == crate::design::Look::current()
             && self
                 .retained
                 .as_ref()
@@ -452,7 +453,7 @@ impl<D, Message> State<D, Message> {
         child.diff_isolated(element.as_widget_mut());
         self.retained = Some((dependency, element));
         self.layout = None;
-        self.typography = crate::design::typography_epoch();
+        self.look = crate::design::Look::current();
         self.stale = false;
         self.parked_released = false;
     }
@@ -468,7 +469,7 @@ impl<D, Message> State<D, Message> {
         child.diff_in_place_isolated(element.as_widget_mut());
         self.retained = Some((dependency, element));
         self.layout = None;
-        self.typography = crate::design::typography_epoch();
+        self.look = crate::design::Look::current();
         self.stale = false;
         self.parked_released = false;
     }
