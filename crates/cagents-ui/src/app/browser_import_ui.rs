@@ -2093,7 +2093,7 @@ impl Cagents {
                         dialog_ui::confirmation_actions_beside(
                             Some(change(button::quiet("Change sites").outdent())),
                             back("Close", Action::Cancel),
-                            button::primary("Try again")
+                            button::primary(CommonAction::TryAgain.label())
                                 .id(widget::Id::new("dialog.browser-import.import"))
                                 .on_press(message(Action::Import)),
                         )
