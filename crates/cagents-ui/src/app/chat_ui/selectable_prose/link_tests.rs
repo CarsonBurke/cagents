@@ -182,6 +182,47 @@ impl Page {
         })
     }
 
+    /// Acts on the first paragraph as it is mounted.
+    fn first_text<R: Send>(&mut self, act: impl FnOnce(&mut State) -> R + Send) -> R {
+        let (mut act, mut result) = (Some(act), None);
+        self.with(|ui, renderer| {
+            ui.operate(
+                renderer,
+                &mut Texts(|state: &mut State| {
+                    if let Some(act) = act.take() {
+                        result = Some(act(state));
+                    }
+                }),
+            );
+        });
+        result.expect("a paragraph")
+    }
+
+    /// The middle of the first paragraph's link `index`, on its first line.
+    fn middle_of(&mut self, index: usize) -> Point {
+        self.first_text(move |state| state.stop_lines()[index][0].center())
+    }
+
+    /// Whether something took `event`, with the pointer at `at`.
+    fn hears(&mut self, event: Event, at: Point) -> bool {
+        self.with(|ui, renderer| {
+            let (_, statuses) = ui.update(
+                &[event],
+                mouse::Cursor::Available(at),
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            statuses == [iced::event::Status::Captured]
+        })
+    }
+
+    /// Draws a frame with the pointer at `at`.
+    fn redraws(&mut self, at: Point) {
+        let now = iced::time::Instant::now();
+        self.hears(Event::Window(iced::window::Event::RedrawRequested(now)), at);
+    }
+
     fn draws_a_frame(&mut self) {
         let now = iced::time::Instant::now();
         let (messages, _) = self.sends(Event::Window(iced::window::Event::RedrawRequested(now)));
@@ -376,6 +417,98 @@ fn space_moves_to_a_pull_requests_card_and_escape_returns() {
     page.sends(key(Named::Escape, Code::Escape));
     let (messages, _) = page.sends(enter());
     assert!(page.opens(&messages, PULL_REQUEST));
+}
+
+/// The height of a line, for a card's anchor where its link has none.
+const LINE: f32 = 24.0;
+
+/// When the pointer came to rest on a link whose card is to be open now.
+fn rested() -> iced::time::Instant {
+    iced::time::Instant::now() - crate::interaction::HOVER_CARD_DELAY
+}
+
+#[test]
+fn escape_keeps_a_card_shut_while_the_pointer_stays_on_its_link() {
+    let mut page = two_paragraphs();
+    let on = page.middle_of(0);
+    let rested = rested();
+    page.first_text(move |state| state.hover(Some(on), LINE, rested));
+    page.redraws(on);
+    assert!(page.first_text(|state| state.link.as_ref().unwrap().card.has_content()));
+
+    assert!(page.hears(key(Named::Escape, Code::Escape), on));
+    page.redraws(on);
+    let later = iced::time::Instant::now() + std::time::Duration::from_secs(10);
+    page.first_text(move |state| {
+        assert!(!state.hover(Some(on), LINE, later));
+        assert!(state.link.as_ref().unwrap().card.is_dismissed());
+        // Once the pointer has been elsewhere, the link opens one again.
+        state.hover(None, LINE, later);
+        assert!(state.link.is_none());
+        state.hover(Some(on), LINE, later);
+        assert!(!state.link.as_ref().unwrap().card.is_dismissed());
+    });
+}
+
+#[test]
+fn a_card_stays_as_the_answer_around_its_link_grows() {
+    let mut page = two_paragraphs();
+    let on = page.middle_of(0);
+    let rested = rested();
+    page.first_text(move |state| state.hover(Some(on), LINE, rested));
+    page.redraws(on);
+    let opened = page.first_text(|state| state.link.as_ref().unwrap().card.opens_at());
+
+    page.paragraphs[0] = paragraph(&format!("See {PULL_REQUEST} and [the docs]({DOCS}), then"));
+    page.redraws(on);
+    page.first_text(move |state| {
+        let link = state.link.as_ref().expect("the card");
+        assert_eq!(link.card.opens_at(), opened, "the card it was");
+        assert!(link.card.has_content());
+        let tips = &state.inlines.as_ref().unwrap().tips;
+        assert!(Arc::ptr_eq(&link.tip, &tips[0].1), "read from the new text");
+    });
+}
+
+#[test]
+fn a_shown_card_outlasts_a_moment_on_another_link() {
+    let mut page = Page::new(&[&format!(
+        "See {PULL_REQUEST} and https://github.com/acme/widgets/pull/21 too."
+    )]);
+    let (one, other) = (page.middle_of(0), page.middle_of(1));
+    let rested = rested();
+    page.first_text(move |state| {
+        let number = |state: &State| state.link.as_ref().unwrap().tip.key().number;
+        state.hover(Some(one), LINE, rested);
+        let left = rested + crate::interaction::HOVER_CARD_DELAY;
+        assert!(!state.hover(Some(other), LINE, left));
+        assert_eq!(number(state), 20);
+        let closes = state.link.as_ref().unwrap().card.wakes_at(left).unwrap();
+        assert!(closes > left);
+        assert!(!state.hover(Some(other), LINE, left + (closes - left) / 2));
+        assert_eq!(number(state), 20);
+        assert!(state.hover(Some(other), LINE, closes), "it was shown");
+        assert_eq!(number(state), 21);
+        let next = &state.link.as_ref().unwrap().card;
+        assert!(!next.is_open(closes), "which waits for the pointer to rest");
+    });
+}
+
+#[test]
+fn an_open_card_is_built_again_once_a_minute_at_most() {
+    const MINUTE: u64 = 60_000;
+    let mut page = two_paragraphs();
+    let on = page.middle_of(0);
+    let rested = rested();
+    page.first_text(move |state| {
+        state.hover(Some(on), LINE, rested);
+        let link = state.link.as_mut().unwrap();
+        let now = MINUTE * 30_000_000;
+        assert!(link.refresh(now));
+        assert!(!link.refresh(now + MINUTE - 1));
+        assert!(link.refresh(now + MINUTE));
+        assert!(!link.refresh(now + MINUTE));
+    });
 }
 
 /// An answer in a transcript that grew past it: its row is mounted, but out of
