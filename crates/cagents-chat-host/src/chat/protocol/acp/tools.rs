@@ -1038,11 +1038,14 @@ fn deletes(path: &Path, before: &str, emptied: Emptied) -> bool {
     if !file.is_file() {
         return true;
     }
+    if done {
+        return false;
+    }
     if file.len() > MAX_COMPARED {
-        return !done;
+        return true;
     }
     let Ok(held) = std::fs::read(path) else {
-        return !done;
+        return true;
     };
     let held = String::from_utf8_lossy(&held);
     let blank = |text: &str| {
@@ -1052,7 +1055,7 @@ fn deletes(path: &Path, before: &str, emptied: Emptied) -> bool {
     match held.split_once(before) {
         Some((above, below)) if !before.is_empty() => blank(above) && blank(below),
         // Not the text it has, as where its line breaks were read as others.
-        _ => !done,
+        _ => true,
     }
 }
 
@@ -1602,6 +1605,9 @@ mod tests {
             assert_eq!(kind(path, before, Emptied::Unknown), ChangeKind::Deleted);
             assert_eq!(kind(path, before, Emptied::Done), ChangeKind::Updated);
         }
+        // Duplicate lines: removing one leaves the same text on disk after completion.
+        std::fs::write(&file, "item\n").unwrap();
+        assert_eq!(kind(path, "item\n", Emptied::Done), ChangeKind::Updated);
         // Gone.
         std::fs::remove_file(&file).unwrap();
         assert_eq!(kind(path, all, Emptied::Done), ChangeKind::Deleted);
@@ -1610,6 +1616,31 @@ mod tests {
             kind("config.rs", "two\n", Emptied::Done),
             ChangeKind::Deleted
         );
+    }
+
+    #[test]
+    fn completed_edit_removing_duplicate_lines_from_existing_file_stays_updated() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("items.txt");
+        // After removing one "item\n" from "item\nitem\n", the remaining file holds "item\n".
+        std::fs::write(&file, "item\n").unwrap();
+        let mut calls = Calls::default();
+        let update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call",
+            "kind": "edit",
+            "status": "completed",
+            "content": [{"type": "diff", "path": file, "oldText": "item\n", "newText": ""}],
+        });
+        let (_, item) = calls.merge(true, &update, None).unwrap();
+        match item {
+            ItemContent::Changes { changes, status } => {
+                assert_eq!(status, ToolStatus::Succeeded);
+                assert_eq!(changes.len(), 1);
+                assert_eq!(changes[0].kind, ChangeKind::Updated);
+            }
+            other => panic!("expected Changes, got {other:?}"),
+        }
     }
 
     /// The card that asks says that a file goes wherever it may.
