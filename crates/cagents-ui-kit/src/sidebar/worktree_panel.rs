@@ -1852,75 +1852,150 @@ fn files_section_parts<'a>(
     // File browsing is always a tree: the flat list exists only for
     // diff/change review. A text filter still flattens to matching files.
     let flat = !folded.is_empty();
-    let collect_visible = |rows: &'a [FileRow], is_flat: bool| -> Vec<&'a FileRow> {
+    let collect_indices = |rows: &[FileRow], is_flat: bool| -> Vec<usize> {
         if is_flat {
             return rows
                 .iter()
-                .filter(|row| !row.directory && row.chrome.folded.contains(folded.as_ref()))
+                .enumerate()
+                .filter(|(_, row)| !row.directory && row.chrome.folded.contains(folded.as_ref()))
+                .map(|(index, _)| index)
                 .collect();
         }
         let mut out = Vec::new();
         let mut skip_below: Option<usize> = None;
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
             if let Some(depth) = skip_below {
                 if row.depth > depth {
                     continue;
                 }
                 skip_below = None;
             }
-            out.push(row);
+            out.push(index);
             if row.directory && !state.worktree_view.expanded_directories.contains(&row.path) {
                 skip_below = Some(row.depth);
             }
         }
         out
     };
-    let (visible, hidden, notice): (Vec<&'a FileRow>, usize, Option<Cow<'_, str>>) =
-        match &source.file_search {
-            FileSearch::Pending { query }
-                if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
-            {
-                (collect_visible(&source.files, true), 0, None)
-            }
-            FileSearch::Ready {
-                query,
-                files,
-                hidden,
-                coverage,
-            } if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() => (
-                files.iter().collect(),
+    let build_files_index = |rows: &[FileRow], indices: &[usize], is_flat: bool| {
+        if is_flat {
+            crate::sticky_tree::TreeIndex::flat(
+                indices
+                    .iter()
+                    .map(|&idx| source_control_model::change_tree_row_key(false, &rows[idx].path))
+                    .collect(),
+            )
+        } else {
+            crate::sticky_tree::TreeIndex::from_entries(indices.iter().map(|&idx| {
+                let row = &rows[idx];
+                crate::sticky_tree::TreeEntry {
+                    key: source_control_model::change_tree_row_key(row.directory, &row.path),
+                    depth: row.depth,
+                    directory: row.directory,
+                }
+            }))
+        }
+    };
+    let (source_rows, visible_indices, index, hidden, notice): (
+        &'a [FileRow],
+        Arc<[usize]>,
+        Arc<crate::sticky_tree::TreeIndex>,
+        usize,
+        Option<Cow<'_, str>>,
+    ) = match &source.file_search {
+        FileSearch::Pending { query }
+            if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
+        {
+            let rows = source.files.as_slice();
+            let (indices, index) = source.files_tree_cache.get_or_build(
+                rows,
+                true,
+                false,
+                folded.as_ref(),
+                &state.worktree_view.expanded_directories,
+                || {
+                    let indices = collect_indices(rows, true);
+                    let index = build_files_index(rows, &indices, true);
+                    (indices, index)
+                },
+            );
+            (rows, indices, index, 0, None)
+        }
+        FileSearch::Ready {
+            query,
+            files,
+            hidden,
+            coverage,
+        } if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() => {
+            let rows = files.as_slice();
+            let (indices, index) = source.files_tree_cache.get_or_build(
+                rows,
+                true,
+                true,
+                folded.as_ref(),
+                &state.worktree_view.expanded_directories,
+                || {
+                    let indices: Vec<usize> = (0..rows.len()).collect();
+                    let index = build_files_index(rows, &indices, true);
+                    (indices, index)
+                },
+            );
+            (
+                rows,
+                indices,
+                index,
                 *hidden,
                 search_notice(!files.is_empty(), *coverage),
-            ),
-            FileSearch::Failed { query, message }
-                if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
-            {
-                (Vec::new(), 0, Some(Cow::Borrowed(message.as_str())))
+            )
+        }
+        FileSearch::Failed { query, message }
+            if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
+        {
+            (
+                &[],
+                Arc::default(),
+                Arc::default(),
+                0,
+                Some(Cow::Borrowed(message.as_str())),
+            )
+        }
+        _ => {
+            let rows = source.files.as_slice();
+            let (indices, index) = source.files_tree_cache.get_or_build(
+                rows,
+                flat,
+                false,
+                folded.as_ref(),
+                &state.worktree_view.expanded_directories,
+                || {
+                    let indices = collect_indices(rows, flat);
+                    let index = build_files_index(rows, &indices, flat);
+                    (indices, index)
+                },
+            );
+            let notice = if source.folder && source.reloading && flat {
+                // These rows belong to the previous read. The header already
+                // says the folder search is still running.
+                None
+            } else if !source.files_built() {
+                // Only Changes was showing when the rows were read; the read
+                // that showing Files starts is building them.
+                Some("Loading files…")
+            } else if source.files.is_empty() {
+                Some("This worktree has no tracked files.")
+            } else if indices.is_empty() {
+                Some("No files match this filter.")
+            } else {
+                None
             }
-            _ => {
-                let visible = collect_visible(&source.files, flat);
-                let notice = if source.folder && source.reloading && flat {
-                    // These rows belong to the previous read. The header already
-                    // says the folder search is still running.
-                    None
-                } else if !source.files_built() {
-                    // Only Changes was showing when the rows were read; the read
-                    // that showing Files starts is building them.
-                    Some("Loading files…")
-                } else if source.files.is_empty() {
-                    Some("This worktree has no tracked files.")
-                } else if visible.is_empty() {
-                    Some("No files match this filter.")
-                } else {
-                    None
-                }
-                .map(Cow::Borrowed);
-                (visible, 0, notice)
-            }
-        };
+            .map(Cow::Borrowed);
+            (rows, indices, index, 0, notice)
+        }
+    };
     let mut ignored_errors: Vec<Element<'a, SidebarAction>> = Vec::new();
     if !flat && !source.ignored_directory_errors.is_empty() {
-        for row in &visible {
+        for &idx in visible_indices.iter() {
+            let row = &source_rows[idx];
             if !row.directory || !state.worktree_view.expanded_directories.contains(&row.path) {
                 continue;
             }
@@ -1939,27 +2014,10 @@ fn files_section_parts<'a>(
             }
         }
     }
-    let index = if flat {
-        crate::sticky_tree::TreeIndex::flat(
-            visible
-                .iter()
-                .map(|row| source_control_model::change_tree_row_key(false, &row.path))
-                .collect(),
-        )
-    } else {
-        crate::sticky_tree::TreeIndex::from_entries(visible.iter().map(|row| {
-            crate::sticky_tree::TreeEntry {
-                key: source_control_model::change_tree_row_key(row.directory, &row.path),
-                depth: row.depth,
-                directory: row.directory,
-            }
-        }))
-    };
-    let visible = std::rc::Rc::new(visible);
-    let build_visible = std::rc::Rc::clone(&visible);
+    let build_visible = Arc::clone(&visible_indices);
     let disabled_context = modal_open || source.reloading || source.busy();
     let build_row = move |at: usize| -> Element<'a, SidebarAction> {
-        let row = build_visible[at];
+        let row = &source_rows[build_visible[at]];
         let chrome = &row.chrome;
         let action = if row.directory {
             SidebarAction::ToggleDirectory {
@@ -2023,11 +2081,11 @@ fn files_section_parts<'a>(
         file_context_controls(identity, key, row, menus, disabled_context)
     };
     let rows: Element<'a, SidebarAction> = if menus.file_management {
-        let find_visible = std::rc::Rc::clone(&visible);
-        let emit_visible = std::rc::Rc::clone(&visible);
+        let find_visible = Arc::clone(&visible_indices);
+        let emit_visible = Arc::clone(&visible_indices);
         let worktree_id = key.worktree_id;
         crate::sticky_tree::culled_rows_with_custom_target(
-            Cow::Owned(index),
+            index,
             PANEL_ROW_HEIGHT,
             crate::sticky_tree::CustomTarget {
                 find: Box::new(move |operation| {
@@ -2037,12 +2095,14 @@ fn files_section_parts<'a>(
                     };
                     operation.custom(None, cosmic::iced::Rectangle::default(), &mut lookup);
                     let target = lookup.target?;
-                    find_visible.iter().position(|row| row.path == target)
+                    find_visible
+                        .iter()
+                        .position(|&idx| source_rows[idx].path == target)
                 }),
                 enter: Box::new(move |at, bounds, operation| {
                     let mut enter = FileRowMarker::Enter {
                         worktree_id,
-                        path: emit_visible[at].path.clone(),
+                        path: source_rows[emit_visible[at]].path.clone(),
                     };
                     operation.custom(None, bounds, &mut enter);
                 }),
@@ -2055,7 +2115,7 @@ fn files_section_parts<'a>(
         )
     } else {
         crate::sticky_tree::culled_rows(
-            Cow::Owned(index),
+            index,
             PANEL_ROW_HEIGHT,
             None::<fn(usize) -> crate::interaction::RowMark>,
             build_row,
@@ -2401,17 +2461,18 @@ pub(super) fn visible_change_rows<'a>(
 }
 
 /// View over a change or branch tree's visible rows. Borrows precomputed
-/// indices when nothing is folded or in flat mode so `view()` allocates
-/// nothing on steady frames.
+/// indices when nothing is folded or in flat mode, and reuses cached filtered
+/// indices when folders are folded so `view()` allocates nothing on steady
+/// frames.
 enum VisibleChangeTree<'a> {
     All(&'a [FileRow]),
     Flat {
         tree: &'a [FileRow],
         indices: &'a [usize],
     },
-    Filtered {
+    Cached {
         tree: &'a [FileRow],
-        indices: Vec<usize>,
+        indices: Arc<[usize]>,
     },
 }
 
@@ -2421,51 +2482,61 @@ impl<'a> VisibleChangeTree<'a> {
         tree_index: &'a crate::sticky_tree::TreeIndex,
         flat_indices: &'a [usize],
         flat_index: &'a crate::sticky_tree::TreeIndex,
+        cache: &'a source_control_model::FilteredTreeCache,
         collapsed: Option<&BTreeSet<RepoPath>>,
         flat: bool,
-    ) -> (Self, Cow<'a, crate::sticky_tree::TreeIndex>) {
+    ) -> (Self, crate::sticky_tree::TreeIndexRef<'a>) {
         if flat {
             return (
                 Self::Flat {
                     tree,
                     indices: flat_indices,
                 },
-                Cow::Borrowed(flat_index),
+                crate::sticky_tree::TreeIndexRef::Borrowed(flat_index),
             );
         }
         let Some(collapsed) = collapsed.filter(|paths| !paths.is_empty()) else {
-            return (Self::All(tree), Cow::Borrowed(tree_index));
+            return (
+                Self::All(tree),
+                crate::sticky_tree::TreeIndexRef::Borrowed(tree_index),
+            );
         };
-        let mut indices = Vec::with_capacity(tree.len());
-        let mut skip_below = None;
-        for (idx, row) in tree.iter().enumerate() {
-            if let Some(depth) = skip_below {
-                if row.depth > depth {
-                    continue;
+        let (indices, index) = cache.get_or_build(collapsed, || {
+            let mut indices = Vec::with_capacity(tree.len());
+            let mut skip_below = None;
+            for (idx, row) in tree.iter().enumerate() {
+                if let Some(depth) = skip_below {
+                    if row.depth > depth {
+                        continue;
+                    }
+                    skip_below = None;
                 }
-                skip_below = None;
+                indices.push(idx);
+                if row.directory && is_folded(collapsed, &row.path, &row.innermost) {
+                    skip_below = Some(row.depth);
+                }
             }
-            indices.push(idx);
-            if row.directory && is_folded(collapsed, &row.path, &row.innermost) {
-                skip_below = Some(row.depth);
-            }
-        }
-        let index = crate::sticky_tree::TreeIndex::from_entries(indices.iter().map(|&idx| {
-            let row = &tree[idx];
-            crate::sticky_tree::TreeEntry {
-                key: source_control_model::change_tree_row_key(row.directory, &row.path),
-                depth: row.depth,
-                directory: row.directory,
-            }
-        }));
-        (Self::Filtered { tree, indices }, Cow::Owned(index))
+            let index = crate::sticky_tree::TreeIndex::from_entries(indices.iter().map(|&idx| {
+                let row = &tree[idx];
+                crate::sticky_tree::TreeEntry {
+                    key: source_control_model::change_tree_row_key(row.directory, &row.path),
+                    depth: row.depth,
+                    directory: row.directory,
+                }
+            }));
+            (indices, index)
+        });
+        (
+            Self::Cached { tree, indices },
+            crate::sticky_tree::TreeIndexRef::Shared(index),
+        )
     }
 
     fn get(&self, position: usize) -> &'a FileRow {
         match self {
             Self::All(tree) => &tree[position],
             Self::Flat { tree, indices } => &tree[indices[position]],
-            Self::Filtered { tree, indices } => &tree[indices[position]],
+            Self::Cached { tree, indices } => &tree[indices[position]],
         }
     }
 }
@@ -3063,6 +3134,7 @@ fn branch_changes_section<'a>(
         &branch.tree_index,
         &branch.flat_indices,
         &branch.flat_index,
+        &branch.filtered_cache,
         collapsed,
         flat,
     );
@@ -3191,6 +3263,7 @@ fn change_group_view<'a>(
         &group.tree_index,
         &group.flat_indices,
         &group.flat_index,
+        &group.filtered_cache,
         collapsed,
         flat,
     );
@@ -6364,5 +6437,112 @@ mod commit_editor_key_binding_tests {
             ),
             Some(Binding::Custom(submit)),
         );
+    }
+
+    #[test]
+    fn files_tree_and_collapsed_change_tree_cache_across_frames() {
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: WorktreeId::new(),
+            canonical_path: PathBuf::from("/tmp/repo"),
+        };
+        let paths = [
+            RepoPath::parse("src/a.rs").unwrap(),
+            RepoPath::parse("src/b.rs").unwrap(),
+            RepoPath::parse("tests/t.rs").unwrap(),
+        ];
+        let mut source = SourceControlModel::directory(key, &paths);
+        let mut state = SidebarState::default();
+        let menus = FileMenus {
+            editors: &[],
+            file_management: false,
+            device: None,
+        };
+
+        // Repeated Files views reuse the cached visible indices and TreeIndex.
+        let _ = files_section_parts(&state, &source, false, menus, PanelScope::Standalone);
+        assert_eq!(source.files_tree_cache.builds(), 1);
+        let _ = files_section_parts(&state, &source, false, menus, PanelScope::Standalone);
+        assert_eq!(source.files_tree_cache.builds(), 1);
+
+        // Expanding a folder invalidates and rebuilds once.
+        state
+            .worktree_view
+            .expanded_directories
+            .insert(RepoPath::parse("src").unwrap());
+        let _ = files_section_parts(&state, &source, false, menus, PanelScope::Standalone);
+        assert_eq!(source.files_tree_cache.builds(), 2);
+        let _ = files_section_parts(&state, &source, false, menus, PanelScope::Standalone);
+        assert_eq!(source.files_tree_cache.builds(), 2);
+
+        // Changing the search query invalidates and rebuilds once.
+        state.worktree_view.files_query = "a.rs".into();
+        let _ = files_section_parts(&state, &source, false, menus, PanelScope::Standalone);
+        assert_eq!(source.files_tree_cache.builds(), 3);
+        let _ = files_section_parts(&state, &source, false, menus, PanelScope::Standalone);
+        assert_eq!(source.files_tree_cache.builds(), 3);
+
+        // Mutating files in place invalidates the cache.
+        source.files.clear();
+        let _ = files_section_parts(&state, &source, false, menus, PanelScope::Standalone);
+        assert_eq!(source.files_tree_cache.builds(), 4);
+
+        // Collapsed ChangeGroup reuses its filtered index across repeated frames.
+        let rows = paths
+            .iter()
+            .map(|path| {
+                source_control_model::ChangeRow::new(
+                    source.key.worktree_id,
+                    &ChangedPath {
+                        path: path.clone(),
+                        old_path: None,
+                        area: ChangeArea::Unstaged,
+                        kind: ChangeKind::Modified,
+                        conflict: None,
+                        submodule: false,
+                        added_lines: Some(1),
+                        removed_lines: Some(0),
+                        index_oid: None,
+                        link: Some(false),
+                    },
+                )
+            })
+            .collect();
+        let group = ChangeGroup::new(source.key.worktree_id, ChangeArea::Unstaged, rows);
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(RepoPath::parse("src").unwrap());
+        let (_, first_index) = VisibleChangeTree::select(
+            &group.tree,
+            &group.tree_index,
+            &group.flat_indices,
+            &group.flat_index,
+            &group.filtered_cache,
+            Some(&collapsed),
+            false,
+        );
+        assert_eq!(group.filtered_cache.builds(), 1);
+        let (_, second_index) = VisibleChangeTree::select(
+            &group.tree,
+            &group.tree_index,
+            &group.flat_indices,
+            &group.flat_index,
+            &group.filtered_cache,
+            Some(&collapsed),
+            false,
+        );
+        assert_eq!(group.filtered_cache.builds(), 1);
+        assert_eq!(first_index.len(), second_index.len());
+
+        collapsed.insert(RepoPath::parse("tests").unwrap());
+        let _ = VisibleChangeTree::select(
+            &group.tree,
+            &group.tree_index,
+            &group.flat_indices,
+            &group.flat_index,
+            &group.filtered_cache,
+            Some(&collapsed),
+            false,
+        );
+        assert_eq!(group.filtered_cache.builds(), 2);
     }
 }

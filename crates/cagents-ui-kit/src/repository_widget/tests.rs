@@ -1,5 +1,5 @@
 use super::retained_save_tests::Checkout;
-use crate::diff_view::DiffSyntax;
+use crate::diff_view::{DiffRows, DiffSyntax};
 
 /// Minimal [`DiffReviewHost`] for unit tests inside `cagents-ui-kit`.
 #[derive(Default)]
@@ -5431,18 +5431,17 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
             before: Arc::from(""),
             after: Arc::from(""),
             rows_digest: 0,
-            hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
-            ignored_whitespace: None,
-            inline_rows: Vec::new(),
-            split_rows: Vec::new(),
-            inline_change_starts: vec![0, 2],
-            split_change_starts: vec![0, 2],
-            unchanged: Default::default(),
+            rows: Arc::new(DiffRows {
+                inline_change_starts: vec![0, 2],
+                split_change_starts: vec![0, 2],
+                ..DiffRows::default()
+            }),
             additions: 3,
             deletions: 2,
             max_line_width: [0; 2],
+            measured_font: None,
             syntax: DiffSyntax::default(),
         })),
     );
@@ -5952,7 +5951,7 @@ fn gutter_ranges_preserve_side_and_original_anchor_when_backtracking() {
 }
 
 #[tokio::test]
-async fn diff_pages_with_annotations_rebuild_each_layout() {
+async fn diff_pages_with_annotations_keep_their_page_while_unchanged() {
     let card = CardId::new();
     let (mut runtime, _) = diff_runtime(card);
     let basis = pull_request_basis();
@@ -5976,7 +5975,8 @@ async fn diff_pages_with_annotations_rebuild_each_layout() {
     )
     .await
     .expect("a headless renderer");
-    for (review, builds) in [(Some(&review), 3), (None, 1)] {
+    let _pins = view::ReviewCardPins::set(100, 1);
+    for (review, builds) in [(Some(&review), 1), (None, 1)] {
         let model = runtime.diff_model().expect("a text comparison");
         let mut element =
             diff_model_view_with_review(card, &runtime, model, "Base", "Head", review);
@@ -5998,16 +5998,19 @@ fn measured_diff_blocks_preserve_anchor_and_change_navigation() {
     let card = CardId::new();
     let (mut runtime, _) = diff_runtime(card);
     let mut model = model_with(2);
-    model.inline_rows = (0..20)
-        .map(|line| InlineDiffRow {
-            old_line: Some(line + 1),
-            new_line: Some(line + 1),
-            text: "line".into(),
-            kind: DiffRowKind::Context,
-            changed: Vec::new(),
-        })
-        .collect();
-    model.inline_change_starts = vec![2, 7];
+    {
+        let rows = Arc::make_mut(&mut model.rows);
+        rows.inline_rows = (0..20)
+            .map(|line| InlineDiffRow {
+                old_line: Some(line + 1),
+                new_line: Some(line + 1),
+                text: "line".into(),
+                kind: DiffRowKind::Context,
+                changed: Vec::new(),
+            })
+            .collect();
+        rows.inline_change_starts = vec![2, 7];
+    }
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(staged_text_diff(model)),
@@ -6042,16 +6045,19 @@ fn change_navigation_follows_manual_scroll_and_stops_at_the_ends() {
     let card = CardId::new();
     let (mut runtime, _) = diff_runtime(card);
     let mut model = model_with(2);
-    model.inline_rows = (0..20)
-        .map(|line| InlineDiffRow {
-            old_line: Some(line + 1),
-            new_line: Some(line + 1),
-            text: "line".into(),
-            kind: DiffRowKind::Context,
-            changed: Vec::new(),
-        })
-        .collect();
-    model.inline_change_starts = vec![2, 7, 15];
+    {
+        let rows = Arc::make_mut(&mut model.rows);
+        rows.inline_rows = (0..20)
+            .map(|line| InlineDiffRow {
+                old_line: Some(line + 1),
+                new_line: Some(line + 1),
+                text: "line".into(),
+                kind: DiffRowKind::Context,
+                changed: Vec::new(),
+            })
+            .collect();
+        rows.inline_change_starts = vec![2, 7, 15];
+    }
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(staged_text_diff(model)),
@@ -7223,18 +7229,17 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
             before: Arc::from(""),
             after: Arc::from(""),
             rows_digest: 0,
-            hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
-            ignored_whitespace: None,
-            inline_rows: vec![row; 200],
-            split_rows: Vec::new(),
-            inline_change_starts: vec![5, 100],
-            split_change_starts: Vec::new(),
-            unchanged: Default::default(),
+            rows: Arc::new(DiffRows {
+                inline_rows: vec![row; 200],
+                inline_change_starts: vec![5, 100],
+                ..DiffRows::default()
+            }),
             additions: 1,
             deletions: 1,
             max_line_width: [34; 2],
+            measured_font: None,
             syntax: DiffSyntax::default(),
         })),
     );
@@ -7352,18 +7357,19 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
             before: Arc::from(""),
             after: Arc::from(""),
             rows_digest: 0,
-            hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
-            ignored_whitespace: None,
-            inline_rows: vec![inline; 100_000],
-            split_rows: vec![split; 100_000],
-            inline_change_starts: vec![0, 50_000, 99_999],
-            split_change_starts: vec![0, 50_000, 99_999],
-            unchanged: Default::default(),
+            rows: Arc::new(DiffRows {
+                inline_rows: vec![inline; 100_000],
+                split_rows: vec![split; 100_000],
+                inline_change_starts: vec![0, 50_000, 99_999],
+                split_change_starts: vec![0, 50_000, 99_999],
+                ..DiffRows::default()
+            }),
             additions: 1,
             deletions: 1,
             max_line_width: [34; 2],
+            measured_font: None,
             syntax: DiffSyntax::default(),
         })),
     );
@@ -8142,16 +8148,19 @@ fn a_first_visit_opens_at_the_first_change_with_context() {
     // Unfolded rows, as a model without unchanged runs has: the first
     // change is far below the top.
     let mut model = model_with(1);
-    model.inline_rows = (0..100)
-        .map(|line| InlineDiffRow {
-            old_line: Some(line + 1),
-            new_line: Some(line + 1),
-            text: "line".into(),
-            kind: DiffRowKind::Context,
-            changed: Vec::new(),
-        })
-        .collect();
-    model.inline_change_starts = vec![60, 80];
+    {
+        let rows = Arc::make_mut(&mut model.rows);
+        rows.inline_rows = (0..100)
+            .map(|line| InlineDiffRow {
+                old_line: Some(line + 1),
+                new_line: Some(line + 1),
+                text: "line".into(),
+                kind: DiffRowKind::Context,
+                changed: Vec::new(),
+            })
+            .collect();
+        rows.inline_change_starts = vec![60, 80];
+    }
     load_fresh_diff(&mut runtime, card, model);
     assert_eq!(
         runtime.diff_viewport.offset,
@@ -8427,27 +8436,26 @@ fn change_navigation_realizes_far_rows_before_programmatic_scroll() {
             before: Arc::from(""),
             after: Arc::from(""),
             rows_digest: 0,
-            hunks: Vec::new(),
             absent: [false; 2],
             executable: [false; 2],
-            ignored_whitespace: None,
-            inline_rows: vec![
-                InlineDiffRow {
-                    old_line: Some(1),
-                    new_line: Some(1),
-                    text: "line".into(),
-                    kind: DiffRowKind::Context,
-                    changed: Vec::new(),
-                };
-                100_000
-            ],
-            split_rows: Vec::new(),
-            inline_change_starts: vec![0, 50_000, 99_999],
-            split_change_starts: Vec::new(),
-            unchanged: Default::default(),
+            rows: Arc::new(DiffRows {
+                inline_rows: vec![
+                    InlineDiffRow {
+                        old_line: Some(1),
+                        new_line: Some(1),
+                        text: "line".into(),
+                        kind: DiffRowKind::Context,
+                        changed: Vec::new(),
+                    };
+                    100_000
+                ],
+                inline_change_starts: vec![0, 50_000, 99_999],
+                ..DiffRows::default()
+            }),
             additions: 1,
             deletions: 1,
             max_line_width: [34; 2],
+            measured_font: None,
             syntax: DiffSyntax::default(),
         })),
     );
@@ -11590,18 +11598,13 @@ fn model_with(additions: u32) -> DiffModel {
         before: Arc::from(""),
         after: Arc::from(""),
         rows_digest: 0,
-        hunks: Vec::new(),
         absent: [false; 2],
         executable: [false; 2],
-        ignored_whitespace: None,
-        inline_rows: Vec::new(),
-        split_rows: Vec::new(),
-        inline_change_starts: Vec::new(),
-        split_change_starts: Vec::new(),
-        unchanged: Default::default(),
+        rows: Arc::default(),
         additions,
         deletions: 0,
         max_line_width: [0; 2],
+        measured_font: None,
         syntax: DiffSyntax::default(),
     }
 }
@@ -15264,7 +15267,7 @@ fn returning_from_diff_to_edit_preserves_the_visible_source_line() {
         RepositoryRuntime::open_fixture(card, "notes.txt", "line\n".repeat(100).as_str());
     runtime.source_surface = SourceSurface::Diff;
     let mut model = model_with(1);
-    model.inline_rows = (0..100)
+    Arc::make_mut(&mut model.rows).inline_rows = (0..100)
         .map(|line| InlineDiffRow {
             old_line: Some(line + 1),
             new_line: Some(line + 1),

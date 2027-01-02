@@ -4,7 +4,7 @@
 use super::{
     activity::{
         Row, conversation_row, counted, label_views, listed, names, quiet_caption, read_texts,
-        rows, someone, tinted,
+        rows, someone, tinted, unique_timeline_key,
     },
     discussion_ui::{SEND_KEYS, is_blank, sends},
     *,
@@ -1442,21 +1442,49 @@ impl State {
                     .view(width)
                     .map(|action| super::Action::Issues(Action::Body(action)))
             };
-            let mut said = widget::column::with_capacity(1 + open.rows.len()).spacing(space::M);
-            if detail.earlier {
-                said = said.push(
-                    crate::ui_controls::button::quiet("Earlier activity on GitHub")
-                        .on_press(super::Action::Issues(Action::OnGitHub)),
-                );
-            }
-            for row in &open.rows {
-                said = said.push(conversation_row(row, &open.texts, width, text_action));
-            }
             let mut page = widget::column::with_capacity(4)
                 .push_maybe(facts)
                 .push(body)
                 .spacing(space::L);
             if detail.earlier || !open.rows.is_empty() {
+                enum IssueEntry {
+                    Earlier,
+                    Row(usize),
+                }
+                let mut entries = Vec::with_capacity(usize::from(detail.earlier) + open.rows.len());
+                let mut keys = Vec::with_capacity(entries.capacity());
+                let mut used = std::collections::HashSet::with_capacity(entries.capacity());
+                if detail.earlier {
+                    entries.push(IssueEntry::Earlier);
+                    keys.push(unique_timeline_key(&mut used, (0u8,), 0));
+                }
+                for (index, row) in open.rows.iter().enumerate() {
+                    entries.push(IssueEntry::Row(index));
+                    keys.push(match row {
+                        Row::Said { id, .. } if !id.is_empty() => {
+                            unique_timeline_key(&mut used, (1u8, id.as_str()), index)
+                        }
+                        _ => unique_timeline_key(&mut used, (2u8, index), index),
+                    });
+                }
+                let calendar = crate::ui_controls::Calendar::now();
+                let said = crate::ui_controls::culled_column(keys, move |at| match entries[at] {
+                    IssueEntry::Earlier => {
+                        crate::ui_controls::button::quiet("Earlier activity on GitHub")
+                            .on_press(super::Action::Issues(Action::OnGitHub))
+                            .into()
+                    }
+                    IssueEntry::Row(row) => conversation_row(
+                        &open.rows[row],
+                        &open.texts,
+                        width,
+                        &calendar,
+                        text_action,
+                    ),
+                })
+                .spacing(space::M)
+                .estimate(96.0)
+                .section(0.0);
                 page = page.push(design::horizontal_rule()).push(said);
             }
             page.into()

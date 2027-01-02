@@ -2943,6 +2943,52 @@ enum DiffChild {
 std::thread_local! {
     /// How many pages of diff rows this thread has built.
     pub(super) static DIFF_PAGES_BUILT: Cell<usize> = const { Cell::new(0) };
+    /// Optional clock-minute override for deterministic review-card tests.
+    pub(super) static TEST_CLOCK_MINUTE: Cell<Option<i64>> = const { Cell::new(None) };
+    /// Optional fence-cache generation override for deterministic review-card tests.
+    pub(super) static TEST_FENCE_GENERATION: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Pins the thread-local clock minute and fence-cache generation for
+/// deterministic review-card tests, restoring previous values on drop.
+#[cfg(test)]
+pub(super) struct ReviewCardPins {
+    previous_clock: Option<i64>,
+    previous_fences: Option<u64>,
+}
+
+#[cfg(test)]
+impl ReviewCardPins {
+    pub(super) fn set(clock_minute: i64, fence_generation: u64) -> Self {
+        Self {
+            previous_clock: TEST_CLOCK_MINUTE.replace(Some(clock_minute)),
+            previous_fences: TEST_FENCE_GENERATION.replace(Some(fence_generation)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReviewCardPins {
+    fn drop(&mut self) {
+        TEST_CLOCK_MINUTE.set(self.previous_clock);
+        TEST_FENCE_GENERATION.set(self.previous_fences);
+    }
+}
+
+fn current_clock_minute() -> i64 {
+    #[cfg(test)]
+    if let Some(minute) = TEST_CLOCK_MINUTE.get() {
+        return minute;
+    }
+    jiff::Timestamp::now().as_second().div_euclid(60)
+}
+
+fn current_fence_generation() -> u64 {
+    #[cfg(test)]
+    if let Some(generation) = TEST_FENCE_GENERATION.get() {
+        return generation;
+    }
+    crate::code_fence::cache_generation()
 }
 
 /// Everything a page of diff rows is built from that can change before the
@@ -2964,19 +3010,21 @@ pub(super) struct DiffMount {
     pub(super) horizontal: f32,
     pub(super) viewport_height: f32,
     pub(super) visible: VisibleRows,
-    pub(super) cards: Option<Unsettled>,
+    pub(super) cards: Option<ReviewCards>,
 }
 
-/// Review discussions on the page. Their cards read the clock for a comment's
-/// age and a shared cache for highlighted code, so a page showing them equals
-/// no other and is built at every layout.
-#[derive(Debug, Clone)]
-pub(super) struct Unsettled;
-
-impl PartialEq for Unsettled {
-    fn eq(&self, _: &Self) -> bool {
-        false
-    }
+/// Deterministic cache key for visible review discussion cards on a diff page.
+///
+/// Captures every external or mutable input a rendered review card depends on
+/// across layout passes of one view: the review host's annotation revision
+/// (threads, fold state, inline composer state), the shared code-fence cache
+/// generation (for background syntax highlighting), and the current wall-clock
+/// minute (for relative timestamps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReviewCards {
+    pub(super) revision: (u64, u64),
+    pub(super) fences: u64,
+    pub(super) clock_minute: i64,
 }
 
 impl DiffMount {
@@ -4395,17 +4443,22 @@ pub(super) fn diff_model_view_with_review<'a, R: DiffReviewHost>(
             if size.height.is_finite() && size.height > 0.0 {
                 runtime.diff_viewport_height.set(size.height);
             }
-            let shows_cards = context.is_some_and(|ctx| {
-                ctx.has_leading_annotation()
-                    || (mount.visible.start..mount.visible.end).any(|index| {
-                        let DisplayRow::Code(row) = folded.row(index) else {
-                            return false;
-                        };
-                        let (old, new) = diff_row_lines(model, mode, row);
-                        ctx.has_annotation(old, new)
-                    })
-            });
-            mount.cards = shows_cards.then_some(Unsettled);
+            mount.cards = context
+                .filter(|ctx| {
+                    ctx.has_leading_annotation()
+                        || (mount.visible.start..mount.visible.end).any(|index| {
+                            let DisplayRow::Code(row) = folded.row(index) else {
+                                return false;
+                            };
+                            let (old, new) = diff_row_lines(model, mode, row);
+                            ctx.has_annotation(old, new)
+                        })
+                })
+                .map(|ctx| ReviewCards {
+                    revision: ctx.review.annotation_revision(),
+                    fences: current_fence_generation(),
+                    clock_minute: current_clock_minute(),
+                });
             mount
         };
         crate::ui_controls::responsive_reading(read, move |size, mount| {
