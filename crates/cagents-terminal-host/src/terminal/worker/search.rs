@@ -10,7 +10,11 @@ const MATCH_LIMIT: usize = 10_000;
 /// Streaming matching shared by the live emulator and immutable completed rows.
 pub(super) struct Matcher {
     query: String,
+    finder: memchr::memmem::Finder<'static>,
     case_sensitive: bool,
+    query_is_ascii: bool,
+    first_byte: u8,
+    first_byte_alt: u8,
     text: String,
     starts: Vec<Option<(u64, u16)>>,
     ends: Vec<Option<(u64, u16)>>,
@@ -21,19 +25,128 @@ pub(super) struct Matcher {
 impl Matcher {
     pub(super) fn new(query: &str, case_sensitive: bool) -> Self {
         use unicode_casefold::UnicodeCaseFold;
+        let query = if case_sensitive {
+            query.to_owned()
+        } else {
+            query.case_fold().collect()
+        };
+        let finder = memchr::memmem::Finder::new(query.as_bytes()).into_owned();
+        let query_is_ascii = query.is_ascii();
+        let first_byte = query.as_bytes().first().copied().unwrap_or(0);
+        let first_byte_alt = if !case_sensitive && first_byte.is_ascii_lowercase() {
+            first_byte.to_ascii_uppercase()
+        } else {
+            first_byte
+        };
         Self {
-            query: if case_sensitive {
-                query.to_owned()
-            } else {
-                query.case_fold().collect()
-            },
+            query,
+            finder,
             case_sensitive,
+            query_is_ascii,
+            first_byte,
+            first_byte_alt,
             text: String::new(),
             starts: Vec::new(),
             ends: Vec::new(),
             matches: VecDeque::new(),
             truncated: false,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn push_match(&mut self, found: SearchMatch) {
+        if self.matches.len() == MATCH_LIMIT {
+            self.truncated = true;
+            self.matches.pop_front();
+        }
+        self.matches.push_back(found);
+    }
+
+    /// True if an ASCII row's trailing `query.len() - 1` bytes could start a
+    /// match that continues across a wrap boundary onto the next row.
+    fn ascii_row_can_start_wrapped(&self, bytes: &[u8]) -> bool {
+        if self.query.len() <= 1 || self.first_byte >= 0x80 || bytes.is_empty() {
+            return false;
+        }
+        let tail_start = bytes.len().saturating_sub(self.query.len() - 1);
+        let tail = &bytes[tail_start..];
+        if self.first_byte == self.first_byte_alt {
+            memchr::memchr(self.first_byte, tail).is_some()
+        } else {
+            memchr::memchr2(self.first_byte, self.first_byte_alt, tail).is_some()
+        }
+    }
+
+    /// Matches a single ASCII row that has no pending wrapped prefix and cannot
+    /// start a match across the row's right boundary, avoiding all coordinate
+    /// map allocations and (for misses) any text copying or lowercasing.
+    fn match_standalone_ascii_row(&mut self, text: &str, row: u64) {
+        debug_assert!(self.text.is_empty());
+        debug_assert!(text.is_ascii() && text.len() <= usize::from(u16::MAX));
+        let qlen = self.query.len();
+        if qlen == 0 || !self.query_is_ascii || text.len() < qlen {
+            return;
+        }
+        let bytes = text.as_bytes();
+        if self.case_sensitive {
+            let mut offset = 0;
+            while let Some(found) = self.finder.find(&bytes[offset..]) {
+                let start = offset + found;
+                let end = start + qlen;
+                self.push_match(SearchMatch {
+                    start_row: row,
+                    start_column: start as u16,
+                    end_row: row,
+                    end_column: end as u16,
+                });
+                offset = end;
+            }
+            return;
+        }
+        let first_hit = if self.first_byte == self.first_byte_alt {
+            memchr::memchr(self.first_byte, bytes)
+        } else {
+            memchr::memchr2(self.first_byte, self.first_byte_alt, bytes)
+        };
+        let Some(first_hit) = first_hit else {
+            return;
+        };
+        if first_hit + qlen > bytes.len() {
+            return;
+        }
+        self.text.push_str(&text[first_hit..]);
+        self.text.make_ascii_lowercase();
+        let mut offset = 0;
+        while let Some(found) = self.finder.find(&self.text.as_bytes()[offset..]) {
+            let start = offset + found;
+            let end = start + qlen;
+            self.push_match(SearchMatch {
+                start_row: row,
+                start_column: (first_hit + start) as u16,
+                end_row: row,
+                end_column: (first_hit + end) as u16,
+            });
+            offset = end;
+        }
+        self.text.clear();
+    }
+
+    /// True if already-folded row bytes can either contain a match or start a
+    /// match continuing across a wrap boundary onto the next row.
+    fn folded_bytes_can_match_or_wrap(&self, folded: &[u8], may_wrap: bool) -> bool {
+        if self.finder.find(folded).is_some() {
+            return true;
+        }
+        if may_wrap && self.query.len() > 1 && !folded.is_empty() {
+            let tail_start = folded.len().saturating_sub(self.query.len() - 1);
+            if memchr::memchr(self.first_byte, &folded[tail_start..]).is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn append(&mut self, character: char, row: u64, column: u16, end_column: u16) {
@@ -76,31 +189,26 @@ impl Matcher {
             self.ends.clear();
             return;
         }
+        let qlen = self.query.len();
         let mut offset = 0;
-        while offset + self.query.len() <= self.text.len() {
-            // Reject impossible source boundaries before constructing a
-            // substring searcher. Repeated partial expansion hits would
-            // otherwise rebuild it at every scalar (e.g. ß / odd-length s).
-            if self.starts[offset].is_none() || self.ends[offset + self.query.len() - 1].is_none() {
+        while offset + qlen <= self.text.len() {
+            // Reject impossible source boundaries before scanning further.
+            if self.starts[offset].is_none() || self.ends[offset + qlen - 1].is_none() {
                 offset += self.text[offset..].chars().next().unwrap().len_utf8();
                 continue;
             }
-            let Some(found) = self.text[offset..].find(&self.query) else {
+            let Some(found) = self.finder.find(&self.text.as_bytes()[offset..]) else {
                 // Retain only the unresolved suffix for a wrapped next row,
                 // just as if every remaining candidate had been examined.
-                offset = self.text.len() - self.query.len() + 1;
+                offset = self.text.len() - qlen + 1;
                 break;
             };
             let start = offset + found;
-            let end = start + self.query.len();
+            let end = start + qlen;
             if let (Some((start_row, start_column)), Some((end_row, end_column))) =
                 (self.starts[start], self.ends[end - 1])
             {
-                if self.matches.len() == MATCH_LIMIT {
-                    self.truncated = true;
-                    self.matches.pop_front();
-                }
-                self.matches.push_back(SearchMatch {
+                self.push_match(SearchMatch {
                     start_row,
                     start_column,
                     end_row,
@@ -110,7 +218,7 @@ impl Matcher {
             } else {
                 // A hit within a case-fold expansion is not a whole source
                 // character. Keep overlapping candidates eligible, advancing
-                // by one scalar so the next `find` starts on a UTF-8 boundary.
+                // by one scalar so the next search starts on a UTF-8 boundary.
                 offset = start + self.text[start..].chars().next().unwrap().len_utf8();
             }
         }
@@ -200,7 +308,8 @@ pub(super) fn search(
         selection::Selection,
         terminal::{Point, PointCoordinate},
     };
-    const ROWS_PER_BATCH: u64 = 256;
+    use unicode_casefold::UnicodeCaseFold;
+    const ROWS_PER_BATCH: u64 = 512;
     if query.is_empty() {
         return Ok(Some((Vec::new(), false)));
     }
@@ -209,34 +318,92 @@ pub(super) fn search(
     if columns == 0 || total == 0 {
         return Ok(Some((Vec::new(), false)));
     }
+    // Build an O(P) page index once so every row lookup is O(1)-amortized
+    // instead of walking the page list from row 0 (O(N^2 / P)). Falls back to
+    // Point::Screen after a failed resize whose pages may differ in width.
+    let page_index = terminal.screen_pages(columns - 1).ok();
+    let resolve_row = |row: u64| -> Result<ghostty_vt::screen::GridRef<'_>, ghostty_vt::Error> {
+        if let Some(pages) = &page_index {
+            pages.row(row)
+        } else {
+            terminal.grid_ref(Point::Screen(PointCoordinate {
+                x: columns - 1,
+                y: row as u32,
+            }))
+        }
+    };
+    let mut formatter = Formatter::new(
+        terminal,
+        FormatterOptions::new()
+            .with_format(Format::Plain)
+            .with_unwrap(false)
+            .with_trim(false),
+    )?;
     let mut matcher = Matcher::new(query, case_sensitive);
+    let query_has_edge_space = matcher.query.starts_with(' ') || matcher.query.ends_with(' ');
+    let mut batch_bytes = Vec::new();
     let mut graphemes = vec!['\0'; 32];
+    let mut fold_scratch = String::new();
     for first in (0..total).step_by(ROWS_PER_BATCH as usize) {
         if cancelled() {
             return Ok(None);
         }
         let end = (first + ROWS_PER_BATCH).min(total);
-        let reference =
-            |row: u64, x| terminal.grid_ref(Point::Screen(PointCoordinate { x, y: row as u32 }));
+        let batch_len = (end - first) as usize;
         let selection = Selection::new(
-            reference(first, 0)?,
-            reference(end - 1, columns - 1)?,
+            resolve_row(first)?.at_column(0)?,
+            resolve_row(end - 1)?,
             false,
         );
-        let options = FormatterOptions::new()
-            .with_format(Format::Plain)
-            .with_unwrap(false)
-            .with_trim(false)
-            .with_selection(&selection);
-        let bytes = Formatter::new(terminal, options)?.format_vec()?;
-        let text = String::from_utf8_lossy(&bytes);
-        for (index, text) in text.split('\n').take((end - first) as usize).enumerate() {
-            let row = first + index as u64;
-            // Finding a row walks the history from its start, so each is
-            // found once, by the last column its cells are read from.
-            let last = reference(row, columns - 1)?;
-            if text.is_ascii() {
-                matcher.append_ascii_row(text, row);
+        formatter.set_selection(Some(&selection))?;
+        if !formatter.format_into_vec(&mut batch_bytes, &cancelled)? {
+            return Ok(None);
+        }
+        let mut emitted = 0usize;
+        for line_bytes in batch_bytes.split(|&byte| byte == b'\n').take(batch_len) {
+            let row = first + emitted as u64;
+            emitted += 1;
+            let may_wrap = row + 1 < total;
+            if matcher.is_empty() && line_bytes.is_ascii() {
+                // SAFETY: `is_ascii()` guarantees valid UTF-8.
+                let line = unsafe { std::str::from_utf8_unchecked(line_bytes) };
+                if !may_wrap || !matcher.ascii_row_can_start_wrapped(line_bytes) {
+                    matcher.match_standalone_ascii_row(line, row);
+                    continue;
+                }
+                let wrapped = resolve_row(row)?.row()?.is_wrapped()?;
+                if !wrapped {
+                    matcher.match_standalone_ascii_row(line, row);
+                    continue;
+                }
+                matcher.append_ascii_row(line, row);
+                matcher.finish_row(true);
+                continue;
+            }
+            if matcher.is_empty() && !line_bytes.is_ascii() && !query_has_edge_space {
+                let can_match = if case_sensitive {
+                    matcher.folded_bytes_can_match_or_wrap(line_bytes, may_wrap)
+                } else {
+                    fold_scratch.clear();
+                    for ch in String::from_utf8_lossy(line_bytes).chars() {
+                        if ch.is_ascii() {
+                            fold_scratch.push(ch.to_ascii_lowercase());
+                        } else {
+                            fold_scratch.extend(std::iter::once(ch).case_fold());
+                        }
+                    }
+                    matcher.folded_bytes_can_match_or_wrap(fold_scratch.as_bytes(), may_wrap)
+                };
+                if !can_match {
+                    continue;
+                }
+            }
+            let last = resolve_row(row)?;
+            let row_flags = last.row()?.flags()?;
+            if line_bytes.is_ascii() {
+                // SAFETY: `is_ascii()` guarantees valid UTF-8.
+                let line = unsafe { std::str::from_utf8_unchecked(line_bytes) };
+                matcher.append_ascii_row(line, row);
             } else {
                 // Read the owner's real cells for Unicode rows. Width tables
                 // cannot reproduce both grapheme and legacy terminal modes.
@@ -249,6 +416,18 @@ pub(super) fn search(
                         ghostty_vt::screen::CellWide::Wide => 2,
                         ghostty_vt::screen::CellWide::Narrow => 1,
                     };
+                    if !cell.has_text()? {
+                        matcher.append(' ', row, x, x + width);
+                        continue;
+                    }
+                    if !row_flags.grapheme {
+                        if let Some(character) = cell.codepoint()? {
+                            matcher.append(character, row, x, x + width);
+                        } else {
+                            matcher.append(' ', row, x, x + width);
+                        }
+                        continue;
+                    }
                     let length = match point.graphemes(&mut graphemes) {
                         Err(ghostty_vt::Error::OutOfSpace { required }) => {
                             graphemes.resize(required, '\0');
@@ -265,7 +444,16 @@ pub(super) fn search(
                     }
                 }
             }
-            let wrapped = last.row()?.is_wrapped()? && row + 1 < total;
+            matcher.finish_row(may_wrap && row_flags.wrapped);
+        }
+        // If the formatter omitted trailing blank rows in this batch while a
+        // wrapped prefix is still pending, flush against those blank rows so
+        // an unwrapped blank row does not join with the next batch.
+        for blank_row in (first + emitted as u64)..end {
+            if matcher.is_empty() {
+                break;
+            }
+            let wrapped = blank_row + 1 < total && resolve_row(blank_row)?.row()?.is_wrapped()?;
             matcher.finish_row(wrapped);
         }
     }
@@ -704,5 +892,143 @@ mod tests {
             .unwrap(),
             "abc   deF"
         );
+    }
+
+    // Brute-force terminal search oracle: reads every row and column through
+    // Point::Screen with zero fast-skip, zero page indexing, and zero batching.
+    fn brute_force_terminal_search(
+        terminal: &Terminal<'_>,
+        query: &str,
+        case_sensitive: bool,
+    ) -> (Vec<SearchMatch>, bool) {
+        use ghostty_vt::terminal::{Point, PointCoordinate};
+        if query.is_empty() {
+            return (Vec::new(), false);
+        }
+        let total = terminal.scrollbar().unwrap().total;
+        let columns = terminal.cols().unwrap();
+        let mut matcher = Matcher::new(query, case_sensitive);
+        let mut graphemes = vec!['\0'; 32];
+        for row in 0..total {
+            let last = terminal
+                .grid_ref(Point::Screen(PointCoordinate {
+                    x: columns - 1,
+                    y: row as u32,
+                }))
+                .unwrap();
+            for x in 0..columns {
+                let point = last.at_column(x).unwrap();
+                let cell = point.cell().unwrap();
+                let width = match cell.wide().unwrap() {
+                    ghostty_vt::screen::CellWide::SpacerTail
+                    | ghostty_vt::screen::CellWide::SpacerHead => continue,
+                    ghostty_vt::screen::CellWide::Wide => 2,
+                    ghostty_vt::screen::CellWide::Narrow => 1,
+                };
+                let length = match point.graphemes(&mut graphemes) {
+                    Err(ghostty_vt::Error::OutOfSpace { required }) => {
+                        graphemes.resize(required, '\0');
+                        point.graphemes(&mut graphemes).unwrap()
+                    }
+                    result => result.unwrap(),
+                };
+                if length == 0 {
+                    matcher.append(' ', row, x, x + width);
+                } else {
+                    for character in &graphemes[..length] {
+                        matcher.append(*character, row, x, x + width);
+                    }
+                }
+            }
+            let wrapped = last.row().unwrap().is_wrapped().unwrap() && row + 1 < total;
+            matcher.finish_row(wrapped);
+        }
+        matcher.results()
+    }
+
+    #[test]
+    fn fast_skip_matches_brute_force_oracle_across_pages_unicode_and_wraps() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 16,
+            rows: 4,
+            max_scrollback: 4 * 1024 * 1024,
+        })
+        .unwrap();
+        // Mix ASCII, box-drawing Unicode, wide chars, combining marks,
+        // case-fold expansions, blank rows, and wrapped lines across >600 rows
+        // (crossing multiple Ghostty pages and the 512-row batch boundary).
+        terminal.vt_write(b"\x1b[?2027h");
+        for i in 0..140u32 {
+            match i % 7 {
+                0 => terminal.vt_write(format!("plain-{i:03}\r\n").as_bytes()),
+                1 => terminal.vt_write(b"0123456789abcDEFwrapTarget\r\n"),
+                2 => terminal.vt_write("│ box ─ STEP │\r\n".as_bytes()),
+                3 => terminal.vt_write("aaaaaaaaaaaaaaß日wrap\r\n".as_bytes()),
+                4 => terminal.vt_write("prefix_e\u{301}👩‍💻_endXYZ\r\n".as_bytes()),
+                5 => terminal.vt_write(b"\r\n"),
+                _ => terminal.vt_write("0123456789abﬃEnd\r\n".as_bytes()),
+            }
+        }
+        // Span a wrapped ASCII-to-Unicode match right across a batch boundary.
+        terminal.vt_write(b"zzzzzzzzzzzzzzz");
+        terminal.vt_write("a日wrapAcross\r\n".as_bytes());
+        // Wrapped ASCII match whose prefix starts at the very last column.
+        terminal.vt_write(b"...............M");
+        terminal.vt_write(b"ATCH_BOUNDARY\r\n");
+
+        let queries = [
+            "missing",
+            "plain",
+            "STEP",
+            "step",
+            "defwrap",
+            "DEFwrapTarget",
+            "ss日wrap",
+            "s",
+            "ss",
+            "ffiEnd",
+            "e\u{301}",
+            "a日wrap",
+            "match_boundary",
+            "MATCH_BOUNDARY",
+            "box ─ STEP",
+            "👩‍💻_end",
+        ];
+        for query in queries {
+            for case_sensitive in [false, true] {
+                let got = search(&terminal, query, case_sensitive, || false)
+                    .unwrap()
+                    .unwrap();
+                let expected = brute_force_terminal_search(&terminal, query, case_sensitive);
+                assert_eq!(
+                    got, expected,
+                    "fast-skip mismatch for query={query:?} case_sensitive={case_sensitive}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_fast_path_caps_at_newest_10000_matches() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 32,
+            rows: 4,
+            max_scrollback: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        for i in 0..10_250u32 {
+            terminal.vt_write(format!("line {i:05} HIT!\r\n").as_bytes());
+        }
+        for case_sensitive in [false, true] {
+            let (matches, truncated) = search(&terminal, "HIT", case_sensitive, || false)
+                .unwrap()
+                .unwrap();
+            assert!(truncated);
+            assert_eq!(matches.len(), MATCH_LIMIT);
+            assert_eq!(matches[0].start_row, 250);
+            assert_eq!(matches[0].start_column, 11);
+            assert_eq!(matches[MATCH_LIMIT - 1].start_row, 10_249);
+            assert_eq!(matches[MATCH_LIMIT - 1].end_column, 14);
+        }
     }
 }
