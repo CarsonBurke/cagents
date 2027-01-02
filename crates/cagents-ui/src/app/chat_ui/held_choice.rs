@@ -6,7 +6,12 @@
 //! brought the chat back: [`Cagents::next_chat_command`], which every command
 //! passes, sends no message while one is held. Where the agent refuses it, the
 //! message stays unsent, as it was written to be answered with that choice.
+//!
+//! It is saved with the window, as the composer shows it.
 use super::*;
+use crate::model::ChatNextSetting;
+pub(super) use crate::model::ChatSettingTerms as Terms;
+use std::hash::{Hash, Hasher};
 
 /// What was chosen, in the order it is set.
 #[derive(Debug, Default)]
@@ -20,25 +25,6 @@ pub(super) struct HeldChoices {
 struct HeldChoice {
     command: Command,
     terms: Terms,
-}
-
-/// What a choice was made with.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Terms {
-    #[default]
-    Plain,
-    /// New chats start in it too, once the agent takes it.
-    Remember,
-    /// Chosen as "Allow edits", so only where that changes nothing else about
-    /// the permissions the chat comes back with.
-    OnlyEdits,
-    /// A model chosen before the chat's agent told its settings. What was saved
-    /// of the effort can be wrong, so the agent's own stays, where the model
-    /// offers it.
-    KeepsEffort,
-    /// An effort chosen before the agent told its settings, for the model the
-    /// chat really has, where that offers it.
-    KeepsModel,
 }
 
 impl HeldChoice {
@@ -73,6 +59,40 @@ impl HeldChoice {
 impl HeldChoices {
     pub(super) fn is_empty(&self) -> bool {
         self.choices.is_empty()
+    }
+
+    pub(super) fn to_save(&self) -> Vec<ChatNextSetting> {
+        self.choices
+            .iter()
+            .map(|held| ChatNextSetting {
+                command: held.command.clone(),
+                terms: held.terms,
+            })
+            .collect()
+    }
+
+    /// Holds what an earlier window, or the chat's last runtime, saved.
+    pub(super) fn restore(&mut self, saved: Vec<ChatNextSetting>) {
+        for ChatNextSetting { command, terms } in saved {
+            if matches!(
+                command,
+                Command::SetModel { .. }
+                    | Command::SetFastMode { .. }
+                    | Command::SetPermissionMode { .. }
+            ) {
+                self.hold(command, terms);
+            }
+        }
+    }
+
+    /// Tells `mark` what [`Self::to_save`] says.
+    pub(super) fn mark(&self, mark: &mut impl Hasher) {
+        self.model().hash(mark);
+        self.permission_mode().hash(mark);
+        self.fast_mode().hash(mark);
+        for held in &self.choices {
+            (std::mem::discriminant(&held.command), held.terms).hash(mark);
+        }
     }
 
     /// The setting being changed now.
@@ -211,7 +231,8 @@ impl Cagents {
         } else {
             runtime.held_choices.hold(command, terms);
         }
-        self.apply_held_choice(target).unwrap_or_else(Task::none)
+        let set = self.apply_held_choice(target).unwrap_or_else(Task::none);
+        Task::batch([set, self.save_durable_snapshot_soon()])
     }
 
     /// Whether what waits to go to `target` has to wait on for a choice held

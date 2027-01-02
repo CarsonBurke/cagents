@@ -51406,6 +51406,43 @@ fn a_choice_made_while_disconnected_shows_and_connects_nothing() {
     assert!(app.chat_ui.attempt(card).is_none(), "nothing started");
 }
 
+/// What was chosen while the agent wasn't there is still chosen in the window
+/// that opens next, with what it was chosen with.
+#[test]
+fn a_choice_made_while_disconnected_is_kept_with_the_window() {
+    let (mut app, card, target) = live_app(Some("choices"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.model_selection = true;
+    snapshot.capabilities.permission_modes = vec!["manual".into(), "auto".into()];
+    snapshot.models = vec![
+        fixture_model("fixture-model", &["low", "high"]),
+        fixture_model("other-model", &[]),
+    ];
+    snapshot.selected_model = Some("fixture-model".into());
+    runtime.disconnected = true;
+    drop(app.handle_chat_ui(Action::Model(target, "other-model".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "auto".into(), true)));
+    let chosen = chat_runtime(&app, card).held_choices.to_save();
+    assert_eq!(chosen.len(), 2);
+
+    let saved = app.persistent_workspace();
+    let mut next = crate::app::tests::context_inspector_test_app(false);
+    next.chat_ui = State::for_workspace(&saved);
+    next.workspace = Cagents::rebuild_workspace(&saved);
+    next.durable = saved;
+    let CardKind::Chat(session) = next.card_state(card).unwrap().kind.clone() else {
+        panic!("the saved card holds a chat");
+    };
+    let target = next.chat_ui.next_target(card);
+    next.open_unconnected_chat(target, session);
+    let runtime = chat_runtime(&next, card);
+    assert_eq!(runtime.held_model(), Some(("other-model", None)));
+    assert_eq!(runtime.held_permission_mode(), Some("auto"));
+    assert_eq!(runtime.held_choices.to_save(), chosen);
+}
+
 /// A permission choice the conversation can't take changes nothing: plan
 /// mode refused keeps the mode leaving it would return to, and a mode the
 /// provider doesn't offer says so rather than closing the picker on nothing.

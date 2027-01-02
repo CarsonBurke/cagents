@@ -299,6 +299,7 @@ pub struct WorkspaceManifest {
     pub chat_draft_deliveries: HashMap<CardId, crate::model::ChatDraftDelivery>,
     pub chat_drafts_sending: HashMap<CardId, crate::model::SentAfter>,
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
+    pub chat_next_choices: HashMap<CardId, crate::model::ChatNextChoices>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
     /// What of `chat_drafts` waits in `chat_update_held` instead, until
@@ -2867,6 +2868,7 @@ impl StateStore {
             chat_draft_deliveries: manifest.chat_draft_deliveries,
             chat_drafts_sending: manifest.chat_drafts_sending,
             chat_draft_models: manifest.chat_draft_models,
+            chat_next_choices: manifest.chat_next_choices,
             chat_waiting_messages: manifest.chat_waiting_messages,
             chat_update_held: manifest.chat_update_held,
             chat_unconfirmed: manifest.chat_unconfirmed,

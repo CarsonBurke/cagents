@@ -737,6 +737,7 @@ impl Cagents {
         self.carry_snapshot(&unsent_text, &panes);
         let mut chat_drafts = HashMap::new();
         let mut chat_draft_models = HashMap::new();
+        let mut chat_next_choices = HashMap::new();
         let mut chat_draft_attachments = HashMap::new();
         let mut chat_draft_deliveries = HashMap::new();
         let mut chat_drafts_sending = HashMap::new();
@@ -749,6 +750,9 @@ impl Cagents {
             }
             if let Some(model) = unsent.model {
                 chat_draft_models.insert(card, model);
+            }
+            if let Some(next) = unsent.next_choices {
+                chat_next_choices.insert(card, next);
             }
             if !unsent.attachments.is_empty() {
                 chat_draft_attachments.insert(card, unsent.attachments);
@@ -810,6 +814,9 @@ impl Cagents {
         }
         if chat_draft_models != self.durable.chat_draft_models {
             Arc::make_mut(&mut self.durable).chat_draft_models = chat_draft_models;
+        }
+        if chat_next_choices != self.durable.chat_next_choices {
+            Arc::make_mut(&mut self.durable).chat_next_choices = chat_next_choices;
         }
         if chat_draft_attachments != self.durable.chat_draft_attachments {
             Arc::make_mut(&mut self.durable).chat_draft_attachments = chat_draft_attachments;
@@ -2074,6 +2081,9 @@ impl Cagents {
         if let Some(messages) = self.chat_ui.unconfirmed.remove(&card) {
             runtime.commands.restore_unconfirmed(messages);
         }
+        if let Some(next) = self.chat_ui.next_choices.remove(&card) {
+            runtime.restore_next_choices(next);
+        }
         let sending_on_close = self.chat_ui.sending_on_close.remove(&card);
         let delivery = self
             .chat_ui
@@ -2372,6 +2382,7 @@ impl Cagents {
         self.chat_ui.restored_queues.remove(&card);
         self.chat_ui.restored_draft_queues.remove(&card);
         self.chat_ui.draft_models.remove(&card);
+        self.chat_ui.next_choices.remove(&card);
         self.chat_ui.unsent_attachments.remove(&card);
     }
 
@@ -2622,6 +2633,11 @@ impl Cagents {
                         .is_some_and(|handle| handle.has_accepted_user_input()))
             {
                 self.chat_ui.draft_models.remove(&card);
+            }
+            if let Some(next) = runtime.next_choices_to_save() {
+                self.chat_ui.next_choices.insert(card, next);
+            } else {
+                self.chat_ui.next_choices.remove(&card);
             }
             let unconfirmed = runtime
                 .commands

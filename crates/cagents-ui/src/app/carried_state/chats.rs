@@ -317,6 +317,8 @@ struct FoundDraft {
     #[serde(deserialize_with = "readable")]
     model: Option<Option<crate::model::ChatDraftModel>>,
     #[serde(deserialize_with = "readable")]
+    next_choices: Option<Option<crate::model::ChatNextChoices>>,
+    #[serde(deserialize_with = "readable")]
     update_held: Option<Vec<crate::model::UpdateHeldPrompt>>,
     #[serde(deserialize_with = "readable")]
     unconfirmed: Option<Vec<crate::model::UnconfirmedMessage>>,
@@ -353,6 +355,7 @@ impl FoundDraft {
             delivery: self.delivery.unwrap_or(stored.delivery),
             sending: self.sending.unwrap_or(stored.sending),
             model: self.model.unwrap_or(stored.model),
+            next_choices: self.next_choices.unwrap_or(stored.next_choices),
             update_held: self.update_held.unwrap_or(stored.update_held),
             unconfirmed: self.unconfirmed.unwrap_or(stored.unconfirmed),
             waiting: self.waiting.unwrap_or(stored.waiting),
@@ -369,6 +372,7 @@ impl FoundDraft {
             stored.delivery = self.delivery.unwrap_or(stored.delivery);
             stored.sending = self.sending.unwrap_or(stored.sending);
             stored.model = self.model.unwrap_or(stored.model);
+            stored.next_choices = self.next_choices.unwrap_or(stored.next_choices);
             stored.update_held = self.update_held.unwrap_or(stored.update_held);
             join(&mut stored.waiting, self.waiting.unwrap_or_default());
         }
@@ -436,6 +440,7 @@ impl FoundDraft {
             attachments: taken.attachments,
             unconfirmed: taken.unconfirmed,
             model: self.model.flatten(),
+            next_choices: self.next_choices.flatten(),
             waiting,
             ..UnsentInPane::default()
         };
@@ -1397,6 +1402,7 @@ impl Cagents {
                 draft: false,
                 unsent: &UnsentInPane {
                     model: unsent.model,
+                    next_choices: unsent.next_choices,
                     waiting: unsent.waiting,
                     ..UnsentInPane::default()
                 },

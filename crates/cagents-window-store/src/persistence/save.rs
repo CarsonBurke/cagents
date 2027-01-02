@@ -285,6 +285,22 @@ pub(super) fn save_workspace_transaction(
         &models,
         &unrestored,
     )?;
+    let next_choices = state
+        .chat_next_choices
+        .iter()
+        .filter(|(id, next)| {
+            open_chats
+                .get(id)
+                .is_some_and(|session| next.applies_to(session))
+        })
+        .map(|(id, next)| (*id, next.clone()))
+        .collect::<HashMap<_, _>>();
+    set_chat_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_next_choices"),
+        &next_choices,
+        &unrestored,
+    )?;
     let waiting = state
         .chat_waiting_messages
         .iter()

@@ -10,8 +10,8 @@ use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::{self, Attachment, Command, ItemContent, PromptMode, Snapshot};
 use crate::file_drop;
 use crate::model::{
-    ChatDraftDelivery, ChatDraftModel, DraftedQueue, ExitedQueueKey, QueueConversation,
-    RestoredQueue, SavedQueue, SentAfter,
+    ChatDraftDelivery, ChatDraftModel, ChatNextAccount, ChatNextChoices, DraftedQueue,
+    ExitedQueueKey, QueueConversation, RestoredQueue, SavedQueue, SentAfter,
 };
 use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
@@ -1312,6 +1312,10 @@ pub(super) struct State {
     /// The model and effort of drafts whose runtime has been dropped, and what
     /// the saved window held, until their draft opens again.
     draft_models: HashMap<CardId, ChatDraftModel>,
+    /// What was chosen for the next messages of chats whose runtime has been
+    /// dropped, and what the saved window held of that, until their chat opens
+    /// again.
+    next_choices: HashMap<CardId, ChatNextChoices>,
     /// The new chat a project folder is being opened for.
     pub(in crate::app) awaiting_folder: Option<Target>,
     /// The conversation each card attached to when another window started its
@@ -1488,6 +1492,7 @@ impl Default for State {
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
+            next_choices: HashMap::new(),
             awaiting_folder: None,
             peer_started: HashMap::new(),
             waiting: HashMap::new(),
@@ -1545,6 +1550,7 @@ impl State {
         )
         .with_waiting_messages(workspace.chat_waiting_messages.clone())
         .with_draft_models(workspace.chat_draft_models.clone());
+        state.next_choices.clone_from(&workspace.chat_next_choices);
         state
             .held_for_update
             .clone_from(&workspace.chat_update_held);
@@ -1607,6 +1613,7 @@ impl State {
             default_chats,
             peer_started,
             draft_models,
+            next_choices,
             aside_drafts,
             held_for_start,
             held_for_update,
@@ -1711,6 +1718,7 @@ impl State {
         default_chats.remove(&card);
         peer_started.remove(&card);
         draft_models.remove(&card);
+        next_choices.remove(&card);
         aside_drafts.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);

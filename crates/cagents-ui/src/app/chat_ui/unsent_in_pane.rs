@@ -16,6 +16,9 @@ pub(in crate::app) struct UnsentInPane {
     pub(in crate::app) delivery: Option<ChatDraftDelivery>,
     pub(in crate::app) sending: Option<SentAfter>,
     pub(in crate::app) model: Option<ChatDraftModel>,
+    /// What is chosen for the next message, as an account the chat has yet to
+    /// move to or a model its agent wasn't there to take.
+    pub(in crate::app) next_choices: Option<ChatNextChoices>,
     pub(in crate::app) update_held: Vec<UpdateHeldPrompt>,
     pub(in crate::app) unconfirmed: Vec<UnconfirmedMessage>,
     pub(in crate::app) waiting: SavedQueue,
@@ -33,6 +36,7 @@ impl UnsentInPane {
             delivery: saved.chat_draft_deliveries.get(&card).cloned(),
             sending: saved.chat_drafts_sending.get(&card).cloned(),
             model: saved.chat_draft_models.get(&card).cloned(),
+            next_choices: saved.chat_next_choices.get(&card).cloned(),
             update_held: of(&saved.chat_update_held, card),
             unconfirmed: of(&saved.chat_unconfirmed, card),
             waiting: of(&saved.chat_waiting_messages, card),
@@ -63,6 +67,7 @@ impl UnsentInPane {
         put(&mut saved.chat_draft_deliveries, card, self.delivery);
         put(&mut saved.chat_drafts_sending, card, self.sending);
         put(&mut saved.chat_draft_models, card, self.model);
+        put(&mut saved.chat_next_choices, card, self.next_choices);
         put(&mut saved.chat_update_held, card, list(self.update_held));
         put(&mut saved.chat_unconfirmed, card, list(self.unconfirmed));
         put(
@@ -91,6 +96,7 @@ impl State {
             .chain(self.draft_deliveries.keys())
             .chain(self.sending_on_close.keys())
             .chain(self.draft_models.keys())
+            .chain(self.next_choices.keys())
             .chain(self.held_for_start.keys())
             .chain(self.held_for_update.keys())
             .chain(self.unconfirmed.keys())
@@ -105,6 +111,7 @@ impl State {
         self.drafts.get(&card).map(String::len).hash(mark);
         self.draft_attachments.get(&card).map(Vec::len).hash(mark);
         self.draft_models.contains_key(&card).hash(mark);
+        self.next_choices.contains_key(&card).hash(mark);
         self.draft_deliveries.contains_key(&card).hash(mark);
         self.sending_on_close.contains_key(&card).hash(mark);
         self.held_for_start
@@ -196,6 +203,11 @@ impl Cagents {
                 .get(&card)
                 .filter(|model| session.is_some_and(|session| model.applies_to(session)))
                 .cloned(),
+            next_choices: chats
+                .next_choices
+                .get(&card)
+                .filter(|next| session.is_some_and(|session| next.applies_to(session)))
+                .cloned(),
             // What an earlier window saved and no chat has taken yet stays
             // saved.
             update_held: chats
@@ -228,6 +240,7 @@ impl Cagents {
             } else if !runtime.session.is_unstarted() {
                 unsent.model = None;
             }
+            unsent.next_choices = runtime.next_choices_to_save();
             // Prompts waiting for the conversation's next turn are saved to
             // wait there again once it reopens, not folded into its draft.
             let holds = self.update_holds_turns(runtime.session.id);
@@ -411,7 +424,8 @@ impl Runtime {
                 answered,
                 returns: true,
                 batch: None,
-                // The account picked for it is gone with that window.
+                // It comes back to the composer, which sends to the account
+                // picked for the chat as it does for any other.
                 moves: None,
                 doubtful: true,
                 again: false,
@@ -430,6 +444,10 @@ impl Runtime {
         self.session.id.hash(mark);
         self.session.is_unstarted().hash(mark);
         self.revision.hash(mark);
+        self.next_account
+            .as_ref()
+            .map(next_account::NextAccount::mark)
+            .hash(mark);
         let composer = self.unsent_composer();
         let cursor = composer.selection_span();
         for position in [Some(cursor.position), cursor.selection] {
@@ -470,7 +488,7 @@ impl Runtime {
             .map(|queued| (queued.prompt.text().len(), queued.prompt.attachments.len()))
             .hash(mark);
         self.followups_stopped.hash(mark);
-        self.held_choices.is_empty().hash(mark);
+        self.held_choices.mark(mark);
         for followup in &self.followups {
             (
                 followup.id,

@@ -504,6 +504,20 @@ pub(super) fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace chat draft models", &value))
         .transpose()?
         .unwrap_or_default(),
+        // One this build can't read leaves the chat as it is, which its
+        // composer shows.
+        chat_next_choices: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:chat_next_choices"),
+        )?
+        .and_then(|value| {
+            from_json("workspace choices for chats' next messages", &value)
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "left what was chosen for chats' next messages, which this build cannot read");
+                })
+                .ok()
+        })
+        .unwrap_or_default(),
         chat_waiting_messages: metadata(
             connection,
             &format!("workspace:{id}:navigation:chat_waiting_messages"),

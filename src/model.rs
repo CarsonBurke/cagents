@@ -2129,6 +2129,65 @@ impl ChatDraftModel {
     }
 }
 
+/// What a person chose for a started chat's next message, kept with the window
+/// so that the message still goes that way once the window opens again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatNextChoices {
+    pub provider: crate::agent::Provider,
+    /// The conversation it was chosen in, as its provider names it.
+    pub conversation: String,
+    /// The account the message takes the chat to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ChatNextAccount>,
+    /// Settings that the chat's agent wasn't there to take, in the order they
+    /// are set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<ChatNextSetting>,
+}
+
+impl ChatNextChoices {
+    /// Whether `session` is still the conversation it was chosen in.
+    pub fn applies_to(&self, session: &crate::chat::Session) -> bool {
+        session.launch.provider == self.provider
+            && session.launch.session_id.as_ref() == Some(&self.conversation)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatNextAccount {
+    pub account: crate::account::Account,
+    /// What the person calls that account, which the window shows before it
+    /// has read its accounts.
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatNextSetting {
+    /// The command that sets it.
+    pub command: crate::chat::Command,
+    #[serde(default)]
+    pub terms: ChatSettingTerms,
+}
+
+/// What a setting was chosen with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChatSettingTerms {
+    #[default]
+    Plain,
+    /// New chats start in it too, once the agent takes it.
+    Remember,
+    /// Chosen as "Allow edits", so only where that changes nothing else about
+    /// the permissions the chat comes back with.
+    OnlyEdits,
+    /// A model chosen before the chat's agent told its settings. What was saved
+    /// of the effort can be wrong, so the agent's own stays, where the model
+    /// offers it.
+    KeepsEffort,
+    /// An effort chosen before the agent told its settings, for the model the
+    /// chat really has, where that offers it.
+    KeepsModel,
+}
+
 /// The transcript position for a repeated prompt restored to an open composer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatDraftDelivery {
@@ -2538,6 +2597,10 @@ pub struct WorkspaceState {
     /// The model and effort each unstarted chat's draft shows, keyed by its card.
     #[serde(default)]
     pub chat_draft_models: HashMap<CardId, ChatDraftModel>,
+    /// What was chosen for each started chat's next message, keyed by its
+    /// card.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_next_choices: HashMap<CardId, ChatNextChoices>,
     /// The messages each chat's provider held in its queue when this was
     /// saved. A provider that does not come back takes its queue with it, so
     /// a reopened conversation returns these to its composer, unsent.
@@ -2709,6 +2772,7 @@ impl Default for WorkspaceState {
             chat_draft_deliveries: HashMap::new(),
             chat_drafts_sending: HashMap::new(),
             chat_draft_models: HashMap::new(),
+            chat_next_choices: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
             chat_update_held: HashMap::new(),
             chat_unconfirmed: HashMap::new(),
@@ -2813,6 +2877,11 @@ impl WorkspaceState {
             open_chats
                 .get(id)
                 .map_or_else(|| unrestored(id), |session| model.applies_to(session))
+        });
+        self.chat_next_choices.retain(|id, next| {
+            open_chats
+                .get(id)
+                .map_or_else(|| unrestored(id), |session| next.applies_to(session))
         });
         for (origin, draft) in &mut self.kept_chat_drafts {
             if draft
