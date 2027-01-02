@@ -943,6 +943,9 @@ pub enum Message {
     DeviceProjectTrust(device_project_trust::Action),
     DeviceWorktreeCleanup(device_worktree_cleanup::Action),
     DeviceDaemonSettings(device_daemon_settings::Action),
+    /// This computer's Git was asked its version, which comes when it is too
+    /// old to credit cagents in commits.
+    SettingsGitAsked(Option<String>),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

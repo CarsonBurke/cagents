@@ -42421,6 +42421,7 @@ fn auth_recovery_changed_identity_keeps_sign_in_but_fences_resume() {
                             organization: None,
                             plan: None,
                             disputed_by: None,
+                            sign_in_name: None,
                         }),
                         catalog: None,
                         snapshot: Box::new(account::UsageSnapshot::state(

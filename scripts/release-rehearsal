@@ -18,7 +18,8 @@ releases it names. Whatever isn't known to have passed did not.
         be told: GitHub couldn't be asked, or the build host gave up or fell silent
   ask SHA [--bundle SHA256]
         have the build host rehearse this commit next, in the bundle with this
-        archive if it qualified more than once. Fails, and says why, when waiting
+        archive if it qualified more than once. One that failed is rehearsed
+        again only if the scripts that check it have changed since. Fails, and says why, when waiting
         for a verdict would be in vain. Asking again changes nothing
   ready whether waiting for a verdict on this commit can help: there is a pass
         already, or the build host's timer runs
@@ -340,7 +341,7 @@ def choose():
     for sha, bundle in asked:
         if not (artifact := prepared(sha, runs, bundle)):
             print(f"release-rehearsal: no such bundle of {sha} is kept any more", file=sys.stderr)
-        elif wants(sha, artifact, bundle):
+        elif wants(sha, artifact, bundle, asked=True):
             return sha, artifact
         (STATE / "asked" / sha).unlink(missing_ok=True)
     recent = runs[:RECENT]
@@ -359,11 +360,30 @@ def tries_of(sha, artifact):
         return 0
 
 
-def wants(sha, artifact, bundle=None):
-    """Whether a rehearsal of it could still say something."""
+def checks():
+    """The digest of the scripts that say whether an update works."""
+    digest = hashlib.sha256()
+    for path in sorted([*SCRIPTS.glob("prove-update"), *SCRIPTS.glob("prove_update_*.py"),
+                        *(SCRIPTS / name for name in ("rehearse-update", "torture-restart"))]):
+        digest.update(f"{path.name}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+    return digest.hexdigest()
+
+
+def checked_otherwise(sha):
+    """Whether the checks that failed this commit have changed since. Reports didn't always name them."""
+    try:
+        return json.loads((STATE / "reports" / sha / "verdict.json").read_text()).get("checks") != checks()
+    except (OSError, ValueError):
+        return False
+
+
+def wants(sha, artifact, bundle=None, asked=False):
+    """Whether a rehearsal of it could still say something. A failure stands, unless the checks that it failed were
+    themselves repaired and somebody asked for another."""
     data = query(f"{STANDING % sha} {RELEASES}")
     state, says, _ = standing(data)
-    if state in ("SUCCESS", "FAILURE") and (covers := COVERS.search(says)) and bundle in (None, covers[3]):
+    repaired = asked and state == "FAILURE" and checked_otherwise(sha)
+    if state in ("SUCCESS", "FAILURE") and not repaired and (covers := COVERS.search(says)) and bundle in (None, covers[3]):
         # Nothing to add, unless people have other releases by now. A version they have needs none any more.
         with contextlib.suppress(Broken):
             return covers[2].split() != sources(covers[1], *released(data))
@@ -620,7 +640,7 @@ def working_folder():
 
 
 def rehearse(sha, artifact):
-    began, asked_before = time.monotonic(), time.time()
+    began, asked_before, by = time.monotonic(), time.time(), checks()
     kept = STATE / "reports" / sha
     kept.mkdir(parents=True, exist_ok=True)
     os.utime(kept)
@@ -665,7 +685,7 @@ def rehearse(sha, artifact):
         raise
     covers = f"{version} from {' '.join(came_from)} {found}"
     (kept / "verdict.json").write_text(json.dumps({
-        "artifact": artifact, "covers": covers, "failed": in_full(failed), "failed_once": in_full(once),
+        "artifact": artifact, "covers": covers, "checks": by, "failed": in_full(failed), "failed_once": in_full(once),
         "not_measured": in_full(untimed),
         "seconds": {name: round(seconds) for name, seconds in took.items()}}, indent=2) + "\n")
     says = covers

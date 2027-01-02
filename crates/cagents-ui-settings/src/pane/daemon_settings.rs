@@ -115,6 +115,7 @@ impl<'a> DaemonSettings<'a> {
                     value: on.to_string(),
                 }
             })
+            .about(field)
             .keywords(keywords)
         })
     }

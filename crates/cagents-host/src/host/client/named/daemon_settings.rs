@@ -30,7 +30,11 @@ pub(super) fn answer(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let request = payload::<Request>(frame)?;
-    let reply = carry_out(host, client_id, request)?;
+    let mut reply = carry_out(host, client_id, request)?;
+    if let Reply::Settings(settings) = &mut reply {
+        // This asks Git, so it waits until nothing here is held.
+        settings.outdated_git = crate::agent::coauthor::outdated_git();
+    }
     super::reply::<Request>(frame, proof, reply, Vec::new())
 }
 
@@ -78,6 +82,7 @@ fn readable(read: FileRead) -> Option<AppSettings> {
     (!unknown).then(|| read.settings.unwrap_or_default())
 }
 
+/// The settings as the file has them, which says nothing of Git.
 fn apply(path: &Path, request: Request) -> Result<Reply, String> {
     let settings = match request {
         Request::Read => readable(settings::read_file(path)),

@@ -24,7 +24,7 @@ use crate::{
     host::{model::Cause, state::SharedHost},
     model::{RunId, TerminalId},
     project_location::place_among,
-    terminal_ipc::named::{ChatAccountRoute, ChatAccountRouteReply},
+    terminal_ipc::named::{ChatAccountRoute, ChatAccountRouteReply, SignIn},
 };
 
 /// How long a reservation outlives a launch that never reported back, in
@@ -1977,7 +1977,11 @@ impl RoutingRefresh {
                 let mut running = tokio::task::JoinSet::new();
                 if let Some(account) = login {
                     let cache = Some(cache.clone());
-                    running.spawn(probe::run_with_standard_deadline(account, cache, true));
+                    running.spawn(probe::run_with_standard_deadline(
+                        account,
+                        cache,
+                        SignIn::Possible,
+                    ));
                 }
                 loop {
                     for account in remaining.by_ref().take(3 - running.len()) {

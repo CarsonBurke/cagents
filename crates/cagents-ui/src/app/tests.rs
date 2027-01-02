@@ -2183,8 +2183,10 @@ fn dirty_repository_app() -> (Cagents, CardId) {
 /// Turns on the experiment that lists checkouts in the sidebar, leaving the
 /// modes the test gave the sidebar as they are.
 pub(super) fn offer_sidebar_checkouts(app: &mut Cagents) {
+    let mode = app.settings.sidebar_worktrees;
     app.settings
         .set_experiment(settings::Experiment::SidebarCheckouts, true);
+    app.settings.sidebar_worktrees = mode;
     app.sidebar_state.withhold_checkouts(false);
 }
 
@@ -3370,6 +3372,45 @@ fn leaving_the_settings_pane_commits_its_pending_drafts() {
         settings::load(&path).unwrap().terminal_font_family,
         "Fira Code"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn choosing_a_search_engine_replaces_the_address_being_written() {
+    let engine = SettingsField::BrowserSearchEngine;
+    let address = SettingsField::BrowserSearchUrl;
+    let mut app = context_inspector_test_app(false);
+    let stock = app.settings.browser_search_url.clone();
+    assert!(!app.settings_ui.draft.offers(address));
+    drop(app.update(Message::SettingsChanged {
+        field: engine,
+        value: "Custom".into(),
+    }));
+    assert!(app.settings_ui.draft.offers(address));
+    assert_eq!(app.settings.browser_search_url, stock);
+
+    // Reading the settings again leaves the field where it is.
+    app.refresh_settings_draft();
+    assert!(app.settings_ui.draft.offers(address));
+
+    // One refused, one waiting to be saved: the engine ends both.
+    drop(app.apply_setting_input(address, "nowhere".into()));
+    assert!(app.settings_ui.invalid.contains_key(&address));
+    drop(app.update(Message::SettingsDraftChanged {
+        field: address,
+        value: "https://example.com/?q={query}".into(),
+    }));
+    drop(app.update(Message::SettingsChanged {
+        field: engine,
+        value: "Google".into(),
+    }));
+    assert_eq!(
+        app.settings.browser_search_url,
+        "https://www.google.com/search?q={query}"
+    );
+    assert!(app.settings_ui.pending.is_empty());
+    assert!(app.settings_ui.invalid.is_empty());
+    assert!(!app.settings_ui.draft.offers(address));
 }
 
 #[test]
@@ -20069,6 +20110,40 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     );
     drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
     assert_eq!(app.settings.sidebar_worktrees, Hidden);
+}
+
+/// Turning worktrees on in Settings shows them, with nothing else to choose:
+/// where no one has shown them yet, and where the sidebar's own button hid
+/// them while the experiment stayed on.
+#[test]
+fn turning_sidebar_worktrees_on_in_settings_shows_them() {
+    use settings::SidebarWorktrees::*;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let experiment = SettingsField::Experiment(settings::Experiment::SidebarCheckouts);
+    let project = ProjectId::new();
+    assert_eq!(app.settings.sidebar_worktrees, Hidden);
+
+    drop(app.apply_setting_input(experiment, "true".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Grouped);
+    assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Grouped);
+
+    drop(app.apply_setting_input(SettingsField::SidebarWorktrees, "expanded".into()));
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
+    assert_eq!(app.sidebar_state.worktree_display(project), Hidden);
+    drop(app.apply_setting_input(experiment, "true".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Expanded);
+    assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Expanded);
+
+    drop(app.apply_setting_input(experiment, "false".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Hidden);
+    app.save_settings_now().unwrap();
+    assert_eq!(
+        settings::load(&path).unwrap().sidebar_worktrees,
+        Expanded,
+        "off keeps how they show for the next time"
+    );
 }
 
 /// Both shortcuts, the palette and the title bar's button lead

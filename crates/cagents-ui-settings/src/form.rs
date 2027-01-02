@@ -94,7 +94,6 @@ pub enum SettingsField {
     UiScale,
     TerminalLineHeight,
     TerminalPadding,
-    TerminalScrollSize,
     TerminalScrollSpeed,
     TerminalScrollOnInput,
     TerminalClipboardWrite,
@@ -108,6 +107,7 @@ pub enum SettingsField {
     TerminalFontSize,
     TerminalFontFamily,
     ConfirmMultilinePaste,
+    BrowserSearchEngine,
     BrowserSearchUrl,
     EditorFontFamily,
     EditorFontSize,
@@ -350,7 +350,7 @@ impl SettingsField {
 
     /// Actions listed right after the one they belong with, rather than where
     /// the stored order has them.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 11] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 10] = [
         (
             Self::ShortcutReviewPreviousChange,
             Self::ShortcutReviewNextPullRequest,
@@ -368,7 +368,6 @@ impl SettingsField {
         ),
         (Self::ShortcutNewThread, Self::ShortcutQuickChat),
         (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
-        (Self::ShortcutOpenCandidates, Self::ShortcutOpenWorktrees),
         (Self::ShortcutNewTerminal, Self::ShortcutNewEditor),
         (
             Self::ShortcutToggleInspector,
@@ -392,7 +391,6 @@ impl SettingsField {
             Self::UiScale => "Interface size",
             Self::TerminalLineHeight => "Line height",
             Self::TerminalPadding => "Space around the text",
-            Self::TerminalScrollSize => "Lines per wheel step",
             Self::TerminalScrollSpeed => "Scroll speed",
             Self::TerminalCursorStyle => "Cursor shape",
             Self::TerminalTheme => "Color theme",
@@ -404,7 +402,7 @@ impl SettingsField {
             Self::TerminalScrollbackMib => "Output to keep",
             Self::ManagedWorktreeDirectory => "Put worktrees in",
             Self::WorktreeSort => "Order worktrees by",
-            Self::SidebarWorktrees => "Worktrees in the sidebar",
+            Self::SidebarWorktrees => "Show worktrees",
             Self::DefaultWorktreePane => "A new worktree opens with",
             Self::DefaultChannelPane => "A new channel opens with",
             Self::DefaultColumnFraction => "New panes take",
@@ -421,7 +419,8 @@ impl SettingsField {
             Self::InterfaceFontSize => "Font size",
             Self::ChatFontFamily => "Font",
             Self::ChatFontSize => "Font size",
-            Self::BrowserSearchUrl => "Search with",
+            Self::BrowserSearchEngine => "Search with",
+            Self::BrowserSearchUrl => "Search address",
             Self::ConfirmMultilinePaste => "Ask before pasting several lines",
             Self::TerminalScrollOnInput => "Return to the prompt when you type",
             Self::TerminalClipboardWrite => "Let programs copy to the clipboard",
@@ -450,8 +449,7 @@ impl SettingsField {
             Self::ShortcutAssignSlot8 => "Put in workspace slot 8",
             Self::ShortcutAssignSlot9 => "Put in workspace slot 9",
             Self::ShortcutOpenSettings => "Open settings",
-            Self::ShortcutOpenWorktrees => "Candidates, second shortcut",
-            Self::ShortcutOpenCandidates => "Candidates",
+            Self::ShortcutOpenWorktrees | Self::ShortcutOpenCandidates => "Candidates",
             Self::ShortcutEndChat => "End chat",
             Self::ShortcutNextDecision => "Next agent to look at",
             Self::ShortcutPreviousDecision => "Previous agent to look at",
@@ -510,7 +508,7 @@ impl SettingsField {
             Self::EarlyUpdates => "Get nightly versions",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
-                "Closing a chat that is working or waiting for you"
+                "Ending a chat that is working or waiting for you"
             }
             Self::Confirm(settings::Confirmation::CloseActiveTerminal) => {
                 "Closing a terminal that is running something"
@@ -554,7 +552,6 @@ impl SettingsField {
             | Self::InterfaceFontFamily
             | Self::InterfaceFontSize
             | Self::ShowStatusBar
-            | Self::ShowWorktreeChangesIcons
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
             | Self::PaneGap
@@ -564,7 +561,6 @@ impl SettingsField {
             | Self::FocusFollowsMouse => SettingsCategory::Appearance,
             Self::TerminalLineHeight
             | Self::TerminalPadding
-            | Self::TerminalScrollSize
             | Self::TerminalScrollSpeed
             | Self::TerminalScrollOnInput
             | Self::TerminalClipboardWrite
@@ -582,6 +578,7 @@ impl SettingsField {
             | Self::DeleteFinishedWorktreesAfterHours
             | Self::WorktreeSort
             | Self::SidebarWorktrees
+            | Self::ShowWorktreeChangesIcons
             | Self::DefaultWorktreePane
             | Self::DefaultChannelPane
             | Self::CreditCagentsInCommits
@@ -618,6 +615,7 @@ impl SettingsField {
             Self::LinkOpenDestination
             | Self::LinkOpenGesture
             | Self::PullRequestOpenTarget
+            | Self::BrowserSearchEngine
             | Self::BrowserSearchUrl => SettingsCategory::Links,
             Self::ShortcutNewTerminal
             | Self::ShortcutToggleProjects
@@ -866,7 +864,6 @@ pub struct SettingsDraft {
     pub(crate) ui_scale: String,
     pub(crate) terminal_line_height: String,
     pub(crate) terminal_padding: String,
-    pub(crate) terminal_scroll_size: String,
     pub(crate) terminal_scroll_speed: String,
     pub(crate) terminal_scroll_on_input: bool,
     pub(crate) terminal_clipboard_write: bool,
@@ -885,6 +882,9 @@ pub struct SettingsDraft {
     pub(crate) chat_font_size: String,
     pub(crate) confirm_multiline_paste: bool,
     pub(crate) browser_search_url: String,
+    /// The person writes the search address themselves, which stays so while
+    /// what they have written is the address of an engine with a name.
+    pub(crate) browser_search_custom: bool,
     pub(crate) terminal_scrollback_mib: String,
     pub(crate) managed_worktree_directory: String,
     pub(crate) notify_merged_worktrees: bool,
@@ -944,7 +944,56 @@ pub struct SettingsDraft {
     pub(crate) keyboard_shortcuts: ShortcutDraft,
 }
 
+/// A search engine Settings offers by name. The settings file holds its
+/// address, as it does one the person writes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SearchEngine {
+    pub(crate) name: &'static str,
+    pub(crate) address: &'static str,
+}
+
+impl SearchEngine {
+    /// The choice to write the address instead.
+    pub(crate) const CUSTOM: &'static str = "Custom";
+
+    pub(crate) const ALL: [Self; 7] = [
+        Self::new("DuckDuckGo", "https://duckduckgo.com/?q={query}"),
+        Self::new("Google", "https://www.google.com/search?q={query}"),
+        Self::new("Bing", "https://www.bing.com/search?q={query}"),
+        Self::new("Brave Search", "https://search.brave.com/search?q={query}"),
+        Self::new("Ecosia", "https://www.ecosia.org/search?q={query}"),
+        Self::new("Kagi", "https://kagi.com/search?q={query}"),
+        Self::new(
+            "Startpage",
+            "https://www.startpage.com/sp/search?query={query}",
+        ),
+    ];
+
+    const fn new(name: &'static str, address: &'static str) -> Self {
+        Self { name, address }
+    }
+
+    pub(crate) fn named(name: &str) -> Option<&'static Self> {
+        const { &Self::ALL }
+            .iter()
+            .find(|engine| engine.name == name)
+    }
+
+    pub(crate) fn at(address: &str) -> Option<&'static Self> {
+        const { &Self::ALL }
+            .iter()
+            .find(|engine| engine.address == address)
+    }
+}
+
 impl SettingsDraft {
+    /// Keeps the search address open to be written, as `shown` has it, when
+    /// the settings are read again and hold the same one.
+    pub fn keep_writing_search_address(&mut self, shown: &Self) {
+        self.browser_search_custom |=
+            shown.browser_search_custom && shown.browser_search_url == self.browser_search_url;
+    }
+
     /// Takes over the text typed for `field` in `typed`, which the settings
     /// do not hold: it waits to be saved, or was refused. A choice is never
     /// either, so it always shows the setting.
@@ -953,7 +1002,6 @@ impl SettingsDraft {
             SettingsField::UiScale => &typed.ui_scale,
             SettingsField::TerminalLineHeight => &typed.terminal_line_height,
             SettingsField::TerminalPadding => &typed.terminal_padding,
-            SettingsField::TerminalScrollSize => &typed.terminal_scroll_size,
             SettingsField::TerminalScrollSpeed => &typed.terminal_scroll_speed,
             SettingsField::WorkStaleAfterDays => &typed.work_stale_after_days,
             SettingsField::TerminalFontSize => &typed.terminal_font_size,
@@ -992,21 +1040,50 @@ impl SettingsDraft {
         self.keyboard_shortcuts.shortcut_values()
     }
 
-    /// Whether the pane lists the shortcut `field`: not one the window does
-    /// not offer either, as `settings::offers_shortcut_action` decides from
-    /// the draft's experiments.
-    pub(crate) fn offers_shortcut(&self, field: SettingsField) -> bool {
-        SettingsField::SHORTCUTS
-            .iter()
-            .position(|shortcut| *shortcut == field)
-            .is_none_or(|index| {
-                settings::offers_shortcut_action(index, |experiment| self.experiment(experiment))
-            })
+    /// Whether `field` can change anything on this computer, with what else is
+    /// chosen. The pages and the search leave out a setting that isn't
+    /// offered, so a page needs no check of its own. Two kinds are decided
+    /// elsewhere: a group missing as a whole, as dictation is without its
+    /// helper, and the editor's own, which `ceditor` shares.
+    pub fn offers(&self, field: SettingsField) -> bool {
+        match field {
+            SettingsField::SidebarWorktrees | SettingsField::ShowWorktreeChangesIcons => {
+                self.shows_experiment(settings::Experiment::SidebarCheckouts)
+            }
+            // Only Linux has the browser in cagents.
+            SettingsField::LinkOpenDestination | SettingsField::BrowserSearchEngine => {
+                cfg!(target_os = "linux")
+            }
+            SettingsField::BrowserSearchUrl => {
+                cfg!(target_os = "linux") && self.browser_search_custom
+            }
+            SettingsField::PaneHighlightActive => self.pane_outline_width.trim() != "0",
+            SettingsField::DeleteFinishedWorktreesAfterHours => self.delete_finished_worktrees,
+            // Candidates' own row has its keys.
+            SettingsField::ShortcutOpenWorktrees => false,
+            // A shortcut the window does not offer either.
+            field => SettingsField::SHORTCUTS
+                .iter()
+                .position(|shortcut| *shortcut == field)
+                .is_none_or(|index| {
+                    settings::offers_shortcut_action(index, |experiment| {
+                        self.experiment(experiment)
+                    })
+                }),
+        }
     }
 
     /// Whether `experiment` is on in the draft.
     pub(crate) fn experiment(&self, experiment: settings::Experiment) -> bool {
         self.experiments.get(&experiment).copied().unwrap_or(false)
+    }
+
+    /// Whether what `experiment` adds shows, which is what its switch says.
+    /// The sidebar's worktrees can also be hidden from the sidebar itself.
+    pub(crate) fn shows_experiment(&self, experiment: settings::Experiment) -> bool {
+        self.experiment(experiment)
+            && (experiment != settings::Experiment::SidebarCheckouts
+                || self.sidebar_worktrees.shows_checkouts())
     }
 
     pub fn shortcut_value(&self, action: Command) -> Option<&str> {
@@ -1042,7 +1119,6 @@ impl SettingsDraft {
             ui_scale: settings.ui_scale.to_string(),
             terminal_line_height: settings.terminal_line_height.to_string(),
             terminal_padding: settings.terminal_padding.to_string(),
-            terminal_scroll_size: settings.terminal_scroll_size.to_string(),
             terminal_scroll_speed: settings.terminal_scroll_speed.to_string(),
             terminal_scroll_on_input: settings.terminal_scroll_on_input,
             terminal_clipboard_write: settings.terminal_clipboard_write,
@@ -1103,6 +1179,7 @@ impl SettingsDraft {
             experiments: experiments(settings),
             confirm_multiline_paste: settings.confirm_multiline_paste,
             browser_search_url: settings.browser_search_url.clone(),
+            browser_search_custom: SearchEngine::at(&settings.browser_search_url).is_none(),
             chat_enter_sends: settings.chat_enter_sends,
             chat_expand_tool_groups: settings.chat_expand_tool_groups,
             chat_content_fraction: settings.chat_content_fraction.to_string(),
@@ -1137,7 +1214,9 @@ impl SettingsDraft {
             link_open_destination: settings.link_open_destination,
             link_open_gesture: settings.link_open_gesture,
             pull_request_open_target: settings.pull_request_open_target,
-            keyboard_shortcuts: ShortcutDraft::from_shortcuts(&settings.keyboard_shortcuts),
+            keyboard_shortcuts: ShortcutDraft::from_shortcuts(
+                &settings.keyboard_shortcuts.as_listed(),
+            ),
         }
     }
 
@@ -1148,7 +1227,6 @@ impl SettingsDraft {
             SettingsField::UiScale => self.ui_scale = value,
             SettingsField::TerminalLineHeight => self.terminal_line_height = value,
             SettingsField::TerminalPadding => self.terminal_padding = value,
-            SettingsField::TerminalScrollSize => self.terminal_scroll_size = value,
             SettingsField::TerminalScrollSpeed => self.terminal_scroll_speed = value,
             SettingsField::TerminalScrollOnInput => {
                 self.terminal_scroll_on_input = value == "true";
@@ -1163,7 +1241,17 @@ impl SettingsDraft {
             SettingsField::TerminalFontSize => self.terminal_font_size = value,
             SettingsField::TerminalFontFamily => self.terminal_font_family = value,
             SettingsField::ConfirmMultilinePaste => self.confirm_multiline_paste = value == "true",
-            SettingsField::BrowserSearchUrl => self.browser_search_url = value,
+            SettingsField::BrowserSearchEngine => match SearchEngine::named(&value) {
+                Some(engine) => {
+                    self.browser_search_url = engine.address.to_owned();
+                    self.browser_search_custom = false;
+                }
+                None => self.browser_search_custom = true,
+            },
+            SettingsField::BrowserSearchUrl => {
+                self.browser_search_custom |= SearchEngine::at(&value).is_none();
+                self.browser_search_url = value;
+            }
             SettingsField::EditorFontFamily => self.editor_font_family = value,
             SettingsField::EditorFontSize => self.editor_font_size = value,
             SettingsField::InterfaceFontFamily => self.interface_font_family = value,
@@ -1555,7 +1643,8 @@ pub fn settings_update(
             Ok(())
         }
         SettingsField::ShortcutOpenCandidates => {
-            next.keyboard_shortcuts.open_candidates = settings::parse_chords(value);
+            next.keyboard_shortcuts
+                .set_listed(shortcut_index(field), settings::parse_chords(value));
             Ok(())
         }
         SettingsField::ShortcutNextDecision => {
@@ -1686,6 +1775,15 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|value| next.confirm_multiline_paste = value)
             .map_err(|_| "Choose whether multiline pastes require confirmation.".to_owned()),
+        SettingsField::BrowserSearchEngine => match SearchEngine::named(value) {
+            Some(engine) => {
+                next.browser_search_url = engine.address.to_owned();
+                Ok(())
+            }
+            // The address in use is where writing one starts.
+            None if value == SearchEngine::CUSTOM => Ok(()),
+            None => Err("Choose a search engine.".to_owned()),
+        },
         SettingsField::BrowserSearchUrl => {
             next.browser_search_url = value.to_owned();
             Ok(())
@@ -1981,10 +2079,6 @@ pub fn settings_update(
             .parse::<f32>()
             .map(|value| next.terminal_padding = value)
             .map_err(|_| format!("{} must be a number.", field.label())),
-        SettingsField::TerminalScrollSize => value
-            .parse::<usize>()
-            .map(|value| next.terminal_scroll_size = value)
-            .map_err(|_| format!("{} must be a whole number.", field.label())),
         SettingsField::TerminalScrollSpeed => value
             .parse::<f32>()
             .map(|value| next.terminal_scroll_speed = value)
@@ -2158,10 +2252,6 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
         SettingsField::TerminalFontSize => format!("{label} must be 8–40 px."),
         SettingsField::TerminalLineHeight => format!("{label} must be 100%–200%."),
         SettingsField::TerminalPadding => format!("{label} must be 0–24 px."),
-        SettingsField::TerminalScrollSize => format!(
-            "{label} must be 1–{} lines.",
-            settings::MAX_TERMINAL_SCROLL_SIZE
-        ),
         SettingsField::TerminalScrollSpeed => format!("{label} must be 25%–400%."),
         SettingsField::TerminalScrollbackMib => format!(
             "{label} must be 0–{} MB.",
@@ -2241,12 +2331,25 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
             "That folder’s name has characters a path can’t use.".to_owned()
         }
         field => {
+            // Their keys are one list.
+            let listed = match field {
+                SettingsField::ShortcutOpenWorktrees => SettingsField::ShortcutOpenCandidates,
+                field => field,
+            };
             let action = SettingsField::SHORTCUTS
                 .iter()
-                .position(|shortcut| *shortcut == field)?;
-            shortcut_refusal(action, &attempted.keyboard_shortcuts)?
+                .position(|shortcut| *shortcut == listed)?;
+            shortcut_refusal(action, &attempted.keyboard_shortcuts.as_listed())?
         }
     })
+}
+
+/// Where the shortcut `field` is in the table.
+fn shortcut_index(field: SettingsField) -> usize {
+    SettingsField::SHORTCUTS
+        .iter()
+        .position(|shortcut| *shortcut == field)
+        .expect("shortcut field")
 }
 
 /// Why the shortcut table cannot take the edit to `action`.

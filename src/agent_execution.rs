@@ -5,7 +5,7 @@
 //! identity. A restarted daemon must not resend an accepted prompt merely
 //! because it cannot determine whether the provider received it.
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 #[cfg(feature = "host")]
 pub mod bundled;
@@ -36,23 +36,74 @@ pub const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 pub const MAX_PARENT_DEPTH: usize = 8;
 
 /// The identity shown for a delegated agent, before or after its conversation
-/// loads. The accepted task supplies a stable preview, independent of provider
-/// titles; individual surfaces truncate this shared label to their own width.
+/// loads. The accepted task supplies a stable preview, which its conversation's
+/// own title takes the place of ([`agent_title`]); individual surfaces
+/// truncate this shared label to their own width.
 /// An agent spawned without a name goes by its task alone, as does one whose
 /// name is its task in the same words, such as `fix-login` for "Fix login".
 pub fn agent_label(name: &str, task: Option<&str>) -> String {
+    let (name, task) = agent_label_parts(name, task);
+    match task {
+        Some(task) if same_words(&name, &task) => task,
+        Some(task) => format!("{name}{LABEL_JOIN}{task}"),
+        None => name,
+    }
+}
+
+/// What joins an agent's name to its task, and a saved command's to what it
+/// runs on.
+const LABEL_JOIN: &str = " · ";
+
+fn same_words(a: &str, b: &str) -> bool {
     fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         text.split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
             .map(str::to_lowercase)
     }
+    words(a).eq(words(b))
+}
 
-    let (name, task) = agent_label_parts(name, task);
-    match task {
-        Some(task) if words(&name).eq(words(&task)) => task,
-        Some(task) => format!("{name} · {task}"),
-        None => name,
+/// What an agent's chat is called, given the title of its `conversation`:
+/// that title, after the name of an agent that has one, since what its
+/// provider says the chat is about says more than the first words of a task.
+/// `label` is what [`agent_label`] made of its `name` and task, and stays
+/// while the conversation has no title, or one that names nothing. So does a
+/// label made of the saved command that started it and what that runs on; a
+/// command that runs on nothing in particular is told apart by the title.
+pub fn agent_title<'a>(
+    name: Option<&str>,
+    label: &'a str,
+    conversation: Option<&'a str>,
+) -> Cow<'a, str> {
+    let Some(title) = conversation.map(str::trim) else {
+        return label.into();
+    };
+    let name = name.and_then(|name| label_part(name, NAME_CHARS));
+    let Some(name) = name else {
+        let keeps = title.is_empty() || names_nothing(title) || label.contains(LABEL_JOIN);
+        return Cow::Borrowed(if keeps { label } else { title });
+    };
+    // A window may have saved the chat under its whole label.
+    let after = |text: &'a str| text.strip_prefix(&*name)?.strip_prefix(LABEL_JOIN);
+    let title = after(title).unwrap_or(title);
+    if title.is_empty()
+        || names_nothing(title)
+        || same_words(&name, title)
+        || !(after(label).is_some() || same_words(&name, label))
+    {
+        return label.into();
     }
+    format!("{name}{LABEL_JOIN}{title}").into()
+}
+
+/// The most of an agent's name its label holds.
+const NAME_CHARS: usize = 60;
+
+/// At most `limit` characters of `text`; where it shows, a name too long for
+/// its room fades rather than ending in an ellipsis.
+fn label_part(text: &str, limit: usize) -> Option<String> {
+    let text = crate::names::normalize_card_name(text)?;
+    Some(text.chars().take(limit).collect())
 }
 
 /// The name and task line shared by pane titles and coordination rows.
@@ -61,16 +112,9 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
 /// agent" names only an agent with neither. A named one whose task's short
 /// form would say nothing of it ([`names_nothing`]) goes by its name alone.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
-    /// At most `limit` characters of `text`; where it shows, a name too long
-    /// for its room fades rather than ending in an ellipsis.
-    fn preview(text: &str, limit: usize) -> Option<String> {
-        let text = crate::names::normalize_card_name(text)?;
-        Some(text.chars().take(limit).collect())
-    }
-
     // Already normalized and bounded.
     let task = task.and_then(request_title);
-    match (preview(name, 60), task) {
+    match (label_part(name, NAME_CHARS), task) {
         (Some(name), task) => (name, task.filter(|task| !names_nothing(task))),
         (None, Some(task)) => (task, None),
         (None, None) => ("an agent".into(), None),
@@ -739,6 +783,10 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn runs_for_bot(&self) -> bool {
+        matches!(self.origin, Origin::Automation { .. })
+    }
+
     pub fn channel(&self) -> Option<ChannelId> {
         match &self.placement {
             Placement::Channel(id) => Some(*id),
@@ -1663,6 +1711,74 @@ mod tests {
         assert_eq!(label.chars().count(), 60 + 3 + 80);
         assert!(!label.contains('…'));
         assert!(!label.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn a_conversations_own_title_replaces_the_words_of_its_task() {
+        let given = Some("Landing of pull request 12");
+        for (name, label, conversation, title) in [
+            (
+                Some("gate-47"),
+                "gate-47 · Check the lane",
+                given,
+                "gate-47 · Landing of pull request 12",
+            ),
+            (
+                Some("gate-47"),
+                "gate-47",
+                given,
+                "gate-47 · Landing of pull request 12",
+            ),
+            (None, "Check the lane", given, "Landing of pull request 12"),
+            (
+                Some("check-lane"),
+                "Check lane",
+                given,
+                "check-lane · Landing of pull request 12",
+            ),
+            // Nothing yet, or nothing that tells it from another agent.
+            (
+                Some("gate-47"),
+                "gate-47 · Check the lane",
+                None,
+                "gate-47 · Check the lane",
+            ),
+            (None, "Check the lane", Some(" "), "Check the lane"),
+            (Some("gate-47"), "gate-47", Some("gate-47"), "gate-47"),
+            (
+                Some("gate-47"),
+                "gate-47",
+                Some("gate-47 · Read first: /srv/brief.md"),
+                "gate-47",
+            ),
+            (
+                None,
+                "Check the lane",
+                Some("You review pull requests"),
+                "Check the lane",
+            ),
+            // Saved with its name already.
+            (
+                Some("gate-47"),
+                "gate-47 · Check the lane",
+                Some("gate-47 · Landing of pull request 12"),
+                "gate-47 · Landing of pull request 12",
+            ),
+            // A saved command and what it runs on are no words of a prompt.
+            (None, "Read PR · PR #12", given, "Read PR · PR #12"),
+            (
+                Some("gate-47"),
+                "Read PR · PR #12",
+                given,
+                "Read PR · PR #12",
+            ),
+        ] {
+            assert_eq!(
+                agent_title(name, label, conversation),
+                title,
+                "{name:?} {label:?}"
+            );
+        }
     }
 
     #[test]

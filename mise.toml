@@ -335,7 +335,7 @@ description = "Verify and run the script contract suites CI runs (optionally one
 usage = '''
 flag "--verbose" help="Print every test and each tested file's digest, as CI's log does"
 flag "--units <units>" help="A CI job's JSON list of [SUITE, \"I/N\"] units, as its log shows"
-flag "--base <base>" help="Run what the branch's commits since BASE, such as origin/main, affect"
+flag "--base <base>" help="Run what this checkout's changes since it left BASE, such as origin/main, affect, committed or not"
 arg "[group]" help="One group of suites, such as tooling; default: every group, then the source job's suites"
 '''
 run = [

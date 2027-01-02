@@ -971,7 +971,7 @@ impl From<EditorSyntaxTheme> for SyntaxTheme {
 /// files are not listed, so they always ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Confirmation {
-    /// Closing a chat that may still be working; its conversation stays in
+    /// Ending a chat that may still be working; its conversation stays in
     /// history.
     StopWorkingChat,
     /// Closing a terminal whose processes are still running.
@@ -1165,6 +1165,8 @@ pub struct AppSettings {
     pub terminal_clipboard_write: bool,
     #[serde(default = "default_terminal_padding")]
     pub terminal_padding: f32,
+    /// Rows a notch of a mouse wheel scrolls before `terminal_scroll_speed`.
+    /// Settings changes the speed only; a value already here keeps applying.
     #[serde(default = "default_terminal_scroll_size")]
     pub terminal_scroll_size: usize,
     #[serde(default)]
@@ -2733,9 +2735,15 @@ impl AppSettings {
     ///
     /// Turning it on gives each of its shortcuts left unbound, as one is
     /// after yielding its chord while the experiment was off, its default
-    /// chords that no other action holds.
+    /// chords that no other action holds. Worktrees then show in the sidebar,
+    /// in the visible mode they last had, whatever hid them.
     pub fn set_experiment(&mut self, experiment: Experiment, enabled: bool) {
         if enabled {
+            if experiment == Experiment::SidebarCheckouts
+                && !self.sidebar_worktrees.shows_checkouts()
+            {
+                self.sidebar_worktrees = self.toggled_sidebar_worktrees();
+            }
             if !self.experiment(experiment) {
                 self.restore_unbound_shortcuts_of(experiment);
             }

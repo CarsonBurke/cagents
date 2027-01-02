@@ -1530,9 +1530,10 @@ class WaitingBot(unittest.TestCase):
 class Bot(unittest.TestCase):
     """One that goes on in one chat, which the window shows."""
 
-    def ran(self, *, pane="new", asked=2, said=(), beside=(), state="succeeded", agent="a", opens=True, runs=1, told=True, version="0.2.20"):
+    def ran(self, *, pane="new", asked=2, again=(), said=(), beside=(), state="succeeded", agent="a", opens=True, runs=1, told=True, version="0.2.20"):
         """What is recorded when it runs once more, after so many `runs`. Its chat says each of `said` in one look
-        after another, and the last of them from then on. `beside` is in the sidebar."""
+        after another, and the last of them from then on. `beside` is in the sidebar. Its chat holds its instructions
+        `asked` times, and was told to carry out those of each of the bots `again`."""
         looks = iter(said)
         says = [next(looks, "")]
         with tempfile.TemporaryDirectory() as folder:
@@ -1559,6 +1560,7 @@ class Bot(unittest.TestCase):
                 return 0, {"data": {"agent": {"session": {"Chat": {"id": "new"}}}}}, "", ""
             run.cli = cli
             run.conversation = lambda _: [{"kind": "user", "text": "Work [torture-sched: T-1 steps=1]"}] * asked + [
+                {"kind": "user", "text": f"{proof.RUNS_AGAIN} They haven't changed: `cagents bot show {bot}`."} for bot in again] + [
                 {"kind": "assistant", "text": "T-1 done"}, {"kind": "user", "text": "[torture-sched: T-10 steps=1]"}]
 
             def look():
@@ -1581,6 +1583,15 @@ class Bot(unittest.TestCase):
                           (dict(said=["Can’t reconnect to this chat"]), "the window says 'Can’t reconnect to this chat'")):
             with self.subTest(**how):
                 self.assertEqual(self.ran(**how)[0], [("bot_left_behind", "windows", f"after the restart: {said}")])
+
+    def test_a_run_that_names_the_instructions_its_chat_has_is_one_of_its_runs(self):
+        self.assertEqual(self.ran(asked=1, again=["b"])[0], [])
+        for how, held in ((dict(asked=1, again=["another"]), 1), (dict(asked=1, again=["b", "b"]), 3),
+                          (dict(asked=0, again=["b"]), 1)):
+            with self.subTest(**how):
+                self.assertEqual(self.ran(**how)[0], [("bot_left_behind", "windows",
+                                                       f"after the restart: its conversation holds {held} of its 2 runs")])
+        self.assertIn(f'const OPENS: &str = "{proof.RUNS_AGAIN} ', (ROOT / "src/chat/run_again.rs").read_text())
 
     def test_what_its_chat_says_for_a_moment_or_another_chat_says_is_no_trouble(self):
         self.assertEqual(self.ran(said=["Claude Code isn’t connected. Send a message to continue.", ""])[0], [])

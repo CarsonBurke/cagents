@@ -732,16 +732,16 @@ impl State {
     /// two logins, which that row's own message explains, and the system
     /// account named as such, since other rows can carry its address too.
     fn referred_name(&self, account: &AccountState) -> String {
-        let name = self.name(account, false);
-        if account.account.is_system() && self.registry.label(&account.account).is_none() {
-            let own = format!("{}'s own login", probe::cli_name(account.account.provider));
-            if name == own {
-                name
-            } else {
-                format!("{own} ({name})")
-            }
-        } else {
-            name
+        if !account.account.is_system() || self.registry.label(&account.account).is_some() {
+            return self.name(account, false);
+        }
+        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
+        match account.email(&self.registry) {
+            Some(address) => format!("{own} ({})", self.display_address(address)),
+            None => match account.short_services() {
+                Some(services) => format!("{own} ({services})"),
+                None => own,
+            },
         }
     }
 
@@ -750,10 +750,7 @@ impl State {
     /// CLI's own account is told from another of that name by its folder.
     fn plain_name(&self, account: &AccountState) -> String {
         let system = account.account.is_system();
-        if system
-            && self.registry.label(&account.account).is_none()
-            && account.email(&self.registry).is_none()
-        {
+        if system && !account.is_named(&self.registry) {
             return format!("{} account", account.account.provider.label());
         }
         let name = self.name(account, false);
@@ -816,7 +813,27 @@ impl State {
             {
                 return format!("{hint} · {email}");
             }
-            return email;
+            let sharing = self
+                .of(account.account.provider)
+                .filter(|other| {
+                    self.registry.label(&other.account).is_none()
+                        && other
+                            .email(&self.registry)
+                            .is_some_and(|other| other.trim().eq_ignore_ascii_case(address.trim()))
+                })
+                .map(|other| &other.account);
+            return match crate::account::shared_address_hint(&account.account, sharing) {
+                Some(hint) => format!("{hint} · {email}"),
+                None => email,
+            };
+        }
+        // Services alone could be any agent's.
+        if let Some(services) = account.short_services() {
+            return if include_provider {
+                format!("{} ({services})", account.name())
+            } else {
+                services
+            };
         }
         if let Some(hint) = linked_hint {
             return if include_provider {
@@ -855,9 +872,10 @@ impl State {
         };
         let mut hint = PathBuf::from(basename);
         if account.account.provider == Provider::Antigravity {
-            // Antigravity supplies no login address. Where two paths would
-            // have the same label, include just enough of each path to tell
-            // them apart in the picker and in Settings.
+            // Antigravity's login address may not be known, or may be
+            // another's too. Where two paths would have the same label,
+            // include just enough of each path to tell them apart in the
+            // picker and in Settings.
             let same_name = self
                 .of(Provider::Antigravity)
                 .filter(|other| {
@@ -895,8 +913,8 @@ impl State {
 
     /// Which of its provider's accounts that nothing names `account` is, in
     /// the order they were added, when there are several to tell apart.
-    /// Antigravity reports no address, so its accounts are otherwise alike
-    /// until the reader names them.
+    /// An older Antigravity can't be asked for the address, so its accounts are
+    /// otherwise alike until the reader names them.
     fn unnamed_number(&self, account: &AccountState) -> Option<usize> {
         if account.account.provider != Provider::Antigravity {
             return None;
@@ -1962,7 +1980,7 @@ impl State {
                 Some((
                     state.account.clone(),
                     Entry {
-                        identity: state.usage().identity.clone(),
+                        identity: state.usage().recorded_identity(),
                         snapshot: state.usage().snapshot.clone()?,
                         inventory_observed_at: state.probe.inventory_observed_at(),
                     },
@@ -2317,11 +2335,33 @@ impl AccountState {
             .registry_key()
             .and_then(|key| registry.find(key)?.email.as_deref())
             .or_else(|| {
-                self.usage()
+                let usage = self.usage();
+                usage
                     .identity
                     .as_ref()
                     .and_then(|identity| identity.email.as_deref())
+                    .or_else(|| usage.sign_in_name.as_ref()?.address())
             })
+    }
+
+    /// Whether anything of the account's own names it: the reader's label,
+    /// its address, or the services it signs in to.
+    fn is_named(&self, registry: &Registry) -> bool {
+        registry.label(&self.account).is_some()
+            || self.email(registry).is_some()
+            || self.short_services().is_some()
+    }
+
+    /// The services the account signs in to, where its provider runs on
+    /// others' logins and knows no address, as short as a name has to be.
+    fn short_services(&self) -> Option<String> {
+        self.usage().sign_in_name.as_ref()?.short_services()
+    }
+
+    /// Every service the account signs in to, where `name` leaves some out.
+    fn services_beyond(&self, name: &str) -> Option<String> {
+        let services = self.usage().sign_in_name.as_ref()?.services().join(", ");
+        (!services.is_empty() && !name.contains(&services)).then_some(services)
     }
 
     /// The window every summary of this account leads with as of `now`,
@@ -2806,7 +2846,7 @@ pub enum Action {
     },
     LoginVerified {
         key: uuid::Uuid,
-        outcome: Outcome,
+        outcome: Box<Outcome>,
     },
     LoginSettled {
         key: uuid::Uuid,

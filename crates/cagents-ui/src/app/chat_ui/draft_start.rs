@@ -200,6 +200,9 @@ impl Cagents {
                 .channel_names
                 .get(&target)
                 .is_none_or(|known| known.retitles(&card.title, session.launch.provider, &name))
+                // An agent's pane is saved as its label, which is not what its
+                // conversation is called.
+                || self.managed_agent_title(card) == Some(card.title.as_str())
         });
         retitles && self.apply_reported_title(target.card, name.0)
     }

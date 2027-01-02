@@ -1602,8 +1602,12 @@ checkout of the repository inside COMMAND builds in that slot as well, and so
 does a nested `exec --hold`: a second slot would leave the first idle while it
 waited. For another repository or remote build host the held slot cannot serve,
 so the gate refuses at once and says what to do; a build sent to this host with
-`CAGENTS_BUILD_REMOTE=local` needs no slot there and builds as usual. Once the hold's lease has ended, a
-Cargo command leases a slot of its own. Anything slow
+`CAGENTS_BUILD_REMOTE=local` needs no slot there and builds as usual. The hold's lease
+can end before COMMAND does, when the connection is lost or after
+`CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS` (two hours, unless you set it). The gate
+says which it was. From then on each Cargo command waits for a slot of its own, and so
+does one that met the end of the hold before Cargo ran. One whose Cargo was running fails with
+status 255. Anything slow
 between its builds would keep the slot leased while it ran, so leave `--hold`
 off for such a script. A Cargo
 reached any other way inside COMMAND, by path, through `$CARGO`, `rustup run`
@@ -1657,7 +1661,8 @@ the line only once the connection to it closes. A build that already has its
 slot ends with its caller. If that is because the connection was lost, its place
 in line is kept in the same way, for 15 minutes from when the build host last
 heard from the caller or noticed the loss. The next build inside the same
-`exec --hold` takes it at once. The slot itself is free for another build only
+`exec --hold` takes it at once, but only that one. A hold that reached its time limit
+leaves no place. The slot itself is free for another build only
 once the lost command has ended there.
 
 A build that fails before any test ran, because something doesn't compile,
@@ -3018,10 +3023,11 @@ must not count processes or files that they did not make.
 
 ##### Which suites a change runs
 
-`run --base origin/main` runs the suites a branch's commits can affect, before it
+`run --base origin/main` runs the suites a branch can affect, before it
 lands: those whose own file it changes, and those that declare a changed file. It
-adds the source checks' own suites that load one. `plan --base REF` lists the
-same choice, and `scripts/land-pr`'s dry run names it with the time it takes. `main` chooses alike, by what changed since the commit that last
+adds the source checks' own suites that load one. Changes that aren't committed
+count too, and so does a new file that a suite declares. `plan --base REF` chooses
+by the commits alone, and `scripts/land-pr`'s dry run names it with the time it takes. `main` chooses alike, by what changed since the commit that last
 passed; the plan step's log names it. A suite declares the files it
 tests or reads as `sources`, or as `reads` globs when there are too many to
 list. A check that only looks through the whole tree, such as the credential
@@ -3061,7 +3067,7 @@ Run the same steps locally:
 
 ```sh
 mise run test:scripts                       # verify, then every group of suites
-mise run test:scripts --base origin/main    # what this branch's commits affect
+mise run test:scripts --base origin/main    # what this checkout changes, committed or not
 mise run test:scripts tooling               # one group
 mise run test:scripts --units '[["native evidence", "2/6"]]' # what one CI job ran
 mise run ci                                 # with formatting and the protocol checks
@@ -3229,8 +3235,8 @@ such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
 is its last entry; the message names the hash to append. A Rust test checks
 the same, but this answers in seconds and runs on every pull request.
 
-The four named-tree reconciliation contracts share their cases between the root
-UI target and a focused workspace package. For edits confined to vendored
+The four named-tree reconciliation contracts share their cases between a test of
+`cagents-ui-kit` and a focused workspace package. For edits confined to vendored
 iced-core tree reconciliation, run the focused package first:
 
 ```sh
@@ -3249,7 +3255,7 @@ uninhabited renderer. Retain validation through the UI's concrete renderer when
 changing the tree contract or UI integration:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts iced_tree_reconciliation::
+scripts/cargo-gate test --locked -p cagents-ui-kit --test iced_tree_reconciliation
 ```
 
 The vendored cosmic-text `wrapped_ellipsis` and `richtext_layout` regressions run
@@ -4651,7 +4657,10 @@ scripts/rehearse-update --root $root cleanup
 ```
 
 `--help` lists the commands. `stop` ends everything and keeps the files; `cleanup`
-removes them too, so copy what you need first.
+removes them too, so copy what you need first. Both, `desktop stop` and `status` name
+each installed program that crashed since `init`, a window too, in a line that begins
+with `crashed:`. They ask `coredumpctl`, and say nothing on a host without it.
+`scripts/prove-update` passes on what `desktop stop` names, and fails nothing for it.
 
 - The root must be new, outside a checkout, below `/var/tmp`, `/tmp` or `/dev/shm`, and
   at most 40 bytes long. `init` writes its path to `.rehearse-update` in it, and
@@ -4679,8 +4688,8 @@ removes them too, so copy what you need first.
 - The root owns `HOME`, the XDG directories, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and
   offline providers come before every real one on `PATH`. That is no network sandbox.
 - Terminals and their holders do register transient scopes with the real systemd user
-  manager, as an installed cagents does: `src/daemon/process_scope.rs` and
-  `src/upgrade.rs` connect to `/run/user/UID/systemd/private`. `stop` finds this root's
+  manager, as an installed cagents does: `crates/cagents-daemon-process/src/process_scope`
+  and `src/upgrade.rs` connect to `/run/user/UID/systemd/private`. `stop` finds this root's
   scopes by their processes' private `HOME` or `XDG_RUNTIME_DIR`, fails if one of them
   survives, and never stops another.
 - The desktop holds one of the host's native slots (`/var/tmp/cagents-fw16-native.lock`,

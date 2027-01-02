@@ -1017,9 +1017,10 @@ impl Cagents {
         typed: impl Fn(SettingsField) -> bool,
     ) {
         let (before, after) = (
-            previous.keyboard_shortcuts.actions(),
-            self.settings.keyboard_shortcuts.actions(),
+            previous.keyboard_shortcuts.as_listed(),
+            self.settings.keyboard_shortcuts.as_listed(),
         );
+        let (before, after) = (before.actions(), after.actions());
         for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
             if before[index] != after[index]
                 && !typed(field)
@@ -1034,13 +1035,18 @@ impl Cagents {
     }
 
     /// Commits refused shortcut drafts the settings now allow, then shows
-    /// what the edit to `edited` and those commits changed in other rows.
-    pub(super) fn settle_shortcut_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
+    /// what the edit to `edited` and those commits changed in other rows, as
+    /// turning the sidebar's worktrees on also changes how they show.
+    pub(super) fn settle_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
         let waiting: HashSet<SettingsField> = self.settings_ui.invalid.keys().copied().collect();
         self.retry_shortcut_drafts();
         self.adopt_changed_shortcuts(previous, |field| {
             field == edited || waiting.contains(&field)
         });
+        self.settings_ui.draft.set(
+            SettingsField::SidebarWorktrees,
+            self.settings.sidebar_worktrees.key().into(),
+        );
     }
 
     pub(super) fn apply_setting_input(
@@ -1066,6 +1072,20 @@ impl Cagents {
         }
         self.settings_ui.pending.remove(&field);
         self.settings_ui.draft.set(field, value.clone());
+        // An engine replaces the address being written.
+        if field == SettingsField::BrowserSearchEngine
+            && !self
+                .settings_ui
+                .draft
+                .offers(SettingsField::BrowserSearchUrl)
+        {
+            self.settings_ui
+                .pending
+                .remove(&SettingsField::BrowserSearchUrl);
+            self.settings_ui
+                .invalid
+                .remove(&SettingsField::BrowserSearchUrl);
+        }
         match settings_update(&self.settings, field, &value) {
             SettingsDecision::Invalid(message) => {
                 self.settings_ui.invalid.insert(field, message);
@@ -1075,7 +1095,7 @@ impl Cagents {
             SettingsDecision::Unchanged => {
                 self.settings_ui.invalid.remove(&field);
                 let previous = self.settings.clone();
-                self.settle_shortcut_drafts(&previous, field);
+                self.settle_drafts(&previous, field);
                 let changed = previous != self.settings;
                 let save = if changed || self.settings_ui.save_error.is_some() {
                     self.save_settings_task(false)
@@ -1093,7 +1113,7 @@ impl Cagents {
             SettingsDecision::Persist(settings) => {
                 let previous = std::mem::replace(&mut self.settings, settings);
                 self.settings_ui.invalid.remove(&field);
-                self.settle_shortcut_drafts(&previous, field);
+                self.settle_drafts(&previous, field);
                 let mut save = self.save_settings_task(false);
                 if field == SettingsField::EarlyUpdates {
                     // The background service reads the choice from the file.
@@ -1219,7 +1239,7 @@ impl Cagents {
 
     /// Shows the settings now in force in the Settings pane, except in a
     /// field whose text is still being typed or was refused.
-    fn refresh_settings_draft(&mut self) {
+    pub(super) fn refresh_settings_draft(&mut self) {
         let mut draft = SettingsDraft::from_settings(&self.settings);
         for field in self
             .settings_ui
@@ -1229,6 +1249,7 @@ impl Cagents {
         {
             draft.keep_typed(*field, &self.settings_ui.draft);
         }
+        draft.keep_writing_search_address(&self.settings_ui.draft);
         self.settings_ui.draft = draft;
     }
 

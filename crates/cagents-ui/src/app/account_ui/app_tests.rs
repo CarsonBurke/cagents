@@ -2998,6 +2998,7 @@ fn a_probe_answer_updates_the_account_and_a_failure_keeps_its_figures() {
                 organization: None,
                 plan: None,
                 disputed_by: None,
+                sign_in_name: None,
             }),
             snapshot: Box::new(older),
         },
@@ -6086,7 +6087,7 @@ fn dismissing_a_blocked_code_preparation_keeps_custody_of_its_late_home() {
     );
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key: original,
-        outcome: Outcome::Failed("stale verification".into()),
+        outcome: Box::new(Outcome::Failed("stale verification".into())),
     }));
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
     let _ = app.update(Message::AccountUi(Action::LoginSettled {
@@ -6487,7 +6488,7 @@ fn a_sign_in_that_cannot_be_confirmed_is_retried_then_offers_to_try_again() {
         assert_eq!(app.account_ui.logins[0].attempts, attempt);
         let _ = app.update(Message::AccountUi(Action::LoginVerified {
             key,
-            outcome: Outcome::Failed("not now".into()),
+            outcome: Box::new(Outcome::Failed("not now".into())),
         }));
         if attempt < LOGIN_ATTEMPTS {
             let login = &app.account_ui.logins[0];
@@ -6521,7 +6522,7 @@ fn a_sign_in_that_cannot_be_confirmed_is_retried_then_offers_to_try_again() {
     );
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key,
-        outcome: answered(Some("new@example.com"), UsageStatus::Ok),
+        outcome: Box::new(answered(Some("new@example.com"), UsageStatus::Ok)),
     }));
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Settling);
 }
@@ -6547,7 +6548,7 @@ fn end_signed_out(app: &mut Cagents, key: uuid::Uuid, card: CardId, code: u32) {
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key,
-        outcome: answered(None, UsageStatus::NeedsLogin),
+        outcome: Box::new(answered(None, UsageStatus::NeedsLogin)),
     }));
 }
 
@@ -6581,7 +6582,7 @@ fn a_new_accounts_failed_sign_in_can_be_tried_again_from_its_tab() {
     let _ = app.update(Message::AccountUi(Action::LoginTick));
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key,
-        outcome: answered(Some("new@example.com"), UsageStatus::Ok),
+        outcome: Box::new(answered(Some("new@example.com"), UsageStatus::Ok)),
     }));
     assert_eq!(
         app.account_ui.logins[0].phase,
@@ -6604,7 +6605,10 @@ fn a_sign_in_started_over_while_its_home_is_asked_is_not_discarded() {
         assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
         app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
         let _ = app.retry_card(card);
-        let _ = app.update(Message::AccountUi(Action::LoginVerified { key, outcome }));
+        let _ = app.update(Message::AccountUi(Action::LoginVerified {
+            key,
+            outcome: Box::new(outcome),
+        }));
         let login = &app.account_ui.logins[0];
         assert_eq!((login.phase, login.attempts), (LoginPhase::Waiting, 0));
     }
@@ -6626,7 +6630,7 @@ fn closing_a_failed_sign_ins_tab_gives_up_the_account() {
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key,
-        outcome: answered(None, UsageStatus::NeedsLogin),
+        outcome: Box::new(answered(None, UsageStatus::NeedsLogin)),
     }));
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
     let _ = app.update(Message::AccountUi(Action::LoginSettled {
@@ -6718,7 +6722,7 @@ fn an_unsettled_sign_in_can_be_left_for_the_next_start() {
     app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key,
-        outcome: Outcome::Failed("not now".into()),
+        outcome: Box::new(Outcome::Failed("not now".into())),
     }));
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unconfirmed);
     let _ = app.update(Message::AccountUi(Action::CancelLogin(key)));
@@ -6745,7 +6749,7 @@ fn an_unfinished_sign_in_whose_tab_turns_out_done_is_settled() {
     app.account_ui.logins[0].phase = LoginPhase::Verifying;
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key,
-        outcome: answered(None, UsageStatus::NeedsLogin),
+        outcome: Box::new(answered(None, UsageStatus::NeedsLogin)),
     }));
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
     end_signed_out(&mut app, key, card, 0);
@@ -6858,7 +6862,7 @@ fn sign_ins_left_pending_are_taken_up_only_when_no_window_can_still_run_them() {
     let _ = app.update(Message::AccountUi(Action::LoginTick));
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key: old,
-        outcome: Outcome::Answered {
+        outcome: Box::new(Outcome::Answered {
             catalog: None,
             identity: None,
             snapshot: Box::new(UsageSnapshot::state(
@@ -6866,7 +6870,7 @@ fn sign_ins_left_pending_are_taken_up_only_when_no_window_can_still_run_them() {
                 "signed out",
                 now,
             )),
-        },
+        }),
     }));
     assert!(app.account_ui.logins.is_empty());
     assert_eq!(app.account_ui.registry.pending().len(), 2);
@@ -6881,7 +6885,7 @@ fn a_sign_in_whose_terminal_is_gone_is_verified_and_a_failed_one_forgotten() {
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
     let _ = app.update(Message::AccountUi(Action::LoginVerified {
         key,
-        outcome: Outcome::Answered {
+        outcome: Box::new(Outcome::Answered {
             catalog: None,
             identity: None,
             snapshot: Box::new(UsageSnapshot::state(
@@ -6889,7 +6893,7 @@ fn a_sign_in_whose_terminal_is_gone_is_verified_and_a_failed_one_forgotten() {
                 "signed out",
                 NOW,
             )),
-        },
+        }),
     }));
     assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
     let _ = app.update(Message::AccountUi(Action::LoginSettled {
@@ -6926,6 +6930,7 @@ fn a_verified_sign_in_joins_the_accounts_with_its_figures() {
         organization: None,
         plan: Some("max".into()),
         disputed_by: None,
+        sign_in_name: None,
     };
     app.account_ui.logins[0].phase = LoginPhase::Settling;
     let _ = app.update(Message::AccountUi(Action::LoginSettled {
@@ -7307,7 +7312,7 @@ fn a_recovered_sign_in_given_up_replaces_its_retry_warning() {
         let _ = app.update(Message::AccountUi(Action::LoginTick));
         let _ = app.update(Message::AccountUi(Action::LoginVerified {
             key,
-            outcome: Outcome::Failed("not now".into()),
+            outcome: Box::new(Outcome::Failed("not now".into())),
         }));
         // One that was reported on stays, with a way to ask again.
         assert_eq!(app.account_ui.logins.len(), usize::from(reported));
@@ -8032,6 +8037,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
         organization: None,
         plan: None,
         disputed_by: None,
+        sign_in_name: None,
     });
     let mut usage = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
     usage.windows = [("session", 0.35), ("weekly", 0.55)]

@@ -68,7 +68,8 @@ are listed there too, if there are any.
   project or disturbing existing chats and terminals. Selecting a worktree
   restores its panes; selecting it again does not create another terminal.
 - To list worktrees under their projects as well, turn on **Settings →
-  Experimental → Worktrees in the sidebar**.
+  Experimental → Worktrees in the sidebar**. **Settings → Projects → Sidebar**
+  then has how they are listed.
 - **Open folder** also accepts folders without Git. Click a project's row to
   open [its page](#open-a-projects-page), and the arrow at the row's end to
   fold or unfold what is under it. A repository's main checkout is also in the

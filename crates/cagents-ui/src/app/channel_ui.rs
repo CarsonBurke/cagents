@@ -3284,6 +3284,7 @@ impl Cagents {
 
     /// Whether channel `id`, just asked to be deleted, is going or gone rather
     /// than refused.
+    #[cfg(test)]
     pub(super) fn channel_deletion_started(&self, id: ChannelId) -> bool {
         self.channel_ui.is_deleting(id)
             || !self.durable.channels.iter().any(|channel| channel.id == id)
@@ -5687,6 +5688,8 @@ impl Cagents {
     /// rows in place and stop, and the rest rebuild only the projects whose
     /// rows changed.
     pub(super) fn refresh_attention_card_rows(&mut self) {
+        // The rows say what the tabs do, whose chrome follows them.
+        self.sync_agent_chat_titles();
         // A pane hidden while it closes has no row, as a closed one has none,
         // whichever workspace it is in.
         let stale = self.sidebar_model.stale_panes(&self.sidebar_state, |id| {

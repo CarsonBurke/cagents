@@ -5158,6 +5158,8 @@ fn automation_replacements_keep_window_state_bounded() {
         assert!(app.card_state(pane.id).is_some());
         assert_eq!(app.chrome_ui.agent_labels.len(), 1);
         assert_eq!(app.chrome_ui.agent_title_sources.len(), 1);
+        // A bot's chat goes by its label alone.
+        assert!(app.chrome_ui.agent_chat_titles.is_empty());
         assert!(app.withdrawn_automation_agent(previous_pane.id).is_none());
         assert_eq!(
             app.shared_views
@@ -6975,14 +6977,23 @@ fn unloaded_spawn_label_is_stable_across_opening_and_all_chrome_surfaces() {
         app.core.window.header_title.contains(&label),
         "window title follows the same label"
     );
-    assert!(
-        !app.apply_reported_title(pane.id, "Review the one-row cards".into()),
-        "opening may not replace spawn identity"
-    );
+    assert!(app.apply_reported_title(pane.id, "Review the one-row cards".into()));
     assert_eq!(
         app.card_display_title(app.card_state(pane.id).unwrap()),
-        label
+        label,
+        "opening may not replace spawn identity"
     );
+    // What its provider then says it is about takes the place of the words
+    // its task opened with, and its name stays.
+    let titled = "reviewer · Rows that wrap at large text";
+    assert!(app.apply_reported_title(pane.id, "Rows that wrap at large text".into()));
+    assert_eq!(
+        app.card_display_title(app.card_state(pane.id).unwrap()),
+        titled
+    );
+    assert_eq!(app.workspace.card(pane.id).unwrap().accessible_name, titled);
+    drop(app.sync_chrome());
+    assert_eq!(app.card_chrome[&pane.id].title, titled);
     app.chrome_ui
         .user_titles
         .insert(pane.id, "My reviewer".into());
@@ -7201,9 +7212,13 @@ fn unloaded_spawn_label_reaches_the_sidebar_attention_row_without_a_model_change
     assert_eq!(app.workspace_model.sequence, sequence);
     assert_eq!(row_title(&app), label);
     assert!(app.chat_start_pending(pane.id));
-    assert!(!app.apply_reported_title(pane.id, "Review the one-row cards".into()));
+    assert!(app.apply_reported_title(pane.id, "Review the one-row cards".into()));
     app.refresh_attention_card_rows();
     assert_eq!(row_title(&app), label);
+    // Another window's title for the pane reaches its row with its tab.
+    app.card_state_mut(pane.id).unwrap().title = "Rows that wrap at large text".into();
+    app.refresh_attention_card_rows();
+    assert_eq!(row_title(&app), "reviewer · Rows that wrap at large text");
 
     drop(app.update_chrome(super::super::chrome_ui::Action::Rename(pane.id)));
     drop(

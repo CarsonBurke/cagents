@@ -9,6 +9,7 @@ fn explicit_authentication_failure_overrides_a_cached_identity() {
 }
 
 use super::*;
+use crate::account::SignInName;
 
 #[tokio::test]
 async fn selected_home_probes_remove_inherited_credentials_but_system_keeps_them() {
@@ -2101,7 +2102,7 @@ fn a_failed_quota_read_keeps_earlier_figures_and_publishes_the_new_plan_and_cata
     let key = "agy:fixture";
     let now = now_ms();
     let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
-    assert!(!cache.retain_antigravity_quota(key, now, None, None, None));
+    assert!(!cache.retain_antigravity_quota(key, now, None, None, None, None));
     snapshot.windows.push(crate::account::UsageWindow {
         key: "agy:Gemini Models:gemini-5h".into(),
         kind: crate::account::WindowKind::Scoped,
@@ -2133,11 +2134,15 @@ fn a_failed_quota_read_keeps_earlier_figures_and_publishes_the_new_plan_and_cata
         key,
         now + 1,
         Some("Fixture Plan".into()),
+        Some(SignInName::Address("me@example.test".into())),
         None,
         Some(catalog.clone().into())
     ));
     entry.snapshot.plan_display_name = Some("Fixture Plan".into());
-    entry.identity.as_mut().unwrap().plan = Some("Fixture Plan".into());
+    let identity = entry.identity.as_mut().unwrap();
+    identity.plan = Some("Fixture Plan".into());
+    // The figures outlive a sign-in; the name is always the current one's.
+    identity.sign_in_name = Some(SignInName::Address("me@example.test".into()));
     assert_eq!(cache.load(now).get(key), Some(&entry));
     assert_eq!(cache.unchanged(key, "fixture", now + 1, 2), Some(entry));
     assert_eq!(
