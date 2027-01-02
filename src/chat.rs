@@ -4191,6 +4191,13 @@ pub fn is_stopped_notice(content: &ItemContent) -> bool {
         == Some(STOPPED_BY_AGENT)
 }
 
+/// Whether `content` marks where a turn was stopped for good, rather than cut
+/// short for the message that carries it on.
+pub fn ends_turn(content: &ItemContent) -> bool {
+    is_stopped_notice(content)
+        && !matches!(content, ItemContent::Delivery { summary, .. } if summary == CUT_SHORT_NOTICE)
+}
+
 /// What the marker of a stopped turn says when `next` is what the
 /// conversation was asked after it.
 ///

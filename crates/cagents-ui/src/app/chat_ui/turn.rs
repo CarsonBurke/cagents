@@ -761,8 +761,8 @@ fn trailing_thoughts(placed: &mut Vec<Placed>) -> Vec<Placed> {
 /// answer, as when the reader stopped it. It is the last the agent made of its
 /// work, which would otherwise go under the line that counts the steps.
 ///
-/// A turn ends where the reader's next message begins another, and the newest
-/// one where `over`.
+/// A turn ends where it was stopped, or the reader's next message begins
+/// another, and the newest one where `over`.
 fn keep_last_thoughts<T: Borrow<Item>>(turns: &mut [Turn], items: &[T], over: bool) {
     for at in 0..turns.len() {
         let ended = match turns.get(at + 1) {
@@ -774,7 +774,8 @@ fn keep_last_thoughts<T: Borrow<Item>>(turns: &mut [Turn], items: &[T], over: bo
         };
         let turn = &mut turns[at];
         let notice = |placed: &Placed| items[placed.index].borrow().role == Role::System;
-        if !ended
+        let stopped = |placed: &Placed| chat::ends_turn(&items[placed.index].borrow().content);
+        if !(ended || turn.prose.iter().any(stopped))
             || turn.messages
             || turn.running
             || turn.outcome == Some(ToolStatus::Waiting)
@@ -1459,7 +1460,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     keep_last_thoughts(
         &mut turns,
         items,
-        !presented.working() && state != Open::Closed,
+        presented.at_rest() && state != Open::Closed,
     );
     if !rows.is_empty() {
         for turn in &mut turns {
@@ -1918,6 +1919,11 @@ pub(super) trait Presented<'c> {
     /// thought with nothing to read at the end is thinking still going on.
     fn working(&self) -> bool {
         false
+    }
+    /// Whether the agent has finished with these items: it is not at work,
+    /// and they end where the conversation does.
+    fn at_rest(&self) -> bool {
+        !self.working()
     }
     /// Whether the agent is still writing the shell command `item`.
     fn being_written(&self, _item: &Item) -> bool {

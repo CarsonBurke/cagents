@@ -22134,6 +22134,71 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
     assert_eq!(parts, vec![TurnPart::Edits]);
 }
 
+/// What the agent answers a turn with, whose thoughts are then its steps'.
+fn answer(text: &str) -> chat::Item {
+    chat::Item {
+        id: "answer".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(9_000),
+        at: Some(9_000),
+    }
+}
+
+/// A window of a chat may end on a thought mid-turn, which then stays among
+/// its steps: the turn has not ended there.
+#[test]
+fn only_a_turn_at_rest_shows_the_thought_it_ended_on_beneath_its_steps() {
+    let item = |id: &str, content| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content,
+        started_at: Some(1_000),
+        at: Some(2_000),
+    };
+    let ran = || ItemContent::Tool {
+        name: "Bash".into(),
+        input: "{}".into(),
+        output: String::new(),
+        status: chat::ToolStatus::Succeeded,
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[
+        item("c1", ran()),
+        item("c2", ran()),
+        item(
+            "t1",
+            ItemContent::Text {
+                text: "It was the cache.".into(),
+                thinking: true,
+                phase: chat::Phase::Final,
+            },
+        ),
+    ]);
+    for (busy, has_later, steps) in [
+        (false, false, 2),
+        (true, false, 3),
+        (false, true, 3),
+        (true, true, 3),
+        (false, false, 2),
+    ] {
+        let mut next = (*runtime.snapshot).clone();
+        next.busy = busy;
+        next.has_later = has_later;
+        next.generation += 1;
+        runtime.install_snapshot(Arc::new(next), None);
+        let turn = &runtime.turns[0];
+        assert_eq!(
+            (turn.steps.len(), turn.prose.len()),
+            (steps, 3 - steps),
+            "busy: {busy}, has_later: {has_later}"
+        );
+    }
+}
+
 #[test]
 fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
@@ -22202,6 +22267,7 @@ fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
     let mut snap = (*rt2.snapshot).clone();
     snap.busy = true;
     rt2.snapshot = std::sync::Arc::new(snap);
+    rt2.regroup();
     let mut parts2 = Vec::new();
     rt2.for_each_turn_part(&rt2.turns[0], |placement| {
         if let Placement::Row(part, _) = placement {
@@ -22224,6 +22290,7 @@ fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
         make_thought("t3a", "First thought before edit", false),
         make_edit("e3"),
         make_thought("t3b", "Second thought after edit", false),
+        answer("Patched it."),
     ]);
     let mut view3 = rt3.turn_part_view(&rt3.turns[0], TurnPart::Steps, settings);
     let said3 = texts(&mut view3, iced::Size::new(640.0, 200.0));
@@ -22295,7 +22362,13 @@ fn single_command_with_surrounding_thoughts_renders_flat_without_duplicate_strip
         started_at: Some(7_500),
         at: Some(8_500),
     };
-    let (runtime, _handle) = frame_cost::live_runtime(&[prompt, thought1, cmd, thought2]);
+    let (runtime, _handle) = frame_cost::live_runtime(&[
+        prompt,
+        thought1,
+        cmd,
+        thought2,
+        answer("The checkout is shared."),
+    ]);
     let target = runtime.target;
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.cards
@@ -22418,6 +22491,7 @@ fn single_work_step_with_thoughts_across_tools_edits_pauses_and_failures_renders
         read.clone(),
         edit,
         make_thought("t2", "Verified the edit compiles cleanly", 5_000, 6_000),
+        answer("Added the helper."),
     ]);
     let turn = &rt.turns[0];
     assert!(rt.flat_steps(turn));
@@ -22472,6 +22546,7 @@ fn single_work_step_with_thoughts_across_tools_edits_pauses_and_failures_renders
         cmd,
         hidden_pause,
         make_thought("t3", "Summarizing check results", 7_000, 8_000),
+        answer("It builds."),
     ]);
     let turn_pause = &rt_pause.turns[0];
     assert!(rt_pause.flat_steps(turn_pause));

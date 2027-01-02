@@ -1135,6 +1135,17 @@ fn the_thought_a_turn_without_an_answer_ended_on_stays_beneath_its_steps() {
         assert_eq!(turns[0].fold, None);
     }
 
+    // So it does once a helper's report sets the agent to work after a stop,
+    // but not where the reply only made way for the next message.
+    let mut marker = chat::stopped_notice("stop".into());
+    let stopped = with(vec![marker.clone(), report("r")]);
+    let stopped = group(&stopped, &unasked(), Working);
+    assert_eq!(slots(&stopped[0])[0], (4, Slot::Thinking));
+    assert!(chat::explain_stop(&mut marker, chat::CUT_SHORT_NOTICE));
+    let cut_short = with(vec![marker, report("r")]);
+    let cut_short = group(&cut_short, &unasked(), Working);
+    assert_eq!(steps(&cut_short[0]), [1, 2, 3, 4]);
+
     // At work, answered or asked about, it is one of the steps.
     let working = group(&worked(), &unasked(), Working);
     assert_eq!(steps(&working[0]), [1, 2, 3, 4]);
