@@ -4390,6 +4390,46 @@ pub(super) mod tests {
         assert_eq!(text(&app), ">Dont!");
     }
 
+    /// So do a paste and a dropped file, which would otherwise be missing from
+    /// the message without a word (#11793).
+    #[test]
+    fn what_is_pasted_or_dropped_in_the_moment_a_chat_comes_back_is_kept() {
+        let _admission = attachment_draft::test_admission();
+        for pasted in [true, false] {
+            let mut app = test_app();
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            type_on(&mut app, card, "See this");
+            make_attempt(&mut app, card);
+            let drawn = chat_runtime(&app, card).target;
+            let handle = fixture_handle(&app, card, Some(THREAD));
+            let mut back = (*handle.snapshot()).clone();
+            back.capabilities.attachments = true;
+            back.generation += 1;
+            handle.publish_snapshot_for_test(back);
+            let attaching = attempt(&app, card).expect("reattach attempt in flight");
+            answer_start(&mut app, attaching, Ok(handle));
+            assert_ne!(chat_runtime(&app, card).target, drawn);
+
+            let action = if pasted {
+                Action::Paste(drawn)
+            } else {
+                Action::Dropped(
+                    drawn,
+                    file_drop::Payload::new(
+                        "text/uri-list".into(),
+                        b"file:///fixture/first.txt\n".to_vec(),
+                    ),
+                )
+            };
+            let _loading = app.update(Message::ChatUi(action));
+            assert_eq!(
+                chat_runtime(&app, card).attachment_inserts.count(),
+                1,
+                "pasted: {pasted}"
+            );
+        }
+    }
+
     #[test]
     fn reopen_explains_an_unanswered_action_until_its_own_reply() {
         for (command, note) in [
