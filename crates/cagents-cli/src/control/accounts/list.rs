@@ -442,6 +442,7 @@ mod tests {
             },
             None,
             false,
+            &[],
         );
         assert_eq!(
             output.data["accounts"][0],
