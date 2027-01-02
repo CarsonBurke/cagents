@@ -3252,7 +3252,7 @@ mod tests {
     use super::*;
     use crate::browser::{
         BrowserInput, BrowserKeyLocation, BrowserModifiers, BrowserMouseButton, ButtonState,
-        DevicePoint,
+        DevicePoint, ImeInput,
     };
 
     #[test]
@@ -4573,12 +4573,17 @@ mod tests {
             button: BrowserMouseButton::Left,
             point: DevicePoint { x: 1.0, y: 1.0 },
         });
-        for used in [Some(key("a")), Some(press), None] {
+        // What opening a window's menu, settings or another pane sends the page.
+        let left = Command::Input(BrowserInput::Ime(ImeInput::Closed));
+        for (input, expected) in [
+            (key("a"), true),
+            (key("Enter"), true),
+            (press, true),
+            (key("Control"), false),
+            (left, false),
+        ] {
             let (mut client, _peer, _teardown) = page_with_field();
-            let expected = used.is_some();
-            if let Some(used) = used {
-                client.command(0, used);
-            }
+            client.command(0, input);
             let (kept, left) = crossbeam_channel::unbounded();
             client.command(0, Command::OpenAnew { kept });
             assert_eq!(left.iter().count(), usize::from(expected));
