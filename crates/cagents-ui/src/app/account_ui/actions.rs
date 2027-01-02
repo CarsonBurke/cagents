@@ -2275,7 +2275,9 @@ impl Cagents {
             }
             Action::Saved { origin, result } => {
                 let raised = Raised::asked_if(matches!(origin, RegistrySaveOrigin::Requested));
-                if result.is_ok() {
+                // A device's answer to this holds only the list. Which agents it
+                // has, and what its accounts used, are still unread.
+                if result.is_ok() && !crate::device::is_remote() {
                     self.resolve_notice(NoticeKey::AccountsRead);
                 }
                 match result {

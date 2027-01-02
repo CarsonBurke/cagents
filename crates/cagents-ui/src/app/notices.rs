@@ -114,8 +114,8 @@ pub(super) enum NoticeKey {
     AccountSignIn(crate::account::AccountId),
     /// Adding an existing account home from the accounts table.
     AccountLink,
-    /// Reading the added accounts. The next read, or a saved change to them,
-    /// withdraws it.
+    /// Reading the added accounts, or a device's. The next read withdraws it,
+    /// as does a saved change to this computer's.
     AccountsRead,
     /// Removing or forgetting this account.
     AccountRemove(crate::account::AccountId),
