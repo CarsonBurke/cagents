@@ -734,6 +734,48 @@ fn batched_transcript_and_passage_loading_matches_full_scan_and_wipes_rewrites()
     assert_eq!(found(&store, "sanitized replacement").len(), 3);
 }
 
+/// Reading what is left can take minutes more, so what a transcript no longer
+/// says doesn't wait for that.
+#[test]
+fn a_rewritten_transcript_is_erased_when_it_is_read_and_not_with_the_last_one() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let write = |number: usize, said: &str| {
+        let path = folder.join(format!("{}.jsonl", id(number)));
+        std::fs::write(&path, lines(&[asks(said), answers("reply")])).unwrap();
+    };
+    for number in 0..3 {
+        write(number, &format!("quokka-{number}-secret"));
+    }
+    let accounts = [claude];
+    assert_eq!(read(&store, &accounts, STRETCH), 3);
+    for number in 0..3 {
+        write(number, &format!("the sanitized words of {number}"));
+    }
+
+    let cancel = AtomicBool::new(false);
+    let mut open = Store::open(&store).unwrap();
+    let (left, _) = look_over(&mut open, &accounts, &cancel).unwrap();
+    assert_eq!(left.len(), 3);
+    let kept = || (0..3).filter(|number| holds(&store, &format!("quokka-{number}-secret")));
+    for read in 1..=3 {
+        assert_eq!(
+            read_on(&mut open, &left[read - 1], STRETCH, &cancel).unwrap(),
+            Reached::End
+        );
+        assert_eq!(kept().count(), 3 - read);
+        if read == 1 {
+            // Its trigrams went too, as nothing was written anew before.
+            let marker: i32 = rusqlite::Connection::open(&store)
+                .unwrap()
+                .query_row("PRAGMA application_id", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(marker, 0);
+        }
+    }
+}
+
 #[test]
 fn crash_before_wipe_rest_persists_fts_optimize_marker_until_next_open() {
     let root = tempfile::tempdir().unwrap();
@@ -749,10 +791,14 @@ fn crash_before_wipe_rest_persists_fts_optimize_marker_until_next_open() {
     assert_eq!(read(&store_path, &accounts, STRETCH), 1);
     assert_eq!(found(&store_path, "crash-durable-secret-token"), [id(0)]);
 
-    // Rewrite the transcript in place and apply `keep(anew)`, then simulate a
-    // crash before `wipe_rest` / `Drop` can run via `simulate_crash`.
+    // Rewrite the transcript in place and read the first stretch of it, then
+    // simulate a crash before its end is reached via `simulate_crash`.
     let later = std::time::SystemTime::now() + Duration::from_secs(2);
-    std::fs::write(&path, lines(&[asks("replaced after crash")])).unwrap();
+    std::fs::write(
+        &path,
+        lines(&[asks("replaced after crash"), answers("reply")]),
+    )
+    .unwrap();
     std::fs::File::options()
         .write(true)
         .open(&path)
@@ -764,7 +810,10 @@ fn crash_before_wipe_rest_persists_fts_optimize_marker_until_next_open() {
         let mut open = Store::open(&store_path).unwrap();
         let (left, _) = look_over(&mut open, &accounts, &cancel).unwrap();
         assert_eq!(left.len(), 1);
-        while read_on(&mut open, &left[0], STRETCH, &cancel).unwrap() == Reached::More {}
+        assert_eq!(
+            read_on(&mut open, &left[0], 1, &cancel).unwrap(),
+            Reached::More
+        );
         // `application_id` must be non-zero on disk before `wipe_rest` runs.
         let marker: i32 = rusqlite::Connection::open(&store_path)
             .unwrap()
