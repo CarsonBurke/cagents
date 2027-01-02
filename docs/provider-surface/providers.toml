@@ -1,0 +1,85 @@
+# What cagents goes without because a provider doesn't supply it, and the
+# version somebody last checked that with. `mise run check:providers` says what
+# the installed versions offer that isn't in the lists beside this file. See
+# "What a provider supplies" in docs/development.md.
+
+[claude]
+program = "claude"
+checked = "2.1.354"
+
+[codex]
+program = "codex"
+schema = ["app-server", "generate-json-schema", "--experimental", "--out", "DIR"]
+checked = "0.177.1"
+
+[antigravity]
+program = "agy"
+acp = ["agy", "acp"]
+checked = "1.6.7"
+
+[[antigravity.missing]]
+what = "Stopping one subagent over ACP"
+where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, StopSubagent"
+
+[[antigravity.missing]]
+what = "Which login a chat's session has, over ACP"
+where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, ResumeAfterLogin"
+
+[muse]
+program = "muse-upstream"
+acp = ["muse-upstream", "acp"]
+schema = ["schema", "generate-json-schema", "--experimental", "--out", "DIR"]
+checked = "1.5.5"
+
+[[muse.missing]]
+what = "Forking a chat over ACP (its schema has SessionForkParams, for clients of `serve`)"
+where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, Branch"
+
+[[muse.missing]]
+what = "Stopping one subagent over ACP (its schema has SubagentWorkStopParams, for clients of `serve`)"
+where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, StopSubagent"
+
+[omp]
+program = "omp"
+acp = ["omp", "acp"]
+checked = "18.2.9"
+
+[[omp.missing]]
+what = "Stopping one subagent over RPC"
+where = "crates/cagents-chat-host/src/chat/protocol/omp/adapter.rs, StopSubagent"
+
+[[omp.missing]]
+what = "An account's limits from a probe; its own usage record is read instead"
+where = "src/account/probe.rs, Provider::Omp"
+
+[opencode]
+program = "opencode"
+acp = ["opencode", "acp"]
+# It fetches its plugins first, for which there is no network.
+environment = { OPENCODE_DISABLE_DEFAULT_PLUGINS = "1" }
+checked = "1.0.129"
+
+[[opencode.missing]]
+what = "An account's limits"
+where = "src/account.rs, reports_usage_limits"
+
+[[opencode.missing]]
+what = "Stopping one subagent over ACP"
+where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, StopSubagent"
+
+[[opencode.missing]]
+what = "Forking a chat over ACP (1.17.13 advertises it)"
+where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, Branch"
+
+[vibe]
+program = "vibe"
+acp = ["vibe-acp"]
+checked = ""
+
+[[vibe.missing]]
+what = "An account's limits"
+where = "src/account.rs, reports_usage_limits"
+
+[[vibe.missing]]
+what = "Reading a chat back, as its journal is in a format of its own"
+where = "crates/cagents-host/src/host/agent_execution/transcript.rs"
