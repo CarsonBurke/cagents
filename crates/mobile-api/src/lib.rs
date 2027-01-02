@@ -2271,6 +2271,12 @@ pub struct ModelChoice {
     /// the provider says. Only in [`StartOffer::models`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning: Option<String>,
+    /// The [`ModelChoice::id`] of the alias in the same list that this dated
+    /// model repeats under the same name, such as `claude-opus-4-5` for
+    /// `claude-opus-4-5-20251101`. Clients hide a marked model unless the chat
+    /// or choice uses it, in which case they hide the alias instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeats: Option<String>,
 }
 
 /// A permission mode, named and described as the desktop names it.

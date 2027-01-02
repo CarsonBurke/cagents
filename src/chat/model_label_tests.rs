@@ -50,6 +50,25 @@ fn a_model_listed_by_alias_and_by_date_is_offered_once() {
     );
     // An alias is never hidden for a date that isn't listed.
     assert!(!listed[0].repeats(&listed[..1], &["anthropic/claude-opus-4-5-20251101"]));
+    let repeated: Vec<_> = listed
+        .iter()
+        .map(|model| model.repeated_alias(&listed))
+        .collect();
+    assert_eq!(
+        repeated,
+        [
+            None,
+            Some("anthropic/claude-opus-4-5"),
+            None,
+            Some("anthropic/claude-opus-4-1"),
+            None,
+            Some("anthropic/claude-sonnet-4-0"),
+            None,
+            None,
+            None,
+            None,
+        ]
+    );
 }
 
 #[test]

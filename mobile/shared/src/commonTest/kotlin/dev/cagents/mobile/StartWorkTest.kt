@@ -34,6 +34,7 @@ import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.savedModelLabel
 import dev.cagents.mobile.client.standing
+import dev.cagents.mobile.client.withoutRepeats
 import dev.cagents.mobile.client.worktreeBranch
 import dev.cagents.mobile.protocol.AccountUsageState
 import dev.cagents.mobile.protocol.Allowance
@@ -1067,6 +1068,39 @@ class StartWorkTest {
         assertEquals(listOf("Default model", "Opus 5.5", "Haiku 5"), StartOffer(models = listOf(opus, fast)).modelRows(null).map { it.label })
         // Its list unknown, the model the computer remembers is still shown.
         assertEquals(listOf("Default model", "gpt-5.5"), StartOffer(model = "gpt-5.5").modelRows("gpt-5.5").map { it.label })
+    }
+
+    @Test
+    fun aDatedModelThatRepeatsAnAliasIsHiddenUnlessInUse() {
+        val opusAlias = ModelChoice("anthropic/claude-opus-4-5", "Claude Opus 4.5", listOf("low", "high"))
+        val opusDated = ModelChoice("anthropic/claude-opus-4-5-20251101", "Claude Opus 4.5", listOf("low", "high"), repeats = opusAlias.id)
+        val opus41Alias = ModelChoice("anthropic/claude-opus-4-1", "Claude Opus 4.1")
+        val opus41Dated = ModelChoice("anthropic/claude-opus-4-1-20250805", "Claude 4.1 Opus", repeats = opus41Alias.id)
+        val sonnetAlias = ModelChoice("anthropic/claude-sonnet-4-0", "Claude Sonnet 4")
+        val sonnetDated = ModelChoice("anthropic/claude-sonnet-4-20250514", "Claude Sonnet 4", repeats = sonnetAlias.id)
+        val offer = StartOffer(
+            models = listOf(opusAlias, opusDated, opus41Alias, opus41Dated, sonnetAlias, sonnetDated),
+            defaultModel = opusAlias.id,
+        )
+        assertEquals(
+            listOf(null, opus41Alias.id, sonnetAlias.id),
+            offer.modelRows(null).map { it.id },
+        )
+        // When a dated model is chosen, it stands in place of its alias.
+        assertEquals(
+            listOf(null, opus41Alias.id, sonnetDated.id),
+            offer.modelRows(sonnetDated.id).map { it.id },
+        )
+        // A dated default hides its alias too, even when their word orders differ.
+        val datedDefault = offer.copy(defaultModel = opus41Dated.id)
+        assertEquals(
+            listOf(null, opusAlias.id, sonnetAlias.id),
+            datedDefault.modelRows(null).map { it.id },
+        )
+        assertEquals("Default (Claude 4.1 Opus)", datedDefault.modelRows(null).first().label)
+        // An alias stays when the dated version is not in the list, and a lone dated row stays when its alias is absent.
+        assertEquals(listOf(opusAlias.id), listOf(opusAlias).withoutRepeats(opusDated.id).map { it.id })
+        assertEquals(listOf(opusDated.id), listOf(opusDated).withoutRepeats(null).map { it.id })
     }
 
     @Test

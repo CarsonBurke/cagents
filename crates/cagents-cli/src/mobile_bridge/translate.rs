@@ -788,6 +788,7 @@ pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
                     // has any says nothing of another's.
                     reasoning: model.reasoning.clone(),
                     default_reasoning: None,
+                    repeats: model.repeated_alias(&snapshot.models).map(str::to_owned),
                 })
                 .collect()
         } else {

@@ -27,6 +27,7 @@ import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.reasoningFor
 import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.unnamed
+import dev.cagents.mobile.client.withoutRepeats
 import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ConversationState
 
@@ -89,7 +90,7 @@ internal fun chatModels(catalog: Catalog, state: ConversationState, onChoose: (m
     } else {
         val on = catalog.current(state.model)
         listOf(
-            ModelSection(null, null, catalog.models.map { model ->
+            ModelSection(null, null, catalog.models.withoutRepeats(on?.id).map { model ->
                 val current = model == on
                 ModelOption(model.id, model.label, selected = current) {
                     // Without a level the provider returns to its default; keep the current one where the new model has it.

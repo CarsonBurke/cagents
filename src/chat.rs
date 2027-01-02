@@ -4951,10 +4951,27 @@ impl Model {
         // it without a look at the list.
         let may = dated_version(&self.id).is_some() || in_use.iter().any(|id| dates(id, &self.id));
         may && !used(self)
-            && listed.into_iter().any(|other| {
-                (dates(&self.id, &other.id) || used(other) && dates(&other.id, &self.id))
-                    && same_words(&self.label, &other.label)
-            })
+            && listed
+                .into_iter()
+                .any(|other| self.repeats_alias(other) || used(other) && other.repeats_alias(self))
+    }
+
+    /// The ID of the alias in `listed` that this dated model repeats, when
+    /// both are listed under the same name (for example
+    /// `claude-opus-4-5-20251101` repeating `claude-opus-4-5`).
+    pub fn repeated_alias<'a>(
+        &self,
+        listed: impl IntoIterator<Item = &'a Self>,
+    ) -> Option<&'a str> {
+        dated_version(&self.id)?;
+        listed
+            .into_iter()
+            .find(|other| self.repeats_alias(other))
+            .map(|other| other.id.as_str())
+    }
+
+    fn repeats_alias(&self, alias: &Self) -> bool {
+        dates(&self.id, &alias.id) && same_words(&self.label, &alias.label)
     }
 
     /// Name the model Claude's default menu choice resolves to while keeping

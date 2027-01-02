@@ -904,6 +904,8 @@ data class ModelChoice(
     val reasoning: List<String> = emptyList(),
     /** The one of [reasoning] it runs at unless another is chosen, where the provider says. */
     @SerialName("default_reasoning") val defaultReasoning: String? = null,
+    /** The [id] of the alias in the same list that this dated model repeats under the same name. */
+    val repeats: String? = null,
 )
 
 @Serializable
