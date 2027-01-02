@@ -110,6 +110,9 @@ pub(in crate::host) enum Guardrail {
     /// Whether this computer deletes finished worktrees automatically, and how
     /// long it waits first.
     WorktreeCleanup,
+    /// The other settings in `settings.toml` that the daemon goes by, such as
+    /// what starts by itself after a reboot.
+    DaemonSettings,
     /// Which linked computers' automations may answer the prompts here, and
     /// which devices' prompts the automations here may.
     LinkedAnswerers,
@@ -157,6 +160,10 @@ impl Guardrail {
             Self::WorktreeCleanup => (
                 "Only the person changes whether finished worktrees are deleted automatically",
                 "Ask the person to change it in Settings, under Projects.",
+            ),
+            Self::DaemonSettings => (
+                "Only the person changes cagents’ settings from another computer",
+                "Ask the person to change it in Settings.",
             ),
             Self::LinkedAnswerers => (
                 "Only the person chooses which computers' bots answer permission prompts",

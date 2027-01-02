@@ -585,6 +585,11 @@ pub fn finished_worktrees_deleted_in(path: &Path) -> Result<Option<String>, Stri
     finished_worktrees_policy(path).map(|policy| policy.map(|policy| policy.managed_directory))
 }
 
+/// Whether `managed_worktree_directory` may be `directory`.
+pub fn valid_managed_worktree_directory(directory: &str) -> bool {
+    !directory.trim().is_empty() && !directory.chars().any(char::is_control)
+}
+
 /// Sets `resume_sessions_after_reboot` in the settings file at `path` and
 /// leaves every other setting as the file has it, including ones a newer
 /// build wrote that this one does not know.
@@ -3270,12 +3275,7 @@ impl AppSettings {
                 "terminal_scrollback_mib must be between 0 and 1024",
             ));
         }
-        if self.managed_worktree_directory.trim().is_empty()
-            || self
-                .managed_worktree_directory
-                .chars()
-                .any(char::is_control)
-        {
+        if !valid_managed_worktree_directory(&self.managed_worktree_directory) {
             return Err(SettingsError::Invalid(
                 "managed_worktree_directory must be a nonempty path without control characters",
             ));
