@@ -11622,7 +11622,7 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
     assert!(enables_as_agreed(&bot, agreed));
     assert!(!enables_as_agreed(&bot, None));
     bot.blocked = Some("Its last run may still be going".into());
-    assert!(!enables_as_agreed(&bot, state.agreed_to(bot.id)));
+    assert!(enables_as_agreed(&bot, state.agreed_to(bot.id)));
     state.forget_unsent(|_| true);
     assert!(state.agreed_bots().is_empty());
 }
@@ -11637,14 +11637,16 @@ fn one_that_is_on_runs_from_its_row() {
     // Turned on meanwhile, there is nothing to turn on.
     let (_, next) = pressed_elsewhere(&bot, BotAction::Enable);
     assert!(matches!(next, Some(Request::History { .. })));
-    // Nor can one that is held up be.
+    // One that stopped at a run is turned on before it runs again.
     bot.enabled = false;
     bot.blocked = Some("Its last run may still be going".into());
-    for action in [BotAction::Enable, BotAction::Run, BotAction::Remove] {
-        let (state, next) = pressed_elsewhere(&bot, action);
-        assert!(matches!(next, Some(Request::History { .. })), "{action:?}");
-        assert!(state.question().is_none());
-    }
+    let (state, next) = pressed_elsewhere(&bot, BotAction::Run);
+    assert!(matches!(next, Some(Request::History { .. })));
+    assert!(state.question().is_none());
+    let (_, next) = pressed_elsewhere(&bot, BotAction::Enable);
+    assert!(matches!(next, Some(Request::Audit { .. })));
+    let (state, _) = pressed_elsewhere(&bot, BotAction::Remove);
+    assert!(state.question().is_some());
 }
 
 /// Another automation chosen meanwhile only opens.
