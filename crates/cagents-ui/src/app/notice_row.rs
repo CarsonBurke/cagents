@@ -220,6 +220,8 @@ pub enum Action {
     OpenPane(CardId),
     /// Reopen the closed chat a notice says kept its unsent message.
     ReopenKept(CardId),
+    /// Bring back the deleted channel a notice names.
+    UndoChannelDeletion(crate::model::ChannelId),
     /// Go to the page of Settings a notice speaks of.
     OpenSettings(SettingsCategory),
     /// Open the page of the bot a notice is about.
@@ -363,6 +365,12 @@ impl Cagents {
                     self.chrome_ui.close();
                 }
                 return self.reopen_closed_pane(card);
+            }
+            Action::UndoChannelDeletion(channel) => {
+                if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
+                    self.chrome_ui.close();
+                }
+                return self.undo_channel_deletion(channel);
             }
             Action::OpenBotPage(bot) => {
                 if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
@@ -570,6 +578,10 @@ impl Cagents {
                     Message::NoticeRow(Action::ReopenKept(*card)),
                 )]
             }
+            Some(NoticeKey::ChannelDeleted(channel)) => self
+                .channel_undo_action(*channel, chrome_ui::notice_undo_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::HeldPress(id)) => self
                 .held_press_action(*id, chrome_ui::notice_call_off_id(entry.id))
                 .into_iter()

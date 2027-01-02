@@ -120,19 +120,27 @@ impl Cagents {
                     && !self.reopen_pending(card)
                     && (!self.chat_awaiting_admission(card) || self.chat_awaits_its_view(card)) =>
             {
-                activity.is_some_and(goes_on)
-                    || self.chat_working_session(card).is_some()
-                    // Its messages wait here to be sent, or it continues by
-                    // itself once there is usage again.
-                    || matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
-                        if runtime.sends_while_hidden() || runtime.goes_on_after_limit())
+                self.chat_goes_on(card)
                     // The one in front is being looked at.
                     || (self.sidebar_state.has_card_update(card)
                         && self.workspace.focused() != Some(card))
-                    || self.chat_state_unheard(card)
             }
             _ => false,
         }
+    }
+
+    /// Whether the chat on `card` has something running or waiting, or may
+    /// have, as this window hasn't heard from it yet.
+    pub(super) fn chat_goes_on(&self, card: CardId) -> bool {
+        self.sidebar_state
+            .card_activity(card)
+            .is_some_and(|activity| goes_on(activity.state))
+            || self.chat_working_session(card).is_some()
+            // Its messages wait here to be sent, or it continues by itself
+            // once there is usage again.
+            || matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                if runtime.sends_while_hidden() || runtime.goes_on_after_limit())
+            || self.chat_state_unheard(card)
     }
 
     /// The chat whose tab was closed last, if that was after the pane at

@@ -243,6 +243,8 @@ pub(super) enum NoticeKey {
     UpdateRefused,
     /// Deleting this channel, which stopped short.
     ChannelDelete(crate::model::ChannelId),
+    /// Channel deleted, which can still be undone. Undoing that withdraws this.
+    ChannelDeleted(crate::model::ChannelId),
     /// Opening this device file in this computer's app.
     DeviceFileOpen(uuid::Uuid),
     /// Saving this copy of a device file, open in this computer's app, back
@@ -1023,6 +1025,7 @@ impl TransientNotice {
             Some(
                 NoticeKey::PaneMoved
                 | NoticeKey::KeptDraft(_)
+                | NoticeKey::ChannelDeleted(_)
                 | NoticeKey::Updated(_)
                 | NoticeKey::BotRunMissed(_),
             ) => NOTICE_OFFER_LIFETIME,
