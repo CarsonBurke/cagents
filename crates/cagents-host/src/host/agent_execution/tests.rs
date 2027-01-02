@@ -446,6 +446,9 @@ while IFS= read -r frame; do
             printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not now"}}\n' "$id"
             continue
           fi
+          if [ -e "$HOME/../ignore-modes" ]; then
+            continue
+          fi
           # A process takes this mode only when launched for it.
           if [ "${mode%%'"'*}" = bypassPermissions ] && [ -e "$HOME/../refuse-unlaunched-bypass" ]; then
             printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not launched for it","error_code":"bypass_not_launched"}}\n' "$id"

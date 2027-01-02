@@ -242,6 +242,84 @@ impl Claude {
         }
     }
 
+    /// Notes when `mode` was asked of Claude, keeping the earlier time if the
+    /// same mode is already pending so retries don't push the grace out.
+    pub(super) fn note_mode_asked(&mut self, mode: &str) {
+        if self
+            .mode_asked
+            .as_ref()
+            .is_some_and(|(asked, _)| asked == mode)
+            && self.controls.values().any(|request| {
+                request["subtype"] == "set_permission_mode" && request["mode"] == mode
+            })
+        {
+            return;
+        }
+        self.mode_asked = Some((mode.to_owned(), Instant::now()));
+    }
+
+    /// Updates `mode_asked` after a `set_permission_mode` control response.
+    pub(super) fn sync_mode_asked(&mut self) {
+        let current = self
+            .mode_asked
+            .as_ref()
+            .map(|(mode, _)| mode.as_str())
+            .filter(|mode| {
+                self.controls.values().any(|request| {
+                    request["subtype"] == "set_permission_mode" && request["mode"] == *mode
+                })
+            });
+        if current.is_some() {
+            return;
+        }
+        self.mode_asked = self
+            .controls
+            .values()
+            .find(|request| request["subtype"] == "set_permission_mode")
+            .and_then(|request| request["mode"].as_str())
+            .map(|mode| (mode.to_owned(), Instant::now()));
+    }
+
+    /// Restarts the at-rest reply grace when a turn ends while a mode change
+    /// is still pending, so time spent in the turn doesn't count against it.
+    pub(super) fn refresh_mode_asked(&mut self) {
+        if let Some((_, at)) = &mut self.mode_asked {
+            *at = Instant::now();
+        }
+    }
+
+    /// Whether an unanswered `set_permission_mode` may still be answered soon.
+    /// Once Claude has had [`MODE_REPLY_GRACE`] at rest, it no longer holds up
+    /// closing or retiring the chat.
+    pub(super) fn mode_reply_pending(&self) -> bool {
+        self.controls
+            .values()
+            .any(|request| request["subtype"] == "set_permission_mode")
+            && (!self.ready
+                || self.activity.is_busy()
+                || self
+                    .mode_asked
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() < MODE_REPLY_GRACE))
+    }
+
+    /// When a long-unanswered `set_permission_mode` at rest is pruned from
+    /// `controls` so it cannot accumulate toward [`MAX_PENDING`].
+    pub(super) fn stale_mode_deadline(&self) -> Option<Instant> {
+        if !self.ready || self.activity.is_busy() {
+            return None;
+        }
+        self.controls
+            .values()
+            .any(|request| request["subtype"] == "set_permission_mode")
+            .then_some(
+                self.mode_asked
+                    .as_ref()
+                    .map(|(_, at)| *at + PERMISSION_READ_GRACE),
+            )
+            .flatten()
+    }
+
     /// Whether the settings the chat was saved with may still have to go back
     /// to Claude, as from its start on. The settings are read and changed
     /// only once those are back.
@@ -306,10 +384,17 @@ impl Claude {
             return Ok(());
         }
         if let Some(mut request) = self.restore_settings.pop_front() {
+            let mode = (request["subtype"] == "set_permission_mode")
+                .then(|| request["mode"].as_str().map(str::to_owned))
+                .flatten();
             request["_cagents_restore_setting"] = json!(true);
             step.writes.extend(self.control(request)?.writes);
+            if let Some(mode) = mode {
+                self.note_mode_asked(&mode);
+            }
         } else {
             self.ready = true;
+            self.refresh_mode_asked();
             step.events.push(Event::Ready(true));
             if std::mem::take(&mut self.permissions_wanted) {
                 let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
@@ -1239,6 +1324,7 @@ impl Claude {
         self.clear_between_turn_interrupts();
         self.advance_attention_generation();
         self.activity.end_turn();
+        self.refresh_mode_asked();
         self.turn_carriers = Default::default();
         self.turn_error_items.clear();
         self.activity.set_compacting(false);
@@ -1369,6 +1455,7 @@ impl Claude {
         self.clear_between_turn_interrupts();
         self.advance_attention_generation();
         self.activity.end_turn();
+        self.refresh_mode_asked();
         self.ended_interrupted = stopped;
         stopped
     }
@@ -1477,6 +1564,7 @@ impl Claude {
             self.hand_over = Some(HandOver::new(format!("claude:{id}")));
             self.advance_attention_generation();
             self.activity.end_turn();
+            self.refresh_mode_asked();
             self.turn_carriers = Default::default();
             self.ended_interrupted = false;
             if handing_over {

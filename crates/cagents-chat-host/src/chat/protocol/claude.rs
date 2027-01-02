@@ -98,6 +98,11 @@ const FRAME_ROOM: usize = 64 * 1024;
 const MAX_INLINE_MEDIA: usize = 20;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
 const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
+/// How long an unanswered `set_permission_mode` at rest blocks idle closing
+/// before cagents assumes Claude will not answer and lets the chat be closed.
+/// Strictly shorter than `kept_chat`'s confirmation wait so a timed-out
+/// attempt can immediately park and reopen the process.
+const MODE_REPLY_GRACE: Duration = Duration::from_secs(4);
 /// How long a permission settings read may go unanswered before asking for
 /// the settings again sends a fresh read rather than waiting on it.
 const PERMISSION_READ_GRACE: Duration = Duration::from_secs(30);
@@ -1927,6 +1932,9 @@ struct Claude {
     pending: HashMap<String, Value>,
     retired: VecDeque<String>,
     controls: HashMap<String, Value>,
+    /// The permission mode currently awaited from Claude and when it was first
+    /// asked, so retries of the same mode don't extend the wait forever.
+    mode_asked: Option<(String, Instant)>,
     unknown_frames: HashSet<String>,
     streams: ActiveMessages,
     stream_events: StreamEventIds,

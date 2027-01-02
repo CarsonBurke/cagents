@@ -424,7 +424,10 @@ pub(super) fn confirm(
         if let Err(Rejection::Refused(error) | Rejection::Unacknowledged(error)) =
             continuation::restored(host, session.id, handle, until, until, false)
         {
-            start_again(registry, agent)?;
+            if start_again(registry, agent)? {
+                let conversation = continuation::conversation(host, session);
+                owed_modes::owe(host, &conversation, None)?;
+            }
             return Err(error);
         }
     }
@@ -449,6 +452,8 @@ pub(super) fn confirm(
     }
     tracing::warn!(agent = %agent.id, ?wanted, ?now, ?next, "an automation's chat has other permissions than its run");
     if start_again(registry, agent)? {
+        let conversation = continuation::conversation(host, session);
+        owed_modes::owe(host, &conversation, None)?;
         return Err(NOT_TAKEN_BACK.into());
     }
     if within {

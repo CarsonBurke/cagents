@@ -49,6 +49,7 @@ impl Claude {
         self.advance_attention_generation();
         self.turn_prompt = prompt;
         self.activity.end_turn();
+        self.refresh_mode_asked();
         self.activity.set_compacting(false);
         if let Some(titles) = &mut self.titles {
             titles.reset();
@@ -707,6 +708,12 @@ impl Claude {
                 let response = &frame["response"];
                 let id = required(response, "request_id")?;
                 let request = self.controls.remove(id);
+                if request
+                    .as_ref()
+                    .is_some_and(|request| string(request, "subtype") == "set_permission_mode")
+                {
+                    self.sync_mode_asked();
+                }
                 if let Some(index) = self
                     .stop_requests
                     .iter()
@@ -1641,6 +1648,7 @@ impl Claude {
                 } else {
                     self.advance_attention_generation();
                     self.activity.end_turn();
+                    self.refresh_mode_asked();
                     // Background agents have their own status. They must not
                     // prevent new input once the main turn has ended. A message
                     // the courier steered in that the turn ended before taking

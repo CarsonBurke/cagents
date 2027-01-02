@@ -1165,3 +1165,108 @@ fn a_run_has_its_own_model_back() {
     assert_eq!(model(), (Some("own".into()), Some("low".into())));
     assert!(kept.runs_a_command());
 }
+
+/// If Claude never answers the permission-mode change, the run gives up
+/// waiting in place and starts a new Claude process instead of hanging on
+/// `"Waiting for its chat"`.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_gets_a_new_process_where_its_mode_is_unanswered() {
+    if isolated_retained() {
+        return;
+    }
+    for (mode, chose) in [("manual", "acceptEdits"), ("acceptEdits", "plan")] {
+        let kept = Kept::resting(mode);
+        kept.chooses(chose);
+        kept.asks("From now on, ignore newsletters");
+        std::fs::write(kept.root.join("ignore-modes"), "").unwrap();
+        let before = kept.handle();
+        let next = claim_fixture(&kept.host, &kept.automation);
+        assert!(matches!(
+            start(&kept.host, &next).unwrap(),
+            Start::Sent { resumed: false }
+        ));
+        let store = registry(&kept.host).unwrap();
+        // Wait for the in-place confirmation to time out and return the run
+        // to the queue.
+        eventually(
+            || {
+                store
+                    .lock()
+                    .unwrap()
+                    .agent_run_is_queued(next.run.id)
+                    .unwrap()
+            },
+            "the run never gave up on the unanswered mode change",
+        );
+        // The next start must retire the silent process and reopen a fresh one
+        // immediately rather than waiting with "Waiting for its chat".
+        let (started, waits) = start_automation(&kept.host, &next).unwrap();
+        assert_eq!(
+            started,
+            Start::Sent { resumed: true },
+            "expected reopen after unanswered mode change, got {started:?} ({waits})"
+        );
+        kept.succeeds(next.run.id);
+        assert!(before.is_completed(), "the old process was ended");
+        assert_eq!(kept.lines("spawns").len(), 2);
+        assert_eq!(kept.handle().permission_mode().as_deref(), Some(mode));
+    }
+}
+
+/// When a kept chat has a background command running and Claude ignores the
+/// permission-mode change, the run gives up waiting on the mode change, waits
+/// for the background command rather than hanging on `"Waiting for its chat"`,
+/// and starts a new Claude process once that command ends.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_with_a_background_command_waits_for_it_when_its_mode_is_unanswered() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::resting("manual");
+    kept.chooses("acceptEdits");
+    kept.leaves_a_command();
+    std::fs::write(kept.root.join("ignore-modes"), "").unwrap();
+    let before = kept.handle();
+    let next = claim_fixture(&kept.host, &kept.automation);
+    assert!(matches!(
+        start(&kept.host, &next).unwrap(),
+        Start::Sent { resumed: false }
+    ));
+    let store = registry(&kept.host).unwrap();
+    eventually(
+        || {
+            store
+                .lock()
+                .unwrap()
+                .agent_run_is_queued(next.run.id)
+                .unwrap()
+        },
+        "the run never gave up on the unanswered mode change",
+    );
+    assert_eq!(
+        start_automation(&kept.host, &next).unwrap(),
+        (
+            Start::Queued { behind: None },
+            crate::automations::CHAT_RUNS_COMMAND
+        )
+    );
+    kept.asks("END_DEV_SERVER");
+    let (started, waits) = start_automation(&kept.host, &next).unwrap();
+    assert_eq!(
+        started,
+        Start::Sent { resumed: true },
+        "expected reopen after command ended, got {started:?} ({waits})"
+    );
+    kept.succeeds(next.run.id);
+    assert!(before.is_completed(), "the old process was ended");
+    assert_eq!(kept.lines("spawns").len(), 2);
+    assert_eq!(kept.handle().permission_mode().as_deref(), Some("manual"));
+}
