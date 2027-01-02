@@ -4198,8 +4198,8 @@ impl Cagents {
         else {
             return;
         };
-        if let Some(offset) = self.channel_offsets.remove(&id) {
-            self.channel_offsets.insert(next, offset);
+        if let Some(place) = self.channel_places.remove(&id) {
+            self.channel_places.insert(next, place);
         }
         let durable = Arc::make_mut(&mut self.durable);
         for channel in &mut durable.channels {
