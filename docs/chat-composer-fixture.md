@@ -152,6 +152,10 @@ with that file's Markdown, `fixture-side-error` has Claude refuse with the
 file's text, and `fixture-side-seconds`, holding a whole number such as `5`,
 delays the answer that long so the waiting card can be seen.
 
+Asked to title the conversation, the fixture answers with the text of
+`fixture-title` and adds it to the transcript, as Claude Code does. Without
+that file it has no title to give.
+
 Create `fixture-stream-reply` to send that answer in text deltas before its
 final record. Its first line may hold the delay between deltas in seconds
 (default `0.25`), and its second line the characters per delta (default
@@ -238,7 +242,7 @@ conversation ID it resumed, or `new`. After pressing **Resume chat**
 on the stopped card, the file ends with exactly one line naming the
 conversation that stopped, and no prompt is sent until you send one.
 To see a resume that fails, create `fixture-fail-resume` too: the next
-resumed start exits before it answers, and the card offers **Retry**. The
+resumed start exits before it answers, and the card offers **Try again**. The
 file is removed first, so pressing it resumes normally.
 
 With `fixture-stop-without-record`, the fixture acknowledges Stop and ends the

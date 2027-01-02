@@ -244,7 +244,7 @@ pub(super) fn load_project(
     known_kind: Option<ProjectKind>,
 ) -> Result<LoadedRepository, RepositoryLoadError> {
     if crate::device::is_remote() {
-        return Err("Use Device files for remote browsing and Git operations".into());
+        return Err("Use Device files for remote browsing".into());
     }
     let directory = path
         .canonicalize()
@@ -597,7 +597,7 @@ pub(super) fn load_repository_checkout(
     cancellation: &CancellationToken,
 ) -> Result<LoadedRepository, RepositoryLoadError> {
     if crate::device::is_remote() {
-        return Err("Use Device files for remote browsing and Git operations".into());
+        return Err("Use Device files for remote browsing".into());
     }
     let service = RepositoryService::system("git");
     // Git discovery and stable worktree identities must see the real checkout,

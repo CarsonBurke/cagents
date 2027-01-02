@@ -188,7 +188,7 @@ fn refused_draft_offers_retry_when_the_workspace_writer_returns() {
     let accessible = view
         .as_widget()
         .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
-    assert!(button_bounds(&accessible, "Retry").is_none());
+    assert!(button_bounds(&accessible, "Try again").is_none());
     assert!(!app.can_retry_view_seeds());
     drop(view);
 
@@ -205,7 +205,8 @@ fn refused_draft_offers_retry_when_the_workspace_writer_returns() {
     let accessible = view
         .as_widget()
         .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
-    let retry = button_bounds(&accessible, "Retry").expect("the writable pane offers Retry again");
+    let retry =
+        button_bounds(&accessible, "Try again").expect("the writable pane offers Try again again");
     let mut messages = vec![];
     click(
         &mut view,
@@ -898,7 +899,7 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
         "missing-CLI error must appear once while waiting for account home: {drawn:?}"
     );
     assert!(
-        button_bounds(&accessible, "Retry").is_none(),
+        button_bounds(&accessible, "Try again").is_none(),
         "blocked retry stays hidden while waiting for account home"
     );
     let install = button_bounds(&accessible, "Install Claude Code")
@@ -945,7 +946,7 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
         "missing-CLI error stays visible once installed while waiting for account home: {drawn:?}"
     );
     assert!(button_bounds(&accessible, "Open Accounts").is_some());
-    assert!(button_bounds(&accessible, "Retry").is_none());
+    assert!(button_bounds(&accessible, "Try again").is_none());
 
     // Waiting for a workspace keeps the missing-CLI error and install action
     // visible while replacing Retry with the workspace wait notice.
@@ -963,10 +964,10 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
     );
     assert!(
         drawn.iter().any(|line| line == WAITING_FOR_WORKSPACE),
-        "workspace wait caption replaces Retry: {drawn:?}"
+        "workspace wait caption replaces Try again: {drawn:?}"
     );
     assert!(button_bounds(&accessible, "Install Claude Code").is_some());
-    assert!(button_bounds(&accessible, "Retry").is_none());
+    assert!(button_bounds(&accessible, "Try again").is_none());
 
     // Outside those holds, normal missing-CLI controls offer Install and Try
     // again without duplicating the error text in the transcript (#10711).
@@ -987,7 +988,7 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
         "normal missing-CLI view renders the error once without transcript duplication: {drawn:?}"
     );
     assert!(button_bounds(&accessible, "Install Claude Code").is_some());
-    assert!(button_bounds(&accessible, "Retry").is_some());
+    assert!(button_bounds(&accessible, "Try again").is_some());
 }
 
 #[test]
@@ -1935,8 +1936,8 @@ fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
             .expect("actual Copy action remains accessible");
         let bounds = copy.node().bounds().unwrap();
         assert!(
-            stamp_bounds.x >= bounds.x1 as f32,
-            "timestamp follows Copy in the same footer"
+            stamp_bounds.x + stamp_bounds.width <= bounds.x0 as f32,
+            "Copy follows the time in the same footer"
         );
         let cursor = centre(bounds);
         let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 100.0));
@@ -2382,7 +2383,7 @@ fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
 
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
-/// message's own width over the message (#7686), both beside it.
+/// message's own width over the message (#7686).
 #[test]
 fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
     use iced::advanced::Layout;
@@ -2462,10 +2463,7 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
                 item.id
             );
             assert!(placed.x >= 0.0 && placed.x + placed.width <= width + 0.1);
-            assert!(
-                item.role == chat::Role::User || node.size().width == width,
-                "all of an answer's lines are pointed at"
-            );
+            assert_eq!(node.size().width, width, "all of its lines are pointed at");
             let accessible = element.as_widget().a11y_nodes(
                 Layout::new(&node),
                 &tree,
@@ -2475,7 +2473,10 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
                 .find(|node| node.node().label() == Some("Copy this message"))
                 .and_then(|node| node.node().bounds())
                 .expect("Copy is in the footer");
-            assert!(placed.x >= copy.x1 as f32, "the time follows Copy");
+            assert!(
+                placed.x + placed.width <= copy.x0 as f32,
+                "Copy follows the time"
+            );
             assert!(
                 (copy.y0 as f32) < placed.y + placed.height && placed.y < copy.y1 as f32,
                 "{}: Copy and the time share one line",
@@ -2506,23 +2507,13 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
             .next()
             .expect("the message's text is drawn");
             assert!(
-                if item.role == chat::Role::User {
-                    // Before the bubble, level with its one line.
-                    placed.x + placed.width <= body.x
-                        && ((copy.y0 + copy.y1) as f32 / 2.0 - (body.y + body.height / 2.0)).abs()
-                            <= 2.0
-                } else {
-                    // Beneath the last line, its icon where the words start.
-                    copy.y0 as f32 >= body.y + body.height
-                        && (copy.x0 as f32
-                            + (design::COMPACT_CONTROL_SIZE - f32::from(design::COMPACT_ICON_SIZE))
-                                / 2.0
-                            - body.x)
-                            .abs()
-                            < 0.1
-                        && copy.y1 as f32 + MESSAGE_ACTION_PADDING[0]
-                            <= body.y + body.height + step::GAP_L
-                },
+                // Beneath the last line, Copy at the end of the column and
+                // all of it in the gap before what follows.
+                copy.y0 as f32 >= body.y + body.height
+                    && (copy.x1 as f32 + MESSAGE_ACTION_PADDING[1] - width).abs() < 0.1
+                    && copy.y1 as f32 + MESSAGE_ACTION_PADDING[0]
+                        <= node.size().height + step::GAP_L
+                    && placed.x + placed.width <= copy.x0 as f32,
                 "{}: the actions stay off the message and what follows it at {width}",
                 item.id
             );
@@ -2612,8 +2603,8 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
             stamp_bounds.y >= header.y + header.height,
             "recorded time does not cover the command or duration"
         );
-        assert!(stamp_bounds.x >= copy.x1 as f32);
-        assert!(stamp_bounds.x + stamp_bounds.width <= width + 0.1);
+        assert!(stamp_bounds.x >= 0.0);
+        assert!(stamp_bounds.x + stamp_bounds.width <= copy.x0 as f32);
         assert!(copy.x0 >= 0.0 && copy.x1 <= f64::from(width) + 0.1);
         let cursor = centre(copy);
         let viewport = iced::Rectangle::with_size(iced::Size::new(width, 1000.0));
@@ -2882,8 +2873,8 @@ fn assistant_activity_uses_action_footer_as_separation_without_hover_reflow() {
             "idle activity gap {before_gap} at width {width}"
         );
         assert!(
-            (8.0..=24.0).contains(&after_gap),
-            "activity-to-answer gap {after_gap} at width {width}"
+            (before_gap - after_gap).abs() < 0.1,
+            "{before_gap} above activity and {after_gap} below it at width {width}"
         );
         assert!(
             exchange_gap >= before_gap && exchange_gap <= 44.0,
@@ -3028,7 +3019,6 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
         runtime.closing_caption().map(|(caption, _)| caption),
         Some("Ended 5 min ago · outcome unknown".into())
     );
-    assert_eq!(runtime.closing_answer(), Some("answer"));
     assert!(runtime.unknown_outcome_notice().is_some());
     assert!(
         runtime
@@ -4469,8 +4459,7 @@ fn timeline_activity_follows_real_work_and_settles_into_the_finished_stamp() {
     Arc::make_mut(&mut runtime.snapshot).detail = "Reconnected".into();
     runtime.error = Some("Could not change the model".into());
     assert_eq!(runtime.finished_outcome().label(), "Stopped");
-    // The caption says when, once: in the footer of an answer the
-    // transcript ends on, and on a line of its own after anything else.
+    // The caption says when, once.
     assert_eq!(
         runtime.closing_caption(),
         Some((
@@ -4478,30 +4467,6 @@ fn timeline_activity_follows_real_work_and_settles_into_the_finished_stamp() {
             "Thursday, November 5, 2026 at 12:00".into()
         ))
     );
-    Arc::make_mut(&mut runtime.snapshot).items = vec![
-        super::super::tests::item("ask", chat::Role::User, super::super::tests::text("Why?")),
-        super::super::tests::presentation_text("answer", "Because."),
-    ];
-    assert_eq!(runtime.closing_answer(), Some("answer"));
-    // An answer stopped before its first word draws nothing, so the close
-    // stands in the footer of the last row that is drawn.
-    Arc::make_mut(&mut runtime.snapshot)
-        .items
-        .push(super::super::tests::presentation_text("unstarted", ""));
-    assert_eq!(runtime.closing_answer(), Some("answer"));
-    Arc::make_mut(&mut runtime.snapshot).items.pop();
-    Arc::make_mut(&mut runtime.snapshot)
-        .items
-        .push(super::super::tests::item(
-            "thought",
-            chat::Role::Assistant,
-            ItemContent::Text {
-                text: "Hmm".into(),
-                thinking: true,
-                phase: Default::default(),
-            },
-        ));
-    assert_eq!(runtime.closing_answer(), None);
     Arc::make_mut(&mut runtime.snapshot).items.clear();
     // Choosing a model is not a message on its way: it neither reads as
     // sending nor takes the stamp away. A message does.
@@ -8506,7 +8471,8 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
             // and renders at the list's own width plus the inner inset.
             assert_eq!(
                 node.size().width,
-                design::MODEL_POPUP_WIDTH + 2.0 * space::XXS
+                crate::ui_controls::popover_parts_width(design::MODEL_POPUP_WIDTH, PICKER_INSET)
+                    - 2.0 * design::BORDER_WIDTH
             );
             let choices = operated(
                 &mut menu,
@@ -10362,8 +10328,9 @@ fn inspector_chat_fixture(width: f32) -> (Cagents, CardId) {
 
 /// A chat whose open inspector has something in every section: pull requests
 /// with long titles and checks, running and finished subagents, and a
-/// worktree with staged, unstaged, new and conflicted files.
-fn busy_inspector() -> (Cagents, CardId) {
+/// worktree with staged, unstaged, new and conflicted files, beside a plan,
+/// commands left running, a wakeup and a mentioned pull request.
+pub(in crate::app) fn busy_inspector() -> (Cagents, CardId) {
     use crate::work::{
         Checks, ConversationPullRequest, DiffStat, PullRequest, PullRequestState, Relation,
     };
@@ -10391,7 +10358,29 @@ fn busy_inspector() -> (Cagents, CardId) {
         background: true,
         items: Vec::new(),
     };
-    Arc::make_mut(&mut runtime.snapshot).subagents = vec![
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.plan = vec![
+        plan_step("Reproduce the lost retry", chat::PlanState::Done),
+        plan_step(
+            "Hold the queue's order across a restart, in the daemon and the window alike",
+            chat::PlanState::Active,
+        ),
+        plan_step("Run the focused tests", chat::PlanState::Pending),
+    ];
+    snapshot.plan_turn = Some(snapshot.turn_generation);
+    snapshot.left_running =
+        crate::agent::background::Tasks::new([crate::agent::background::Task::new(
+            None,
+            "npm run dev -- --host --port 4000",
+            true,
+        )]);
+    snapshot.schedule.wakeup = Some(chat::Wakeup {
+        at: chat::now_ms().unwrap() + 10 * 60_000,
+        reason: "watching the checks".into(),
+        prompt: String::new(),
+        missed: false,
+    });
+    snapshot.subagents = vec![
         subagent(
             "scout",
             "Check the retry change against main",
@@ -10413,6 +10402,7 @@ fn busy_inspector() -> (Cagents, CardId) {
     ];
     runtime.child_ordinals.observe(&runtime.snapshot.subagents);
 
+    app.settings.show_mentioned_pull_requests = true;
     app.open_pane_inspector_now(card);
     drop(app.rebind_source_control());
     app.sync_pull_request_inspector();
@@ -10474,6 +10464,12 @@ fn busy_inspector() -> (Cagents, CardId) {
                     "Say why a job was dropped",
                     PullRequestState::Merged,
                     Relation::Created,
+                ),
+                row(
+                    3871,
+                    "Count a retry once",
+                    PullRequestState::Closed,
+                    Relation::Mentioned,
                 ),
             ],
         )),
@@ -10768,7 +10764,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             .expect("copy saved draft control");
         let toggle = all
             .iter()
-            .find(|node| node.node().label() == Some("Inspectors"))
+            .find(|node| node.node().label() == Some("Toggle inspector"))
             .and_then(|node| node.node().bounds())
             .expect("floating toggle remains accessible");
         assert!(copy.width() > 0.0 && toggle.width() > 0.0);
@@ -15167,6 +15163,44 @@ fn a_bare_enter_submits_only_when_the_preference_asks() {
     );
 }
 
+/// Waiting only on what it left running, an agent that takes messages mid-turn
+/// takes what is queued too: the composer offers one way to send, also for a
+/// message taken back from the queue. One that takes none still queues.
+#[test]
+fn an_agent_waiting_on_background_work_is_sent_to_one_way() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.detail = "Working".into();
+    snapshot.capabilities.queue = true;
+    snapshot.capabilities.steer = true;
+    assert_eq!(
+        runtime.submit_modes(),
+        [PromptMode::Steer, PromptMode::Queue]
+    );
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+    assert_eq!(runtime.submit_modes(), [PromptMode::Steer]);
+    assert!(
+        runtime.can_submit(PromptMode::Queue),
+        "the keyboard still queues"
+    );
+    runtime.resend = Some(PromptMode::Queue);
+    assert_eq!(runtime.submit_modes(), [PromptMode::Steer]);
+    // A permission mode chosen meanwhile begins with the next turn, which a
+    // message can still wait for.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = Some("default".into());
+    snapshot.next_permission_mode = Some("plan".into());
+    assert_eq!(
+        runtime.submit_modes(),
+        [PromptMode::Queue, PromptMode::Steer]
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.next_permission_mode = None;
+    snapshot.capabilities.steer = false;
+    assert_eq!(runtime.submit_modes(), [PromptMode::Queue]);
+}
+
 /// The submit control's tooltip names the chord bound to it and, while a
 /// turn runs, the Shift chord for the other way of sending, which has no
 /// button of its own; otherwise that keyboard path stays invisible.
@@ -15237,7 +15271,7 @@ fn an_empty_refused_composer_says_why_it_cannot_send() {
         (
             Reopen::UpdateStopped,
             false,
-            "Press Retry to send a message",
+            "Press Try again to send a message",
         ),
         (Reopen::Unproven, true, "Start a new chat to send a message"),
         (Reopen::Unproven, false, "This chat can't take new messages"),
@@ -16068,9 +16102,29 @@ fn model_search_matches_the_visible_default_alias_label() {
     );
 }
 
+/// What the open model picker of `runtime` offers, each with what is said of it.
+fn model_picker_choices(runtime: &Runtime) -> Vec<(String, Option<String>)> {
+    use iced::advanced::Layout;
+    let renderer = crate::app::tests::headless_renderer();
+    let mut menu = runtime.model_search(Vec::new(), None).unwrap();
+    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(900.0, 900.0));
+    let accessible =
+        menu.as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
+    a11y_nodes(&accessible)
+        .filter_map(|node| {
+            node.node().label().map(|name| {
+                (
+                    name.to_owned(),
+                    node.node().description().map(str::to_owned),
+                )
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
-    use iced::advanced::Layout;
     let (mut runtime, _handle) = furnished_runtime();
     runtime.model_picker = Some(ModelPicker::default());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -16082,22 +16136,7 @@ fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
     snapshot.selected_model = None;
     snapshot.reasoning = None;
     snapshot.active_model = None;
-    let renderer = crate::app::tests::headless_renderer();
-    let mut menu = runtime.model_search(Vec::new(), None).unwrap();
-    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(900.0, 900.0));
-    let accessible =
-        menu.as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let choices: Vec<_> = a11y_nodes(&accessible)
-        .filter_map(|node| {
-            node.node().label().map(|name| {
-                (
-                    name.to_owned(),
-                    node.node().description().map(str::to_owned),
-                )
-            })
-        })
-        .collect();
+    let choices = model_picker_choices(&runtime);
     for title in ["Default (Opus 5.5)", "Default", "Low", "High"] {
         assert!(
             choices.iter().any(|(name, selected)| name == title
@@ -16105,6 +16144,22 @@ fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
             "{choices:?}"
         );
     }
+
+    // Nothing has told which model a chat that was never reached has, and an
+    // effort would be set along with that.
+    runtime.connection = Connection::Connecting;
+    runtime.disconnected = true;
+    runtime.session.launch.session_id = Some("fixture-thread".into());
+    assert!(runtime.model_unheard());
+    let choices = model_picker_choices(&runtime);
+    let named = |title| choices.iter().any(|(name, _)| name == title);
+    assert!(named("Default (Opus 5.5)") && !named("Low"), "{choices:?}");
+    assert!(
+        choices
+            .iter()
+            .all(|(_, selected)| selected.as_deref() != Some("Selected")),
+        "{choices:?}"
+    );
 }
 
 #[test]
@@ -18145,37 +18200,36 @@ fn every_timeline_row_is_a_line_by_the_one_rhythm_rule() {
         Rhythm::of(&thought, turn::Slot::Thinking, false),
         Rhythm::Line
     );
-    assert_eq!(Rhythm::of(&answer, turn::Slot::Prose, false), Rhythm::Block);
     assert_eq!(Rhythm::Line.gap(Rhythm::Line), step::GAP_XS);
-    for above in [Rhythm::Line, Rhythm::Block, Rhythm::Opening] {
-        assert_eq!(above.gap(Rhythm::Opening), step::GAP_L);
-    }
     assert_eq!(Rhythm::Line.gap(Rhythm::Block), step::GAP_M);
     assert_eq!(Rhythm::Block.gap(Rhythm::Line), step::GAP_M);
-    // Its actions are there beneath an answer, whatever comes next.
-    for next in [Rhythm::Line, Rhythm::Block, Rhythm::Answer] {
-        assert_eq!(Rhythm::Answer.gap(next), step::GAP_L);
+    // A message's actions are beneath it whatever comes next, and it has as
+    // much above it, whether the agent goes on from it or stops there.
+    for slot in [turn::Slot::Prose, turn::Slot::Commentary] {
+        assert_eq!(Rhythm::of(&answer, slot, false), Rhythm::Message);
     }
-    // So they are beneath the last row of an answer drawn as several, but not
-    // of words the agent goes on from.
-    let last = |answer| Rhythm::Continuation {
+    let others = [
+        Rhythm::Line,
+        Rhythm::Block,
+        Rhythm::Message,
+        Rhythm::Opening,
+    ];
+    for other in others {
+        assert_eq!(Rhythm::Message.gap(other), step::GAP_L);
+        assert_eq!(other.gap(Rhythm::Message), step::GAP_L);
+        assert_eq!(other.gap(Rhythm::Opening), step::GAP_L);
+    }
+    // So they are beneath the last row of one drawn as several, which keep
+    // together.
+    let part = Rhythm::Continuation {
         seam: logical_prose::Seam::Paragraph,
-        answer,
     };
-    assert_eq!(last(true).gap(Rhythm::Line), step::GAP_L);
-    assert_eq!(last(false).gap(Rhythm::Line), step::GAP_M);
-    // Nor while it still writes them, in its own transcript or a subagent's.
-    let items = [Arc::new(answer)];
-    for (working, rhythm) in [(true, Rhythm::Block), (false, Rhythm::Answer)] {
-        assert_eq!(
-            Runtime::prose_rhythm(&items, 0, turn::Slot::Prose, false, working),
-            rhythm
-        );
-    }
+    assert_eq!(part.gap(Rhythm::Line), step::GAP_L);
+    assert_eq!(Rhythm::Message.gap(part), space::S);
     // Before it is measured, a line is taken to be one timeline row, and
     // the gap after it completes the pitch the layout test measures.
     assert_eq!(
-        super::row_estimate(&started, Rhythm::Line, 0.0, 780.0) + step::GAP_XS,
+        super::row_estimate(&started, Rhythm::Line, 780.0) + step::GAP_XS,
         design::LINE_TRANSCRIPT + 3.0 * step::GAP_XS
     );
 }
@@ -18501,8 +18555,8 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
     for (scenario, gap) in &reply_gaps {
         assert_eq!(
             *gap,
-            step::GAP_XS + step::GAP_M,
-            "{scenario}: the reply sits a block's gap below the last row's padding"
+            step::GAP_XS + step::GAP_L,
+            "{scenario}: the reply sits a message's gap below the last row's padding"
         );
     }
 }
@@ -20743,7 +20797,7 @@ fn the_effort_control_selects_a_level() {
         generation: 1,
     };
     let high = card_control_id(target.card, "chat-reasoning-choice-2");
-    let mut control = reasoning_control(target, &model, Some("high"), Some("low"));
+    let mut control = reasoning_control(target, &model, Some("high"), Some(Some("low")));
     let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&high));
     assert_eq!(laid.description("Low"), Some("Selected"));
     assert_eq!(laid.description("Default (High)"), None);
@@ -20799,7 +20853,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         target,
         &dozen,
         Some("Budget 3"),
-        Some("Budget 2"),
+        Some(Some("Budget 2")),
     ))
     .width(design::MODEL_POPUP_WIDTH)
     .into();
@@ -20859,7 +20913,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         target,
         &long_label,
         None,
-        Some("Extended reasoning budget"),
+        Some(Some("Extended reasoning budget")),
     ))
     .width(design::MODEL_POPUP_WIDTH)
     .into();
@@ -21939,9 +21993,8 @@ fn assistant_prose_reserves_no_dead_footer_space_and_has_symmetric_tool_spacing(
         .filter(|row| row.aliases.is_empty())
         .map(|row| row.estimate)
         .collect();
-    // Words between steps keep the timeline's pitch, wherever their actions go.
-    assert_eq!(gaps, vec![step::GAP_M, step::GAP_M]);
-    assert_eq!(MESSAGE_ACTION_FOOTER, 0.0);
+    // The room for their actions beneath, and as much above.
+    assert_eq!(gaps, vec![step::GAP_L, step::GAP_L]);
 }
 
 #[test]
@@ -21959,7 +22012,7 @@ fn compaction_notice_renders_as_structural_divider_with_block_rhythm() {
         started_at: Some(1_000),
         at: Some(1_000),
     };
-    assert!(step::is_compaction_notice(&compacted.content));
+    assert!(chat::is_compacted_notice(&compacted.content));
     assert_eq!(
         Rhythm::of(&compacted, turn::Slot::Commentary, false),
         Rhythm::Block

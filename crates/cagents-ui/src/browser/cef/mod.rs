@@ -4191,7 +4191,7 @@ mod tests {
             said.iter().any(|event| matches!(
                 event,
                 BrowserEvent::Unreached { reason }
-                    if reason == "The browser couldn't start: it didn't respond in time. Retry in a moment."
+                    if reason == "The browser couldn't start: it didn't respond in time. Try again in a moment."
             )),
             "{said:?}"
         );

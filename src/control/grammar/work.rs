@@ -101,9 +101,9 @@ pub enum WorkCommand {
         #[command(subcommand)]
         command: Option<WorkCommentsCommand>,
     },
-    /// List or change the steward queue: work you marked for your automations.
+    /// List or change the steward queue: work you marked for your bots.
     #[command(
-        after_help = "Alone, `cagents work steward` lists the queue. An automation of yours that starts \
+        after_help = "Alone, `cagents work steward` lists the queue. A bot of yours that starts \
             on the steward queue takes one item per run, in its worktree and with your own \
             prompt. You and agents with Full approvals can change the queue; other agents can read it."
     )]

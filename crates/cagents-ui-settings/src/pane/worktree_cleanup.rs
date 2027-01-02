@@ -3,6 +3,7 @@
 //! on demand.
 
 use super::*;
+use cagents_ui_kit::ui_controls::CommonAction;
 
 /// Human-readable wait presets in hours (within `3..=720`).
 const WAIT_PRESETS: &[(u16, &str)] = &[
@@ -157,6 +158,7 @@ fn local_settings<'a>(
                     value: values[index].to_string(),
                 },
             )
+            .about(SettingsField::DeleteFinishedWorktreesAfterHours)
             .keywords(KEYWORDS),
         );
     } else if !matches!(other_computers, OtherComputers::None) {
@@ -350,20 +352,22 @@ fn other_computer_row<'a>(
                         enabled,
                     }
                 }));
-            let wait_control: Element<'a, Action> = if can_edit {
-                ui_controls::field::select(names, Some(selected), move |index| {
-                    Action::SetOtherComputerWorktreeCleanupAfterHours {
-                        device: name_for_wait.clone(),
-                        after_hours: values[index],
-                    }
-                })
-                .name(format!("Wait before deleting on {}", computer.name))
-                .into()
-            } else {
-                design::caption(format_wait_hours(*after_hours)).into()
-            };
+            let wait_control = enabled.then(|| -> Element<'a, Action> {
+                if can_edit {
+                    ui_controls::field::select(names, Some(selected), move |index| {
+                        Action::SetOtherComputerWorktreeCleanupAfterHours {
+                            device: name_for_wait.clone(),
+                            after_hours: values[index],
+                        }
+                    })
+                    .name(format!("Wait before deleting on {}", computer.name))
+                    .into()
+                } else {
+                    design::caption(format_wait_hours(*after_hours)).into()
+                }
+            });
             let row: Element<'a, Action> =
-                widget::row::with_children(vec![toggle.into(), wait_control])
+                widget::row::with_children(std::iter::once(toggle.into()).chain(wait_control))
                     .spacing(space::S)
                     .align_y(iced::Alignment::Center)
                     .width(Length::Fill)
@@ -442,6 +446,9 @@ fn device_settings<'a>(
             )
             .error(*error)
             .keywords(KEYWORDS);
+            if !*enabled {
+                return vec![toggle];
+            }
             let (values, names, selected) = wait_options(*after_hours);
             let wait = if can_edit {
                 settings_widgets::choice(
@@ -505,7 +512,7 @@ fn device_settings<'a>(
     }
     if again {
         lines.push(
-            ui_controls::button::secondary("Try again")
+            ui_controls::button::secondary(CommonAction::TryAgain.label())
                 .on_press(Action::ReadDeviceWorktreeCleanup)
                 .into(),
         );

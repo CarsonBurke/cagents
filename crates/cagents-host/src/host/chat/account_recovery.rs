@@ -680,6 +680,73 @@ fn require_movable(
     Ok(())
 }
 
+/// Whether `source` still is the conversation the daemon knows and nothing runs
+/// it, so that `successor` can take its place.
+fn require_at_rest(
+    state: &HostState,
+    source: &Session,
+    successor: TerminalId,
+) -> Result<(), ProtocolError> {
+    if state.chats.get(&source.id).is_some_and(|record| {
+        record.session().launch.provider != source.launch.provider
+            || record.session().launch.recipe != source.launch.recipe
+            || record.handle().session_id() != source.launch.session_id
+    }) {
+        return Err(error(
+            "The original hosted conversation changed before account recovery",
+        ));
+    }
+    if (state.chat_spawning.contains_key(&source.id)
+        && state.account_moves.get(&source.id) != Some(&successor))
+        || state
+            .chats
+            .get(&source.id)
+            .is_some_and(|record| record.handle().owns_work())
+        || state
+            .terminals
+            .get(&source.id)
+            .is_some_and(|record| !record.handle.is_completed())
+        || state.chat_handoffs.contains_key(&source.id)
+    {
+        return Err(error(
+            "The original conversation still owns work; reconnect or close it before changing accounts",
+        ));
+    }
+    Ok(())
+}
+
+/// Copies the history of `source`, whose account was removed, to where
+/// `replacement` reads it. The removal leaves the account's folder in place;
+/// where that is gone too, only what the other account has already can open.
+fn bring_history(
+    host: &SharedHost,
+    source: &Session,
+    replacement: &Session,
+) -> Result<(), ProtocolError> {
+    // One that was paused leaves its helper until it opens again.
+    retained_actor::finish_exited_attachment_for_start(host, source)
+        .map_err(|failure| unavailable(failure.to_string()).not_admitted())?;
+    require_at_rest(
+        &host.lock().unwrap_or_else(|p| p.into_inner()),
+        source,
+        replacement.id,
+    )?;
+    if has_native_owner(source)? {
+        return Err(error("The conversation's last agent may still run"));
+    }
+    let folder_is_gone = source
+        .launch
+        .provider
+        .session_root(&source.launch.recipe)
+        .is_some_and(|home| matches!(home.try_exists(), Ok(false)));
+    if folder_is_gone {
+        return Ok(());
+    }
+    crate::account::handoff::stage_removed(source, replacement)
+        .and_then(crate::account::handoff::Staged::commit_after_close)
+        .map_err(|failure| unavailable(failure).not_admitted())
+}
+
 /// Continues `source`'s conversation on `replacement`'s account: an automatic
 /// switch while the original is idle, or the recovery of one whose account is
 /// gone and that no longer runs.
@@ -694,6 +761,7 @@ pub(in crate::host) fn recover_account(
     let Some(mut switch) = automatic else {
         require_recoverable(host, &source, &replacement, false)?;
         check_launch_account(&replacement.launch)?;
+        bring_history(host, &source, &replacement)?;
         let successor = replacement.id;
         let replacement_launch = replacement.launch.clone();
         let response = start_successor(
@@ -876,31 +944,7 @@ fn start_successor(
     let id = replacement.id;
     let goal = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.chats.get(&source.id).is_some_and(|record| {
-            record.session().launch.provider != source.launch.provider
-                || record.session().launch.recipe != source.launch.recipe
-                || record.handle().session_id() != source.launch.session_id
-        }) {
-            return Err(error(
-                "The original hosted conversation changed before account recovery",
-            ));
-        }
-        if (state.chat_spawning.contains_key(&source.id)
-            && state.account_moves.get(&source.id) != Some(&id))
-            || state
-                .chats
-                .get(&source.id)
-                .is_some_and(|record| record.handle().owns_work())
-            || state
-                .terminals
-                .get(&source.id)
-                .is_some_and(|record| !record.handle.is_completed())
-            || state.chat_handoffs.contains_key(&source.id)
-        {
-            return Err(error(
-                "The original conversation still owns work; reconnect or close it before changing accounts",
-            ));
-        }
+        require_at_rest(&state, source, id)?;
         state
             .chats
             .get(&source.id)

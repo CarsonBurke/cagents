@@ -368,6 +368,7 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         super::terminals::Guardrail::Attention,
         super::terminals::Guardrail::ProjectTrust,
         super::terminals::Guardrail::WorktreeCleanup,
+        super::terminals::Guardrail::DaemonSettings,
         super::terminals::Guardrail::ProjectNames,
         super::terminals::Guardrail::LinkedAnswerers,
     ] {

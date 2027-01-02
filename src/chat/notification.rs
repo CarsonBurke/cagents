@@ -80,7 +80,8 @@ impl Preview {
                     self.pending_receipt = None;
                     self.unopened = crate::agent_execution::mailbox::may_be_frame(item)
                         .then(|| std::sync::Arc::new(item.clone()));
-                    self.topic = presentation::preview(text);
+                    let came = super::run_again::came(text);
+                    self.topic = presentation::preview(came.as_deref().unwrap_or(text));
                 } else if matches!(content, ItemContent::Delivery { .. }) {
                     if matches!(
                         content,

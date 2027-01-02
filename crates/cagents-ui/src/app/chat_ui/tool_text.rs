@@ -21,6 +21,9 @@ pub(super) struct ToolText {
     pub(super) flow_cache: flow_layout::Cache,
     language: Language,
     pub(super) text: Arc<str>,
+    /// Precomputed or lazily cached line ranges for texts longer than
+    /// [`prose::CodeBlock::PARAGRAPH`], avoiding per-frame line scans.
+    lines: std::cell::OnceCell<virtualized::LineRanges>,
     /// Whether every line can wrap within the pane: a line past
     /// [`prose::CodeBlock::PARAGRAPH`] is shaped whole and only scrolls.
     wraps: bool,
@@ -72,6 +75,7 @@ impl ToolText {
             language: self.language,
             text: self.text.clone(),
             source: self.reader_source.clone(),
+            lines: self.lines.get().cloned(),
         }
     }
     pub(super) fn from_prepared(previous: Option<Self>, prepared: &PreparedText) -> Self {
@@ -79,6 +83,10 @@ impl ToolText {
             previous.language == prepared.language && Arc::ptr_eq(&previous.text, &prepared.text)
         }) {
             return previous.unwrap();
+        }
+        let lines = std::cell::OnceCell::new();
+        if let Some(prepared_lines) = &prepared.lines {
+            let _ = lines.set(prepared_lines.clone());
         }
         Self {
             key: prepared.key,
@@ -92,6 +100,7 @@ impl ToolText {
                 .unwrap_or_default(),
             language: prepared.language,
             text: prepared.text.clone(),
+            lines,
             wraps: wraps(&prepared.text),
             syntax: std::cell::RefCell::new(None),
             awaits_colours: previous.is_some_and(|previous| previous.awaits_colours),
@@ -144,6 +153,7 @@ impl ToolText {
             flow_cache,
             language,
             text: Arc::from(text),
+            lines: std::cell::OnceCell::new(),
             wraps: wraps(text),
             syntax: std::cell::RefCell::new(None),
             awaits_colours: previous.is_some_and(|previous| previous.awaits_colours),
@@ -272,6 +282,20 @@ impl ToolText {
         })
     }
 
+    /// Whether this text is large enough to highlight off the UI thread and
+    /// does not yet hold highlights for `theme`.
+    pub(super) fn needs_async_colours(&self, theme: crate::settings::SyntaxTheme) -> bool {
+        self.language.token().is_some()
+            && !self.awaits_colours
+            && self.text.len() > prose::CodeBlock::PARAGRAPH
+            && self.text.len() <= CachedItem::HIGHLIGHT_LIMIT
+            && self
+                .syntax
+                .borrow()
+                .as_ref()
+                .is_none_or(|(coloured, _)| *coloured != theme)
+    }
+
     pub(super) fn awaits_colours(&self) -> bool {
         self.awaits_colours
     }
@@ -349,8 +373,14 @@ impl ToolText {
         });
         let base_padding =
             design::with_vertical_rail(iced::Padding::from([step::GAP_S, step::GAP_M]));
-        let body = widget::container(prose::code_text(
+        let lines = (self.text.len() > prose::CodeBlock::PARAGRAPH).then(|| {
+            self.lines
+                .get_or_init(|| virtualized::LineRanges::new(&self.text))
+                .clone()
+        });
+        let body = widget::container(prose::code_text_with_lines(
             self.text.clone(),
+            lines,
             highlight,
             design::text_body().into(),
             iced::Font::MONOSPACE,
@@ -1289,5 +1319,42 @@ mod tests {
         let block = ToolText::update(None, &large, Language::Json);
         assert_eq!(block.language, Language::Plain);
         assert_eq!(block.text.as_ref(), large);
+    }
+
+    #[test]
+    fn large_tool_text_needs_async_colours_and_precomputes_line_ranges() {
+        let theme = crate::settings::SyntaxTheme::Auto;
+        let large_diff = (0..160)
+            .map(|i| format!("+let value_{i} = {i};\n"))
+            .collect::<String>();
+        assert!(large_diff.len() > prose::CodeBlock::PARAGRAPH);
+        let prepared = PreparedText::new(&large_diff, Language::Diff);
+        assert!(
+            prepared.lines.is_some(),
+            "large PreparedText precomputes LineRanges off the UI thread"
+        );
+        let mut text = ToolText::from_prepared(None, &prepared);
+        assert!(text.lines.get().is_some());
+        assert!(text.needs_async_colours(theme));
+
+        let uncoloured = text
+            .await_colours(theme)
+            .expect("large diff awaits colours");
+        assert!(!text.needs_async_colours(theme), "already awaiting colours");
+        let coloured = uncoloured.colour();
+        assert!(text.take_colours(&[coloured]));
+        assert!(
+            !text.needs_async_colours(theme),
+            "coloured for active theme"
+        );
+        assert!(
+            text.needs_async_colours(crate::settings::SyntaxTheme::Mocha),
+            "theme change requires re-colouring"
+        );
+
+        let small = ToolText::update(None, "echo ok\n", Language::Shell);
+        assert!(!small.needs_async_colours(theme));
+        let plain = ToolText::update(None, &large_diff, Language::Plain);
+        assert!(!plain.needs_async_colours(theme));
     }
 }

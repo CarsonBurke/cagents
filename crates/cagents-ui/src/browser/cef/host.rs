@@ -51,13 +51,13 @@ const REAL_WAIT: Duration = Duration::from_secs(5);
 
 // Why there is no browser, as said after "The browser couldn't start: ".
 pub(super) const UNANSWERED: &str =
-    "the one your other windows share isn't responding. Retry in a moment";
-const SLOW: &str = "it didn't respond in time. Retry in a moment";
+    "the one your other windows share isn't responding. Try again in a moment";
+const SLOW: &str = "it didn't respond in time. Try again in a moment";
 const HOSTED: &str =
     "a window opened from a cagents chat or terminal has it. Close that window, then retry";
 const HELD: &str = "another copy of cagents has it. Close your other cagents windows, then retry";
-const STOPPED: &str = "it stopped unexpectedly. Retry, or open the page in your system browser";
-const KEPT_CLOSING: &str = "it kept closing before it answered. Retry in a moment";
+const STOPPED: &str = "it stopped unexpectedly. Try again, or open the page in your system browser";
+const KEPT_CLOSING: &str = "it kept closing before it answered. Try again in a moment";
 
 type Outbox = VecDeque<(Request, Vec<OwnedFd>)>;
 

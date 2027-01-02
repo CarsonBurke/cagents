@@ -876,9 +876,9 @@ impl Cagents {
                                     .is_none_or(crate::capability::BrowserUnavailable::is_recoverable)
                                 {
                                     controls.push(
-                                        crate::ui_controls::button::secondary("Retry")
+                                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                                             .id(card_control_id(id, "browser.recheck"))
-                                            .name("Retry the integrated browser")
+                                            .name("Try again to open the integrated browser")
                                             .on_press_maybe(
                                                 (!self.terminal_close_in_progress(id))
                                                     .then_some(Message::RetryCard(id)),
@@ -909,7 +909,7 @@ impl Cagents {
                                 // message above it, and its description.
                                 crate::ui_controls::button::secondary(retry_label)
                                     .id(card_control_id(id, "retry"))
-                                    .name(format!("{retry_label} {}", labels.type_label))
+                                    .name(format!("{retry_label}: {}", labels.type_label))
                                     .disabled_reason(
                                         self.terminal_retry_refusal(id)
                                             .unwrap_or(terminal_failure::RETRY_UNAVAILABLE),
@@ -926,7 +926,7 @@ impl Cagents {
                                     crate::ui_controls::button::primary(retry_label)
                                 })
                                     .id(card_control_id(id, "retry"))
-                                    .name(format!("{retry_label} {}", labels.type_label))
+                                    .name(format!("{retry_label}: {}", labels.type_label))
                                     // Retry does nothing once Close owns the pane.
                                     .on_press_maybe(
                                         (!self.terminal_close_in_progress(id)).then_some(
@@ -1128,7 +1128,7 @@ impl Cagents {
         let content = if file_toolbar_open && let Some(slot) = slot_corner.as_ref() {
             let fade = crate::ui_controls::Fade::new();
             let right_offset = if self.pane_inspector_layout(id).is_none() {
-                self.card_trailing_gap(id) + pane_inspector::CARD_PADDING
+                pane_inspector::CORNER_INSET
             } else {
                 space::S
             };
@@ -1171,7 +1171,9 @@ impl Cagents {
                 self.browser_host_load(id),
                 card_focused,
                 self.browser_unavailable_reason(),
-                surface,
+                widget::container(surface)
+                    .padding(Padding::ZERO.right(self.browser_trailing_inset(id)))
+                    .into(),
             )
         } else {
             surface
@@ -1191,7 +1193,7 @@ impl Cagents {
                 self.modal_is_open(),
                 Padding::ZERO
                     .top(pane_inspector::TOGGLE_INSET)
-                    .right(self.card_trailing_gap(id) + pane_inspector::CARD_PADDING),
+                    .right(pane_inspector::CORNER_INSET),
                 pane_inspector::CORNER_TRIGGER_BAND,
                 false,
                 false,

@@ -2413,15 +2413,13 @@ impl Cagents {
                 "Earlier attachments are still loading. Try again when they finish.".into(),
                 send,
             );
-        } else if let Some(mode) = send {
-            let modes = runtime.submit_modes();
-            if let Some(mode) = modes
-                .contains(&mode)
+        } else if let Some(mode) = send
+            && let Some(mode) = runtime
+                .can_submit(mode)
                 .then_some(mode)
-                .or_else(|| modes.first().copied())
-            {
-                tasks.push(self.handle_chat_ui(Action::Submit(target, mode)));
-            }
+                .or_else(|| runtime.submit_modes().first().copied())
+        {
+            tasks.push(self.handle_chat_ui(Action::Submit(target, mode)));
         }
         Task::batch(tasks)
     }

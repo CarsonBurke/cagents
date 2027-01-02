@@ -262,6 +262,7 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
             shares_projection: false,
             timed: false,
             settled_projection: Task::none(),
+            hot_unchanged: None,
             oracle_message: None,
         },
     ));
@@ -620,6 +621,7 @@ fn a_nested_message_that_changes_attention_scope_resets_the_activation() {
                 shares_projection: false,
                 timed: false,
                 settled_projection: Task::none(),
+                hot_unchanged: None,
                 oracle_message: None,
             },
         ));
@@ -665,6 +667,7 @@ fn an_update_run_during_admission_leaves_the_message_its_scope_change() {
             shares_projection: false,
             timed: false,
             settled_projection: Task::none(),
+            hot_unchanged: None,
             oracle_message: None,
         },
     ));

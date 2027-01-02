@@ -4,6 +4,7 @@
 //! already in memory. It deliberately performs no repository, terminal, or
 //! browser I/O while constructing the view.
 
+use crate::ui_controls::CommonAction;
 use std::{borrow::Cow, path::PathBuf};
 
 use cosmic::{
@@ -664,7 +665,7 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
                 Run::code(program),
                 Run::words(" wasn't found on PATH. Install it, or set its full path in "),
                 Run::code("settings.toml"),
-                Run::words(", then choose Retry."),
+                Run::words(", then choose Try again."),
             ];
             lines.push(StatusLine {
                 tone: StatusTone::Warning,
@@ -673,8 +674,8 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
                 detail,
                 output: None,
                 action: restart_action(card, lsp).map(|message| StatusAction {
-                    label: "Retry",
-                    name: format!("Retry starting {name}"),
+                    label: CommonAction::TryAgain.label(),
+                    name: format!("Try again to start {name}"),
                     message,
                 }),
             });
@@ -691,8 +692,8 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
                 detail,
                 output: None,
                 action: restart_action(card, lsp).map(|message| StatusAction {
-                    label: "Retry",
-                    name: "Retry starting the language server".into(),
+                    label: CommonAction::TryAgain.label(),
+                    name: "Try again to start the language server".into(),
                     message,
                 }),
             });
@@ -801,7 +802,11 @@ pub fn problems_view(card: CardId, lsp: &LspInspectorContext) -> Element<'static
                     .class(cosmic::theme::Text::Custom(design::muted_text)),
             )
             // In line with the status lines' text, past their glyphs.
-            .padding(cosmic::iced::Padding::ZERO.left(list::label_offset()))
+            .padding(
+                cosmic::iced::Padding::ZERO
+                    .left(list::label_offset())
+                    .right(list::INSET),
+            )
             .center_y(design::DENSE_ROW_HEIGHT)
             .into(),
         );
@@ -1009,6 +1014,7 @@ fn status_line_view(
         .padding(
             cosmic::iced::Padding::ZERO
                 .left(list::label_offset())
+                .right(list::INSET)
                 .bottom(space::XS),
         )
         .width(Length::Fill)
@@ -1092,18 +1098,12 @@ pub fn locations_view(
 }
 
 /// A section's rows at their own height: the inspector card scrolls them
-/// with every other section. They sit in the list grid's gutter, as the
-/// section headers above them do, so their highlights, glyphs and text share
-/// the headers' edges and columns.
+/// with every other section, and keeps the gutter around them all.
 fn section_rows(rows: Vec<Element<'static, InspectorAction>>) -> Element<'static, InspectorAction> {
-    widget::container(
-        widget::column::with_children(rows)
-            .spacing(space::S)
-            .width(Length::Fill),
-    )
-    .padding(list::edge_padding(space::XS, space::XS))
-    .width(Length::Fill)
-    .into()
+    widget::column::with_children(rows)
+        .spacing(space::S)
+        .width(Length::Fill)
+        .into()
 }
 
 fn diagnostics_section(card: CardId, diagnostics: &[LspDiagnostic]) -> Option<Section> {
@@ -1270,14 +1270,18 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
             ])
             .width(Length::Fill),
         )
-        .padding(cosmic::iced::Padding::ZERO.left(list::label_offset()))
+        .padding(
+            cosmic::iced::Padding::ZERO
+                .left(list::label_offset())
+                .right(list::INSET),
+        )
         .width(Length::Fill)
         .into(),
     };
     if let Some(diagnostic) = copy {
         widget::column::with_children(vec![
             body,
-            // Under the diagnostic's text rather than the row's edge.
+            // Its glyph under the diagnostic's text.
             widget::container(
                 crate::ui_controls::icon_button(
                     crate::ui_controls::Icon::Copy,
@@ -1286,7 +1290,10 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
                 .compact()
                 .on_press(InspectorAction::CopyLspDiagnostic(diagnostic)),
             )
-            .padding(cosmic::iced::Padding::ZERO.left(list::label_offset()))
+            .padding(cosmic::iced::Padding::ZERO.left(
+                list::label_offset()
+                    - list::glyph_inset(design::COMPACT_CONTROL_SIZE, design::COMPACT_ICON_SIZE),
+            ))
             .into(),
         ])
         .width(Length::Fill)

@@ -671,7 +671,7 @@ downloads)
     sleep 2
     evidence shot downloads-saved >/dev/null
     # The rows list the newest first: the report, the notes, the table.
-    evidence drive click 'Show in folder' >/dev/null
+    evidence drive click 'Show in file manager' >/dev/null
     sleep 1
     in_fixture 'ls -l "$CAGENTS_EVIDENCE_FIXTURE/home/Downloads" 2>&1
         cat "$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls" 2>/dev/null || :'

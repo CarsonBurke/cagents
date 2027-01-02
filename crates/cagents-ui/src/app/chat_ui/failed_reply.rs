@@ -261,7 +261,7 @@ impl Runtime {
         failed: FailedReply,
     ) -> Option<Element<'static, Message>> {
         self.offers_try_again(failed).then(|| {
-            crate::ui_controls::button::primary("Try again")
+            crate::ui_controls::button::primary(CommonAction::TryAgain.label())
                 .description(match failed.request {
                     Some(Request::SendAgain) => "Sends your last message again",
                     _ => "Asks the agent to check what it did, then carry on",

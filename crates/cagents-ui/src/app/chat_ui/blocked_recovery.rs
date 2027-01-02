@@ -18,7 +18,7 @@ pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keepi
 pub(super) const UNRECORDED_FRESH_TRADEOFF: &str = "The new chat takes this one's place in the tab, so copy anything you need from it first. Any unsent message is kept.";
 /// [`FRESH_EXPLANATION`]'s choice where trying the old chat again comes first.
 pub(super) const RETRY_OR_FRESH: &str =
-    "Retry, or start a new chat, which won't know this conversation.";
+    "Try again, or start a new chat, which won't know this conversation.";
 pub(super) const UNNAMED_AGENT_HEADLINE: &str = "This agent's chat can't be reopened";
 pub(super) const UNNAMED_AGENT_BODY: &str =
     "cagents lost track of this chat when its background service stopped. Nothing new was started.";
@@ -85,7 +85,7 @@ pub(super) const UNSENDABLE_UNTIL_RESTART: Unsendable = Unsendable {
     placeholder: "Messages can be sent once this chat reopens",
 };
 pub(super) const UNSENDABLE_UNTIL_REOPENED: Unsendable = Unsendable {
-    placeholder: "Press Retry to send a message",
+    placeholder: "Press Try again to send a message",
 };
 pub(super) const UNSENDABLE_UNTIL_PROJECT_REOPENED: Unsendable = Unsendable {
     placeholder: "Reopen the project to send a message",
@@ -125,7 +125,7 @@ pub(super) const CLOSE_GUIDANCE: &str =
 pub(in crate::app) const UPDATE_HEADLINE: &str = "This chat hasn't reopened since the update.";
 pub(super) const UPDATE_DRAFT_HEADLINE: &str = "This chat didn't start during the update.";
 pub(in crate::app) const STOPPED_HEADLINE: &str = "This chat stopped after the update.";
-pub(in crate::app) const REOPEN_LABEL: &str = "Retry";
+pub(in crate::app) const REOPEN_LABEL: &str = CommonAction::TryAgain.label();
 const PROJECT_CLOSED_HEADLINE: &str = "This agent's project is closed.";
 const PROJECT_CLOSED_GUIDANCE: &str =
     "Reopen the project to continue this chat here. Your unsent message is kept.";
@@ -250,7 +250,9 @@ impl Reopen {
             (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
-            (Self::RecheckOwner, _) => unproven_guidance(Some("Retry"), fresh, computer),
+            (Self::RecheckOwner, _) => {
+                unproven_guidance(Some(CommonAction::TryAgain.label()), fresh, computer)
+            }
             (Self::AfterRestart, _) => unproven_guidance(None, fresh, computer),
         }
     }
@@ -330,7 +332,7 @@ impl Reopen {
     pub(in crate::app) fn reopen_label(self) -> &'static str {
         match self {
             Self::ProjectClosed(_) => REOPEN_PROJECT_LABEL,
-            Self::AfterRestart => "Retry after restart",
+            Self::AfterRestart => "Try again after restart",
             _ => REOPEN_LABEL,
         }
     }
@@ -502,7 +504,7 @@ impl Cagents {
         ];
         if open && let Some(details) = self.blocked_details_text(card) {
             rows.push(
-                widget::container(widget::scrollable(widget::selectable_text(details)))
+                widget::container(design::scrolled(widget::selectable_text(details)))
                     .max_height(240)
                     .into(),
             );
@@ -774,16 +776,19 @@ impl Cagents {
                     widget::column::with_children(vec![
                         design::caption(UNNAMED_AGENT_UNSENT).into(),
                         widget::container(widget::scrollable(
-                            widget::selectable_text(text.clone())
-                                .wrapping(iced::widget::text::Wrapping::Word)
-                                .width(Length::Fill),
+                            widget::container(
+                                widget::selectable_text(text.clone())
+                                    .wrapping(iced::widget::text::Wrapping::Word)
+                                    .width(Length::Fill),
+                            )
+                            .padding([space::S, space::M])
+                            .class(design::transparent()),
                         ))
                         .class(design::surface(
                             Some(design::sunken),
                             [design::RADIUS_M; 4],
                             false,
                         ))
-                        .padding([space::S, space::M])
                         .max_height(160)
                         .width(Length::Fill)
                         .into(),

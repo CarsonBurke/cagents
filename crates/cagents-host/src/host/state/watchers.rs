@@ -26,10 +26,7 @@ use crate::{
         model::MailPosted,
     },
     model::{HostSessionProof, TerminalId},
-    terminal_ipc::{
-        MobileBridgeEndpoints, MobileWatch, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
-        TerminalDescriptor,
-    },
+    terminal_ipc::{MobileBridgeEndpoints, MobileWatch, ServerMessage, TerminalDescriptor},
     workspace_model::{ModelEdit, delta::EditEffects},
 };
 
@@ -159,19 +156,14 @@ impl SharedWatchers {
         terminal: &TerminalDescriptor,
     ) {
         let inner = self.inner.lock();
-        for &client_id in &inner.terminal_watchers {
-            if client_id == creator {
-                continue;
-            }
-            if let Some(delivery) = inner.deliveries.get(&client_id) {
-                let _ = delivery.push(Outbound::broadcast(
-                    &self.proof,
-                    ServerMessage::TerminalCreated {
-                        terminal: terminal.clone(),
-                    },
-                ));
-            }
-        }
+        let deliveries = inner
+            .terminal_watchers
+            .iter()
+            .filter(|&&client_id| client_id != creator)
+            .filter_map(|client_id| inner.deliveries.get(client_id).map(Arc::as_ref));
+        publish(&self.proof, deliveries, || ServerMessage::TerminalCreated {
+            terminal: terminal.clone(),
+        });
     }
 
     /// Subscribes `client_id` to workspace-model edit broadcasts.
@@ -301,16 +293,11 @@ impl SharedWatchers {
 
     pub(in crate::host) fn notify_window_watchers(&self, message: ServerMessage) {
         let inner = self.inner.lock();
-        for client in inner.notification_watchers.keys() {
-            if let Some(delivery) = inner.deliveries.get(client) {
-                let _ = delivery.push(ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: None,
-                    proof: (*self.proof).clone(),
-                    message: message.clone(),
-                });
-            }
-        }
+        let deliveries = inner
+            .notification_watchers
+            .keys()
+            .filter_map(|client| inner.deliveries.get(client).map(Arc::as_ref));
+        publish(&self.proof, deliveries, || message);
     }
 
     pub(in crate::host) fn insert_mobile_watcher(&self, client: ClientId, topic: MobileWatch) {
@@ -416,16 +403,13 @@ impl SharedWatchers {
     pub(in crate::host) fn notifications_changed(&self) {
         let mut inner = self.inner.lock();
         Self::broadcast_mobile_locked(&self.proof, &mut inner, MobileWatch::Notifications);
-        for client in inner.notification_watchers.keys() {
-            if let Some(delivery) = inner.deliveries.get(client) {
-                let _ = delivery.push(ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: None,
-                    proof: (*self.proof).clone(),
-                    message: ServerMessage::NotificationsChanged,
-                });
-            }
-        }
+        let deliveries = inner
+            .notification_watchers
+            .keys()
+            .filter_map(|client| inner.deliveries.get(client).map(Arc::as_ref));
+        publish(&self.proof, deliveries, || {
+            ServerMessage::NotificationsChanged
+        });
     }
 
     pub(in crate::host) fn activate_notification_destination(
@@ -461,12 +445,10 @@ impl SharedWatchers {
         if let Some((&client, presence)) = owner {
             let destination = presence.destination();
             if let Some(delivery) = inner.deliveries.get(&client) {
-                let _ = delivery.push(ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: None,
-                    proof: (*self.proof).clone(),
-                    message: ServerMessage::NotificationActivated { target },
-                });
+                let _ = delivery.push(Outbound::broadcast(
+                    &self.proof,
+                    ServerMessage::NotificationActivated { target },
+                ));
             }
             return destination;
         }

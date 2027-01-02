@@ -2920,7 +2920,7 @@ impl ClientHandle {
                         // the same attachment cannot succeed.
                         failure.recovery = super::Recovery::Retry;
                         if intent == Intent::RestoreExisting {
-                            failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Retry only attempts attachment.");
+                            failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Try again only reconnects to it.");
                         }
                     }
                     return Err(failure);
@@ -3606,6 +3606,27 @@ impl ClientHandle {
         session.learn_native_continuity(&snapshot.native_continuity);
         session
     }
+
+    /// Updates `target` with any session identity or native continuity learned
+    /// since attachment, without cloning the full [`Session`] and its launch
+    /// environment.
+    pub fn refresh_session_into(&self, target: &mut Session) {
+        let snapshot = self.snapshot();
+        let observed_id =
+            snapshot
+                .session_id
+                .as_deref()
+                .or(self.inner.session.launch.session_id.as_deref());
+        if let Some(id) = observed_id
+            && target.launch.session_id.as_deref() != Some(id)
+        {
+            target.launch.session_id = Some(id.to_owned());
+        }
+        if target.same_continuity_identity(&self.inner.session) {
+            target.learn_native_continuity(&self.inner.session.native_continuity);
+            target.learn_native_continuity(&snapshot.native_continuity);
+        }
+    }
     /// The identity negotiated by ChatAttached, before snapshot projection.
     /// A read-only reader cannot move to another conversation after attachment.
     pub fn attached_session_id(&self) -> Option<&str> {
@@ -3735,6 +3756,26 @@ impl ClientHandle {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         (activity.state, activity.background.clone())
+    }
+
+    /// What the agent does now, as [`Self::status`] says it. The snapshot
+    /// stands still while the chat is out of sight, and the activity reported
+    /// last can be from before the snapshot, so this is what the later of the
+    /// two says.
+    pub fn latest_status(&self) -> (ActivityState, Option<Background>) {
+        let snapshot = self.snapshot();
+        {
+            let activity = self
+                .inner
+                .activity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // The end of the connection leaves no activity to tell of.
+            if activity.generation > snapshot.generation && self.is_connected() {
+                return (activity.state, activity.background.clone());
+            }
+        }
+        (snapshot.activity(), snapshot.background())
     }
 
     /// Drains one coalesced activity edge without touching presentation

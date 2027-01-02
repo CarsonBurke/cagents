@@ -778,7 +778,10 @@ fn refusal(
         RunError::ContextUnavailable(reason) => (
             "Couldn't read it from GitHub.".into(),
             Some(reason.clone()),
-            vec![("Try again".into(), Action::Submit), back()],
+            vec![
+                (CommonAction::TryAgain.label().into(), Action::Submit),
+                back(),
+            ],
         ),
         RunError::Unsupported => (
             crate::device_service::selected_outdated("can't run commands"),
@@ -789,7 +792,10 @@ fn refusal(
             "cagents couldn't start it.".into(),
             Some(reason.clone()),
             // The same request: it may have been recorded before it failed.
-            vec![("Try again".into(), Action::Retry), back()],
+            vec![
+                (CommonAction::TryAgain.label().into(), Action::Retry),
+                back(),
+            ],
         ),
         RunError::RunUnreadable(_) => (
             "It was already sent, but its run can't be read.".into(),
@@ -1919,7 +1925,7 @@ impl Cagents {
                 column.push(
                     widget::row::with_children(vec![
                         secondary("Back".into(), Action::Back),
-                        primary("Try again".into(), Some(Action::Retry)),
+                        primary(CommonAction::TryAgain.label().into(), Some(Action::Retry)),
                     ])
                     .spacing(space::S)
                     .into(),

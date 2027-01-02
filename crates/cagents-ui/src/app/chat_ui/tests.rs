@@ -12374,7 +12374,11 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
     );
     assert!(runtime.composer_available(false), "sending tries again too");
     assert_eq!(runtime.composer.text().trim(), "Still my draft");
-    assert!(visible_text(&app, card).iter().any(|text| text == "Retry"));
+    assert!(
+        visible_text(&app, card)
+            .iter()
+            .any(|text| text == "Try again")
+    );
     let target = runtime.target;
     drop(app.update(Message::ChatUi(Action::Reconnect(target))));
     let resume = app.chat_ui.attempt(card).unwrap();
@@ -17655,7 +17659,7 @@ fn enter_and_send_say_why_a_message_cannot_go_and_keep_it() {
             Provider::Claude,
             "hello",
             &disconnected,
-            "Press Retry above, then send. Your message is kept.",
+            "Press Try again above, then send. Your message is kept.",
         ),
         (
             Provider::Claude,
@@ -17696,7 +17700,7 @@ fn enter_and_send_say_why_a_message_cannot_go_and_keep_it() {
                 runtime.capacity_refusal = Some("fixture capacity".into());
                 runtime.error = runtime.capacity_refusal.clone();
             },
-            "Press Retry above, then send. Your message is kept.",
+            "Press Try again above, then send. Your message is kept.",
         ),
         // A side question points where a message does: at what the pane
         // shows, not at a stopped pane's button it doesn't.
@@ -17708,7 +17712,7 @@ fn enter_and_send_say_why_a_message_cannot_go_and_keep_it() {
                 runtime.capacity_refusal = Some("fixture capacity".into());
                 runtime.error = runtime.capacity_refusal.clone();
             },
-            "Press Retry above, then ask again.",
+            "Press Try again above, then ask again.",
         ),
         (
             Provider::Codex,
@@ -24439,7 +24443,7 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         );
         assert_eq!(
             runtime.way_back("send", false).as_deref(),
-            Some("Restore the folder this chat ran in, press Retry above, then send.")
+            Some("Restore the folder this chat ran in, press Try again above, then send.")
         );
         assert!(!app.chat_takes_resume(card));
     }
@@ -24521,8 +24525,7 @@ fn a_chat_stopped_before_it_was_recorded_offers_a_new_one() {
 /// it says it tried. With the folder back, the same press continues.
 #[test]
 fn resume_says_when_its_folder_is_still_missing() {
-    const STILL_MISSING: &str =
-        "That folder still isn't there. Restore it, then press Retry again.";
+    const STILL_MISSING: &str = "That folder still isn't there. Restore it, then press Try again.";
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
     let missing = read_only_because(
@@ -26575,7 +26578,7 @@ fn sending_to_a_chat_that_ended_resumes_it_and_delivers() {
     let (mut app, card, target) = stopped(None);
     for text in visible_text(&app, card) {
         assert!(
-            !["stopped", "Resume", "Retry", "Exited"]
+            !["stopped", "Resume", "Try again", "Exited"]
                 .iter()
                 .any(|word| text.contains(word)),
             "{text}"
@@ -26598,7 +26601,7 @@ fn sending_to_a_chat_that_ended_resumes_it_and_delivers() {
     };
     assert!(ended(&app));
     let said = visible_text(&app, card);
-    assert!(said.iter().all(|text| text != "Retry"), "{said:?}");
+    assert!(said.iter().all(|text| text != "Try again"), "{said:?}");
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
     let live = finish_parked_resume(&mut app, card, true);
     let back = chat_runtime(&app, card).target;
@@ -26648,8 +26651,8 @@ fn failed_resume_of_parked_chat_offers_retry() {
     assert_eq!(runtime.composer.text(), "Keep this draft on failure");
     let labels = visible_text(&app, card);
     assert!(
-        labels.iter().any(|text| text == "Retry"),
-        "failed resume must offer Retry: {labels:?}"
+        labels.iter().any(|text| text == "Try again"),
+        "failed resume must offer Try again: {labels:?}"
     );
     assert!(
         labels
@@ -26801,7 +26804,8 @@ fn an_ended_chat_speaks_only_where_the_reader_must_act() {
     assert!(!chat_runtime(&app, card).silently_parked());
     let said = visible_text(&app, card);
     assert!(
-        said.iter().all(|text| text != "Retry" && text != "Exited"),
+        said.iter()
+            .all(|text| text != "Try again" && text != "Exited"),
         "{said:?}"
     );
 
@@ -26832,9 +26836,9 @@ fn an_ended_chat_speaks_only_where_the_reader_must_act() {
     assert!(!chat_runtime(&app, card).silently_parked());
     let labels = visible_text(&app, card);
     assert!(
-        labels
-            .iter()
-            .all(|text| !text.contains("onnect") && text != "Retry" && !text.contains("reached")),
+        labels.iter().all(|text| !text.contains("onnect")
+            && text != "Try again"
+            && !text.contains("reached")),
         "{labels:?}"
     );
 
@@ -26861,7 +26865,7 @@ fn an_ended_chat_speaks_only_where_the_reader_must_act() {
     let said = visible_text(&app, card);
     assert!(
         said.iter()
-            .all(|text| text != "Retry" && !text.contains("stopped")),
+            .all(|text| text != "Try again" && !text.contains("stopped")),
         "{said:?}"
     );
 }
@@ -27777,7 +27781,7 @@ fn late_muse_handoff_refusal_keeps_the_draft_until_explicit_resume() {
     assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
     assert_eq!(
         runtime.stopped(false, false).primary,
-        Some(("Retry", stopped::Press::Retry, true))
+        Some(("Try again", stopped::Press::Retry, true))
     );
     assert!(app.chat_ui.attempt(card).is_none());
     drop(app.handle_chat_ui(Action::Reconnect(target)));
@@ -27911,7 +27915,7 @@ fn resuming_a_stopped_chat_keeps_its_transcript_and_draft_and_starts_once() {
     let offer = runtime.stopped(false, false);
     assert_eq!(
         offer.primary,
-        Some(("Retry", stopped::Press::Retry, true)),
+        Some(("Try again", stopped::Press::Retry, true)),
         "{offer:?}"
     );
     assert_eq!(offer.secondary, None);
@@ -27927,7 +27931,10 @@ fn resuming_a_stopped_chat_keeps_its_transcript_and_draft_and_starts_once() {
     assert_eq!(chat_runtime_attempt(&app, card), resume);
     let runtime = chat_runtime(&app, card);
     let offer = runtime.stopped(true, true);
-    assert_eq!(offer.primary, Some(("Retry", stopped::Press::Retry, false)));
+    assert_eq!(
+        offer.primary,
+        Some(("Try again", stopped::Press::Retry, false))
+    );
     assert_eq!(runtime.snapshot.items, transcript);
     assert_eq!(runtime.composer.text(), "keep this draft");
 
@@ -28065,14 +28072,14 @@ fn a_failed_resume_offers_to_try_again_and_resumes_when_pressed() {
     );
     assert_eq!(
         offer.primary,
-        Some(("Retry", stopped::Press::Retry, true)),
+        Some(("Try again", stopped::Press::Retry, true)),
         "{offer:?}"
     );
     assert_eq!(offer.secondary, None);
 
     let target = runtime.target;
     drop(app.handle_chat_ui(Action::Reconnect(target)));
-    let attempt = app.chat_ui.attempt(card).expect("Retry resumes");
+    let attempt = app.chat_ui.attempt(card).expect("Try again resumes");
     assert_eq!(attempt.intent, chat::Intent::Resume);
     assert_eq!(attempt.session, source);
 }
@@ -28139,7 +28146,10 @@ fn an_agent_that_stopped_by_itself_resumes_in_its_pane() {
             offer.guidance,
             format!("{label} stopped. The chat and your draft are kept.")
         );
-        assert_eq!(offer.primary, Some(("Retry", stopped::Press::Retry, true)));
+        assert_eq!(
+            offer.primary,
+            Some(("Try again", stopped::Press::Retry, true))
+        );
         assert_eq!(offer.secondary, None, "{label}");
         // The pane shows no such button, as sending starts it too.
         assert!(chat_runtime(&app, card).comes_back_on_send(false));
@@ -28252,7 +28262,10 @@ fn an_agent_that_does_not_start_again_says_so_until_it_does() {
         offer.guidance,
         "Codex didn't start again. The chat is kept."
     );
-    assert_eq!(offer.primary, Some(("Retry", stopped::Press::Retry, true)));
+    assert_eq!(
+        offer.primary,
+        Some(("Try again", stopped::Press::Retry, true))
+    );
 
     let (target, handle) = resume_after_stop(&mut app, card);
     stop_resumably(&mut app, target, &handle);
@@ -29532,7 +29545,10 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     // A lost connection reconnects.
     runtime.disconnected = true;
     let offer = runtime.stopped(false, false);
-    assert_eq!(offer.primary, Some(("Retry", stopped::Press::Retry, true)));
+    assert_eq!(
+        offer.primary,
+        Some(("Try again", stopped::Press::Retry, true))
+    );
     // A resume that never loaded its conversation retries or starts anew.
     runtime.disconnected = false;
     Arc::make_mut(&mut runtime.snapshot).session_id = None;
@@ -29543,7 +29559,7 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     );
     assert_eq!(
         offer.primary,
-        Some(("Retry", stopped::Press::Reconnect, true))
+        Some(("Try again", stopped::Press::Reconnect, true))
     );
     assert_eq!(
         offer.secondary,
@@ -30531,7 +30547,7 @@ fn errors(app: &Cagents) -> Vec<String> {
         .collect()
 }
 
-fn retired(app: &mut Cagents, card: CardId) -> Target {
+pub(super) fn retired(app: &mut Cagents, card: CardId) -> Target {
     let targets = app
         .chat_ui
         .retiring
@@ -33006,7 +33022,7 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
             live_chat(&mut app, None)
         };
         assert_eq!(app.chat_switch_label(card), "Open in terminal");
-        assert!(app.chat_switch_ready(card));
+        assert!(app.chat_switch_blocker(card).is_none());
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         assert!(errors(&app).is_empty(), "{:?}", errors(&app));
         let (target, plan) = local_return(&app);
@@ -33028,7 +33044,10 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
                 .map(|name| (*name).to_owned())
                 .collect()
         );
-        assert!(!app.chat_switch_ready(card), "one return at a time");
+        assert!(
+            app.chat_switch_blocker(card).is_some(),
+            "one return at a time"
+        );
 
         // The fresh CLI shares no conversation with the actor, so doubt about the
         // actor does not keep the card a chat; the actor is given up
@@ -33139,7 +33158,10 @@ fn a_codex_chat_whose_cli_still_runs_is_kept_rather_than_killing_it() {
         CardKind::Chat(_)
     ));
     assert_eq!(app.workspace.pending_close(), None);
-    assert!(app.chat_switch_ready(card), "it can be tried again");
+    assert!(
+        app.chat_switch_blocker(card).is_none(),
+        "it can be tried again"
+    );
     assert!(!app.chat_ui.transition_pending());
 }
 
@@ -33271,7 +33293,10 @@ fn a_return_that_cannot_take_the_chats_place_keeps_the_chat() {
             app.card_state(card).unwrap().kind,
             CardKind::Chat(_)
         ));
-        assert!(app.chat_switch_ready(card), "it can be tried again");
+        assert!(
+            app.chat_switch_blocker(card).is_none(),
+            "it can be tried again"
+        );
         assert!(!app.chat_ui.transition_pending());
     }
 }
@@ -36422,6 +36447,35 @@ fn removed_account_without_available_alternatives_still_offers_accounts() {
     assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(session));
 }
 
+/// Its messages are still in the account's folder, so a chat whose account was
+/// removed opens to them, under the ways to go on with it.
+#[test]
+fn a_chat_whose_account_was_removed_can_still_be_read() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    // No pane is on screen until the window has a size.
+    drop(app.workspace.resize_viewport(1_600.0));
+    let session = chat_runtime(&app, card).session.clone();
+    app.chat_forget(card);
+    app.cards.insert(card, CardRuntime::Loading);
+    let _ = app.open_chat(card, session.clone(), chat::Intent::Restore);
+    let target = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        target,
+        "This Codex account was removed.",
+        chat::Recovery::Account(None),
+    );
+    assert_eq!(chat_runtime(&app, card).session, session);
+    assert!(
+        matches!(
+            chat_runtime(&app, card).saved_view,
+            Some(saved_view::SavedView::Opening(_))
+        ),
+        "its history is being read"
+    );
+    assert!(app.account_recovery_controls(card).is_some());
+}
+
 #[test]
 fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
     let provider = Provider::Antigravity;
@@ -36692,6 +36746,8 @@ fn an_antigravity_draft_keeps_restore_controls_when_its_cached_account_is_listed
 fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.account_ui.alias_addresses_for_test();
+    // With another account to go on with, the chat would ask nothing.
+    app.account_ui.set_cli_for_test(Provider::Codex, false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
@@ -38115,8 +38171,8 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         );
         assert!(app.chat_ui.removed_accounts.contains(&card));
         assert_eq!(
-            app.notices.recent().next().unwrap().notice.message,
-            WORKSPACE_HOLDS_START
+            chat_runtime(&app, card).composer_note(),
+            Some(WORKSPACE_HOLDS_START)
         );
         app.set_workspace_reopening(None);
 
@@ -38141,13 +38197,9 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             assert!(!app.chat_start_pending(card));
             assert!(app.chat_ui.retiring.is_empty());
             assert!(app.chat_ui.removed_accounts.contains(&card));
-            assert!(matches!(
-                app.cards.get(&card),
-                Some(CardRuntime::Failed(failure)) if failure.message() == "The saved account was removed"
-            ));
             assert_eq!(
-                app.notices.recent().next().unwrap().notice.message,
-                WAITING_FOR_WORKSPACE
+                chat_runtime(&app, card).composer_note(),
+                Some(WAITING_FOR_WORKSPACE)
             );
             assert_eq!(saved(&app), CardKind::Chat(source.clone()));
             app.set_workspace_reopening(None);
@@ -39088,7 +39140,7 @@ fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
         "{labels:?}"
     );
     assert!(
-        labels.iter().all(|label| !label.contains("Retry")),
+        labels.iter().all(|label| !label.contains("Try again")),
         "{labels:?}"
     );
     app.workspace.resize_viewport(1280.0);
@@ -39096,7 +39148,7 @@ fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
     assert!(app.pane_inspectors.is_visible(card));
     let labels = recovery_labels(cosmic::Application::view(&app));
     assert!(
-        labels.iter().all(|label| !label.contains("Retry")),
+        labels.iter().all(|label| !label.contains("Try again")),
         "a pane with its inspector open must honor the same refusal: {labels:?}"
     );
     drop(app.update(Message::RetryCard(card)));
@@ -39154,7 +39206,7 @@ fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
         assert!(
             labels
                 .iter()
-                .all(|label| label != "Retry" && !label.contains("Resume chat")),
+                .all(|label| label != "Try again" && !label.contains("Resume chat")),
             "{intent:?}: {labels:?}"
         );
         drop(app.update(Message::RetryCard(card)));
@@ -39636,7 +39688,10 @@ fn capacity_refusal_restores_first_message_and_retry_starts_it_once() {
     assert!(runtime.queued.is_none());
     assert!(!app.chat_offers_fresh_conversation(card));
     let labels = capacity_refusal_labels(&mut app, card);
-    assert!(labels.iter().any(|label| label == "Retry"), "{labels:?}");
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
     assert!(
         labels
             .iter()
@@ -39729,7 +39784,7 @@ fn capacity_refusal_on_cold_restore_keeps_guidance_identity_and_stashed_draft() 
     assert_eq!(app.chat_capacity_guidance(card), Some(CAPACITY_GUIDANCE));
     let labels = capacity_refusal_labels(&mut app, card);
     assert!(
-        labels.iter().any(|label| label.contains("Retry")),
+        labels.iter().any(|label| label.contains("Try again")),
         "{labels:?}"
     );
     assert!(
@@ -39794,7 +39849,10 @@ fn capacity_refusal_retry_preserves_saved_identity_and_unsent_draft() {
     assert_eq!(runtime.composer.text(), "unsent capacity draft");
     assert!(!app.chat_offers_fresh_conversation(card));
     let labels = capacity_refusal_labels(&mut app, card);
-    assert!(labels.iter().any(|label| label == "Retry"), "{labels:?}");
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
     assert!(
         labels
             .iter()
@@ -40035,7 +40093,7 @@ fn live_codex_app(arguments: &[&str]) -> (Cagents, CardId) {
 fn a_codex_running_on_its_own_stays_in_its_terminal_until_it_ends_for_chat() {
     for arguments in [&[][..], &["resume", KNOWN_THREAD], &["--model", "gpt-5"]] {
         let (mut app, id) = live_codex_app(arguments);
-        assert!(app.chat_switch_ready(id));
+        assert!(app.chat_switch_blocker(id).is_none());
         let before = app.card_state(id).unwrap().clone();
         let CardKind::Terminal(TerminalSession { id: terminal, .. }) = before.kind else {
             unreachable!()
@@ -40066,7 +40124,10 @@ fn a_codex_running_on_its_own_stays_in_its_terminal_until_it_ends_for_chat() {
         app.dialogs.transient_work_close = None;
         assert_eq!(app.card_state(id).unwrap(), &before);
         assert!(app.terminal_switch_progress(id).is_none());
-        assert!(app.chat_switch_ready(id), "it can be switched again");
+        assert!(
+            app.chat_switch_blocker(id).is_none(),
+            "it can be switched again"
+        );
         assert!(errors(&app).is_empty(), "a step to take is no fault");
         assert_eq!(
             attach_failure_details(&app, id).as_deref(),
@@ -40351,9 +40412,9 @@ fn a_codex_ended_for_chat_waits_for_a_person_who_moved_on() {
 #[test]
 fn switching_a_terminal_never_opens_a_conversation_chooser() {
     let (mut app, id) = live_codex_terminal_app();
-    assert!(app.chat_switch_ready(id));
+    assert!(app.chat_switch_blocker(id).is_none());
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
-    assert!(!app.chat_switch_ready(id));
+    assert!(app.chat_switch_blocker(id).is_some());
     assert!(app.chat_switch_blocker(id).unwrap().contains("Connecting"));
     assert!(
         app.notices.entries.is_empty(),
@@ -40382,7 +40443,7 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
     );
     assert!(app.terminal_switch_progress(id).is_none());
     assert!(
-        app.chat_switch_ready(id),
+        app.chat_switch_blocker(id).is_none(),
         "a failed attachment can be retried"
     );
     // Named as its tab names it.
@@ -40477,7 +40538,7 @@ fn a_switch_reports_a_changed_terminal_and_keeps_the_current_pane() {
 
         assert_eq!(app.card_state(card), Some(&current));
         assert!(!app.terminal_switch_pending(card));
-        assert!(app.chat_switch_ready(card));
+        assert!(app.chat_switch_blocker(card).is_none());
         assert_eq!(
             attach_failure_details(&app, card).as_deref(),
             Some("The terminal changed while connecting. Try switching again.")
@@ -40532,7 +40593,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
         .push(malformed_image("/tmp/unsent-attachment.png"));
     let reason = "Send or remove the attached images first.";
     assert_eq!(app.chat_switch_blocker(card).as_deref(), Some(reason));
-    assert!(!app.chat_switch_ready(card));
+    assert!(app.chat_switch_blocker(card).is_some());
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     assert!(!app.chat_start_pending(card));
     assert!(matches!(
@@ -40547,7 +40608,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     );
     let runtime = chat_runtime_mut(&mut app, card);
     runtime.attachments.clear();
-    assert!(app.chat_switch_ready(card));
+    assert!(app.chat_switch_blocker(card).is_none());
 }
 
 #[test]
@@ -42372,6 +42433,7 @@ fn auth_recovery_changed_identity_keeps_sign_in_but_fences_resume() {
                             organization: None,
                             plan: None,
                             disputed_by: None,
+                            sign_in_name: None,
                         }),
                         catalog: None,
                         snapshot: Box::new(account::UsageSnapshot::state(
@@ -44647,7 +44709,7 @@ fn a_message_whose_reopened_chat_was_replaced_again_is_a_draft_again() {
     });
     assert!(matches!(
         f.app.cards.get(&f.card),
-        Some(CardRuntime::Failed(message)) if message.contains("Retry to reconnect")
+        Some(CardRuntime::Failed(message)) if message.contains("Try again to reconnect")
     ));
     assert_eq!(
         f.app
@@ -44942,10 +45004,10 @@ fn retry_ready_reply(task: Task<Message>) -> Message {
                         return message;
                     }
                 }
-                panic!("Retry produced no Ready message");
+                panic!("Try again produced no Ready message");
             })
             .await
-            .expect("Retry must attach to the private peer promptly")
+            .expect("Try again must attach to the private peer promptly")
         })
 }
 
@@ -45069,7 +45131,7 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
         .app
         .chat_ui
         .attempt(f.card)
-        .expect("Retry attaches the chat");
+        .expect("Try again attaches the chat");
     assert_eq!(attempt.intent, chat::Intent::Restore);
     // Failure stashes the draft under the projected canonical pane. Retry
     // now attaches that exact descriptor using the recovered daemon's proof.
@@ -45087,7 +45149,7 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
             .as_ref()
             .unwrap()
             .as_ref()
-            .expect("exact Retry attach");
+            .expect("exact Try again attach");
         assert_eq!(handle.proof(), canonical.proof);
     }
     let _peer = peer.join().unwrap();
@@ -45318,7 +45380,7 @@ fn a_reissued_attachment_the_daemon_does_not_confirm_keeps_the_draft_for_retry()
     assert!(f.app.chat_ui.attempt(f.card).is_none());
     assert!(matches!(
         f.app.cards.get(&f.card),
-        Some(CardRuntime::Failed(message)) if message.contains("Retry to reconnect")
+        Some(CardRuntime::Failed(message)) if message.contains("Try again to reconnect")
     ));
     assert_draft_kept_without_copy(&mut f, &reissued);
 }
@@ -45378,7 +45440,7 @@ fn a_new_shared_proof_cannot_attach_an_unnamed_actor_by_descriptor_alone() {
     assert!(f.app.chat_ui.attempt(f.card).is_none());
     assert!(matches!(
         f.app.cards.get(&f.card),
-        Some(CardRuntime::Failed(message)) if message.contains("Retry to reconnect")
+        Some(CardRuntime::Failed(message)) if message.contains("Try again to reconnect")
     ));
     assert_draft_kept_without_copy(&mut f, &reissued);
 }
@@ -45484,7 +45546,7 @@ fn a_chat_refused_before_its_name_is_listed_attaches_once_it_is() {
     });
     assert!(
         !matches!(f.app.cards.get(&f.card), Some(CardRuntime::Failed(_))),
-        "nobody has to press Retry"
+        "nobody has to press Try again"
     );
     let attempt = f.app.chat_ui.attempt(f.card).expect("the chat attaches");
     assert_eq!(attempt.session, named);
@@ -45601,7 +45663,7 @@ fn retained_live_model_upgrade_cannot_activate_unproved_refused_or_superseded_ha
             if case != "pane closed elsewhere before writer ACK" {
                 assert!(
                     matches!(f.app.cards.get(&f.card), Some(CardRuntime::Failed(_))),
-                    "{case}: the pane stays detached and offers Retry"
+                    "{case}: the pane stays detached and offers Try again"
                 );
             }
         }
@@ -47015,7 +47077,10 @@ fn missing_cli_start_failure_on_draft_offers_install_and_try_again() {
         labels.iter().any(|label| label == "Install Claude Code"),
         "{labels:?}"
     );
-    assert!(labels.iter().any(|label| label == "Retry"), "{labels:?}");
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
     assert!(
         labels
             .iter()
@@ -47027,7 +47092,10 @@ fn missing_cli_start_failure_on_draft_offers_install_and_try_again() {
     // offering Install again.
     app.account_ui.set_cli_for_test(Provider::Claude, true);
     let labels = recovery_labels(app.card_view(card, true, false));
-    assert!(labels.iter().any(|label| label == "Retry"), "{labels:?}");
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
     assert!(
         labels.iter().all(|label| label != "Install Claude Code"),
         "{labels:?}"
@@ -47061,7 +47129,7 @@ fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
     assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
     assert_eq!(
         runtime.way_back("send", false).as_deref(),
-        Some("Install Claude Code, press Retry above, then send.")
+        Some("Install Claude Code, press Try again above, then send.")
     );
 
     let labels = recovery_labels(app.card_view(card, true, false));
@@ -47074,7 +47142,10 @@ fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
         labels.iter().any(|label| label == "Install Claude Code"),
         "{labels:?}"
     );
-    assert!(labels.iter().any(|label| label == "Retry"), "{labels:?}");
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
     assert!(
         labels.iter().all(|label| {
             !label.contains("isn't connected")
@@ -47088,7 +47159,10 @@ fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
     // offering Install again.
     app.account_ui.set_cli_for_test(Provider::Claude, true);
     let labels = recovery_labels(app.card_view(card, true, false));
-    assert!(labels.iter().any(|label| label == "Retry"), "{labels:?}");
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
     assert!(
         labels.iter().all(|label| label != "Install Claude Code"),
         "{labels:?}"
@@ -51398,7 +51472,7 @@ fn a_refused_permission_choice_says_why_and_changes_nothing() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.composer_note(),
-        Some("Press Retry above, then choose again.")
+        Some("Press Try again above, then choose again.")
     );
     assert_eq!(runtime.mode_before_plan.as_deref(), Some("auto"));
     assert!(runtime.commands.is_idle());

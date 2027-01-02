@@ -478,20 +478,20 @@ fn waiting_and_failed_holders_suggest_requests_and_transcript() {
         );
         assert!(!output.contains("`cagents send "), "{state:?}: {output}");
 
-        let mut omp = shown;
-        omp.holder.as_mut().unwrap().provider = Some(Provider::Omp);
-        let output = text(&omp);
-        assert!(!output.contains("hint:"), "{state:?} omp: {output}");
+        let mut vibe = shown;
+        vibe.holder.as_mut().unwrap().provider = Some(Provider::Vibe);
+        let output = text(&vibe);
+        assert!(!output.contains("hint:"), "{state:?} vibe: {output}");
     }
 
-    let mut exited_omp = login();
-    let holder = exited_omp.holder.as_mut().unwrap();
+    let mut exited_vibe = login();
+    let holder = exited_vibe.holder.as_mut().unwrap();
     holder.state = Standing::Exited;
-    holder.provider = Some(Provider::Omp);
+    holder.provider = Some(Provider::Vibe);
     assert!(
-        !text(&exited_omp).contains("hint:"),
+        !text(&exited_vibe).contains("hint:"),
         "{}",
-        text(&exited_omp)
+        text(&exited_vibe)
     );
 }
 

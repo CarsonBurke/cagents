@@ -352,6 +352,28 @@ fn everything_shown_is_committed_and_nothing_twice() {
 }
 
 #[test]
+fn a_repository_inside_the_checkout_is_not_committed() {
+    let mut desk = Desk::new();
+    let inside = ".claude/worktrees/aside";
+    git(
+        desk.root(),
+        &["worktree", "add", "--quiet", "--detach", inside],
+    );
+    assert!(desk.next().commit.is_none(), "there is nothing else");
+
+    desk.computer.write("notes.md", "Digits\n");
+    let offer = desk.next().commit.unwrap();
+    assert_eq!(names(&offer.files), ["notes.md"]);
+
+    let done = desk.commit(&offer.seen, false).unwrap();
+
+    assert_eq!(done, "Committed 1 file to feature.");
+    let committed = git(desk.root(), &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(!committed.contains(inside), "{committed}");
+    assert!(desk.next().commit.is_none());
+}
+
+#[test]
 fn what_is_staged_can_be_committed_alone() {
     let mut desk = Desk::new();
     desk.computer.write("count", "1\n2\n3\n");

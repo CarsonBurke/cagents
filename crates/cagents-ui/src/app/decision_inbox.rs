@@ -1337,7 +1337,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::agent::Provider;
     use crate::app::chat_ui::{Action as ChatAction, AnswerSubmission, Target};
@@ -1356,7 +1356,12 @@ mod tests {
         }
     }
 
-    fn sample_request(kind: RequestKind, id: &str, title: &str, description: &str) -> Request {
+    pub(in crate::app) fn sample_request(
+        kind: RequestKind,
+        id: &str,
+        title: &str,
+        description: &str,
+    ) -> Request {
         let actions = match kind {
             RequestKind::Approval => vec![
                 Choice {

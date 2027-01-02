@@ -476,9 +476,9 @@ pub(super) fn model_catalog(
                         .iter()
                         .find(|registered| registered.key == key)
                 });
-                let observed_email = entry
-                    .and_then(|e| e.identity.as_ref())
-                    .and_then(|id| id.email.as_deref())
+                let observed = entry.and_then(|e| e.identity.as_ref());
+                let observed_address = observed
+                    .and_then(|id| id.address())
                     .filter(|s| !s.is_empty());
                 let registered_email = registered
                     .and_then(|r| r.identity().email)
@@ -486,8 +486,9 @@ pub(super) fn model_catalog(
                 let name = registry
                     .label(account)
                     .map(str::to_owned)
-                    .or_else(|| observed_email.map(str::to_owned))
+                    .or_else(|| observed_address.map(str::to_owned))
                     .or(registered_email)
+                    .or_else(|| observed?.short_services())
                     .unwrap_or_else(|| {
                         if account.is_system() {
                             "system login".into()

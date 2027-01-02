@@ -499,7 +499,7 @@ fn a_run_that_could_not_be_read_is_tried_again_by_its_own_button() {
 
     let names = |state: &State| {
         let mut names = buttons(state, 900.0);
-        names.retain(|(name, _)| name == "Try again" || name == "Retry");
+        names.retain(|(name, _)| name == "Try again");
         names
     };
     let once = [("Try again".to_owned(), true)];
@@ -581,7 +581,7 @@ fn a_run_that_could_not_be_read_is_tried_again_by_its_own_button() {
     fail_read(&mut state, "offline");
     state.update(Action::AllHistory);
     fail_read(&mut state, "offline");
-    assert_eq!(names(&state), [("Retry".to_owned(), true)]);
+    assert_eq!(names(&state), [("Try again".to_owned(), true)]);
 }
 
 #[test]
@@ -634,10 +634,12 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             id: existing.definition.agent.account.clone().unwrap(),
             provider: Provider::Claude,
             new_chats: false,
+            left: None,
         };
         let target = TargetChoice {
             project: "Fixture".into(),
             label: "Original target".into(),
+            main: true,
             target: existing.definition.agent.target.clone(),
             defaults: BTreeMap::new(),
             own: BTreeSet::new(),
@@ -794,7 +796,8 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
     // Only a run started by hand can wait while the automation is paused.
     state.rows[0].enabled = false;
     let row = &state.rows[0];
-    let facts = cagents_ui_kit::bot::facts(row, &Calendar::now());
+    let standing = cagents_ui_kit::bot::Standing::of(row, Default::default(), None);
+    let facts = cagents_ui_kit::bot::facts(row, &standing, &Calendar::now());
     assert!(
         facts.contains("Waiting for usage · Started by hand"),
         "{facts}"
@@ -812,12 +815,19 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
 /// finds each of them.
 #[test]
 fn a_row_counts_its_other_triggers_and_is_found_by_each() {
-    use cagents_ui_kit::bot::{Query, facts, trigger_words};
+    use cagents_ui_kit::bot::{Query, Standing, facts, trigger_words};
     let mut bot = automation();
     bot.definition.when = When::PullRequestMerged {
         scope: PromptScope::Everywhere,
     };
-    let said = |bot: &Automation| facts(&bot.summary(None), &Calendar::now());
+    let said = |bot: &Automation| {
+        let row = bot.summary(None);
+        facts(
+            &row,
+            &Standing::of(&row, Default::default(), None),
+            &Calendar::now(),
+        )
+    };
     assert!(said(&bot).ends_with("When a pull request merges"));
     bot.definition.bot.extra_triggers = vec![When::PermissionPrompt {
         scope: PromptScope::Everywhere,
@@ -3478,6 +3488,7 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
         vec![TargetChoice {
             project: "Fixture".into(),
             label: "Fixture".into(),
+            main: true,
             target: agent.target.clone(),
             defaults: BTreeMap::new(),
             own: BTreeSet::new(),
@@ -3488,6 +3499,7 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
             provider: Provider::Codex,
             id: agent.account.clone().unwrap(),
             new_chats: false,
+            left: None,
         }],
         models(),
     );
@@ -3512,6 +3524,7 @@ fn the_models_offered_are_the_accounts_own() {
         provider: Provider::Codex,
         id: own.clone(),
         new_chats: false,
+        left: None,
     });
     let mut models = models();
     let latest = models.latest[&Provider::Codex].clone();
@@ -3526,15 +3539,14 @@ fn the_models_offered_are_the_accounts_own() {
     };
     assert_eq!(offered(&state), (3, false), "its own list isn't known");
 
-    let codex = provider_index(Provider::Codex).unwrap();
     let other = state.accounts.len() - 1;
-    state.update(Action::Agent(codex, DraftAccount::Listed(other)));
+    state.update(Action::Account(DraftAccount::Listed(other)));
     assert_eq!(offered(&state), (1, true));
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.launch.model, "sol");
     assert_eq!(saved_effort(&state).unwrap().as_deref(), Some("xhigh"));
 
-    state.update(Action::Agent(codex, DraftAccount::Auto));
+    state.update(Action::Account(DraftAccount::Auto));
     assert_eq!(offered(&state), (3, false));
     state.models.accounts.insert(project, latest[1..].to_vec());
     assert_eq!(offered(&state), (2, false));
@@ -3552,7 +3564,7 @@ fn a_new_automation_needs_only_its_instructions_and_name() {
     let (mut state, _) = editing(None, None);
     state.update(Action::CancelEdit);
     state.update(Action::New);
-    state.update(Action::Agent(1, DraftAccount::Auto));
+    state.update(Action::Agent(1));
     state.update(Action::Field(Field::Name, "Daily review".into()));
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -3663,7 +3675,7 @@ fn a_new_automation_is_named_from_its_instructions_unless_one_is_typed() {
     let (mut state, _) = editing(None, None);
     state.update(Action::CancelEdit);
     state.update(Action::New);
-    state.update(Action::Agent(1, DraftAccount::Auto));
+    state.update(Action::Agent(1));
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     let save = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
@@ -3687,17 +3699,18 @@ fn the_form_keeps_one_order_at_any_width() {
     let (state, _) = editing(None, None);
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
-        let rows = ["Name", "Trigger", "Project", "Account", "Model"].map(|row| outline.text(row));
-        let [instructions, agent] = ["Instructions", "Agent"].map(|title| outline.text(title));
+        let rows = ["Name", "Trigger", "Project", "Agent", "Account", "Model"]
+            .map(|row| outline.text(row));
+        let [instructions, runs] = ["Instructions", "How it runs"].map(|title| outline.text(title));
         assert!(
             rows.is_sorted_by(|above, below| above.y < below.y && above.x == below.x),
             "{width}"
         );
         assert!(
-            rows[2].y < instructions.y && instructions.y < agent.y,
+            rows[2].y < instructions.y && instructions.y < runs.y,
             "{width}"
         );
-        assert!(agent.y < rows[3].y && agent.x == instructions.x, "{width}");
+        assert!(runs.y < rows[3].y && runs.x == instructions.x, "{width}");
     }
 }
 
@@ -3729,6 +3742,7 @@ fn a_new_automation_shows_every_setting() {
         vec![TargetChoice {
             project: "Fixture".into(),
             label: "Fixture".into(),
+            main: true,
             target: automation().definition.agent.target,
             defaults: BTreeMap::new(),
             own: BTreeSet::new(),
@@ -3739,6 +3753,7 @@ fn a_new_automation_shows_every_setting() {
             provider: Provider::Claude,
             id: crate::account::Account::system(Provider::Claude).id(),
             new_chats: false,
+            left: None,
         }],
         Models::default(),
     );
@@ -3754,17 +3769,19 @@ fn a_new_automation_shows_every_setting() {
         "Name",
         "Trigger",
         "Repeats",
-        "Time",
-        "Timezone",
         "Project",
         "Instructions",
-        "Account",
+        "Agent",
         "Model",
         "Permissions",
         "Keep the same chat for",
         "If it fails, the agent isn’t started.",
     ] {
         assert!(shows(&state, label), "{label}");
+    }
+    // What is as anyone would have it, or has one choice, goes without saying.
+    for label in ["Time", "Timezone", "Worktree", "Account"] {
+        assert!(!shows(&state, label), "{label}");
     }
     // The title is the name it will have.
     state.update(Action::Field(Field::Name, "Morning review".into()));
@@ -3780,33 +3797,189 @@ fn a_new_automation_shows_every_setting() {
     }
 }
 
-/// The agent and its account are one choice: any of an agent's accounts, or
-/// one of them. An account that is gone is none of them.
+/// Each agent is offered once, and one turned off only to a bot saved on it.
+/// An account that is gone is none of its agent's, and the row says so.
 #[test]
-fn an_agent_is_chosen_with_its_account() {
+fn an_agent_is_chosen_apart_from_its_account() {
     let work = account("Work", Provider::Claude);
     let mut selected = automation();
+    selected.definition.agent.provider = Provider::Claude;
     selected.definition.agent.account = Some(account("Gone", Provider::Claude).id);
     let mut state = State {
         selected: Some(selected),
+        turned_off: BTreeSet::from([Provider::Claude, Provider::Codex]),
         ..State::default()
     };
     state.set_choices(Vec::new(), vec![work], Models::default());
     state.update(Action::Edit);
-    let turned_off = BTreeSet::from([Provider::Codex]);
-    let draft = state.draft.as_ref().unwrap();
-    let (names, choices): (Vec<_>, Vec<_>) = draft.agent_choices(&turned_off).into_iter().unzip();
-    // Their icon says whose each is.
-    assert_eq!(names[..2], [AUTO, "Work"]);
-    let of = |provider: Provider| {
-        let index = provider_index(provider).unwrap();
-        choices.iter().filter(|(of, _)| *of == index).count()
+    let claude = provider_index(Provider::Claude).unwrap();
+    let omp = provider_index(Provider::Omp).unwrap();
+    let offered = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.offered_providers(&state.turned_off)
     };
-    // One without accounts listed has only that, and one turned off nothing.
-    assert_eq!((of(Provider::Omp), of(Provider::Codex)), (1, 0));
-    assert!(!choices.contains(&(draft.provider, draft.account)));
-    Outline::of(&state, 1200.0, 2400.0)
-        .text("The account it was saved with is no longer listed. Choose another.");
+    let expected: Vec<_> = (0..AUTOMATION_PROVIDERS.len())
+        .filter(|index| AUTOMATION_PROVIDERS[*index] != Provider::Codex)
+        .collect();
+    assert_eq!(offered(&state), expected);
+    let accounts = |state: &State| state.draft.as_ref().unwrap().account_choices();
+    assert_eq!(
+        accounts(&state),
+        Some(vec![DraftAccount::Auto, DraftAccount::Listed(0)])
+    );
+    const GONE: &str = "The account it was saved with is no longer listed. Choose another.";
+    let outline = Outline::of(&state, 1200.0, 2400.0);
+    assert!(outline.text("Account").y < outline.text(GONE).y);
+    assert!(outline.text(GONE).y < outline.text("Model").y);
+
+    // Another agent has none to choose among, and leaves the way back.
+    state.update(Action::Agent(omp));
+    assert_eq!(accounts(&state), None);
+    assert_eq!(offered(&state), expected);
+    assert!(!Outline::of(&state, 1200.0, 2400.0).says("Account"));
+    state.update(Action::Agent(claude));
+    assert_eq!(selected_account(&state), "Gone");
+    assert!(!state.draft.as_ref().unwrap().dirty());
+}
+
+/// A bot kept to its agent's only account can be let go of it, and be kept to
+/// it again. One that never was has nothing to choose.
+#[test]
+fn an_only_account_is_a_choice_to_a_bot_kept_to_it() {
+    let (mut state, existing) = editing(None, None);
+    let offers = |state: &State| Outline::of(state, 1200.0, 2400.0).says("Account");
+    assert!(offers(&state));
+    state.update(Action::Account(DraftAccount::Auto));
+    assert!(offers(&state));
+    state.update(Action::Account(DraftAccount::Listed(0)));
+    assert_eq!(selected_account(&state), "Codex");
+
+    let mut selected = existing;
+    selected.definition.agent.account = None;
+    state.selected = Some(selected);
+    state.draft = None;
+    state.update(Action::Edit);
+    assert!(!offers(&state));
+}
+
+/// Another agent starts on Auto, with what it has in common with the one
+/// before. Going back before saving finds everything as it was.
+#[test]
+fn an_agent_left_and_returned_to_keeps_what_was_chosen() {
+    let (mut state, _) = editing(Some("sol"), Some("xhigh"));
+    let [codex, claude, antigravity] = [Provider::Codex, Provider::Claude, Provider::Antigravity]
+        .map(|agent| provider_index(agent).unwrap());
+    let listed = &state.models.latest[&Provider::Codex];
+    let (luna, mut sol) = (listed[0].clone(), listed[1].clone());
+    sol.reasoning = vec!["medium".into()];
+    state.models.latest.insert(Provider::Claude, vec![luna]);
+    state.models.latest.insert(Provider::Antigravity, vec![sol]);
+    let chosen = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        let (model, effort) = (draft.launch.model(), draft.launch.effort.clone());
+        (model, effort, draft.permission.clone(), draft.account)
+    };
+    let nothing = (None, None, String::new(), DraftAccount::Auto);
+    state.update(Action::Permission(3));
+    let before = chosen(&state);
+    assert_eq!(before.0.as_deref(), Some("sol"));
+    assert!(!before.2.is_empty() && before.3 == DraftAccount::Listed(0));
+
+    // The model this one lists too, without an effort it lacks.
+    state.update(Action::Agent(antigravity));
+    assert_eq!(
+        chosen(&state),
+        (Some("sol".into()), None, String::new(), DraftAccount::Auto)
+    );
+    // This one lists no such model.
+    state.update(Action::Agent(codex));
+    state.update(Action::Agent(claude));
+    assert_eq!(chosen(&state), nothing);
+    state.update(Action::Model(ModelChoice::Listed("luna".into())));
+    state.update(Action::Effort(Some("high".into())));
+    let there = chosen(&state);
+
+    state.update(Action::Agent(codex));
+    assert_eq!(chosen(&state), before);
+    state.update(Action::Permission(0));
+    let draft = state.draft.as_ref().unwrap();
+    assert!(!draft.dirty() && draft.account_chosen == draft.saved.as_ref().unwrap().account_chosen);
+    // An effort goes along where the model there has it.
+    state.update(Action::Model(ModelChoice::Listed("luna".into())));
+    state.update(Action::Effort(Some("medium".into())));
+    state.update(Action::Agent(claude));
+    assert_eq!(chosen(&state), there);
+
+    // Left unsaved there, what it was saved with still waits.
+    let left = state.unsent();
+    state.restore_unsent(left);
+    state.draft = None;
+    state.update(Action::Edit);
+    assert_eq!(chosen(&state), there);
+    state.update(Action::Agent(codex));
+    assert_eq!(
+        chosen(&state),
+        (
+            Some("sol".into()),
+            Some("xhigh".into()),
+            String::new(),
+            DraftAccount::Listed(0)
+        )
+    );
+}
+
+/// What an agent only came with isn't chosen for it: it comes again with what
+/// the one before has by then.
+#[test]
+fn an_agent_only_looked_at_is_new_again() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    let [codex, claude] =
+        [Provider::Codex, Provider::Claude].map(|agent| provider_index(agent).unwrap());
+    let permit = |state: &mut State, mode: &str| {
+        let choices = state.draft.as_ref().unwrap().permission_choices();
+        let index = choices.iter().position(|choice| choice == mode).unwrap();
+        state.update(Action::Permission(index));
+    };
+    let permission = |state: &State| state.draft.as_ref().unwrap().permission.clone();
+    state.update(Action::Agent(codex));
+    permit(&mut state, "never/danger-full-access");
+    // People see one name for it on both.
+    state.update(Action::Agent(claude));
+    assert_eq!(permission(&state), "bypassPermissions");
+    state.update(Action::Agent(codex));
+    permit(&mut state, "never/read-only");
+    state.update(Action::Agent(claude));
+    assert_eq!(permission(&state), "");
+    permit(&mut state, "plan");
+    state.update(Action::Agent(codex));
+    assert_eq!(permission(&state), "never/read-only");
+    state.update(Action::Agent(claude));
+    assert_eq!(permission(&state), "plan");
+}
+
+/// The account menu says what each account has left now, rather than when the
+/// form opened.
+#[test]
+fn an_account_is_offered_with_what_it_has_left() {
+    let (mut state, _) = editing(None, None);
+    let shown = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.account_options(&draft.account_choices().unwrap(), &state.accounts)
+    };
+    let names = vec![AUTO.to_owned(), "Codex".to_owned()];
+    assert_eq!(
+        shown(&state),
+        (names.clone(), vec![String::new(), String::new()])
+    );
+    let mut accounts = state.accounts.clone();
+    accounts[0].left = Some("Weekly: 43% left".into());
+    state.set_labels(accounts, true);
+    assert_eq!(
+        shown(&state),
+        (names, vec![String::new(), "Weekly: 43% left".into()])
+    );
 }
 
 /// The default may name another provider than the one chosen since, whose
@@ -4015,10 +4188,7 @@ fn efforts_follow_the_models_the_composer_lists() {
     state.update(Action::Field(Field::Model, String::new()));
     assert!(state.draft.as_ref().unwrap().launch.custom);
     // Model IDs and efforts belong to the provider they were chosen for.
-    state.update(Action::Agent(
-        provider_index(Provider::Claude).unwrap(),
-        DraftAccount::Auto,
-    ));
+    state.update(Action::Agent(provider_index(Provider::Claude).unwrap()));
     let draft = state.draft.as_ref().unwrap();
     assert!(draft.launch.model.is_empty() && draft.launch.effort.is_none());
 }
@@ -4053,10 +4223,7 @@ fn choosing_default_again_keeps_its_effort() {
     state.update(Action::Model(ModelChoice::Default));
     assert_eq!(saved_effort(&state), Ok(Some("high".into())));
     // The effort belongs to one provider all the same.
-    state.update(Action::Agent(
-        provider_index(Provider::Claude).unwrap(),
-        DraftAccount::Auto,
-    ));
+    state.update(Action::Agent(provider_index(Provider::Claude).unwrap()));
     assert_eq!(saved_effort(&state), Ok(None));
 }
 
@@ -4086,19 +4253,18 @@ fn an_effort_kept_from_another_account_is_checked_on_the_new_one() {
     state.set_choices(state.targets.clone(), accounts, models());
     state.draft = None;
     state.update(Action::Edit);
-    let codex = provider_index(Provider::Codex).unwrap();
     assert_eq!(saved_effort(&state), Ok(Some("low".into())));
 
     for account in [DraftAccount::Listed(1), DraftAccount::Auto] {
-        state.update(Action::Agent(codex, account));
+        state.update(Action::Account(account));
         let error = saved_effort(&state).unwrap_err();
         assert!(error.contains("SOL doesn’t offer Low"), "{error}");
         // Its own account again keeps it.
-        state.update(Action::Agent(codex, DraftAccount::Listed(0)));
+        state.update(Action::Account(DraftAccount::Listed(0)));
         assert_eq!(saved_effort(&state), Ok(Some("low".into())));
     }
 
-    state.update(Action::Agent(codex, DraftAccount::Listed(1)));
+    state.update(Action::Account(DraftAccount::Listed(1)));
     state.update(Action::Effort(Some("medium".into())));
     assert_eq!(saved_effort(&state), Ok(Some("medium".into())));
 }
@@ -4139,12 +4305,11 @@ fn another_worktree_of_the_project_keeps_the_saved_effort() {
 #[test]
 fn auto_says_which_account_runs_use() {
     let (mut state, _) = editing(None, None);
-    let codex = provider_index(Provider::Codex).unwrap();
     let says = |state: &mut State, targets: Vec<TargetChoice>, accounts: Vec<AccountChoice>| {
         state.set_choices(targets, accounts, models());
         state.draft = None;
         state.update(Action::Edit);
-        state.update(Action::Agent(codex, DraftAccount::Auto));
+        state.update(Action::Account(DraftAccount::Auto));
         state.draft.as_ref().unwrap().auto_account()
     };
     let mut targets = state.targets.clone();
@@ -4279,10 +4444,7 @@ fn a_form_asks_for_the_models_it_offers() {
     let account = existing.definition.agent.account.clone();
     assert_eq!(state.models_to_read(), Some((Provider::Codex, account)));
     assert_eq!(state.models_to_read(), None);
-    state.update(Action::Agent(
-        provider_index(Provider::Claude).unwrap(),
-        DraftAccount::Auto,
-    ));
+    state.update(Action::Agent(provider_index(Provider::Claude).unwrap()));
     assert_eq!(state.models_to_read(), Some((Provider::Claude, None)));
     state.draft = None;
     assert_eq!(state.models_to_read(), None);
@@ -4298,6 +4460,7 @@ fn account(label: &str, provider: Provider) -> AccountChoice {
             .parse()
             .unwrap(),
         new_chats: false,
+        left: None,
     }
 }
 
@@ -4345,6 +4508,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     let target = TargetChoice {
         project: "Fixture".into(),
         label: "Work project".into(),
+        main: true,
         target: automation().definition.agent.target,
         defaults: BTreeMap::new(),
         own: BTreeSet::new(),
@@ -4366,21 +4530,17 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     };
     assert_eq!(selected_account(&state), AUTO);
     assert_eq!(saved(&state), None);
-    state.update(Action::Agent(0, DraftAccount::Listed(2)));
+    state.update(Action::Account(DraftAccount::Listed(2)));
     assert_eq!(selected_account(&state), "Personal");
     assert_eq!(saved(&state), Some(personal.id));
-    state.update(Action::Agent(
-        provider_index(Provider::Codex).unwrap(),
-        DraftAccount::Auto,
-    ));
+    state.update(Action::Agent(provider_index(Provider::Codex).unwrap()));
     assert_eq!(selected_account(&state), AUTO);
-    let index = provider_index(Provider::Codex).unwrap();
-    state.update(Action::Agent(index, DraftAccount::Listed(0)));
+    state.update(Action::Account(DraftAccount::Listed(0)));
     assert_eq!(selected_account(&state), "Codex");
     // One of another agent's is no choice.
-    state.update(Action::Agent(index, DraftAccount::Listed(1)));
+    state.update(Action::Account(DraftAccount::Listed(1)));
     assert_eq!(selected_account(&state), "Codex");
-    state.update(Action::Agent(index, DraftAccount::Auto));
+    state.update(Action::Account(DraftAccount::Auto));
     assert_eq!(selected_account(&state), AUTO);
 }
 
@@ -4389,33 +4549,128 @@ fn a_new_automation_starts_in_the_system_timezone() {
     let mut state = State::default();
     state.update(Action::New);
     let timezone = &state.draft.as_ref().unwrap().timezone;
-    assert_eq!(
-        Some(timezone),
-        crate::automations::schedule::system_timezone()
-            .or_else(|| Some("UTC".into()))
-            .as_ref()
-    );
+    assert_eq!(*timezone, own_timezone());
+    if let Some(named) = crate::automations::schedule::system_timezone() {
+        assert_eq!(*timezone, named);
+    }
 }
 
+/// Nowhere else keeps its clock, so it isn't that of the computer testing.
+const ELSEWHERE: &str = "Pacific/Kiritimati";
+
+/// A bot goes on by the clock it was saved with, which the form shows with the
+/// way back to this computer's. One on this computer's has nothing to choose.
 #[test]
-fn timezones_are_found_by_city_before_any_other_part() {
-    assert_eq!(timezone_matches("vancouver", 6), ["America/Vancouver"]);
-    assert_eq!(timezone_matches("New york", 1), ["America/New_York"]);
-    let europe = timezone_matches("europe/", 6);
-    assert_eq!(europe.len(), 6);
-    assert!(europe.iter().all(|name| name.starts_with("Europe/")));
-    // A city match ranks before a name that only contains the query.
-    let city = |name: &str| name.rsplit('/').next().unwrap().to_lowercase();
-    let ho = timezone_matches("ho", 200);
-    let first_other = ho.iter().position(|name| !city(name).starts_with("ho"));
-    assert!(first_other.is_some_and(|index| index > 0));
-    assert!(
-        ho[first_other.unwrap()..]
+fn a_timezone_is_shown_only_where_it_is_not_this_computers() {
+    let shown = |state: &State| {
+        Outline::of(state, 900.0, 2400.0)
+            .texts
             .iter()
-            .all(|name| !city(name).starts_with("ho"))
+            .any(|(text, _)| text == "Timezone")
+    };
+    let zone = |state: &State| state.draft.as_ref().unwrap().schedule().unwrap().timezone;
+    let saved_in = |zone: &str| {
+        let mut saved = placed(
+            automation().definition.when,
+            Some(atlas_and_notes()[0].target.clone()),
+        );
+        saved.definition.when.schedule_mut().unwrap().timezone = zone.into();
+        saved
+    };
+    assert!(!shown(&editing_placed(&saved_in(&own_timezone()))));
+
+    let saved = saved_in(ELSEWHERE);
+    let mut state = editing_placed(&saved);
+    assert!(shown(&state) && !state.draft_dirty());
+    assert_eq!(zone(&state), ELSEWHERE);
+    assert_eq!(
+        state.draft.as_ref().unwrap().timezone_choices(),
+        [own_timezone(), ELSEWHERE.to_owned()]
     );
-    assert!(timezone_matches("", 6).is_empty());
-    assert!(timezone_matches("Mars", 6).is_empty());
+    state.update(Action::Field(Field::Timezone, own_timezone()));
+    assert_eq!(zone(&state), own_timezone());
+    assert!(shown(&state), "it can be taken back");
+
+    // So can one left in the form as the window went.
+    let left = state.unsent();
+    let mut back = editing_placed(&saved);
+    back.update(Action::CancelEdit);
+    back.restore_unsent(left);
+    back.update(Action::Edit);
+    assert_eq!(zone(&back), own_timezone());
+    assert!(shown(&back));
+    back.update(Action::Field(Field::Timezone, ELSEWHERE.into()));
+    assert!(!back.draft_dirty());
+
+    // A copy keeps the clock too.
+    let mut copy = editing_placed(&saved);
+    copy.update(Action::CancelEdit);
+    copy.update(Action::Duplicate);
+    assert_eq!(zone(&copy), ELSEWHERE);
+    assert!(shown(&copy));
+}
+
+/// Zones that go by one clock are one to a person; two that only agree today
+/// are not.
+#[test]
+fn zones_are_the_same_while_their_clocks_are() {
+    assert!(same_clock("America/Toronto", "America/New_York"));
+    assert!(same_clock("etc/utc", "UTC"));
+    assert!(!same_clock("UTC", "Europe/London"));
+    assert!(!same_clock("UTC", ELSEWHERE));
+    assert!(!same_clock("UTC", "Vancouver"));
+
+    // A computer whose clock has no name goes by one that has.
+    let unnamed = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    let like_it = named_like(&unnamed).unwrap();
+    assert!(same_clock(&like_it, "America/New_York"), "{like_it}");
+    let unnamed = jiff::tz::TimeZone::posix("XXX0").unwrap();
+    assert_eq!(named_like(&unnamed).as_deref(), Some("UTC"));
+}
+
+/// How often and when are one row, whatever the repeat: each control has its
+/// name and follows the last, and none is cut in a narrow pane.
+#[test]
+fn the_repeat_and_its_time_share_a_row() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    for (repeat, controls) in [
+        (0, &["Repeats", "Minutes past the hour"][..]),
+        (1, &["Repeats", "Time"]),
+        (2, &["Repeats", "Time"]),
+        (3, &["Repeats", "Day", "Time"]),
+        (4, &["Repeats", "Cron"]),
+    ] {
+        let (mut state, _) = editing(None, None);
+        state.update(Action::Schedule(repeat));
+        let laid = |width: f32| {
+            let named = control_bounds(state.view(), width);
+            controls
+                .iter()
+                .map(|control| {
+                    let place = named.iter().position(|(name, _)| name == control);
+                    let place = place.unwrap_or_else(|| panic!("{control} in {named:?}"));
+                    (place, named[place].1)
+                })
+                .collect::<Vec<_>>()
+        };
+        let wide = laid(900.0);
+        assert!(wide.is_sorted_by(|(before, left), (after, right)| {
+            before < after
+                && left.x + left.width < right.x
+                && (left.center_y() - right.center_y()).abs() < 1.0
+        }));
+        for width in [300.0, 360.0, 420.0] {
+            let narrow = laid(width);
+            for ((_, bounds), (_, whole)) in narrow.iter().zip(&wide) {
+                assert!(
+                    (bounds.width - whole.width).abs() < 0.5
+                        && (bounds.height - whole.height).abs() < 0.5,
+                    "{controls:?} at {width}: {bounds:?}, not {whole:?}"
+                );
+                assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width);
+            }
+        }
+    }
 }
 
 #[test]
@@ -4425,6 +4680,12 @@ fn an_unknown_timezone_is_refused_before_the_daemon_sees_it() {
     let draft = state.draft.as_ref().unwrap();
     let error = draft.definition(&state.models, &[]).unwrap_err();
     assert!(error.contains("\"Vancouver\""), "{error}");
+    // Its own row says so, and the schedule's still says what is wrong there.
+    assert_eq!(draft.next_run(), "");
+    state.update(Action::Field(Field::Time, "9:3".into()));
+    let time = state.draft.as_ref().unwrap().next_run();
+    assert!(time.starts_with("Enter a time"), "{time}");
+    state.update(Action::Field(Field::Time, "9:30".into()));
     state.update(Action::Field(Field::Timezone, "america/vancouver".into()));
     let saved = state
         .draft
@@ -4560,6 +4821,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
             vec![TargetChoice {
                 project: "Fixture".into(),
                 label: "Fixture".into(),
+                main: true,
                 target: Target {
                     directory: "/elsewhere".into(),
                     ..existing.definition.agent.target.clone()
@@ -4573,6 +4835,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
                 provider: Provider::Codex,
                 id: saved.clone(),
                 new_chats: false,
+                left: None,
             }],
             models(),
         );
@@ -4598,10 +4861,10 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
     assert!(!chosen(&state));
     // The one it already names.
     let draft = state.draft.as_ref().unwrap();
-    let (provider, named) = (draft.provider, draft.account);
-    state.update(Action::Agent(provider, named));
+    let named = draft.account;
+    state.update(Action::Account(named));
     assert!(chosen(&state) && !says(&state, MOVES));
-    state.update(Action::Agent(provider, DraftAccount::Auto));
+    state.update(Action::Account(DraftAccount::Auto));
     assert!(!chosen(&state));
 }
 
@@ -5868,7 +6131,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
     };
     receive_list(&mut state, sequence, rows[..PAGE].to_vec());
     state.update(Action::New);
-    state.update(Action::Agent(1, DraftAccount::Auto));
+    state.update(Action::Agent(1));
     state.update(Action::Field(Field::Name, "Saved outlier".into()));
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -8200,7 +8463,7 @@ fn writing_new() -> State {
     state.update(Action::CancelEdit);
     state.selected = None;
     state.update(Action::New);
-    state.update(Action::Agent(1, DraftAccount::Auto));
+    state.update(Action::Agent(1));
     state.update(Action::Field(Field::Name, "Daily review".into()));
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -8640,11 +8903,12 @@ fn permissions_are_chosen_from_those_the_agent_has() {
     Outline::of(&state, 900.0, 1600.0)
         .text("Skip approval checks. A run never stops for approval.");
 
-    state.update(Action::Agent(
-        provider_index(Provider::Claude).unwrap(),
-        DraftAccount::Auto,
-    ));
-    assert_eq!(saved(&state), None, "Codex's name means nothing to Claude");
+    state.update(Action::Agent(provider_index(Provider::Claude).unwrap()));
+    assert_eq!(
+        saved(&state).as_deref(),
+        Some("bypassPermissions"),
+        "what Claude calls the same permissions"
+    );
     // One that answers prompts runs in the mode the person chose for it, as any
     // other does.
     let accept_edits = state
@@ -8658,10 +8922,7 @@ fn permissions_are_chosen_from_those_the_agent_has() {
     state.update(Action::Permission(accept_edits));
     for chosen in [Provider::Claude, Provider::Antigravity] {
         if chosen != Provider::Claude {
-            state.update(Action::Agent(
-                provider_index(chosen).unwrap(),
-                DraftAccount::Auto,
-            ));
+            state.update(Action::Agent(provider_index(chosen).unwrap()));
         }
         let before = saved(&state);
         state.update(Action::Trigger(PERMISSION_PROMPT));
@@ -8701,6 +8962,7 @@ fn atlas_and_notes() -> Vec<TargetChoice> {
     .map(|(project, label, directory)| TargetChoice {
         project: project.into(),
         label: label.into(),
+        main: label == "Main checkout",
         target: Target {
             repository: format!("/{project}").into(),
             directory: directory.into(),
@@ -8823,8 +9085,8 @@ fn an_automation_opened_and_saved_unchanged_stays_as_it_was() {
         for (_, other) in places {
             state.update(Action::Place(other));
             state.update(Action::Place(place));
-            if let (Place::Project(_), Some(checkout)) = (place, checkout) {
-                state.update(Action::Target(checkout));
+            if let Place::Project(_) = place {
+                assert_eq!(state.draft.as_ref().unwrap().target, checkout);
             }
             unchanged(&state, "chosen again");
         }
@@ -8905,10 +9167,10 @@ fn the_place_chosen_sets_scope_project_and_folder_together() {
     }
 }
 
-/// An agent with no work in one is asked for no worktree, but one whose worktree
-/// was removed can be given another.
+/// A bot in its project's main checkout is asked for no worktree, and neither is
+/// an agent with no work in one, unless its own was removed.
 #[test]
-fn a_permission_reviewer_chooses_a_worktree_only_when_its_own_is_gone() {
+fn a_worktree_is_shown_only_where_runs_leave_the_main_checkout() {
     let shown = |directory: &str, when: When| {
         let mut target = atlas_and_notes()[0].target.clone();
         target.directory = directory.into();
@@ -8920,8 +9182,83 @@ fn a_permission_reviewer_chooses_a_worktree_only_when_its_own_is_gone() {
     let [prompts, merges, queue] = watching(PromptScope::Project);
     assert!(!shown("/worktrees/export", prompts.clone()));
     assert!(shown("/worktrees/removed", prompts));
-    assert!(shown("/atlas", merges));
-    assert!(shown("/atlas", queue));
+    for when in [merges, queue, automation().definition.when] {
+        assert!(!shown("/atlas", when.clone()));
+        assert!(shown("/worktrees/export", when.clone()));
+        assert!(shown("/worktrees/removed", when));
+    }
+}
+
+/// A bot saved in another checkout stays there until someone moves it to the
+/// main one, and can be moved back.
+#[test]
+fn a_bot_saved_in_a_worktree_is_offered_that_and_the_main_checkout() {
+    for directory in ["/worktrees/export", "/worktrees/removed"] {
+        let mut target = atlas_and_notes()[0].target.clone();
+        target.directory = directory.into();
+        let saved = placed(automation().definition.when, Some(target));
+        let mut state = editing_placed(&saved);
+        let sent = |state: &State| {
+            let draft = state.draft.as_ref().unwrap();
+            let sent = draft.definition(&state.models, &[]).unwrap();
+            sent.agent.target.directory
+        };
+        let draft = state.draft.as_ref().unwrap();
+        let own = draft.target.unwrap();
+        assert_eq!(draft.checkout_choices(), [0, own]);
+        state.update(Action::Target(0));
+        assert_eq!(sent(&state), std::path::Path::new("/atlas"));
+        assert_eq!(state.draft.as_ref().unwrap().checkout_choices(), [0, own]);
+        assert!(Outline::of(&state, 900.0, 2400.0).says("Worktree"));
+        state.update(Action::Target(own));
+        assert_eq!(sent(&state), std::path::Path::new(directory));
+        assert!(!state.draft_dirty());
+    }
+}
+
+/// Without a main checkout none is the one that goes without saying.
+#[test]
+fn a_project_without_a_main_checkout_offers_them_all() {
+    let mut targets = atlas_and_notes();
+    for target in &mut targets {
+        target.main = false;
+    }
+    let mut state = State::default();
+    state.set_choices(targets, Vec::new(), Models::default());
+    state.update(Action::New);
+    assert_eq!(state.draft.as_ref().unwrap().checkout_choices(), [0, 1]);
+    assert!(Outline::of(&state, 900.0, 2400.0).says("Worktree"));
+}
+
+/// Where runs change the person's own files, the form says so beside the
+/// project, or beside the checkout where that is shown.
+#[test]
+fn the_form_says_that_runs_work_in_the_main_checkout() {
+    let says = |main: bool, repository: &str| {
+        let mut targets = atlas_and_notes();
+        for target in &mut targets[..2] {
+            target.target.repository = repository.into();
+        }
+        let saved = placed(
+            automation().definition.when,
+            Some(targets[usize::from(!main)].target.clone()),
+        );
+        let mut state = State {
+            selected: Some(saved),
+            ..State::default()
+        };
+        state.set_choices(targets, Vec::new(), Models::default());
+        state.update(Action::Edit);
+        let outline = Outline::of(&state, 900.0, 2400.0);
+        (
+            outline.says("Runs work in its main checkout"),
+            outline.says("Runs work in this checkout"),
+        )
+    };
+    assert_eq!(says(true, "/atlas/.git"), (true, false));
+    assert_eq!(says(false, "/atlas/.git"), (false, true));
+    // A plain folder is the project itself.
+    assert_eq!(says(true, "/atlas"), (false, false));
 }
 
 /// A reviewer of every project, whose place is about to change.
@@ -10498,7 +10835,7 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
         let mut state = open();
         let press = if adds {
             state.update(Action::OpenTriggerForm);
-            assert_eq!(said(&state, triggers::RUNS_COMMAND), 1);
+            assert_eq!(said(&state, &triggers::runs_command(None)), 1);
             state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
             Action::AddTrigger {
                 revision: bot.revision,
@@ -10919,10 +11256,12 @@ fn a_bot_keeps_its_other_triggers_whatever_its_first_one_becomes() {
         id: existing.definition.agent.account.clone().unwrap(),
         provider: Provider::Claude,
         new_chats: false,
+        left: None,
     };
     let target = TargetChoice {
         project: "Fixture".into(),
         label: "Main checkout".into(),
+        main: true,
         target: existing.definition.agent.target.clone(),
         defaults: BTreeMap::new(),
         own: BTreeSet::new(),
@@ -11650,7 +11989,8 @@ fn the_form_refuses_a_trigger_the_bot_has_already() {
 /// things, and where it does those.
 #[test]
 fn the_form_keeps_the_permissions_and_folder_of_a_bot_that_also_answers_prompts() {
-    for bot in scheduled_reviewers() {
+    for mut bot in scheduled_reviewers() {
+        bot.definition.agent.target.directory = "/worktrees/export".into();
         let mut state = editing_placed(&bot);
         let may = "on-request/workspace-write";
         state.draft.as_mut().unwrap().permission = may.into();

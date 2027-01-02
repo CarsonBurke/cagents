@@ -315,6 +315,64 @@ fn a_press_held_on_the_start_page_opens_no_chat_that_arrived_meanwhile() {
     assert_eq!(resumed(&app, &[press, release]), [newer]);
 }
 
+/// The list names a bot's chat by its bot where the chat has no name, which a
+/// permission request it opened with isn't.
+#[test]
+fn a_bots_unnamed_chats_are_listed_by_the_bots_name() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut bot = crate::automation_ui::test_support::automation().summary(None);
+    bot.id = uuid::Uuid::new_v4();
+    bot.name = "Permission reviewer".into();
+    let folder = PathBuf::from(format!("/fixture/bots/{}", bot.id));
+    crate::app::bot_place::tests::list(&mut app, std::slice::from_ref(&bot));
+
+    let heading = "[cagents permission request from session c50f9174]";
+    let named = |title: &str, folder: &Path| {
+        let mut entry = saved(folder);
+        entry.title = title.into();
+        entry.session.launch.session_id = Some("fixture-conversation".into());
+        let row = Row::saved(entry, String::new(), String::new());
+        app.unnamed_row_name(&row).unwrap_or(row.title)
+    };
+    assert_eq!(named(heading, &folder), "Permission reviewer");
+    assert_eq!(named("", &folder), "Permission reviewer");
+    assert_eq!(
+        named("Which tests to allow", &folder),
+        "Which tests to allow"
+    );
+    assert_eq!(
+        named(heading, Path::new("/fixture/project")),
+        crate::workspace_model::NEW_CHAT
+    );
+
+    // So is one its agent lists, and a saved one the agent titles so.
+    let seed = antigravity_seed(&folder);
+    let mut kept = saved(&folder);
+    kept.session = seed.clone();
+    kept.session.launch.session_id = Some(KEPT.into());
+    kept.title = "Earlier".into();
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![kept], vec![seed]),
+    ));
+    assert_eq!(listed_titles(&app), [("Earlier", false)]);
+    let listing = vec![
+        conversation(OUTSIDE, &folder, heading, 40),
+        conversation(KEPT, &folder, heading, 20),
+        conversation(ANOTHER, Path::new("/fixture/project"), heading, 10),
+    ];
+    listened(&mut app, Some(listing), &[]);
+    assert_eq!(
+        listed_titles(&app),
+        [
+            ("Permission reviewer", false),
+            ("Permission reviewer", false),
+            (crate::workspace_model::NEW_CHAT, false),
+        ]
+    );
+}
+
 /// A saved conversation the service must prepare: its retained actor
 /// either still runs or has ended.
 fn retained(directory: &Path) -> SavedConversation {
@@ -1196,9 +1254,9 @@ fn a_refused_preparation_says_so_in_the_pane_and_retry_asks_again() {
         Some(CardRuntime::Failed(failure))
             if failure.message() == "The background service did not answer within 5 s."));
     // Switching it to a terminal would reopen what was refused.
-    assert!(app.chat_switch_blocker(card).unwrap().contains("Retry"));
+    assert!(app.chat_switch_blocker(card).unwrap().contains("Try again"));
     assert!(app.reopen_failed(card));
-    assert!(!app.chat_start_pending(card), "Retry is offered");
+    assert!(!app.chat_start_pending(card), "Try again is offered");
     assert!(!app.chat_start_began(card));
     assert_eq!(
         app.card_state(card).unwrap().kind,
@@ -5462,6 +5520,7 @@ fn reopen(app: &mut Cagents) -> u64 {
     state.open = true;
     state.generation += 1;
     state.rows.clear();
+    state.reset_row_indices();
     state.visible.clear();
     state.selected = None;
     state.asking.clear();
@@ -6969,11 +7028,13 @@ fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
     let first_id = scope.places_table().id;
     let (visible, _, counts) = resume_matches_cached(
         &rows,
+        0,
         "",
         None,
         &heard::Listening::default(),
         Some(&scope),
         &mut cache,
+        &mut None,
         None,
     );
     assert_eq!(visible, [0]);
@@ -6992,11 +7053,13 @@ fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
     assert_ne!(scope.places_table().id, first_id);
     let (visible, _, counts) = resume_matches_cached(
         &rows,
+        0,
         "",
         None,
         &heard::Listening::default(),
         Some(&scope),
         &mut cache,
+        &mut None,
         None,
     );
     assert_eq!(visible, [0, 1]);
@@ -7228,5 +7291,245 @@ fn resume_empty_offers_clickable_button_for_chats_in_other_reaches() {
     assert!(
         button_bounds(&accessible, "Show 2 unsent chats").is_some(),
         "plural unsent reach phrasing"
+    );
+}
+
+#[test]
+fn streaming_found_batches_preserve_stable_order_counts_and_selection_without_resorting() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let generation = reopen(&mut app);
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Project,
+        project: "proj".into(),
+        roots: vec![dir_a.path().to_path_buf()],
+        worktree: None,
+        origin: Some(dir_a.path().to_path_buf()),
+        places: Arc::default(),
+    });
+
+    let mut s1 = saved(dir_a.path());
+    s1.title = "Saved newer".into();
+    s1.updated_at_unix_ms = 5_000;
+    let mut s2 = saved(dir_b.path());
+    s2.title = "Saved older".into();
+    s2.updated_at_unix_ms = 4_000;
+    let seed = s1.session.clone();
+    let selected_card = s1.card;
+
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![s2, s1], vec![seed]),
+    ));
+    app.resume_ui.selected = Some(0);
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, selected_card);
+
+    // Stream newest-first batches (including timestamp ties with existing rows):
+    // should take pure-append fast path with zero full sorts.
+    let sorts_before = RESUME_FULL_SORTS.with(Cell::get);
+    let batch1 = vec![
+        found(dir_a.path(), "Batch 1 tie", 4_000),
+        found(dir_a.path(), "Batch 1 mid", 3_500),
+        found(dir_b.path(), "Batch 1 other", 3_000),
+    ];
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: batch1,
+            keys: Vec::new(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 3,
+        },
+    ));
+    let batch2 = vec![
+        found(dir_a.path(), "Batch 2 tie", 3_000),
+        found(dir_a.path(), "Batch 2 oldest", 2_000),
+    ];
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: batch2,
+            keys: Vec::new(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 5,
+        },
+    ));
+    assert_eq!(
+        RESUME_FULL_SORTS.with(Cell::get),
+        sorts_before,
+        "newest-first Found batches must append without full-sorting"
+    );
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, selected_card);
+
+    // Stream an out-of-order batch (interleaved timestamps + tie at 3_500):
+    // should linear-merge without a full sort while keeping stable tie-breaking
+    // (existing rows before incoming equal-timestamp rows).
+    let batch3 = vec![
+        found(dir_a.path(), "Late newest", 6_000),
+        found(dir_a.path(), "Late tie 3500", 3_500),
+        found(dir_b.path(), "Late oldest", 1_000),
+    ];
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: batch3,
+            keys: Vec::new(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 8,
+        },
+    ));
+    assert_eq!(
+        RESUME_FULL_SORTS.with(Cell::get),
+        sorts_before,
+        "out-of-order Found batch must linear-merge without full-sorting"
+    );
+
+    let titles: Vec<&str> = app
+        .resume_ui
+        .rows
+        .iter()
+        .map(|row| row.title.as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Late newest",
+            "Saved newer",
+            "Saved older",
+            "Batch 1 tie",
+            "Batch 1 mid",
+            "Late tie 3500",
+            "Batch 1 other",
+            "Batch 2 tie",
+            "Batch 2 oldest",
+            "Late oldest",
+        ]
+    );
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, selected_card);
+
+    let (expected_visible, expected_counts) = resume_matches(
+        &app.resume_ui.rows,
+        "",
+        &app.resume_ui.listening,
+        app.resume_ui.scope.as_ref(),
+        None,
+    );
+    assert_eq!(app.resume_ui.visible, expected_visible);
+    assert_eq!(app.resume_ui.counts, expected_counts);
+}
+
+#[test]
+fn prefix_narrowing_matches_full_scan_including_loose_survival_and_multiword() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let generation = reopen(&mut app);
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Project,
+        project: "proj".into(),
+        roots: vec![dir_a.path().to_path_buf()],
+        worktree: None,
+        origin: Some(dir_a.path().to_path_buf()),
+        places: Arc::default(),
+    });
+
+    let seed_entry = saved(dir_a.path());
+    let seed = seed_entry.session.clone();
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed]),
+    ));
+
+    let mut conversations = vec![
+        // "ab" matches "abstract" as written (dropping "a_b_c" via keep_written),
+        // then "abc" no longer matches "abstract" so "a_b_c" must survive as Loose!
+        found(dir_a.path(), "abstract", 9_000),
+        found(dir_a.path(), "a_b_c", 8_900),
+        found(dir_b.path(), "a_b_c elsewhere", 8_800),
+    ];
+    for i in 0..40 {
+        let dir = if i % 3 == 0 {
+            dir_b.path()
+        } else {
+            dir_a.path()
+        };
+        conversations.push(found(
+            dir,
+            &format!("Check the build {i}"),
+            5_000 - i as i64 * 10,
+        ));
+    }
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations,
+            keys: Vec::new(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 43,
+        },
+    ));
+
+    let queries = [
+        "a", "ab", "abc", "ab", "build", "build ", "build 1", "build 12", "build 2", "build", "",
+    ];
+    for reach in [Reach::Project, Reach::Everywhere] {
+        app.resume_ui.scope.as_mut().unwrap().reach = reach;
+        for query in queries {
+            app.resume_ui.query = query.to_owned();
+            app.refilter_resume();
+            let (expected_visible, expected_counts) = resume_matches(
+                &app.resume_ui.rows,
+                query,
+                &app.resume_ui.listening,
+                app.resume_ui.scope.as_ref(),
+                None,
+            );
+            assert_eq!(
+                app.resume_ui.visible, expected_visible,
+                "reach={reach:?} query={query:?}"
+            );
+            assert_eq!(
+                app.resume_ui.counts, expected_counts,
+                "reach={reach:?} query={query:?}"
+            );
+            if query == "abc" {
+                assert!(
+                    !app.resume_ui.visible.is_empty(),
+                    "loose match 'a_b_c' must survive when written match 'abstract' drops out"
+                );
+            }
+        }
+    }
+
+    // Verify identical normalized query ("build" -> "build ") evaluates zero rows,
+    // and prefix extension ("build 1" -> "build 12") evaluates strictly fewer rows.
+    app.resume_ui.query = "build".to_owned();
+    app.refilter_resume();
+
+    let evals_before = RESUME_FIT_EVALS.with(Cell::get);
+    app.resume_ui.query = "build ".to_owned();
+    app.refilter_resume();
+    assert_eq!(
+        RESUME_FIT_EVALS.with(Cell::get),
+        evals_before,
+        "trailing space keeps normalized query identical and reuses cached fits"
+    );
+
+    app.resume_ui.query = "build 1".to_owned();
+    app.refilter_resume();
+
+    let evals_before = RESUME_FIT_EVALS.with(Cell::get);
+    app.resume_ui.query = "build 12".to_owned();
+    app.refilter_resume();
+    let narrowed_evals = RESUME_FIT_EVALS.with(Cell::get) - evals_before;
+    assert!(
+        narrowed_evals < app.resume_ui.rows.len(),
+        "prefix extension evaluated {narrowed_evals} of {} rows",
+        app.resume_ui.rows.len()
     );
 }

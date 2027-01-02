@@ -148,7 +148,7 @@ impl Transfers {
                 > MAX_PENDING_BYTES
         {
             return Err(retryable_unavailable(
-                "Other retired input queues are still transferring. Retry shortly",
+                "Other retired input queues are still transferring. Try again shortly",
             ));
         }
         let page = transfer.page(now);
@@ -168,7 +168,9 @@ impl Transfers {
     ) -> Result<ExitedQueuePage, ProtocolError> {
         self.active.retain(|_, transfer| transfer.expires > now);
         let transfer = self.active.get_mut(&client).ok_or_else(|| {
-            retryable_unavailable("The retired input queue transfer ended. Retry Resume")
+            retryable_unavailable(
+                "The retired input queue transfer ended. Resume the conversation again",
+            )
         })?;
         if transfer.source != source
             || transfer.receipt != receipt

@@ -5,7 +5,7 @@
 //! its audit and deterministic replay cookbooks. The dated tree contains
 //! session logs from before the provider added a retained-frame wrapper too.
 
-use crate::chat::{Item, ItemContent, Phase, Role, ToolStatus};
+use crate::chat::{COMPACTED_NOTICE, DeliveryKind, Item, ItemContent, Phase, Role, ToolStatus};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -132,6 +132,21 @@ impl Decoder {
             }
             Some("tool_result_batch_committed") => {
                 self.remember_results(run, event, at);
+            }
+            Some("context_compaction_installed" | "context_compaction_fallback") => {
+                items.push(Item {
+                    started_at: at,
+                    id: format!("muse:compacted:{offset}:{child}"),
+                    role: Role::System,
+                    content: ItemContent::Delivery {
+                        kind: DeliveryKind::Notice,
+                        from: String::new(),
+                        sender: String::new(),
+                        summary: COMPACTED_NOTICE.into(),
+                        body: String::new(),
+                    },
+                    at,
+                })
             }
             _ => {}
         }
@@ -337,6 +352,25 @@ mod tests {
             .is_empty()
         );
         assert!(decoder.items(br#"{"payload":"unfinished"#, 16).is_empty());
+    }
+
+    #[test]
+    fn says_where_the_conversation_was_summarized() {
+        let mut decoder = Decoder::new(SESSION);
+        let candidate = json!({"kind": "context_compaction_candidate", "status": "ready"});
+        assert!(decode(&mut decoder, 20, candidate).is_empty());
+        for kind in [
+            "context_compaction_installed",
+            "context_compaction_fallback",
+        ] {
+            let compacted = item(
+                &mut decoder,
+                21,
+                json!({"kind": kind, "timing": "pre_turn"}),
+            );
+            assert!(crate::chat::is_compacted_notice(&compacted.content));
+            assert_eq!(compacted.role, Role::System);
+        }
     }
 
     #[test]

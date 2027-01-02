@@ -293,7 +293,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
                     format!(" In all, {missing} saved chats and terminals couldn't be verified.")
                 })
                 .unwrap_or_default();
-            let headline = format!("{summary}. Press Retry in the pane to reconnect.{all}");
+            let headline = format!("{summary}. Press Try again in the pane to reconnect.{all}");
             (summary, headline)
         } else if let Some(missing) = missing {
             let noun = if missing == 1 {
@@ -608,7 +608,7 @@ impl Cagents {
             )
         } else if let Some(UpdateState::Available { release }) = &state.result {
             (
-                "Try again",
+                CommonAction::TryAgain.label(),
                 format!("Try again to update to {}", release.version),
                 Action::Apply,
             )

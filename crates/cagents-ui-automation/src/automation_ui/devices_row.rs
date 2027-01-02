@@ -17,7 +17,7 @@ use crate::{
     hidden_text::shown_line,
     settings_widgets::{Setting, field},
     ui_controls::{
-        Icon,
+        CommonAction, Icon,
         multi_select::{
             Changed, Chosen, MultiOption, MultiSelectAction, MultiSelectState, multi_select,
         },
@@ -364,7 +364,7 @@ impl DevicesRow {
 
 /// The device this window is on, and so the bots in it, unless that is this
 /// computer.
-fn host() -> Option<&'static str> {
+pub(super) fn host() -> Option<&'static str> {
     crate::device::selected().map(|device| device.name.as_str())
 }
 
@@ -499,7 +499,11 @@ impl Draft {
                 field(
                     "Devices",
                     "",
-                    button("Try again", super::Action::ReadDevices, true),
+                    button(
+                        CommonAction::TryAgain.label(),
+                        super::Action::ReadDevices,
+                        true,
+                    ),
                 )
                 .error(Some(failure)),
             ),

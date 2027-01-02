@@ -233,7 +233,7 @@ impl Cagents {
         .padding(
             Padding::ZERO
                 .horizontal(super::pane_inspector::CARD_PADDING)
-                .bottom(super::pane_inspector::CARD_PADDING),
+                .bottom(space::XS),
         )
         .width(Length::Fill)
         .into()
@@ -354,15 +354,15 @@ impl Cagents {
         }
         if self.file_manager_shows(card, crate::device::is_remote()) {
             items.push(menu_item(
-                Icon::Open.handle(),
-                "Show in file manager".to_owned(),
+                CommonAction::ShowInFileManager.icon().handle(),
+                CommonAction::ShowInFileManager.label().to_owned(),
                 Action::ShowInFileManager(card),
             ));
         }
         if self.pane_place(card).branch.is_some() {
             items.push(menu_item(
-                Icon::Branch.handle(),
-                "Copy branch".to_owned(),
+                CommonAction::CopyBranch.icon().handle(),
+                CommonAction::CopyBranch.label().to_owned(),
                 Action::CopyBranch(card),
             ));
         }

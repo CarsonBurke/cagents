@@ -84,7 +84,7 @@ impl Cagents {
             self.repository_load
                 .github_availability
                 .get(&id)
-                .map(GitHubAvailability::guidance)
+                .map(github_sign_in::guidance_elsewhere)
                 .or_else(|| self.device_outdated_reason(id))
         });
         // Until gh answers, a fork's checkout reads the fork its remote names,
@@ -913,7 +913,8 @@ impl Cagents {
                 (None, None) => Ok(()),
             };
             let published = publishes && ready.is_ok();
-            let result = create_once(ready, move || match device_request {
+            let waits = if published { &HEAD_WAITS[..] } else { &[] };
+            let result = create_once(ready, waits, move || match device_request.clone() {
                 Some(device_request) => device_github::create_on_device(device_request),
                 // gh never ran: every failure after it starts is an outcome.
                 None => GitHubService::system("gh")
@@ -1107,10 +1108,13 @@ pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> Tr
         };
         return TransientNotice::failure(Raised::Asked, message, failure);
     }
-    if failure.exit_code == Some(4) {
+    if signed_out(failure) {
         TransientNotice::failure(
             Raised::Asked,
-            "Couldn't create the pull request because the GitHub CLI isn't signed in. Run gh auth login, then try again. Your title and description are kept.",
+            format!(
+                "Couldn't create the pull request. {} Sign in, then try again. Your title and description are kept.",
+                github_sign_in::guidance(&GitHubAvailability::Unauthenticated)
+            ),
             failure,
         )
     } else {
@@ -1118,8 +1122,14 @@ pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> Tr
     }
 }
 
+/// Whether gh failed for being signed out, which it says with this status.
+pub(super) fn signed_out(failure: &crate::process::ProcessFailure) -> bool {
+    failure.exit_code == Some(4)
+}
+
 /// [`not_created_notice`] once `branch` was published for the pull request.
-/// GitHub can take a moment to find a branch it was just sent.
+/// GitHub can take a moment to find a branch it was just sent, and was asked
+/// for [`HEAD_WAITS`] by then.
 pub(super) fn published_not_created_notice(
     branch: &str,
     failure: &crate::process::ProcessFailure,
@@ -1128,7 +1138,7 @@ pub(super) fn published_not_created_notice(
     let notice = if CreationRefusal::of(failure) == Some(CreationRefusal::HeadMissing) {
         TransientNotice::failure(
             Raised::Asked,
-            "GitHub didn't find the branch yet. Wait a moment, then try again.",
+            "GitHub still can't find the branch. Try again in a minute.",
             failure,
         )
     } else {
@@ -1149,14 +1159,39 @@ pub(super) fn though_published(branch: &str, mut notice: TransientNotice) -> Tra
     notice
 }
 
+/// How long GitHub gets to find a branch it was just sent, before each time it
+/// is asked for the pull request again.
+pub(super) const HEAD_WAITS: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
 /// Runs `create` once its branch is `ready`: a push that failed, or a branch
-/// that may have more to send, ends it before GitHub is asked.
+/// that may have more to send, ends it before GitHub is asked. While GitHub
+/// refuses for want of the branch, which proves that it made no pull request,
+/// it is asked again after each of `waits`.
 pub(super) async fn create_once(
     ready: Result<(), PullRequestNotSent>,
-    create: impl FnOnce() -> Result<PullRequestCreationOutcome, PullRequestNotSent> + Send + 'static,
+    waits: &[Duration],
+    create: impl Fn() -> Result<PullRequestCreationOutcome, PullRequestNotSent> + Clone + Send + 'static,
 ) -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
+    use crate::github::CreationRefusal;
     ready?;
-    joined_creation(tokio::task::spawn_blocking(create).await)
+    let mut waits = waits.iter();
+    loop {
+        let result = joined_creation(tokio::task::spawn_blocking(create.clone()).await);
+        let unfound = matches!(
+            &result,
+            Ok(PullRequestCreationOutcome::NotCreated { failure, existing: None })
+                if CreationRefusal::of(failure) == Some(CreationRefusal::HeadMissing)
+        );
+        match waits.next() {
+            Some(wait) if unfound => tokio::time::sleep(*wait).await,
+            _ => return result,
+        }
+    }
 }
 
 /// The creator's result once its worker is joined. A worker that panicked
@@ -1998,7 +2033,9 @@ mod tests {
         };
         let signed_out = not_created_notice(&signed_out_failure());
         assert!(
-            signed_out.message.contains("Run gh auth login"),
+            signed_out
+                .message
+                .contains("Not signed in to GitHub. Sign in, then try again."),
             "{}",
             signed_out.message
         );
@@ -2010,7 +2047,7 @@ mod tests {
                 false,
             ))
             .message
-            .contains("gh auth login")
+            .contains("Not signed in")
         );
 
         let mut refused = signed_out_failure();

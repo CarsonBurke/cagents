@@ -201,7 +201,7 @@ impl Cagents {
             body.push(notice_detail(crate::app::chat_ui::WAITING_FOR_WORKSPACE));
         } else if self.can_retry_view_seeds() {
             body.push(notice_surface_action(
-                "Retry",
+                CommonAction::TryAgain.label(),
                 "Try sharing this channel's panes with other windows again",
                 widget::Id::new(RETRY_ID),
                 Message::RetrySharedViewSeeds,

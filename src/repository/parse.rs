@@ -1307,7 +1307,16 @@ pub(super) fn snapshot_digest(
         &listing.status.untracked_overflow_count.to_le_bytes(),
     );
     part(&mut hasher, &listing.status_hash);
-    part(&mut hasher, &listing.files.stdout);
+    match &listing.files {
+        SnapshotFiles::Listed(files) => {
+            part(&mut hasher, &[1]);
+            part(&mut hasher, &files.stdout);
+        }
+        SnapshotFiles::TrackedCount(count) => {
+            part(&mut hasher, &[0]);
+            part(&mut hasher, &(*count as u64).to_le_bytes());
+        }
+    }
     part(
         &mut hasher,
         &listing.remotes.exit_code.unwrap_or(-1).to_le_bytes(),

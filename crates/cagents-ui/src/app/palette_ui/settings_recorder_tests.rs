@@ -798,3 +798,44 @@ fn unrecordable_key_after_conflict_clears_reassign_offer() {
     );
     assert!(app.palette.recording_error.is_some());
 }
+
+/// Each key that opens Candidates is its one row's, whichever name the
+/// settings file has it under, and another shortcut can take it from there.
+#[test]
+fn a_key_of_candidates_can_be_given_to_another_shortcut() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let stock = KeyboardShortcuts::default();
+    let (first, second) = (
+        stock.open_candidates[0].clone(),
+        stock.open_worktrees[0].clone(),
+    );
+    let field = SettingsField::ShortcutRenamePane;
+    drop(app.update_palette(Action::Record(Recording::another(field))));
+    drop(app.record_shortcut(&Recording::another(field), second.clone()));
+    assert!(
+        app.palette
+            .recording_error
+            .as_ref()
+            .is_some_and(|error| error.contains("“Candidates”")),
+        "{:?}",
+        app.palette.recording_error
+    );
+    drop(app.reassign_shortcut());
+    let shortcuts = &app.settings.keyboard_shortcuts;
+    assert!(shortcuts.rename_pane.contains(&second));
+    assert_eq!(shortcuts.open_candidates, [first.clone()]);
+    assert!(shortcuts.open_worktrees.is_empty());
+    assert_eq!(
+        app.settings_ui
+            .draft
+            .shortcut_value(Command::OpenCandidates),
+        Some(first.as_str())
+    );
+
+    // A key of its own pressed again is not someone else's.
+    let candidates = SettingsField::ShortcutOpenCandidates;
+    drop(app.update_palette(Action::Record(Recording::another(candidates))));
+    drop(app.record_shortcut(&Recording::another(candidates), first));
+    assert!(app.palette.reassign.is_none());
+    assert!(app.palette.recording_error.is_none());
+}

@@ -12,6 +12,8 @@ use super::*;
 const GAP: f32 = space::XS;
 
 /// `anchor`, with `popup` drawn above its top-left corner while it is `Some`.
+/// Its frame is a [`scrolling_popover`](crate::ui_controls::scrolling_popover)'s,
+/// so the popup is [`popover_parts`](crate::ui_controls::popover_parts).
 ///
 /// Any press outside the popup closes it with `on_close`, the anchor
 /// included, so a press on the control that opened it closes it rather than
@@ -30,7 +32,7 @@ pub fn composer_popover<'a, Message: Clone + 'static>(
                 opaque(
                     widget::container(content)
                         .id(crate::ui_controls::popover_scope(&opener))
-                        .padding(space::XS)
+                        .padding(crate::ui_controls::SCROLLING_PADDING)
                         .class(crate::design::elevated()),
                 ),
                 opener,
@@ -469,8 +471,8 @@ mod tests {
         );
         let choice = bounds_of(&tree, "Plan mode");
         assert_eq!(choice, early, "both queries agree on where the menu is");
-        // The popup's frame insets its content by its padding.
-        assert_eq!(choice.x - space::XS, anchor.x);
+        // The popup's frame keeps only its border from its content.
+        assert_eq!(choice.x - crate::ui_controls::SCROLLING_PADDING, anchor.x);
         assert!(
             choice.y + choice.height <= anchor.y - GAP,
             "{choice:?} {anchor:?}"

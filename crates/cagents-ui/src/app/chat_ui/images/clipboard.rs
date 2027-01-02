@@ -41,7 +41,7 @@ pub(in crate::app) struct Resolved {
     pub(in crate::app) source: Option<(Arc<chat::Item>, Origin)>,
     /// A literal file path the reader may copy; never a managed asset hint.
     pub(in crate::app) path: Option<String>,
-    /// Where Open in another app sends it.
+    /// Where opening it in another app sends it.
     pub(in crate::app) external: Option<External>,
 }
 
@@ -161,11 +161,11 @@ impl widget::menu::Action for MenuCommand {
 /// One context menu entry: its label and command.
 type MenuEntry = (&'static str, ImageCommand);
 
-/// The image context menu's entries. `path` and `external` say whether those
-/// actions apply to this image. Copy image is always offered: where the
-/// clipboard cannot hold image data, choosing it says why, which a disabled
-/// item cannot.
-fn entries(image: ImageRef, path: bool, external: bool) -> Vec<MenuEntry> {
+/// The image context menu's entries. `path` says whether the image has a file
+/// of its own, and `external` how another app opens it, if one can. Copy image
+/// is always offered: where the clipboard cannot hold image data, choosing it
+/// says why, which a disabled item cannot.
+fn entries(image: ImageRef, path: bool, external: Option<CommonAction>) -> Vec<MenuEntry> {
     let mut entries = Vec::with_capacity(4);
     if matches!(image, ImageRef::Transcript(..)) {
         entries.push(("Open image", ImageCommand::Open));
@@ -174,8 +174,8 @@ fn entries(image: ImageRef, path: bool, external: bool) -> Vec<MenuEntry> {
     if path {
         entries.push(("Copy image path", ImageCommand::CopyPath));
     }
-    if external {
-        entries.push(("Open in another app", ImageCommand::OpenExternally));
+    if let Some(open) = external {
+        entries.push((open.label(), ImageCommand::OpenExternally));
     }
     entries
 }
@@ -184,7 +184,7 @@ fn entries(image: ImageRef, path: bool, external: bool) -> Vec<MenuEntry> {
 pub(in crate::app) fn menu(
     image: ImageRef,
     path: bool,
-    external: bool,
+    external: Option<CommonAction>,
 ) -> Vec<widget::menu::Tree<Message>> {
     use widget::menu::{Item, KeyBind, key_bind::Modifier};
     let items = entries(image, path, external)
@@ -535,7 +535,7 @@ mod tests {
         let preview = ImageRef::Transcript(target, id);
         let viewer = ImageRef::Viewer(target, id);
         assert_eq!(
-            entries(preview, true, false),
+            entries(preview, true, None),
             [
                 ("Open image", Open),
                 ("Copy image", Copy),
@@ -543,20 +543,26 @@ mod tests {
             ]
         );
         assert_eq!(
-            entries(viewer, false, true),
+            entries(viewer, false, Some(CommonAction::open_file(false))),
             [
                 ("Copy image", Copy),
-                ("Open in another app", OpenExternally)
+                ("Open in default app", OpenExternally)
             ]
         );
+        assert_eq!(
+            entries(viewer, false, Some(CommonAction::open_file(true)))[1],
+            ("Open in this computer's app", OpenExternally),
+            "another computer holds it"
+        );
         // Each menu item sends its own command for the same exact image.
-        for (_, command) in entries(viewer, true, true) {
+        let open = Some(CommonAction::open_file(false));
+        for (_, command) in entries(viewer, true, open) {
             assert!(matches!(
                 MenuCommand(viewer, command).message(),
                 Message::ChatUi(Action::Image(image, sent)) if image == viewer && sent == command
             ));
         }
-        assert_eq!(menu(viewer, true, true).len(), 3);
+        assert_eq!(menu(viewer, true, open).len(), 3);
     }
 
     #[test]

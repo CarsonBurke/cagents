@@ -18,7 +18,7 @@ use super::{
 };
 
 pub(super) const SHARED_TERMINAL_DISCONNECTED: &str =
-    "This terminal isn't connected. Use Retry or Close on its pane.";
+    "This terminal isn't connected. Press Try again or Close on its pane.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TerminalStartMode {
@@ -142,10 +142,12 @@ pub(super) struct TerminalWakeup {
     pub(super) generation: u64,
 }
 
-/// Whether `launch` runs an install or a clone of cagents' own, which nobody
-/// wants a second of and which must not run again unasked.
+/// Whether `launch` runs an install, a clone or a sign-in to GitHub of
+/// cagents' own, which nobody wants a second of and which must not run again
+/// unasked.
 pub(super) fn runs_errand(launch: &LaunchRecipe) -> bool {
     crate::account::install::installs(launch).is_some()
+        || crate::github_sign_in::signs_in(launch)
         || crate::clone_recipe::folder(launch).is_some()
 }
 

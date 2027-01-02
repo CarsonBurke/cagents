@@ -723,7 +723,7 @@ impl cosmic::Application for Reconnect {
         let mut actions: Vec<Element<'_, ReconnectMessage>> = Vec::new();
         if retry {
             actions.push(
-                crate::ui_controls::button::primary("Try again")
+                crate::ui_controls::button::primary(CommonAction::TryAgain.label())
                     .on_press_maybe((!self.busy()).then_some(ReconnectMessage::Retry))
                     .into(),
             );
@@ -764,6 +764,7 @@ impl cosmic::Application for Reconnect {
         widget::container(super::dialog_ui::scrolling_with_actions_at_bottom(
             widget::column::with_children(rows).spacing(space::L),
             footer,
+            space::XL,
             Padding::ZERO.bottom(space::M),
             design::base,
         ))

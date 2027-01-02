@@ -9,6 +9,8 @@ use crate::{
 };
 
 pub const UNREACHABLE: &str = "Cagents can't reach its daemon, so this terminal may still be running. The pane was kept. Close it again once the daemon is back.";
+/// A window of another version knows these two by their every word, so they
+/// keep the ones it was released with. [`KeptPane::shown`] has today's.
 pub const STILL_HOSTED: &str = "The daemon still has this terminal, so the pane was kept. Use Retry or Reconnect on the pane to use it.";
 pub const CONTINUED: &str = "A running terminal continues this one, so the pane was kept. Use Retry or Reconnect on the pane if it offers them, or stop that terminal and close the pane again.";
 const SOURCE_CHANGED: &str = "Cagents couldn't confirm the pane still shows the same stopped terminal. The pane was kept. Try Close again.";
@@ -39,7 +41,7 @@ pub fn registered_holder(terminal: crate::model::TerminalId) -> Result<Option<i3
 /// any other such process, which a reader can't tell apart from here.
 pub fn unadopted_refusal(pid: i32) -> String {
     format!(
-        "This terminal may still be running in process {pid}, which the daemon isn't showing, so the pane was kept. Try Retry on the pane. If that can't reconnect it and you no longer need what it was running, stop that process, then close the pane again. Otherwise leave the pane in place."
+        "This terminal may still be running in process {pid}, which the daemon isn't showing, so the pane was kept. Press Try again on the pane. If that can't reconnect it and you no longer need what it was running, stop that process, then close the pane again. Otherwise leave the pane in place."
     )
 }
 
@@ -58,7 +60,7 @@ pub fn held_agent_refusal(agent: &crate::agent_execution::Agent) -> String {
         ),
         _ => String::new(),
     };
-    format!("{HELD_AGENT} Use Retry on the pane to reconnect it{end}.")
+    format!("{HELD_AGENT} Press Try again on the pane to reconnect it{end}.")
 }
 
 /// Whether what kept the pane is its own agent, still running without its
@@ -419,7 +421,7 @@ pub fn unreadable_list(processes: &[UnreadableProcess]) -> String {
 
 pub fn unfinished_check_refusal() -> String {
     format!(
-        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Try Retry in a moment. If this keeps happening, leave the pane in place."
+        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Wait a moment, then press Try again. If this keeps happening, leave the pane in place."
     )
 }
 

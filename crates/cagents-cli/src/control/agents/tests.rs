@@ -3324,7 +3324,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     let human = with_standing(status.into(), found, None, super::super::sessions::now_ms());
     assert_eq!(
         human,
-        "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude/system: usage limit unknown\n\nActual result"
+        "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude own login: usage limit unknown\n\nActual result"
     );
     {
         let run = read_run(&human).unwrap();
@@ -3458,7 +3458,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         unlimited.account.as_mut().unwrap().status = usage;
         let human = with_standing(status.into(), Some(&unlimited), None, 0);
         assert_eq!(
-            human.contains("\nAccount claude/system"),
+            human.contains("\nAccount claude own login"),
             shown,
             "{usage:?}: {human}"
         );
@@ -3594,7 +3594,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         // is reported by its own pool's name.
         let on_claude = with_standing(status.into(), Some(&agy), Some("claude-sonnet-4-5"), 0);
         assert!(
-            on_claude.contains("Account agy/system: 0% of Claude and GPT models · Weekly left"),
+            on_claude.contains("Account agy own login: 0% of Claude and GPT models · Weekly left"),
             "{on_claude}"
         );
         // Gemini's 5-hour window running low does not trigger an account
@@ -3611,7 +3611,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         agy.account.as_mut().unwrap().remaining[1].remaining_fraction = 0.15;
         let low_week = with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0);
         assert!(
-            low_week.contains("Account agy/system: 15% of Weekly left")
+            low_week.contains("Account agy own login: 15% of Weekly left")
                 && low_week.contains("; 5-hour: 6% left"),
             "{low_week}"
         );
@@ -3621,7 +3621,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     let mut named = Vec::new();
     let first = with_standing_once(status.into(), Some(&unlimited), None, 0, &mut named);
     let second = with_standing_once(status.into(), Some(&unlimited), None, 0, &mut named);
-    assert!(first.contains("\nAccount claude/system"), "{first}");
+    assert!(first.contains("\nAccount claude own login"), "{first}");
     assert_eq!(second, status);
 
     // A cache that likely expired gets a line among the standing, and
@@ -3719,12 +3719,12 @@ fn a_run_names_what_to_run_next() {
             "hint: `cagents transcript 1a2b3c4d` reads its chat"
         );
     }
-    // An Omp conversation cannot be read back, so none is suggested.
+    // What can't be read back isn't suggested.
     assert!(
         run_steps(
             "cagents",
             "1a2b3c4d",
-            &started(Provider::Omp),
+            &started(Provider::Vibe),
             State::Failed
         )
         .is_empty()

@@ -463,7 +463,9 @@ impl Cagents {
                 let reported_limit = limit_changed && runtime.usage_limit.is_some();
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
-                let session = runtime.session.clone();
+                let colour_details = colour_pending_details(runtime);
+                let session_id = runtime.session.id;
+                handle.take_observed();
                 let snapshot = handle.snapshot();
                 if ended {
                     self.end_idle_resume(target);
@@ -476,16 +478,16 @@ impl Cagents {
                 if needs_name && let Some((name, source)) = observed_name {
                     self.publish_observed_channel_name(target, name, source);
                 }
-                self.decision_inbox.clear_disconnected(session.id);
+                self.decision_inbox.clear_disconnected(session_id);
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
-                self.sync_decision_inbox_for(target.card, session.id);
+                self.sync_decision_inbox_for(target.card, session_id);
                 self.sidebar_state.set_card_limited(target.card, limited);
                 if limit_changed {
                     self.refresh_limit_rows();
                 }
                 self.sidebar_state
                     .set_card_schedule(target.card, handle.schedule());
-                self.commit_chat_session(target.card, session);
+                self.commit_runtime_chat_session(target.card);
                 self.trim_warm_chats();
                 let title_changed =
                     title.is_some_and(|title| self.adopt_conversation_title(target, title));
@@ -510,6 +512,7 @@ impl Cagents {
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake tasks");
                 Task::batch([
                     self.observe_update_resume_advance(target.card),
+                    colour_details,
                     save_accepted,
                     refresh_limits,
                     refresh_login,
@@ -554,8 +557,7 @@ impl Cagents {
             }
             Wake::Observed => {
                 handle.take_observed();
-                let session = runtime.session.clone();
-                self.commit_chat_session(target.card, session);
+                self.commit_runtime_chat_session(target.card);
                 Task::none()
             }
             // A hidden conversation learns of its limit this way too,
@@ -600,10 +602,9 @@ impl Cagents {
                 let (state, background) = handle.take_activity();
                 let activity = runtime.observed_activity(state);
                 runtime.follow_activity(activity.state);
-                let session = runtime.session.clone();
-                let session_id = session.id;
+                let session_id = runtime.session.id;
                 self.decision_inbox.clear_disconnected(session_id);
-                self.commit_chat_session(target.card, session);
+                self.commit_runtime_chat_session(target.card);
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
                 self.sync_decision_inbox_for(target.card, session_id);
                 self.trim_warm_chats();

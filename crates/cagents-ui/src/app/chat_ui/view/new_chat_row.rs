@@ -117,7 +117,7 @@ impl Runtime {
         .class(crate::ui_controls::control_style(open, None))
         .padding(CONTROL_PADDING)
         .on_press_maybe((!transitioning).then(|| action(Action::ScopePicker(target, kind, !open))));
-        crate::ui_controls::popover(
+        crate::ui_controls::scrolling_popover(
             anchor,
             rows.map(|rows| self.scope_choices(kind, &rows, adds)),
             widget::popover::Position::Top,
@@ -173,24 +173,24 @@ impl Runtime {
         let mut content: Vec<Element<'a, Message>> = Vec::new();
         if let Some(query) = query {
             let submit = top.as_ref().map(|(_, message)| message.clone());
-            content.push(
+            content.push(crate::ui_controls::popover_part(
                 crate::ui_controls::field::search(search, query)
                     .id(card_control_id(target.card, SCOPE_SEARCH_CONTROL))
                     .width(Length::Fill)
                     .on_input(move |query| action(Action::ScopeQuery(target, query)))
                     .on_focus(action(Action::SearchFocused(target)))
-                    .on_submit_maybe(submit.map(|message| move |_: String| message.clone()))
-                    .into(),
-            );
+                    .on_submit_maybe(submit.map(|message| move |_: String| message.clone())),
+                PICKER_INSET,
+            ));
         }
         if found.is_empty() && query.is_some() {
-            content.push(
+            content.push(crate::ui_controls::popover_part(
                 widget::container(
                     design::caption(none).class(cosmic::theme::Text::Custom(design::muted_text)),
                 )
-                .padding([step::GAP_XS, step::GAP_S])
-                .into(),
-            );
+                .padding([step::GAP_XS, step::GAP_S]),
+                PICKER_INSET,
+            ));
         }
         let listed = found.into_iter().map(|(index, row)| {
             let icon = match &row.choice {
@@ -225,8 +225,7 @@ impl Runtime {
         });
         let list = crate::ui_controls::pointer_moves_focus(
             widget::column::with_children(listed.collect::<Vec<Element<'a, Message>>>())
-                .spacing(space::XXS)
-                .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                .spacing(space::XXS),
         );
         let list: Element<'a, Message> = if query.is_some() {
             crate::interaction::type_to_search(list, move |text| {
@@ -239,31 +238,25 @@ impl Runtime {
         } else {
             list
         };
-        content.push(
-            widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(list)
-                    .id(card_control_id(target.card, SCOPE_LIST))
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Shrink),
-                design::floating_fill,
-            ))
-            .max_height(design::MODEL_POPUP_CEILING)
-            .into(),
-        );
+        content.push(crate::ui_controls::popover_list(
+            list,
+            card_control_id(target.card, SCOPE_LIST),
+            design::MODEL_POPUP_CEILING,
+            PICKER_INSET,
+        ));
         if adds {
-            content.push(
+            content.push(crate::ui_controls::popover_part(
                 crate::ui_controls::list_row(Some(add_icon), add)
                     .menu()
                     .id(card_control_id(target.card, SCOPE_ADD_CONTROL))
-                    .on_press(action(add_action))
-                    .into(),
-            );
+                    .on_press(action(add_action)),
+                PICKER_INSET,
+            ));
         }
-        widget::column::with_children(content)
-            .spacing(space::XXS)
-            .width(design::MODEL_POPUP_WIDTH)
-            .into()
+        crate::ui_controls::popover_parts(
+            widget::column::with_children(content).spacing(space::XXS),
+            design::MODEL_POPUP_WIDTH,
+            PICKER_INSET,
+        )
     }
 }

@@ -34,11 +34,11 @@ use crate::{
     sidebar::{AttentionState, MARK_DONE_LABEL, RowDeletion, WorktreePullRequestState},
     steward_ui,
     ui_controls::{
-        self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
-        MarkSweep, hover_reveal, icon_button,
+        self, Calendar, CheckState as Checked, ChecksSummary, Close, CommonAction, FadeText, Holds,
+        Icon, MarkSweep, hover_reveal, icon_button,
         listbox::{listbox, option_id, walked_option_of},
-        mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
-        trailing_keeping, trailing_yielding,
+        mark_sweep, owned, placeholder, pointer_moves_focus, popover_choice, popover_scroll,
+        row_mark, scrolling_popover, scrolling_width, trailing_keeping, trailing_yielding,
     },
     work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _, holders::SendBack},
     work_ui::{self, CardRef, Toned, sized_glyph},
@@ -266,11 +266,10 @@ impl<'a> View<'a> {
                         ),
                     )
                 }));
-                widget::scrollable(pointer_moves_focus(
-                    widget::column::with_children(items).width(MENU_WIDTH),
-                ))
-                .height(Length::Shrink)
-                .into()
+                menu_list(
+                    pointer_moves_focus(widget::column::with_children(items)),
+                    MENU_WIDTH,
+                )
             },
             Action::ProjectMenu,
         ))
@@ -416,7 +415,7 @@ impl<'a> View<'a> {
             Some(only) => Action::OpenReview(only),
             None => Action::ReviewsMenu(!open),
         }));
-        Some(popover(
+        Some(scrolling_popover(
             anchor,
             open.then(|| self.review_choices(reviews)),
             widget::popover::Position::Bottom,
@@ -441,11 +440,10 @@ impl<'a> View<'a> {
             .description(format!("{project} #{}", review.number))
             .into()
         });
-        widget::scrollable(pointer_moves_focus(
-            widget::column::with_children(items).width(REVIEWS_WIDTH),
-        ))
-        .height(Length::Shrink)
-        .into()
+        menu_list(
+            pointer_moves_focus(widget::column::with_children(items)),
+            REVIEWS_WIDTH,
+        )
     }
 
     /// A choice that is on or off, pressed while it narrows the list.
@@ -578,9 +576,10 @@ impl<'a> View<'a> {
         crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
             crate::interaction::track_scroll_y_changes(
                 ui_controls::keep_in_place(
-                    widget::scrollable(widget::container(list).padding(
-                        design::with_vertical_rail(Padding::from([0.0, space::S]).bottom(space::L)),
-                    ))
+                    widget::scrollable(
+                        widget::container(list)
+                            .padding(design::list::scroll_padding(0.0).bottom(space::L)),
+                    )
                     .id(widget::Id::new(LIST_ID))
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
@@ -1018,12 +1017,12 @@ impl<'a> View<'a> {
             icon: crate::external_editor::icon(editor),
             command: RowCommand::OpenEditor(editor.id.clone()),
         }));
-        let reveal = match self.folders.device {
-            Some(device) => format!("Browse files on {device}"),
-            None => "Show in file manager".to_owned(),
-        };
         open.extend([
-            Choice::new(reveal, Icon::OpenFolder, RowCommand::Reveal),
+            Choice::new(
+                CommonAction::folder_label(self.folders.device),
+                CommonAction::ShowInFileManager.icon(),
+                RowCommand::Reveal,
+            ),
             Choice::new("Open on GitHub", Icon::Browser, RowCommand::OpenOnGitHub),
             Choice::new(
                 "Open Linear issue",
@@ -1032,7 +1031,11 @@ impl<'a> View<'a> {
             ),
         ]);
         let copy = vec![
-            Choice::new("Copy branch name", Icon::Copy, RowCommand::CopyBranch),
+            Choice::new(
+                CommonAction::CopyBranch.label(),
+                CommonAction::CopyBranch.icon(),
+                RowCommand::CopyBranch,
+            ),
             Choice::new("Copy path", Icon::CopyPath, RowCommand::CopyPath),
         ];
         let delete = vec![Choice::new(
@@ -1508,7 +1511,7 @@ fn menu_button<'a>(
     .class(ui_controls::control_style(open, None))
     .padding([space::XS, space::S])
     .on_press_maybe(toggle);
-    popover(
+    scrolling_popover(
         tooltip(anchor, tip),
         content,
         position,
@@ -1693,9 +1696,20 @@ pub(super) fn selected_list(state: &State) -> Element<'_, Action> {
             .align_y(Alignment::Center),
         )
     });
-    widget::scrollable(widget::column::with_children(entries).width(REVIEWS_WIDTH))
-        .height(Length::Shrink)
-        .into()
+    menu_list(widget::column::with_children(entries), REVIEWS_WIDTH)
+}
+
+/// The `rows` of a menu that [`scrolling_popover`] frames, as wide as a menu
+/// of `width`, scrolling where the window is too short.
+fn menu_list<'a>(rows: impl Into<Element<'a, Action>>, width: f32) -> Element<'a, Action> {
+    widget::container(popover_scroll(
+        rows,
+        widget::Id::new("candidates-menu-rows"),
+        f32::INFINITY,
+        space::XS,
+    ))
+    .width(scrolling_width(width))
+    .into()
 }
 
 /// An open pull request, and how far what GitHub last said of it still holds.

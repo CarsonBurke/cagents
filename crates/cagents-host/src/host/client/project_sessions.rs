@@ -416,7 +416,7 @@ fn close_owned(
                     .is_some_and(|record| record.execution_instance() == instance);
                 if !still_exact {
                     return Err(refusal(
-                        "The conversation changed before it could be closed. Retry.",
+                        "The conversation changed before it could be closed. Try again.",
                     ));
                 }
                 let target = chat::CloseTarget::recover_for_close(host, &session, instance)?;
@@ -431,7 +431,7 @@ fn close_owned(
                     || state.chats.contains_key(&session.id)
                 {
                     return Err(refusal(
-                        "A conversation is still starting. Retry once it finishes.",
+                        "A conversation is still starting. Try again once it finishes.",
                     ));
                 }
                 continue;
@@ -547,7 +547,7 @@ fn project_is_open(host: &SharedHost, repository: &Path) -> Result<bool, Protoco
 fn check_close_open(host: &SharedHost, deadline: Instant) -> Result<(), ProtocolError> {
     if Instant::now() >= deadline {
         return Err(refusal(
-            "Closing the sessions took too long. Retry to close the remaining sessions.",
+            "Closing the sessions took too long. Try again to close the remaining sessions.",
         ));
     }
     super::ensure_control_open(host)?;

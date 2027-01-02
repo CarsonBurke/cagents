@@ -222,7 +222,7 @@ impl InputRejectionReason {
     fn message(self) -> &'static str {
         match self {
             Self::Refused(TerminalCommandRefusal::Busy) => {
-                "The terminal input queue is full; input was not accepted. Retry when output drains."
+                "The terminal input queue is full; input was not accepted. Try again when output drains."
             }
             Self::Refused(TerminalCommandRefusal::Stopped) => {
                 "The terminal is not accepting input; this input was not sent."

@@ -5752,9 +5752,10 @@ fn restoring_git_tabs_shares_worktree_snapshots() {
         .map(|restored| (restored.focus, restored.opened.unwrap()))
         .collect();
 
-    // One root lookup per file and seven snapshot calls per worktree, the
-    // last locating any stopped merge, rebase or pick.
-    assert_eq!(executor.0.load(Ordering::Relaxed), 4 + 2 * 7);
+    // One root lookup per file and five snapshot calls per clean/untracked
+    // worktree (numstat diffs are skipped when nothing is staged or unstaged),
+    // the last locating any stopped merge, rebase or pick.
+    assert_eq!(executor.0.load(Ordering::Relaxed), 4 + 2 * 5);
     let snapshot = opened[0].1.snapshot.as_ref().unwrap();
     for (focus, opened) in &opened[..3] {
         assert_eq!(opened.root, root);

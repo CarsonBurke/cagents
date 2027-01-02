@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::LazyLock};
 
 use cagents::settings::{ShortcutBinding, ShortcutKey};
 use cagents_ui_kit::{interaction::KeyChord, workspace_widget as workspace};
@@ -6,6 +6,11 @@ use cosmic::iced::{
     core::keyboard::LayoutKey,
     keyboard::{self, key::Code},
 };
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static WARNINGS_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictLayout {
@@ -26,7 +31,18 @@ impl ConflictLayout {
         }
     }
 
-    fn preview(self) -> Vec<LayoutKey> {
+    fn preview_keys(self) -> &'static [LayoutKey] {
+        static US: LazyLock<Vec<LayoutKey>> = LazyLock::new(|| ConflictLayout::Us.build_preview());
+        static FRENCH: LazyLock<Vec<LayoutKey>> =
+            LazyLock::new(|| ConflictLayout::French.build_preview());
+        match self {
+            Self::Active => &[],
+            Self::Us => US.as_slice(),
+            Self::French => FRENCH.as_slice(),
+        }
+    }
+
+    fn build_preview(self) -> Vec<LayoutKey> {
         let (digits, symbols) = match self {
             Self::Active => return Vec::new(),
             Self::Us => ("1234567890", "!@#$%^&*()"),
@@ -74,6 +90,7 @@ impl ConflictLayout {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct DraftShortcut {
     pub action: workspace::GlobalShortcut,
     pub binding: ShortcutBinding,
@@ -86,19 +103,18 @@ pub(crate) fn warnings(
     preview: ConflictLayout,
     active: Option<&[LayoutKey]>,
 ) -> HashMap<workspace::GlobalShortcut, String> {
+    #[cfg(test)]
+    WARNINGS_COMPUTED.with(|count| count.set(count.get() + 1));
+
     let mut warnings = HashMap::new();
     if let Some(event) = pressed {
         collisions(shortcuts.iter(), event, preview, &mut warnings);
         return warnings;
     }
 
-    let preview_keys;
     let keys = match preview {
         ConflictLayout::Active => active.unwrap_or_default(),
-        _ => {
-            preview_keys = preview.preview();
-            &preview_keys
-        }
+        _ => preview.preview_keys(),
     };
     if keys.is_empty() {
         return warnings;

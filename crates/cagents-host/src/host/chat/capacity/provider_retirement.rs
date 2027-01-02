@@ -174,6 +174,12 @@ struct ExitedOutdated {
 }
 
 fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<Candidate> {
+    stoppable(state, id, record).filter(|candidate| candidate.handle.failure().is_none())
+}
+
+/// As [`idle_candidate`], also where the last thing asked of it failed, which
+/// its chat goes on to show.
+fn stoppable(state: &HostState, id: TerminalId, record: &Record) -> Option<Candidate> {
     let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
@@ -189,7 +195,6 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     } || !can_stop(state, id, record)
         || (!outdated_actor && !handle.supports_provider_retirement())
         || handle.confirmed_session_id().is_none()
-        || handle.failure().is_some()
     {
         return None;
     }
@@ -360,6 +365,64 @@ impl Sweep {
     }
 }
 
+/// How long an account's removal waits for the providers that rest there, and
+/// how often it asks one again.
+const REST_PATIENCE: Duration = Duration::from_secs(3);
+const REST_RETRY: Duration = Duration::from_millis(100);
+
+/// Stops the idle providers of the chats that `uses` picks, however short they
+/// have been idle, as an account's removal asks. Each chat stays where it is,
+/// and its next message opens it again. What works, or can't be opened again,
+/// keeps running.
+///
+/// An idle Codex refuses at first: it stops only once it has said that no goal
+/// would set it going again, and it is asked for that then. So those that
+/// refuse are asked again for a while.
+pub(in crate::host) fn rest_chats(host: &SharedHost, uses: impl Fn(&Session) -> bool) {
+    /// Later than any chat's prompt cache is kept.
+    const ALWAYS_DUE: u64 = u64::MAX;
+    let gate = crate::host::client::control_gate(host);
+    let until = Instant::now() + REST_PATIENCE;
+    loop {
+        let (candidates, registry) = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(registry) = state
+                .services
+                .execution_registry()
+                .filter(|_| serving(&state))
+            else {
+                return;
+            };
+            let candidates: Vec<_> = state
+                .chats
+                .iter()
+                .filter_map(|(&id, record)| {
+                    // Only the current one names a conversation that was new here.
+                    Some((
+                        idle_candidate(&state, id, record)?,
+                        record.current_session(),
+                    ))
+                })
+                .collect();
+            (candidates, registry)
+        };
+        let mut refused = false;
+        // Whether a chat uses the account reads its folder, so not under the lock.
+        for (candidate, _) in candidates.into_iter().filter(|(_, session)| uses(session)) {
+            let Some(_control) = gate.try_shared() else {
+                refused = true;
+                break;
+            };
+            refused |= !Retirement::reserve(host, &registry, candidate, ALWAYS_DUE, 0)
+                .is_some_and(|retirement| retirement.close(host));
+        }
+        if !refused || Instant::now() >= until {
+            return;
+        }
+        std::thread::sleep(REST_RETRY);
+    }
+}
+
 /// How often a wait for an idle close checks whether this daemon is parting.
 const PARTING_CHECK: Duration = Duration::from_millis(20);
 
@@ -416,6 +479,49 @@ pub(in crate::host) enum Parking {
     Unsupported,
 }
 
+/// Whether the chat `source` of `agent` can be given its next run as it is,
+/// while what its last turn left running goes on. The caller holds the agent's
+/// gate, and neither the host nor the registry.
+pub(in crate::host) fn rests_for_run(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    agent: crate::model::AgentId,
+    source: &Session,
+) -> Result<bool, String> {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if message_waits(&registry, agent, source.id)? {
+        return Ok(false);
+    }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(serving(&state)
+        && state.chats.get(&source.id).is_some_and(|record| {
+            let handle = record.handle();
+            handle.is_ready()
+                && handle.continuity_loss().is_none()
+                && at_rest(&state, source.id, record)
+        }))
+}
+
+/// Whether a message of another agent's is on its way to the chat `id` of
+/// `agent`.
+fn message_waits(
+    registry: &crate::host::model::Registry,
+    agent: crate::model::AgentId,
+    id: TerminalId,
+) -> Result<bool, String> {
+    if registry
+        .agent_for_session(id)?
+        .is_none_or(|bound| bound.id != agent)
+    {
+        return Err("The conversation changed before its next run".into());
+    }
+    let lineage = registry
+        .session_lineage(id)?
+        .unwrap_or(crate::agent_execution::Lineage(id));
+    Ok(registry.pending_message_lineages()?.contains(&lineage)
+        || registry.exact_feedback_waits(lineage, id)?)
+}
+
 /// Stops the provider of the chat `source` of `agent`, whose next run opens it
 /// again, if nothing is under way there. The caller holds the agent's start
 /// gate and shared control admission, and neither the host nor the registry.
@@ -428,19 +534,7 @@ pub(in crate::host) fn park_for_run(
     let id = source.id;
     let retirement = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if registry
-            .agent_for_session(id)?
-            .is_none_or(|bound| bound.id != agent)
-        {
-            return Err("The conversation changed before its next run".into());
-        }
-        // Another agent's message is on its way there.
-        let lineage = registry
-            .session_lineage(id)?
-            .unwrap_or(crate::agent_execution::Lineage(id));
-        if registry.pending_message_lineages()?.contains(&lineage)
-            || registry.exact_feedback_waits(lineage, id)?
-        {
+        if message_waits(&registry, agent, id)? {
             return Ok(Parking::Waits);
         }
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -462,11 +556,13 @@ pub(in crate::host) fn park_for_run(
         };
         if !stops
             || !is_outdated_actor(record) && !handle.supports_provider_retirement()
-            || handle.failure().is_some()
+            // Its helper takes nothing more, and what came of its last work may
+            // be known only there.
+            || handle.continuity_loss().is_some()
         {
             return Ok(Parking::Unsupported);
         }
-        let Some(candidate) = idle_candidate(&state, id, record) else {
+        let Some(candidate) = stoppable(&state, id, record) else {
             return Ok(Parking::Waits);
         };
         let current = record.session();
@@ -1451,6 +1547,32 @@ mod tests {
             );
         }
         drop(courier);
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// Codex is asked for its goal only when it is told to stop, so its first
+    /// answer is no. A removal asks once, and mustn't be refused for that.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_codex_rests_for_the_removal_of_its_account() {
+        if agent_execution::tests::isolated(
+            "host::chat::capacity::provider_retirement::tests::an_idle_codex_rests_for_the_removal_of_its_account",
+        )
+        .is_some()
+        {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let (_, source, handle) = codex_agent(&host, request, path.parent().unwrap());
+        at_rest(&host, source.id);
+
+        rest_chats(&host, |_| false);
+        assert!(!handle.provider_parked(), "it runs on another account");
+        rest_chats(&host, |session| session.id == source.id);
+        assert!(handle.provider_parked());
+        assert!(!handle.owns_work(), "nothing there keeps the account");
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 

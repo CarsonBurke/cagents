@@ -13,7 +13,8 @@
 //! message from the session that asks it ([`input`]), and no more of that
 //! session than [`PromptContext`]: an agent that wants to know what was said
 //! there reads it with `cagents transcript`. It answers in plain words, of
-//! which only the first sentence decides anything ([`Said::read`]). Which of a
+//! which only the first sentence decides anything ([`Said::read`]). A reply that
+//! isn't clear is no answer: it is asked once more, then left to the person. Which of a
 //! request's answers those become is chosen here ([`Offered`]): the narrowest
 //! that allows it once, or the plain refusal. One that has no such answers, or
 //! can't be shown whole, is the person's from the start.
@@ -557,8 +558,10 @@ pub const FORMER_TASK_RULES_KEY: &str = "permission-prompt-task-rules";
 
 /// The message a run is given for the request of `session`: what it asks, then
 /// a few facts, and how to start the reply. Judging it is left to the
-/// automation's own instructions.
-pub fn input(session: TerminalId, prompt: &PromptContext) -> String {
+/// automation's own instructions. `before` is why the reply to the same request
+/// couldn't be used, where it is asked again: it says so in cagents' own words,
+/// and quotes nothing of that reply.
+pub fn input(session: TerminalId, prompt: &PromptContext, before: Option<Unclear>) -> String {
     use std::fmt::Write as _;
     let request = &prompt.request;
     // What the agent wrote stays on one line each or in a fence, so that none
@@ -672,6 +675,12 @@ pub fn input(session: TerminalId, prompt: &PromptContext) -> String {
             .as_deref()
             .map_or_else(|| "(provider default)".into(), shown_line),
     );
+    if let Some(before) = before {
+        let _ = writeln!(
+            body,
+            "- Asked again, as the reply to this request couldn't be used: \"{before}\". Decide it anew: look at what you haven't yet, and say after \"Allowed.\" or \"Denied.\" what you read that settles it. If anything you can't see could change your answer, that is \"Left for you.\"",
+        );
+    }
     mailbox::permission_frame(
         &Party {
             lineage: None,
@@ -978,6 +987,38 @@ fn takes_back(sentence: &str) -> bool {
     no || unsafe_after_all || after_any(sentence, SECOND_THOUGHTS).is_some()
 }
 
+/// Why a reply decides nothing, as the person reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unclear {
+    /// Its provider doesn't tell the last message of a run from the others.
+    Untold,
+    NoRuling,
+    Conditional,
+    Unread,
+    TakenBack,
+    Several,
+}
+
+impl Unclear {
+    /// Whether the agent can answer more clearly if it is asked once more.
+    pub fn may_be_cleared_up(self) -> bool {
+        self != Self::Untold
+    }
+}
+
+impl std::fmt::Display for Unclear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Untold => "Its last message can't be told from the ones before it",
+            Self::NoRuling => "Its reply didn't start with Allowed, Denied or Left for you",
+            Self::Conditional => "It said yes only on a condition",
+            Self::Unread => "It said yes without having looked",
+            Self::TakenBack => "It said yes, then had second thoughts",
+            Self::Several => "Its reply gave more than one decision",
+        })
+    }
+}
+
 /// A run's reply: its ruling and, in the agent's own words, why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
@@ -987,21 +1028,20 @@ pub struct Said {
 
 impl Said {
     /// What `run`, which finished, said at the end.
-    pub fn of(run: &crate::agent_execution::Run) -> Result<Self, String> {
-        let reply = run.result.last_message();
-        Self::read(reply.ok_or("Its last message can't be told from the ones before it")?)
+    pub fn of(run: &crate::agent_execution::Run) -> Result<Self, Unclear> {
+        Self::read(run.result.last_message().ok_or(Unclear::Untold)?)
     }
 
     /// Reads `reply`, the last message of a run. Its first sentence has to be
     /// a ruling and nothing else, ended by a full stop or a line break. A yes
     /// that goes on with a condition or without having looked, is taken back, or
-    /// is followed by another ruling is no yes. The error says why, to the
-    /// person the request is left for.
+    /// is followed by another ruling is no yes. The agent is then asked once
+    /// more, and the request left for the person if it still isn't clear.
     ///
     /// This goes by how the reply is built, not by words within a sentence:
     /// "Allowed. It checks if the tests pass." is an ordinary yes. Only a
     /// missing assessment counts wherever it is said.
-    pub fn read(reply: &str) -> Result<Self, String> {
+    pub fn read(reply: &str) -> Result<Self, Unclear> {
         const MARKS: [char; 2] = ['*', '_'];
         let opening = reply.trim_start().trim_start_matches(MARKS);
         let (ruling, rest) = RULINGS
@@ -1015,28 +1055,28 @@ impl Said {
                 let rest = rest.strip_prefix('.')?.trim_start_matches(MARKS);
                 (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some((ruling, rest))
             })
-            .ok_or("Its reply didn't start with Allowed, Denied or Left for you")?;
+            .ok_or(Unclear::NoRuling)?;
         if ruling == Ruling::Allow {
             // Either apostrophe reads the same.
             let rest = &rest.replace('\u{2019}', "'");
             let next = sentences(rest).next().unwrap_or_default();
             if is_condition(next) {
-                return Err("It said yes only on a condition".into());
+                return Err(Unclear::Conditional);
             }
             if is_looking(next)
                 || sentences(rest).any(|sentence| is_unread(sentence) || lacks_assessment(sentence))
             {
-                return Err("It said yes without having looked".into());
+                return Err(Unclear::Unread);
             }
             if sentences(rest).any(takes_back) {
-                return Err("It said yes, then had second thoughts".into());
+                return Err(Unclear::TakenBack);
             }
             if sentences(rest).any(|sentence| {
                 RULINGS
                     .iter()
                     .any(|(name, _)| after_words(sentence, name).is_some())
             }) {
-                return Err("Its reply gave more than one decision".into());
+                return Err(Unclear::Several);
             }
         }
         let mut reason = one_line(rest);
