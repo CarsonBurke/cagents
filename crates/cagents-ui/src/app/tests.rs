@@ -13813,8 +13813,12 @@ mod repository_clone_navigation {
         assert!(git(&["diff", "--name-only"]).contains("other.txt"));
         assert!(app.presses_held());
         assert_eq!(
-            app.status.as_ref().unwrap().message,
-            "other.txt will be staged once Git is free."
+            app.notice_row_says()
+                .map(|(words, actions, _)| (words, actions)),
+            Some((
+                "other.txt will be staged once Git is free.".to_owned(),
+                vec!["Don't stage".to_owned()]
+            ))
         );
         app.source_control_mutations.remove(&key.canonical_path);
         let ended = app.settle_held_presses();
@@ -14935,7 +14939,7 @@ mod repository_clone_navigation {
             }
             let saving = app.update(save.clone());
             drop(renamed(&mut app));
-            assert!(app.presses_held());
+            assert!(app.holds_a_press());
             assert_eq!(
                 app.status.as_ref().unwrap().message,
                 "The comparison will open once current.txt is saved."
@@ -14943,10 +14947,10 @@ mod repository_clone_navigation {
             if leaves {
                 drop(app.update(Message::FocusCard(second)));
             }
-            assert_eq!(app.presses_held(), !leaves);
+            assert_eq!(app.holds_a_press(), !leaves);
             settle(&mut app, saving).await;
             assert!(!runtime(&app, first).is_saving());
-            assert!(!app.presses_held());
+            assert!(!app.holds_a_press());
             assert_eq!(runtime(&app, first).shows_diff(), !leaves);
         }
         assert_eq!(app.repository_browsers(&fixture.root).count(), 2);

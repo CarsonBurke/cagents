@@ -183,6 +183,12 @@ impl Cagents {
         })
     }
 
+    /// Whether any press waits, for whatever it waits.
+    #[cfg(test)]
+    pub(super) fn holds_a_press(&self) -> bool {
+        !self.held_presses.held.is_empty()
+    }
+
     fn press_standing(&self, press: &Press) -> Standing {
         let waits = match press {
             Press::Close {
