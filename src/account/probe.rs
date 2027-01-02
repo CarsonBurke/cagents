@@ -153,9 +153,8 @@ pub use background::{BackgroundProbes, run_probe_launcher};
 /// Probes `account`, sharing the answer with other windows through `cache`.
 ///
 /// Unless `force`d, a complete reading another window cached within
-/// [`STALE_AFTER`] is returned instead of probing again, as is one whose
-/// inputs have not changed, for a provider that reports no usage figures
-/// (see [`inputs`]). Explicit refreshes
+/// [`STALE_AFTER`] is returned instead of probing again, as is one that is
+/// signed out and whose inputs have not changed (see [`inputs`]). Explicit refreshes
 /// wait for an in-flight reader within the provider's deadline and take a fresh reading:
 /// a read that started before a reset cannot establish its resulting state.
 ///

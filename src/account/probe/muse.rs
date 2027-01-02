@@ -181,7 +181,10 @@ fn windows(allowance: &Value, now: u64) -> (Vec<UsageWindow>, bool) {
             kind,
             label: label.to_owned(),
             used: account::fraction(percent / 100.0),
-            resets_at: window["resetsAtMs"].as_i64().map(|at| at / 1_000),
+            resets_at: window["resetsAtMs"]
+                .as_i64()
+                .filter(|at| *at > 0)
+                .map(|at| at / 1_000),
             span_secs: Some(
                 window["windowDurationMins"]
                     .as_u64()
