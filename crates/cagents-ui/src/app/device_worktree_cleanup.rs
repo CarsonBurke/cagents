@@ -252,6 +252,8 @@ struct ComputerEntry {
     number: u64,
     pending: Option<(Request, CancellationToken)>,
     error: Option<String>,
+    /// A change that didn't go through, which Settings has yet to show.
+    unseen_failure: bool,
 }
 
 enum ComputerStatus {
@@ -274,10 +276,18 @@ impl FleetState {
         )
     }
 
+    fn has_unseen_failures(&self) -> bool {
+        matches!(
+            &self.phase,
+            FleetPhase::Active(computers) if computers.iter().any(|entry| entry.unseen_failure)
+        )
+    }
+
     fn settle(&mut self, visible: bool) -> Task<Message> {
         if !visible {
             self.was_visible = false;
-            let has_writes = self.has_pending_writes();
+            // What failed after Settings closed is kept for when it opens.
+            let kept = self.has_pending_writes() || self.has_unseen_failures();
             match &mut self.phase {
                 FleetPhase::NotChecked => {}
                 FleetPhase::Listing => {
@@ -285,7 +295,7 @@ impl FleetState {
                     self.phase = FleetPhase::NotChecked;
                 }
                 FleetPhase::Active(computers) => {
-                    if !has_writes {
+                    if !kept {
                         for entry in computers.iter_mut() {
                             if let Some((_, cancel)) = entry.pending.take() {
                                 cancel.cancel();
@@ -313,6 +323,11 @@ impl FleetState {
         }
         let reopened = !self.was_visible;
         self.was_visible = true;
+        if let FleetPhase::Active(computers) = &mut self.phase {
+            for entry in computers {
+                entry.unseen_failure = false;
+            }
+        }
         if (reopened || self.saved_count.is_none())
             && !self.loading_count
             && matches!(self.phase, FleetPhase::NotChecked)
@@ -414,6 +429,7 @@ impl FleetState {
                 number: 0,
                 pending: None,
                 error: None,
+                unseen_failure: false,
             })
             .collect();
         let tasks: Vec<_> = entries
@@ -447,6 +463,7 @@ impl FleetState {
             return Task::none();
         };
         let change = request != Request::Read;
+        entry.unseen_failure = change && !matches!(result, Ok(Reply::Policy(_)));
         match result {
             Ok(Reply::Policy(policy)) => {
                 entry.status = ComputerStatus::Known(policy);
@@ -941,6 +958,67 @@ mod tests {
         assert!(matches!(
             fleet.view(),
             OtherComputers::NotChecked { count: 1 }
+        ));
+    }
+
+    /// A change that fails after Settings closed is shown when it opens
+    /// again. Once it was shown, closing Settings forgets the computers.
+    #[test]
+    fn a_change_that_fails_with_settings_closed_is_shown_when_it_opens() {
+        let mut fleet = FleetState {
+            generation: 1,
+            phase: FleetPhase::Listing,
+            ..Default::default()
+        };
+        let _ = fleet.listed(
+            1,
+            vec![
+                ("amd".into(), DeviceEndpoint::LOCAL),
+                ("box".into(), DeviceEndpoint::LOCAL),
+            ],
+        );
+        for device in ["amd", "box"] {
+            let _ = fleet.answered(1, device, 1, Ok(linux_policy(false, 24)));
+        }
+        let _ = fleet.settle(true);
+        for device in ["amd", "box"] {
+            let _ = fleet.change_one(device, Request::SetEnabled(true));
+        }
+        let _ = fleet.settle(false);
+        let _ = fleet.answered(1, "amd", 2, Err(Unanswered::Unreached("reset".into())));
+        let _ = fleet.settle(false);
+        let _ = fleet.answered(1, "box", 2, Ok(linux_policy(true, 24)));
+        let _ = fleet.settle(false);
+
+        let _ = fleet.settle(true);
+        let OtherComputers::Checked { computers, .. } = fleet.view() else {
+            panic!("expected Checked");
+        };
+        let [amd, other] = &computers[..] else {
+            panic!("expected two computers");
+        };
+        assert!(matches!(
+            amd.status,
+            OtherComputerStatus::Known {
+                enabled: false,
+                saving: false,
+                error: Some(error),
+                ..
+            } if error.contains("may or may not have been saved")
+        ));
+        assert!(matches!(
+            other.status,
+            OtherComputerStatus::Known {
+                enabled: true,
+                error: None,
+                ..
+            }
+        ));
+
+        let _ = fleet.settle(false);
+        assert!(matches!(
+            fleet.view(),
+            OtherComputers::NotChecked { count: 2 }
         ));
     }
 
