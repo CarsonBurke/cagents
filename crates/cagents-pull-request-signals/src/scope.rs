@@ -3,8 +3,12 @@
 //! reference, and by the daemon, to list the pull request it names.
 
 use cagents::markdown_syntax::TRANSCRIPT_OPTIONS;
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
+
+const TAIL_OPTIONS: Options = TRANSCRIPT_OPTIONS
+    .difference(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS)
+    .difference(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
 
 /// A pull request named by number, as `#20` or `acme/tools#20`: the
 /// repository it names, in lower case as GitHub compares them, if any.
@@ -69,22 +73,24 @@ impl Scope {
         Self::scan(text, true, Some((self.counted, self.explicit)))
     }
 
+    /// Repository and numbered pull-request hints in `text`, without running
+    /// the Markdown prose-count pass. Callers that only need repository
+    /// qualification (such as relabeling link indexes) avoid parsing Markdown.
+    pub fn repositories_only(text: &str, growing: bool) -> Self {
+        Self::scan(text, growing, Some((0, 0)))
+    }
+
     fn scan(text: &str, growing: bool, previous_count: Option<(u64, u64)>) -> Self {
         let mut scope = Self::default();
         // Only a reference by number reads by its scope.
         if !text.contains('#') {
             return scope;
         }
-        let settled = |end: usize| !growing || end < text.len();
-        let mut candidates = 0;
-        for (range, reference) in references_within(text, 0..text.len(), MARKDOWN_DELIMITERS) {
-            match reference.repository {
-                Some(repository) if settled(range.end) => {
-                    scope.add(repository, Some(reference.number));
-                }
-                Some(_) => {}
-                None => candidates |= count_bit(reference.number),
-            }
+        let mut passes: [Hints; 5] = Default::default();
+        let mut candidates = 0u64;
+        scan_hints_range(text, 0, text.len(), growing, &mut passes, &mut candidates);
+        for pass in &passes {
+            pass.replay_into(&mut scope);
         }
         (scope.counted, scope.explicit) = previous_count.unwrap_or_else(|| {
             if candidates & 0b11 == 0b11 {
@@ -93,64 +99,6 @@ impl Scope {
                 (0, 0)
             }
         });
-        for (at, _) in text.match_indices("github.com/") {
-            let host_start = text[..at]
-                .char_indices()
-                .rfind(|&(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')))
-                .map_or(0, |(start, ch)| start + ch.len_utf8());
-            let path = &text[at + "github.com/".len()..];
-            let path = match &text[host_start..at] {
-                "" | "www." => Some(path),
-                // The REST API's address of the same pull request or issue.
-                "api." => path.strip_prefix("repos/"),
-                _ => None,
-            };
-            if text[..host_start].ends_with("://")
-                && let Some(path) = path
-                && let Some((repository, number, end)) = repository_path(path)
-                && number.is_some()
-                && settled(text.len() - path.len() + end)
-            {
-                scope.add(repository, number);
-            }
-        }
-        // `gh api repos/owner/repo/...` names its repository without a host;
-        // without a number, only `gh`'s does, not a directory of that name.
-        for (at, _) in text.match_indices("repos/") {
-            let path = &text[at + "repos/".len()..];
-            if text[..at]
-                .chars()
-                .next_back()
-                .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '('))
-                && let Some((repository, number, end)) = repository_path(path)
-                && (number.is_some() || runs_gh(text, at))
-                && settled(text.len() - path.len() + end)
-            {
-                scope.add(repository, number);
-            }
-        }
-        for flag in ["-R", "--repo"] {
-            for (at, _) in text.match_indices(flag) {
-                let after = &text[at + flag.len()..];
-                let value = match after.chars().next() {
-                    Some(' ' | '=') => after[1..].trim_start_matches(' '),
-                    // `-Rowner/repo`, as `gh` also reads it.
-                    Some(_) if flag == "-R" => after,
-                    _ => continue,
-                };
-                // Only `gh`'s flag: `ls -R src/app` names a directory.
-                if text[..at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '`' | '"' | '\''))
-                    && let Some((repository, end)) = selector(value)
-                    && runs_gh(text, at)
-                    && settled(text.len() - value.len() + end)
-                {
-                    scope.add(repository, None);
-                }
-            }
-        }
         scope
     }
 
@@ -206,6 +154,370 @@ impl Scope {
             number,
         })
     }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Hints {
+    repositories: Vec<Qualifier>,
+    numbered: Vec<(usize, u64)>,
+}
+
+impl Hints {
+    fn add(&mut self, repository: Qualifier, number: Option<u64>) {
+        let index = match self
+            .repositories
+            .iter()
+            .position(|named| *named == repository)
+        {
+            Some(index) => index,
+            None if self.repositories.len() < SCOPE_ENTRIES => {
+                self.repositories.push(repository);
+                self.repositories.len() - 1
+            }
+            None => return,
+        };
+        if let Some(number) = number
+            && self.numbered.len() < SCOPE_ENTRIES
+            && !self.numbered.contains(&(index, number))
+        {
+            self.numbered.push((index, number));
+        }
+    }
+
+    fn replay_into(&self, scope: &mut Scope) {
+        for repository in &self.repositories {
+            scope.add(repository.clone(), None);
+        }
+        for &(index, number) in &self.numbered {
+            scope.add(self.repositories[index].clone(), Some(number));
+        }
+    }
+
+    fn has_allocations(&self) -> bool {
+        self.repositories.capacity() != 0 || self.numbered.capacity() != 0
+    }
+}
+
+/// Scans `text[start..end]` (where `start` is 0 or right after `\n`, and `end`
+/// is right after `\n` or `text.len()`) for the five line-local hint passes.
+fn scan_hints_range(
+    text: &str,
+    start: usize,
+    end: usize,
+    growing: bool,
+    passes: &mut [Hints; 5],
+    candidates: &mut u64,
+) {
+    let slice = &text[start..end];
+    let settled = |match_end: usize| !growing || match_end < text.len();
+    for (range, reference) in references_within(text, start..end, MARKDOWN_DELIMITERS) {
+        match reference.repository {
+            Some(repository) if settled(range.end) => {
+                passes[0].add(repository, Some(reference.number));
+            }
+            Some(_) => {}
+            None => *candidates |= count_bit(reference.number),
+        }
+    }
+    for (rel_at, _) in slice.match_indices("github.com/") {
+        let at = start + rel_at;
+        let host_start = text[start..at]
+            .char_indices()
+            .rfind(|&(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')))
+            .map_or(start, |(offset, ch)| start + offset + ch.len_utf8());
+        let path = &text[at + "github.com/".len()..end];
+        let path = match &text[host_start..at] {
+            "" | "www." => Some(path),
+            // The REST API's address of the same pull request or issue.
+            "api." => path.strip_prefix("repos/"),
+            _ => None,
+        };
+        if text[..host_start].ends_with("://")
+            && let Some(path) = path
+            && let Some((repository, number, match_end)) = repository_path(path)
+            && number.is_some()
+            && settled(end - path.len() + match_end)
+        {
+            passes[1].add(repository, number);
+        }
+    }
+    // `gh api repos/owner/repo/...` names its repository without a host;
+    // without a number, only `gh`'s does, not a directory of that name.
+    for (rel_at, _) in slice.match_indices("repos/") {
+        let at = start + rel_at;
+        let path = &text[at + "repos/".len()..end];
+        if text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '('))
+            && let Some((repository, number, match_end)) = repository_path(path)
+            && (number.is_some() || runs_gh(text, at))
+            && settled(end - path.len() + match_end)
+        {
+            passes[2].add(repository, number);
+        }
+    }
+    for (pass_index, flag) in [(3usize, "-R"), (4usize, "--repo")] {
+        for (rel_at, _) in slice.match_indices(flag) {
+            let at = start + rel_at;
+            let after = &text[at + flag.len()..end];
+            let value = match after.chars().next() {
+                Some(' ' | '=') => after[1..].trim_start_matches(' '),
+                // `-Rowner/repo`, as `gh` also reads it.
+                Some(_) if flag == "-R" => after,
+                _ => continue,
+            };
+            // Only `gh`'s flag: `ls -R src/app` names a directory.
+            if text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '`' | '"' | '\''))
+                && let Some((repository, match_end)) = selector(value)
+                && runs_gh(text, at)
+                && settled(end - value.len() + match_end)
+            {
+                passes[pass_index].add(repository, None);
+            }
+        }
+    }
+}
+
+/// Incremental [`Scope`] state for append-only growing messages.
+///
+/// Repository hints are line-local (`\n`-delimited) and committed per complete
+/// line in exact [`Scope::of`] pass order. Markdown prose-count parsing commits
+/// sealed top-level blocks separated by blank lines so streaming deltas only
+/// parse the current unfinished block.
+#[derive(Debug, Default, Clone)]
+pub struct IncrementalScope {
+    bytes: usize,
+    has_hash: bool,
+    has_ref_def: bool,
+    hint_committed: usize,
+    passes: [Hints; 5],
+    candidates: u64,
+    prose_committed: usize,
+    prose_bare: u64,
+    prose_explicit: u64,
+    last_count: (u64, u64),
+    #[cfg(test)]
+    prose_parsed_bytes: usize,
+}
+
+impl IncrementalScope {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn has_allocations(&self) -> bool {
+        self.passes.iter().any(Hints::has_allocations)
+    }
+
+    #[cfg(test)]
+    pub fn prose_parsed_bytes(&self) -> usize {
+        self.prose_parsed_bytes
+    }
+
+    fn advance_prefix(&mut self, text: &str) {
+        if text.len() < self.bytes {
+            self.reset();
+        }
+        if text.len() > self.bytes {
+            if !self.has_hash && text[self.bytes..].contains('#') {
+                self.has_hash = true;
+            }
+            if !self.has_ref_def {
+                let from = if self.bytes > 0 && text.as_bytes()[self.bytes - 1] == b']' {
+                    self.bytes - 1
+                } else {
+                    self.bytes
+                };
+                if text[from..].contains("]:") {
+                    self.has_ref_def = true;
+                }
+            }
+            self.bytes = text.len();
+        }
+    }
+
+    fn sync_hints(&mut self, text: &str, growing: bool) -> (Scope, u64) {
+        self.advance_prefix(text);
+        if !self.has_hash {
+            return (Scope::default(), 0);
+        }
+        let new_committed = text[self.hint_committed..]
+            .rfind('\n')
+            .map_or(self.hint_committed, |nl| self.hint_committed + nl + 1);
+        if new_committed > self.hint_committed {
+            scan_hints_range(
+                text,
+                self.hint_committed,
+                new_committed,
+                false,
+                &mut self.passes,
+                &mut self.candidates,
+            );
+            self.hint_committed = new_committed;
+        }
+        let mut tail_passes: [Hints; 5] = Default::default();
+        let mut tail_candidates = 0u64;
+        if self.hint_committed < text.len() {
+            scan_hints_range(
+                text,
+                self.hint_committed,
+                text.len(),
+                growing,
+                &mut tail_passes,
+                &mut tail_candidates,
+            );
+        }
+        let mut scope = Scope::default();
+        for (committed, tail) in self.passes.iter().zip(&tail_passes) {
+            committed.replay_into(&mut scope);
+            tail.replay_into(&mut scope);
+        }
+        (scope, self.candidates | tail_candidates)
+    }
+
+    /// Repository and numbered pull-request hints for `text`, advancing the
+    /// committed line cursor without running the Markdown prose-count pass.
+    pub fn repositories_only(&mut self, text: &str, growing: bool) -> Scope {
+        self.sync_hints(text, growing).0
+    }
+
+    /// Full [`Scope`] for `text`, matching [`Scope::of`] (and reusing the
+    /// preceding prose count when `inside_fence` is true).
+    pub fn update(&mut self, text: &str, growing: bool, inside_fence: bool) -> Scope {
+        let (mut scope, total_candidates) = self.sync_hints(text, growing);
+        if !self.has_hash {
+            self.last_count = (0, 0);
+            return scope;
+        }
+        let count = if inside_fence {
+            self.last_count
+        } else if total_candidates & 0b11 == 0b11 {
+            let count = self.incremental_prose_count(text);
+            self.last_count = count;
+            count
+        } else {
+            self.last_count = (0, 0);
+            (0, 0)
+        };
+        (scope.counted, scope.explicit) = count;
+        scope
+    }
+
+    fn incremental_prose_count(&mut self, text: &str) -> (u64, u64) {
+        if self.has_ref_def {
+            #[cfg(test)]
+            {
+                self.prose_parsed_bytes += text.len();
+            }
+            return prose_count(text);
+        }
+        let base = self.prose_committed.min(text.len());
+        let opts = if base == 0 {
+            TRANSCRIPT_OPTIONS
+        } else {
+            TAIL_OPTIONS
+        };
+        #[cfg(test)]
+        {
+            self.prose_parsed_bytes += text.len() - base;
+        }
+        let mut bare = self.prose_bare;
+        let mut explicit = self.prose_explicit;
+        let mut literal = 0usize;
+        let mut depth = 0usize;
+        let mut saw_html = false;
+        let mut prev_block_ended = false;
+        let mut new_committed = base;
+        let mut committed_bare = self.prose_bare;
+        let mut committed_explicit = self.prose_explicit;
+
+        for (event, range) in Parser::new_ext(&text[base..], opts).into_offset_iter() {
+            let abs_start = base + range.start;
+            let abs_end = base + range.end;
+            if depth == 0 && prev_block_ended && !saw_html && abs_start > new_committed {
+                let starts_at_col0 = !matches!(text.as_bytes().get(abs_start), Some(b' ' | b'\t'));
+                if starts_at_col0 && ends_with_blank_line(&text[..abs_start]) {
+                    new_committed = abs_start;
+                    committed_bare = bare;
+                    committed_explicit = explicit;
+                }
+            }
+            match event {
+                Event::Start(tag) => {
+                    depth += 1;
+                    if matches!(
+                        tag,
+                        Tag::CodeBlock(_)
+                            | Tag::Link { .. }
+                            | Tag::Image { .. }
+                            | Tag::MetadataBlock(_)
+                    ) {
+                        literal += 1;
+                    }
+                    if matches!(tag, Tag::HtmlBlock) {
+                        saw_html = true;
+                    }
+                }
+                Event::End(tag) => {
+                    depth = depth.saturating_sub(1);
+                    if matches!(
+                        tag,
+                        TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image | TagEnd::MetadataBlock(_)
+                    ) {
+                        literal = literal.saturating_sub(1);
+                    }
+                    if depth == 0 {
+                        prev_block_ended = true;
+                    }
+                }
+                Event::Rule => {
+                    if depth == 0 {
+                        prev_block_ended = true;
+                    }
+                }
+                Event::Html(_) | Event::InlineHtml(_) => {
+                    saw_html = true;
+                }
+                Event::Text(_) if literal == 0 => {
+                    for (ref_range, reference) in
+                        references_within(text, abs_start..abs_end, MARKDOWN_DELIMITERS)
+                    {
+                        let bit = count_bit(reference.number);
+                        if bit == 0 || reference.repository.is_some() {
+                            continue;
+                        }
+                        if named_as_pull_request(text, ref_range.start) {
+                            explicit |= bit;
+                        } else {
+                            bare |= bit;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.prose_committed = new_committed;
+        self.prose_bare = committed_bare;
+        self.prose_explicit = committed_explicit;
+        let run = bare.trailing_ones();
+        (if run >= 2 { run.into() } else { 0 }, explicit)
+    }
+}
+
+fn ends_with_blank_line(prefix: &str) -> bool {
+    let Some(before_last_nl) = prefix.strip_suffix('\n') else {
+        return false;
+    };
+    let before_last_nl = before_last_nl.strip_suffix('\r').unwrap_or(before_last_nl);
+    let last_line_start = before_last_nl.rfind('\n').map_or(0, |nl| nl + 1);
+    last_line_start > 0
+        && before_last_nl[last_line_start..]
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
 }
 
 fn count_bit(number: u64) -> u64 {
@@ -487,4 +799,96 @@ pub fn qualifier(before: &str) -> Option<(usize, &str, &str)> {
         && !owner.starts_with('-')
         && !owner.ends_with('-'))
     .then_some((owner_start, owner, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_scope_matches_batch_scope_across_chunked_streams() {
+        let documents = [
+            concat!(
+                "Root cause #1 and PR #2.\n\n",
+                "See octo/stats#20 and https://github.com/acme/tools/pull/21.\n\n",
+                "```sh\n",
+                "# #2 inside code\n",
+                "gh pr view 30 -R other/repo\n",
+                "gh api repos/org/api-repo/issues/31\n",
+                "```\n\n",
+                "Also #2, #3, and `#4` plus [step #5](https://example.com) and https://api.github.com/repos/org/sub/pulls/32.\n\n",
+                "---\n\n",
+                "## Heading #6\n\n",
+                "> Quote #7\n\n",
+                "- Bullet #8\n",
+            ),
+            concat!(
+                "See #1 and [step #2][ref].\n\n",
+                "More text with #3.\n\n",
+                "[ref]: https://example.com/pr\n",
+            ),
+            concat!(
+                "See #1.\n\n",
+                "Use `#2 as a placeholder in this example`.\n\n",
+                "Then other/tools#20.5 and acme/widgets#20*a and acme/widgets#20*.\n",
+            ),
+        ];
+
+        for doc in documents {
+            for step in [1usize, 3, 7, 19] {
+                for growing in [true, false] {
+                    let mut tracker = IncrementalScope::default();
+                    let boundaries: Vec<usize> = doc
+                        .char_indices()
+                        .map(|(at, _)| at)
+                        .chain([doc.len()])
+                        .collect();
+                    for &end in boundaries
+                        .iter()
+                        .step_by(step)
+                        .chain(std::iter::once(&doc.len()))
+                    {
+                        let prefix = &doc[..end];
+                        let incremental = tracker.update(prefix, growing, false);
+                        let batch = Scope::of(prefix, growing);
+                        assert_eq!(
+                            incremental, batch,
+                            "step={step} growing={growing} prefix={prefix:?}"
+                        );
+                        let repos_inc = tracker.repositories_only(prefix, growing);
+                        let repos_batch = Scope::repositories_only(prefix, growing);
+                        assert_eq!(
+                            repos_inc, repos_batch,
+                            "repos_only step={step} growing={growing} prefix={prefix:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_scope_commits_sealed_paragraphs_for_linear_prose_work() {
+        let mut body = String::from("Root cause #1 and #2.\n\n");
+        let mut tracker = IncrementalScope::default();
+        assert_eq!(tracker.update(&body, true, false).counted, 2);
+
+        for i in 0..30 {
+            let para = format!(
+                "Paragraph {i}: check src/module_{i}/file.rs and item #{}.\n\n",
+                i + 100
+            );
+            body.push_str(&para);
+            let scope = tracker.update(&body, true, false);
+            assert_eq!(scope, Scope::of(&body, true));
+        }
+        // Without block sealing, 30 paragraphs would parse ~15x the final body
+        // length. With sealing, total parsed bytes stay bounded near O(N).
+        assert!(
+            tracker.prose_parsed_bytes() < body.len() * 3,
+            "expected O(N) prose parsing (< {}), got {}",
+            body.len() * 3,
+            tracker.prose_parsed_bytes()
+        );
+    }
 }

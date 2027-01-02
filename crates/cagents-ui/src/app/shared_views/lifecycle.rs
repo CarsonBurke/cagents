@@ -1499,7 +1499,7 @@ impl Cagents {
     /// one view alone can't tell them apart. The edit that took the pane out
     /// either names it closed or brings the view it moved to, and a complete
     /// model holds both; one of them always follows.
-    fn awaits_new_placement(&self, id: CardId) -> bool {
+    pub(super) fn awaits_new_placement(&self, id: CardId) -> bool {
         !self.shared_views.closed.contains(&id)
             && self
                 .card_state(id)

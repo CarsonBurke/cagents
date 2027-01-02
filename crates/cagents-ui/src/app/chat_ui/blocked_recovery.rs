@@ -502,7 +502,7 @@ impl Cagents {
         ];
         if open && let Some(details) = self.blocked_details_text(card) {
             rows.push(
-                widget::container(widget::scrollable(widget::selectable_text(details)))
+                widget::container(design::scrolled(widget::selectable_text(details)))
                     .max_height(240)
                     .into(),
             );
@@ -774,16 +774,19 @@ impl Cagents {
                     widget::column::with_children(vec![
                         design::caption(UNNAMED_AGENT_UNSENT).into(),
                         widget::container(widget::scrollable(
-                            widget::selectable_text(text.clone())
-                                .wrapping(iced::widget::text::Wrapping::Word)
-                                .width(Length::Fill),
+                            widget::container(
+                                widget::selectable_text(text.clone())
+                                    .wrapping(iced::widget::text::Wrapping::Word)
+                                    .width(Length::Fill),
+                            )
+                            .padding([space::S, space::M])
+                            .class(design::transparent()),
                         ))
                         .class(design::surface(
                             Some(design::sunken),
                             [design::RADIUS_M; 4],
                             false,
                         ))
-                        .padding([space::S, space::M])
                         .max_height(160)
                         .width(Length::Fill)
                         .into(),

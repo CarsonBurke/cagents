@@ -525,13 +525,15 @@ impl Cagents {
                 self.observe_hosted_lineage_result(query, result)
             }
             Message::WorkspaceModelObserved(update) => {
-                let (task, model_projection) = self.apply_workspace_model_updates(vec![*update]);
+                let (task, model_projection) =
+                    self.apply_workspace_model_updates_for_update(vec![*update]);
                 projection = model_projection;
                 task
             }
             Message::WorkspaceModelArrived(arrival) => {
                 let updates = arrival.drain(&self.workspace_model_rx);
-                let (task, model_projection) = self.apply_workspace_model_updates(updates);
+                let (task, model_projection) =
+                    self.apply_workspace_model_updates_for_update(updates);
                 projection = model_projection;
                 task
             }
@@ -1938,7 +1940,7 @@ impl Cagents {
                 self.give_up_unsent_changes(LeavingBy::Update);
                 keyboard.chain(self.update_update_ui(update))
             }
-            // A tab whose chat still has something going is only put away.
+            // A tab whose chat goes on without the person is only put away.
             Message::CloseCard(id) => self
                 .put_away(id)
                 .unwrap_or_else(|| self.end_chat_asking(id)),
@@ -1981,6 +1983,7 @@ impl Cagents {
                 outcome,
             } => self.terminal_released(card, terminal, outcome),
             Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
+            Message::CloseChatAgain(card, tries) => self.close_chat_again(card, tries),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
                 if self.dialogs.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();

@@ -321,12 +321,13 @@ thread_local! {
     pub(super) static SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The room, size and font a block's spans are laid out with.
+/// The room, size, font and shaping a block's spans are laid out with.
 #[derive(Clone, Copy, PartialEq)]
 struct Shape {
     bounds: Size,
     size: iced::Pixels,
     font: iced::Font,
+    shaping: iced::widget::text::Shaping,
 }
 
 impl Shape {
@@ -339,7 +340,7 @@ impl Shape {
             font: self.font,
             align_x: Default::default(),
             align_y: iced::alignment::Vertical::Top,
-            shaping: iced::widget::text::Shaping::Advanced,
+            shaping: self.shaping,
             wrapping: Wrapping::WordOrGlyph,
             ellipsize: Default::default(),
         }
@@ -831,14 +832,30 @@ impl State {
     }
 }
 
+/// Shared latest-source handle for mounted lines of a code block.
+#[derive(Clone)]
+pub(super) struct BlockSource(std::rc::Rc<std::cell::RefCell<Arc<str>>>);
+
+impl BlockSource {
+    pub(super) fn from_shared(shared: std::rc::Rc<std::cell::RefCell<Arc<str>>>) -> Self {
+        Self(shared)
+    }
+
+    pub(super) fn get(&self) -> Arc<str> {
+        self.0.borrow().clone()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Logical {
     pub identity: u64,
     pub start: usize,
     /// The whole source is already shared by the code reader. Mounted
     /// physical lines need it for word/paragraph boundaries and final carets
-    /// before the selection catalog is ready.
-    pub block: Option<Arc<str>>,
+    /// before the selection catalog is ready. Held behind a shared cell so
+    /// retained settled lines always see the latest block without pinning
+    /// stale historical prefixes.
+    pub block: Option<BlockSource>,
     /// Which message or step the text belongs to; see
     /// [`find_navigation::owner`].
     owner: Option<u64>,
@@ -858,6 +875,10 @@ impl Logical {
     pub(super) fn of(mut self, item: &str) -> Self {
         self.owner = Some(find_navigation::owner(item));
         self
+    }
+
+    pub(super) fn owner(&self) -> Option<u64> {
+        self.owner
     }
 }
 
@@ -2036,10 +2057,19 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         if state.flow.is_none() {
             state.validate_selection(&self.plain);
         }
+        let shaping = if self.flow.is_none()
+            && self.inlines.is_none()
+            && cagents_ui_transcript::chat_ui::monospace::basic_shaping(self.font, &self.plain)
+        {
+            iced::widget::text::Shaping::Basic
+        } else {
+            iced::widget::text::Shaping::Advanced
+        };
         let shape = Shape {
             bounds: limits.max(),
             size: self.size,
             font: self.font,
+            shaping,
         };
         if let Some(flow) = state.flow.clone() {
             state.paragraph.take();

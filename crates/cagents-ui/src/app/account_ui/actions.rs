@@ -203,8 +203,7 @@ impl Cagents {
 
     /// Whether the Accounts pane is open and on screen.
     pub(in crate::app) fn accounts_pane_on_screen(&self) -> bool {
-        self.utility_card(&CardKind::Accounts)
-            .is_some_and(|card| self.workspace.visibility(card) == Some(VisibilityClass::Visible))
+        self.utility_pane_visible(&CardKind::Accounts)
     }
 
     /// The Accounts pane came into view in the focused window, by a change

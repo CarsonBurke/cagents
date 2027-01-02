@@ -64,6 +64,25 @@ pub fn list_row<'a, Message: Clone + 'a>(
     }
 }
 
+/// The button of a one-line row that draws `content` of its own, standing
+/// where a [`list_row`]'s does: for a line in the marks of its surface, such as
+/// a [`file_line`](super::file_line). Set its name, and its class where the
+/// row can be selected.
+pub fn row_button<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> widget::button::Button<'a, Message> {
+    widget::button::custom(
+        widget::container(content.into())
+            .class(design::transparent())
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .class(crate::sidebar::sidebar_button_style(false))
+    .padding([0.0, list::INSET])
+    .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+    .width(Length::Fill)
+}
+
 /// The label a [`list_row`] draws: body text on one line in its line box.
 pub fn row_label<'a, Message: 'a>(label: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     super::fade_text(label).width(Length::Fill).into()
@@ -232,10 +251,10 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
     /// that is disabled.
     pub fn as_text(self) -> Element<'a, Message> {
         let height = self.height;
-        let (content, ..) = self.content();
+        let (content, .., flush_actions) = self.content();
         widget::container(content)
             .class(design::transparent())
-            .padding(Padding::from([0.0, list::INSET]))
+            .padding(row_padding(flush_actions))
             .height(Length::Fixed(height))
             .width(Length::Fill)
             .into()
@@ -331,20 +350,15 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
     }
 }
 
+/// A row's inset at both ends, but for actions revealed flush with its end.
+fn row_padding(flush_actions: bool) -> Padding {
+    Padding::from([0.0, list::INSET]).right(if flush_actions { 0.0 } else { list::INSET })
+}
+
 impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message> {
     fn from(row: ListRow<'a, Message>) -> Self {
         let (height, menu) = (row.height, row.menu);
         let (content, name, description, id, selected, on_press, flush_actions) = row.content();
-        let padding = if flush_actions {
-            Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: list::INSET,
-            }
-        } else {
-            Padding::from([0.0, list::INSET])
-        };
         let mut button = widget::button::custom(content)
             .class(if menu {
                 crate::sidebar::menu_row_style()
@@ -353,7 +367,7 @@ impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message
             })
             .selected(selected)
             .current(selected)
-            .padding(padding)
+            .padding(row_padding(flush_actions))
             .height(Length::Fixed(height))
             .width(Length::Fill)
             .on_press_maybe(on_press);

@@ -4,7 +4,10 @@
 use std::{
     collections::HashMap,
     mem::size_of,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::Fence;
@@ -14,6 +17,11 @@ const TOTAL_BYTES: usize = 48 << 20;
 
 static CACHE: LazyLock<Mutex<Cache>> =
     LazyLock::new(|| Mutex::new(Cache::new(DOCUMENT_BYTES, TOTAL_BYTES)));
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Id(u64);
@@ -28,6 +36,9 @@ impl Owner {
             .lock()
             .expect("fence cache")
             .replace(previous.map(Self::id), retain);
+        if !discarded.is_empty() {
+            GENERATION.fetch_add(1, Ordering::Release);
+        }
         drop(discarded);
         Self(id)
     }
@@ -56,7 +67,10 @@ impl Owner {
         }
         // A new generation keeps the finished entries and rejects any
         // result the old worker was about to publish.
-        let (id, _) = cache.replace(Some(self.0), |_| true);
+        let (id, discarded) = cache.replace(Some(self.0), |_| true);
+        if !discarded.is_empty() {
+            GENERATION.fetch_add(1, Ordering::Release);
+        }
         Some(Self(id))
     }
 }
@@ -64,6 +78,12 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         let removed = CACHE.lock().expect("fence cache").remove(self.0);
+        if removed
+            .as_ref()
+            .is_some_and(|document| !document.fences.is_empty())
+        {
+            GENERATION.fetch_add(1, Ordering::Release);
+        }
         drop(removed);
     }
 }
@@ -78,8 +98,13 @@ impl Id {
             .lock()
             .expect("fence cache")
             .insert(self, key, &fence, bytes);
+        let published = evicted.is_some();
+        if published {
+            GENERATION.fetch_add(1, Ordering::Release);
+        }
         // The evicted spans are freed after releasing the cache lock.
-        evicted.is_some()
+        drop(evicted);
+        published
     }
 }
 

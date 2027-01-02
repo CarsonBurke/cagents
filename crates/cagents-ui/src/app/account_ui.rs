@@ -173,6 +173,9 @@ pub(super) struct State {
     device_read: Option<crate::device_service::Operation>,
     /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
+    /// `durable.cards.revision()` when `sync_installs` last scanned cards for
+    /// open provider-install terminals.
+    installs_cards_revision: Option<u64>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -384,6 +387,7 @@ impl State {
     #[cfg(test)]
     pub(in crate::app) fn forget_installs_for_test(&mut self) {
         self.installs.clear();
+        self.installs_cards_revision = None;
     }
 
     /// `provider`'s own account as it is while its home doesn't exist.
@@ -556,6 +560,7 @@ impl State {
             #[cfg(test)]
             device_read: None,
             installs: Vec::new(),
+            installs_cards_revision: None,
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
@@ -687,11 +692,6 @@ impl State {
             self.registry_changed = true;
             self.sync_accounts();
         }
-    }
-
-    /// Whether the registry changed since this was last asked.
-    pub(super) fn take_registry_changed(&mut self) -> bool {
-        std::mem::take(&mut self.registry_changed)
     }
 
     pub(super) fn display_address<'a>(&self, address: &'a str) -> std::borrow::Cow<'a, str> {
@@ -4464,6 +4464,13 @@ impl Accounts {
     /// Differs whenever the accounts may have changed.
     pub(super) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Whether the registry changed since this was last asked. Every update
+    /// asks, so unlike other changes to the state this one keeps the revision
+    /// and the choices, which don't depend on it.
+    pub(super) fn take_registry_changed(&mut self) -> bool {
+        std::mem::take(&mut self.state.registry_changed)
     }
 
     fn choices(&self, display: AccountUsageDisplay) -> &Choices {

@@ -2437,6 +2437,59 @@ fn the_window_controls_say_what_they_do() {
     assert_eq!(names(true), named(["Minimize", "Restore", "Close"]));
 }
 
+/// A computer without the COSMIC icons drew the window's close button empty.
+#[test]
+fn the_widgets_icons_need_no_icon_theme() {
+    use cosmic::widget::icon::{Data, from_name};
+    use iced::advanced::svg;
+
+    fn names(directory: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                names(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                // The list of what is embedded, which draws nothing.
+                && !path.ends_with("icon/bundle.rs")
+            {
+                let source = std::fs::read_to_string(&path).unwrap();
+                found.extend(
+                    source
+                        .split('"')
+                        .filter(|text| {
+                            text.ends_with("-symbolic")
+                                && text
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+                                && !text.starts_with('-')
+                        })
+                        .map(str::to_owned),
+                );
+            }
+        }
+    }
+
+    let widgets =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/libcosmic/src/widget");
+    let mut found = std::collections::BTreeSet::new();
+    names(&widgets, &mut found);
+    // Only the About page draws it, which cagents doesn't show, and COSMIC has
+    // no such icon.
+    found.remove("link-symbolic");
+    assert!(found.contains("window-close-symbolic"), "{found:?}");
+
+    let missing: Vec<_> = found
+        .into_iter()
+        .filter(|name| match from_name(name.as_str()).handle().data {
+            Data::Svg(handle) => {
+                !matches!(handle.data(), svg::Data::Bytes(bytes) if !bytes.is_empty())
+            }
+            Data::Image(_) => true,
+        })
+        .collect();
+    assert!(missing.is_empty(), "not embedded: {missing:?}");
+}
+
 #[test]
 fn showing_a_switch_failure_keeps_its_explanation_open() {
     let mut app = super::super::tests::context_inspector_test_app(true);

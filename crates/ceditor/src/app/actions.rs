@@ -1952,40 +1952,43 @@ impl Editor {
             if !has_notices {
                 details.push(widget::text::body("No notices.").into());
             }
-            widget::column::with_children(vec![
-                widget::row::with_children(vec![
-                    widget::text::title3("Notices").width(Length::Fill).into(),
-                    icon_button(Icon::Close, "Close notices")
-                        .chord(Some("Escape"))
-                        .on_press(Message::DismissNotices(widget::Id::new(NOTICES_CONTROL_ID)))
-                        .id(widget::Id::new(NOTICES_CLOSE_ID))
-                        .into(),
-                ])
-                .align_y(iced::Alignment::Center)
-                .into(),
-                widget::scrollable(
-                    widget::column::with_children(details)
-                        .spacing(10)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                )
-                .id(widget::Id::new("ceditor.notices.details"))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(280)
-                .into(),
+            let heading = widget::row::with_children(vec![
+                widget::text::title3("Notices").width(Length::Fill).into(),
+                icon_button(Icon::Close, "Close notices")
+                    .chord(Some("Escape"))
+                    .on_press(Message::DismissNotices(widget::Id::new(NOTICES_CONTROL_ID)))
+                    .id(widget::Id::new(NOTICES_CLOSE_ID))
+                    .into(),
             ])
-            // A notice that clears itself while the popover is open leaves
-            // nothing to dismiss, so the command goes rather than greying out.
-            .push_maybe(has_notices.then(|| {
-                ui_controls::button::secondary("Dismiss notices").on_press(Message::Dismiss)
-            }))
-            .spacing(12)
-            .padding(10)
-            .width(420)
-            .into()
+            .align_y(iced::Alignment::Center);
+            ui_controls::popover_parts(
+                widget::column::with_children(vec![
+                    ui_controls::popover_part(heading, NOTICES_INSET),
+                    ui_controls::popover_list(
+                        widget::column::with_children(details)
+                            .spacing(10)
+                            .width(Length::Fill),
+                        widget::Id::new("ceditor.notices.details"),
+                        280.0,
+                        NOTICES_INSET,
+                    ),
+                ])
+                // A notice that clears itself while the popover is open leaves
+                // nothing to dismiss, so the command goes rather than greying
+                // out.
+                .push_maybe(has_notices.then(|| {
+                    ui_controls::popover_part(
+                        ui_controls::button::secondary("Dismiss notices")
+                            .on_press(Message::Dismiss),
+                        NOTICES_INSET,
+                    )
+                }))
+                .spacing(12),
+                400.0,
+                NOTICES_INSET,
+            )
         });
-        Some(popover(
+        Some(ui_controls::scrolling_popover(
             anchor,
             content,
             widget::popover::Position::Bottom,

@@ -1781,14 +1781,19 @@ page too. What you open there stays with the bot, and the channel you came from 
 as you left it. Choose the bot again to go to its latest chat.
 
 To make one, right-click its project and choose **New bot**, or choose **+** above
-the **Bots** list. Say what the agent should do, when, and in which project or
-worktree, then choose **Save and turn on**, or **Save** to leave it off. With
-**None** as its **Project**, its runs share a folder of their own, and it goes on
-with no project open. It can
-start every hour, day, weekday or week, or on a cron expression. A time can be
-typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,
-and typing a city or region searches the known ones. The form shows when the
-schedule as entered runs next, in its timezone and, if that differs, in yours.
+the **Bots** list. Say what the agent should do, when, and in which project, then
+choose **Save and turn on**, or **Save** to leave it off. With **None** as its
+**Project**, its runs share a folder of their own, and it goes on with no project
+open. It can start every hour, day, weekday or week, or on a cron expression. A time
+can be typed as `9`, `9:30`, `21:30` or `9:30 pm`, in this computer's timezone. The
+form shows when the schedule as entered runs next.
+
+Runs work in the project's main checkout itself, uncommitted changes included. Some
+bots work in another worktree, such as one an agent asked for from there, or go by
+another timezone, such as one you imported or made before you traveled. Each keeps
+its own when you save it. Its form then has a **Worktree** or **Timezone** menu, to
+move it to the main checkout or to this computer's timezone. For any other, use
+`cagents bot edit`.
 
 Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
@@ -1868,6 +1873,11 @@ other devices as you. The switch in the inspector beside a bot's chat does the s
 allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
+A bot's row ends in [the marks a chat's does](#see-which-agents-are-working-or-waiting),
+for what it is doing now. A grey clock is a run that starts by itself later, as once an
+agent slot is free. Point at the row to read what it waits for, and what its chat is
+still running.
+
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
 `cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.
@@ -1889,7 +1899,8 @@ next run goes on in it. Where each run has a chat
 of its own, writing a message in one, or opening an earlier run again, makes that
 chat yours: it stays, and the next run starts a new one. So does selecting a run
 that works in a terminal.
-Closing the tab while the run waits only puts the tab away; **End chat** ends it.
+Closing the tab while the run works only puts the tab away; **End chat** ends it.
+Closing it while the run waits for you ends the run, and asks first.
 
 ### When runs start, wait or are skipped
 
@@ -3640,7 +3651,7 @@ path.
 Chat work keeps running in the background when you switch worktrees or close
 the window.
 
-Closing a tab never stops a chat. One that is working, waiting for you,
+Closing a tab never stops a chat that is working. One that is working,
 scheduled, or has something you haven't seen only loses its tab: it stays in
 the sidebar and carries on, and nothing of it is deleted. The tab stays closed
 until the chat asks you something or has something you haven't seen; then
@@ -3656,6 +3667,12 @@ from every project. **Delete**, or the bin on the chosen row, throws a message
 away; **Undo** beneath the list brings it back until you close it or open a
 chat. Queued messages can't be thrown away there.
 
+A chat that waits for you, with a question, a plan or something to allow, ends
+with its tab. cagents asks first, unless you chose **Don't ask again**, and says
+so if another chat gave it the work. What it waited for is withdrawn without an
+answer, so nothing it asked to do is allowed, and **Next decision** no longer
+counts it. **Ctrl+Shift+Z** or **Resume chat** opens it again.
+
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents
 says so and stops the chat once it does; **Keep it running** in that notice, or
@@ -3665,7 +3682,7 @@ that went on meanwhile, with a new message or on another account, isn't stopped,
 and neither is one whose window closed first, on this computer or another: the
 notice then offers **Stop it** and **Open**. If the chat runs somewhere else by
 then, the notice says so and offers **Open**, to end it there. A terminal that
-runs an agent follows the same rule while the agent is known to be working or
+runs an agent follows the same rules while the agent is known to be working or
 waiting for you.
 
 A chat whose agent isn't running looks like any other, whether it had been idle, you had closed
@@ -3755,8 +3772,8 @@ dropped, a notice says how many. Closing the terminal deletes its output.
 
 ### Close a terminal
 
-- Closing the tab of an agent known to be working or waiting for you keeps the
-  terminal: see
+- Closing the tab of an agent known to be working keeps the terminal, while an
+  agent that waits for you ends with it: see
   [Chats in the background](#chats-in-the-background-closing-and-reconnecting).
 - Closing an idle shell needs no confirmation, nor does one that runs only a command
   built into the shell. One that is running a program, in front or in the
@@ -3785,6 +3802,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   - A **small dot**: something finished, and you haven't looked at it. The
     row's tooltip says how much is new. Unread work isn't listed under
     **Show projects needing attention**, which is for the first two.
+  - A **turning ring**: an agent is at work. An **hourglass** of the same
+    color: its turn is over or waits, and something it started still runs in the
+    background.
 - A failed mark outlasts looking at the chat, closing the window and restarting,
   and every window shows it. It goes once you retry or continue the chat, or
   choose **Mark as done** in the row's menu.

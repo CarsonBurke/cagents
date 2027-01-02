@@ -103,8 +103,8 @@ pub use icon_button::{
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::{labelled, spoken};
-pub use leading::{empty_icon_slot, icon_slot, leading, on_label_column};
-pub use list_row::{ListRow, list_row, row_label};
+pub use leading::{among_rows, empty_icon_slot, file_line, icon_slot, leading, on_label_column};
+pub use list_row::{ListRow, list_row, row_button, row_label};
 pub use multi_select::{
     Changed, Chosen, MultiOption, MultiSelect, MultiSelectAction, MultiSelectState, multi_select,
 };
@@ -113,6 +113,7 @@ pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
 pub use placeholder::{Placeholder, open_folder, placeholder};
+pub(crate) use popover::SCROLLING_PADDING;
 #[cfg(any(test, feature = "test-support"))]
 pub use popover::focuses;
 pub use popover::is_escape;
@@ -123,8 +124,9 @@ pub use popover::{
     enter_popover, escape_dismisses, focus_and_reveal, focus_from, focus_within, focused_control,
     keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
     menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_noted,
-    popover_item_unavailable, popover_menu, popover_scroll, popover_surface, return_focus,
-    return_focus_or, reveal_at_top, reveal_near_top, scrolling_popover, scrolling_popover_surface,
+    popover_item_unavailable, popover_list, popover_menu, popover_part, popover_parts,
+    popover_parts_width, popover_scroll, popover_surface, return_focus, return_focus_or,
+    reveal_at_top, reveal_near_top, scrolling_popover, scrolling_popover_surface,
     scrolling_popover_width, scrolling_width, surface_overlay_anchor, surface_popover, take_left,
 };
 pub use pull_request_state::{

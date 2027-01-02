@@ -5353,3 +5353,48 @@ fn file_list_singularizes_one_unloaded_viewed_state() {
         "{two:?}"
     );
 }
+
+#[test]
+fn file_tree_tallies_and_displayed_rows_are_cached_until_inputs_change() {
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(
+            vec![
+                entry("src/a.rs", ChangeKind::Modified),
+                entry("src/b.rs", ChangeKind::Modified),
+                entry("tests/c.rs", ChangeKind::Modified),
+            ],
+            vec![
+                remote_file("src/a.rs", false),
+                remote_file("src/b.rs", false),
+                remote_file("tests/c.rs", false),
+            ],
+        ),
+    );
+
+    let (t1, d1) = state.cached_file_tree();
+    let after_first = state.file_tree_cache.borrow().builds;
+    let (t2, d2) = state.cached_file_tree();
+    assert_eq!(state.file_tree_cache.borrow().builds, after_first);
+    assert!(Arc::ptr_eq(&t1, &t2));
+    assert!(Arc::ptr_eq(&d1, &d2));
+
+    // Marking a file viewed invalidates the cache.
+    state.files[0].viewed = true;
+    let (t3, _) = state.cached_file_tree();
+    assert_eq!(state.file_tree_cache.borrow().builds, after_first + 1);
+    assert_eq!(t3[0].viewed, 1);
+
+    // Toggling hide_viewed invalidates the cache.
+    state.hide_viewed = true;
+    let (_, d4) = state.cached_file_tree();
+    assert_eq!(state.file_tree_cache.borrow().builds, after_first + 2);
+    assert!(d4.len() < d1.len());
+
+    // Collapsing a folder invalidates the cache.
+    state.collapsed_directories.insert(path("src"));
+    let (_, d5) = state.cached_file_tree();
+    assert_eq!(state.file_tree_cache.borrow().builds, after_first + 3);
+    assert!(d5.len() < d4.len());
+}

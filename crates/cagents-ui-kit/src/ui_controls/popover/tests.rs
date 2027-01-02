@@ -2433,3 +2433,50 @@ fn popover_surface_style_matches_elevated_without_shadow() {
         assert_eq!(surface.shadow, iced::Shadow::default());
     }
 }
+
+/// A list that scrolls between parts that stay begins and ends where they do,
+/// and is scrolled by a bar at the frame, beside the rows rather than on them.
+#[test]
+fn a_popovers_list_shares_its_edges_with_the_parts_around_it() {
+    use crate::ui_controls::{accessibility_probe::control_bounds, list_row};
+    const WIDTH: f32 = 296.0;
+    for inset in [SCROLLING_FRAME, space::L] {
+        for count in [2, 40] {
+            let rows = (0..count)
+                .map(|index| list_row(None, format!("Row {index}")).on_press(()).into())
+                .collect::<Vec<Element<'_, ()>>>();
+            let named = |name: &'static str| list_row(None, name).on_press(());
+            let body = popover_parts(
+                widget::column::with_children(vec![
+                    popover_part(named("Above"), inset),
+                    popover_list(
+                        widget::column::with_children(rows),
+                        widget::Id::new("rows"),
+                        200.0,
+                        inset,
+                    ),
+                    popover_part(named("Below"), inset),
+                ]),
+                WIDTH,
+                inset,
+            );
+            let bounds = control_bounds(body, 900.0);
+            let edges = |name: &str| {
+                let (_, control) = bounds.iter().find(|(found, _)| found == name).unwrap();
+                (control.x, control.x + control.width)
+            };
+            let above = edges("Above");
+            assert_eq!(
+                above,
+                (inset - SCROLLING_PADDING, inset - SCROLLING_PADDING + WIDTH)
+            );
+            assert_eq!(edges("Row 0"), above, "{count} rows, {inset} in");
+            assert_eq!(edges("Below"), above);
+            let frame = popover_parts_width(WIDTH, inset) - SCROLLING_PADDING;
+            assert!(
+                frame - above.1 >= design::SCROLLBAR_GUTTER - SCROLLING_PADDING,
+                "the bar has its room"
+            );
+        }
+    }
+}

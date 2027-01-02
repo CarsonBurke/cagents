@@ -2118,7 +2118,8 @@ fn menu_hint(theme: &cosmic::Theme) -> iced::widget::text::Style {
     }
 }
 
-/// A [`popover`] framing a [`popover_scroll`]: a body that scrolls as a whole.
+/// A [`popover`] framing a [`popover_scroll`], a body that scrolls as a whole,
+/// or [`popover_parts`], of which a list scrolls.
 ///
 /// The viewport runs to the frame's border, so content leaves through the
 /// popover's edge and fades into it, rather than being cut off a padding's
@@ -2160,7 +2161,7 @@ pub(super) fn parted_popover<'a, Message: Clone + 'static>(
 
 /// A [`scrolling_popover`]'s frame padding: its scroll region runs to the
 /// border on every side, and [`popover_scroll`] insets what it scrolls.
-const SCROLLING_PADDING: f32 = design::BORDER_WIDTH;
+pub(crate) const SCROLLING_PADDING: f32 = design::BORDER_WIDTH;
 
 /// The scrolling body of a [`scrolling_popover`], at most `max_height` tall,
 /// with its content `inset` from every side of the popover's frame. The
@@ -2176,8 +2177,7 @@ pub fn popover_scroll<'a, Message: 'a>(
     max_height: f32,
     inset: f32,
 ) -> Element<'a, Message> {
-    const _: () = assert!(SCROLLING_FRAME >= design::SCROLLBAR_GUTTER);
-    let side = inset.max(SCROLLING_FRAME) - SCROLLING_PADDING;
+    let side = list_inset(inset) - SCROLLING_PADDING;
     let end = inset - SCROLLING_PADDING;
     // The rail is left unfaded, so only the leading corners are the frame's.
     let corner = design::RADIUS_M - SCROLLING_PADDING;
@@ -2190,7 +2190,7 @@ pub fn popover_scroll<'a, Message: 'a>(
         }))
         .id(id)
         .direction(iced::widget::scrollable::Direction::Vertical(
-            design::scrollbar(),
+            design::scrollbar_in_frame(design::RADIUS_M),
         ))
         .height(Length::Shrink),
         design::floating_fill,
@@ -2202,6 +2202,73 @@ pub fn popover_scroll<'a, Message: 'a>(
     ))
     .max_height(max_height)
     .into()
+}
+
+/// The body of a [`scrolling_popover`] in which a [`popover_list`] scrolls
+/// beside parts that stay, such as the search above it: `parts` in order,
+/// with what they draw `width` wide and `inset` from every side of the frame.
+///
+/// Each part runs to the frame and insets itself by the same `inset`: a list
+/// is a [`popover_list`], and anything else is in a [`popover_part`].
+pub fn popover_parts<'a, Message: 'a>(
+    parts: impl Into<Element<'a, Message>>,
+    width: f32,
+    inset: f32,
+) -> Element<'a, Message> {
+    let sides = 2.0 * (list_inset(inset) - SCROLLING_PADDING);
+    widget::container(parts)
+        .class(design::transparent())
+        .padding([inset - SCROLLING_PADDING, 0.0])
+        .width(width + sides)
+        .into()
+}
+
+/// How wide a [`scrolling_popover`] is around [`popover_parts`] that draw
+/// `width` wide.
+pub fn popover_parts_width(width: f32, inset: f32) -> f32 {
+    width + 2.0 * list_inset(inset)
+}
+
+/// A part of [`popover_parts`] that doesn't scroll, in line with the rows of
+/// the list that does.
+pub fn popover_part<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    inset: f32,
+) -> Element<'a, Message> {
+    widget::container(content)
+        .class(design::transparent())
+        .padding([0.0, list_inset(inset) - SCROLLING_PADDING])
+        .width(Length::Fill)
+        .into()
+}
+
+/// A list among [`popover_parts`], at most `max_height` tall. As in a
+/// [`popover_scroll`], the scrollbar's rail lies within the trailing inset,
+/// so the rows end where the parts above and below them do.
+pub fn popover_list<'a, Message: 'a>(
+    rows: impl Into<Element<'a, Message>>,
+    id: widget::Id,
+    max_height: f32,
+    inset: f32,
+) -> Element<'a, Message> {
+    widget::container(crate::interaction::overflow_fade_y(
+        widget::scrollable(popover_part(rows, inset))
+            .id(id)
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .height(Length::Shrink),
+        design::floating_fill,
+    ))
+    .max_height(max_height)
+    .into()
+}
+
+/// How far what a popover's scrollbar stands beside is from the frame, where
+/// `inset` is asked for.
+fn list_inset(inset: f32) -> f32 {
+    const _: () = assert!(SCROLLING_FRAME >= design::SCROLLBAR_GUTTER);
+    inset.max(SCROLLING_FRAME)
 }
 
 /// The least a [`popover_scroll`]'s content is inset from each side of the

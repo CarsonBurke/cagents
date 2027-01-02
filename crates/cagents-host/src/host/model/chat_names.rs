@@ -4,10 +4,11 @@
 //! `workspace_model::ChatNames` for the order.
 use super::{Registry, SCHEMA_VERSION, command_runs};
 use crate::{
-    agent_execution::{agent_label, console_agent},
+    agent_execution::{agent_label, console_agent, mailbox::opens_with_heading},
     model::{TerminalId, TerminalSession},
     workspace_model::{
-        ChatNames, UNNAMED_CONVERSATION, channel_title, image_placeholder_prompt, request_title,
+        ChatNames, UNNAMED_CONVERSATION, channel_title, image_placeholder_prompt, names_nothing,
+        request_title,
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -33,9 +34,10 @@ impl SavedNames {
             agent: self.agent.as_deref(),
             channel: self.channel.as_deref(),
             started_as: self.started_as.as_deref(),
-            conversation: conversation
-                .filter(|title| !title.is_empty())
-                .or(self.learned.as_deref()),
+            conversation: [conversation, self.learned.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|title| !title.is_empty() && !opens_with_heading(title)),
         }
         .title()
         .map(str::to_owned)
@@ -45,6 +47,28 @@ impl SavedNames {
 /// How much of an agent's first task is read to name it, which is what
 /// `workspace_model::request_title` looks at.
 const TASK_CHARS: usize = 32 * 1024;
+
+/// What the agent of the bot `id` is called where neither its own `name` nor
+/// its `task` says: as its bot is.
+pub(super) fn bot_named(
+    db: &Connection,
+    id: uuid::Uuid,
+    name: &str,
+    task: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    let says = |task| request_title(task).is_some_and(|title| !names_nothing(&title));
+    if !name.trim().is_empty() || task.is_some_and(says) {
+        return Ok(None);
+    }
+    let name = db
+        .prepare_cached(
+            "SELECT json_extract(record, '$.definition.name') FROM automations
+              WHERE id = ?1 AND json_valid(record)",
+        )?
+        .query_row([id.to_string()], |row| row.get::<_, Option<String>>(0))
+        .optional()?;
+    Ok(name.flatten().as_deref().and_then(channel_title))
+}
 
 impl Registry {
     /// The names saved around `session`: those of the one pane that shows it,
@@ -124,7 +148,8 @@ impl Registry {
                             nullif(trim(json_extract(
                                 r.request, '$.destination.Saved[1].title')), ''),
                             json_extract(r.request, '$.prompt')), 1, ?2),
-                        {title}
+                        {title},
+                        json_extract(a.record, '$.origin.Automation.id')
                    FROM live_agents a
                    LEFT JOIN agent_runs r ON r.rowid = (
                         SELECT first.rowid FROM agent_runs first
@@ -138,14 +163,29 @@ impl Registry {
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .optional()
             .map_err(error)?;
-        names.started_as = started.and_then(|(name, task, command)| {
+        let bot = match &started {
+            Some((name, task, _, Some(bot))) => match uuid::Uuid::parse_str(bot) {
+                Ok(bot) => bot_named(
+                    &self.db,
+                    bot,
+                    name.as_deref().unwrap_or_default(),
+                    task.as_deref(),
+                )
+                .map_err(error)?,
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        names.started_as = started.and_then(|(name, task, command, _)| {
             command
                 .as_deref()
                 .and_then(command_runs::run_title)
+                .or(bot)
                 .or_else(|| {
                     (name.is_some() || task.is_some())
                         .then(|| agent_label(name.as_deref().unwrap_or_default(), task.as_deref()))

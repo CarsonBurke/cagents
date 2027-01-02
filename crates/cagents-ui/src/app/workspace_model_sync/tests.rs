@@ -4809,6 +4809,28 @@ fn unloaded_chat_label_fixture() -> (
     (app, agent, pane, destination)
 }
 
+/// An earlier daemon calls an agent asked by a message by the line cagents
+/// heads that with. It is no name, but the agent still has its row.
+#[test]
+fn an_agent_an_earlier_daemon_gives_no_name_has_a_row() {
+    let (mut app, agent, pane, destination) = unloaded_chat_label_fixture();
+    app.workspace = Workspace::default();
+    let _published = intercept_publishes(&mut app);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents.clear();
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+
+    model.sequence += 1;
+    model.agents.push(agent.clone());
+    let heading = "[cagents permission request from session c50f9174]".to_owned();
+    drop(app.apply_workspace_model_update(ModelUpdate::AgentLabels(vec![(agent.id, heading)])));
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    let mut channels = app.durable.channels.iter();
+    let row = channels.find(|channel| channel.id == destination).unwrap();
+    assert_eq!(row.cards, [pane.id]);
+    assert_eq!(app.card_state(pane.id).unwrap().title, "Agent");
+}
+
 /// Nothing publishes a pane for an agent started from a shell. Every window
 /// gives it a row in its channel once the daemon lists it, so one that waits
 /// for the person is found from the sidebar.
@@ -13398,4 +13420,80 @@ fn a_projects_name_follows_the_registry() {
     ))));
     assert_eq!(shown(&app), "Notes");
     assert!(app.project_ui.given_names.contains(&repository));
+}
+
+#[test]
+fn reconciling_observed_edge_via_update_refreshes_sidebar_and_chrome_once() {
+    use super::super::projection_oracle::assert_projected;
+    use super::super::terminal_output_tests::{chrome_syncs, sidebar_refreshes};
+
+    let (mut app, baseline, repository) = window_with_registry();
+    let created = shared(ChannelId::new(), &repository, "New channel", 1);
+
+    let before_sidebar = sidebar_refreshes();
+    let before_chrome = chrome_syncs();
+    drop(
+        app.update(Message::WorkspaceModelObserved(Box::new(changed_edge(
+            baseline.identity,
+            baseline.sequence + 1,
+            ModelEdit::CreateChannel {
+                id: created.id,
+                repository: repository.clone(),
+                title: created.title.clone(),
+                title_source: Default::default(),
+                checkout: None,
+            },
+            EditEffects {
+                channels: vec![created.clone()],
+                ..Default::default()
+            },
+            vec![],
+        )))),
+    );
+    assert!(channel_ids(&app).contains(&created.id));
+    assert_eq!(
+        sidebar_refreshes() - before_sidebar,
+        1,
+        "update() must refresh sidebar channels once, not twice"
+    );
+    assert_eq!(
+        chrome_syncs() - before_chrome,
+        1,
+        "update() must sync chrome once, not twice"
+    );
+    assert_projected(&mut app);
+
+    // Retitling a channel via `absorb_channel_title` also refreshes sidebar and
+    // chrome only once.
+    let before_sidebar = sidebar_refreshes();
+    let before_chrome = chrome_syncs();
+    drop(
+        app.update(Message::WorkspaceModelObserved(Box::new(changed_edge(
+            baseline.identity,
+            baseline.sequence + 2,
+            ModelEdit::RetitleChannel {
+                id: created.id,
+                title: "Renamed channel".into(),
+            },
+            EditEffects {
+                channels: vec![ModelChannel {
+                    title: "Renamed channel".into(),
+                    ..created
+                }],
+                ..Default::default()
+            },
+            vec![],
+        )))),
+    );
+    assert_eq!(
+        sidebar_refreshes() - before_sidebar,
+        1,
+        "RetitleChannel via update() must refresh sidebar channels once"
+    );
+    assert_eq!(
+        chrome_syncs() - before_chrome,
+        1,
+        "RetitleChannel via update() must sync chrome once"
+    );
+    assert_projected(&mut app);
 }
