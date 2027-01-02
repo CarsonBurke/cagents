@@ -542,7 +542,8 @@ class Runner(unittest.TestCase):
                 self.assertEqual([path.name for path in (self.state / "from-0.2.19-first.shots").iterdir()], ["2"])
 
     def test_too_slow_is_not_measured_where_others_work_explains_it_and_all_else_counts(self):
-        whole = {"draft_left": True, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9, "legs": [{}]}
+        whole = {"draft_left": True, "restarted_ms": 1200, "app": [{"part": "window"}],
+                 "stopped_chats": {"took_s": 5}, "github_bytes": 9, "legs": [{}]}
         slow, explained, crashed, lost, tab = (
             {"kind": kind, "area": area, "detail": "", **more} for kind, area, more in (
                 ("client_waited_too_long", "startup", {"too_busy": False}),
@@ -576,7 +577,8 @@ class Runner(unittest.TestCase):
                 update(*tries)
         # Not everything else was looked at, so that isn't a pass, nor does it refuse the commit.
         for halfway in (report(explained, crashed), report(explained, restarted_ms=None),
-                        report(explained, draft_left=False), report(explained, app=[])):
+                        report(explained, draft_left=False), report(explained, app=[]),
+                        report(explained, stopped_chats=None), report(explained, stopped_chats={"waited_s": 220})):
             for first in (busy, unknown, halfway):
                 self.assertEqual(update(first, halfway), (None, [], []))
             self.assertEqual(update(halfway, busy), ([], [], [explained, explained]))
@@ -608,10 +610,12 @@ class Runner(unittest.TestCase):
             self.assertFalse(rehearsal.wants(SHA, "1"))
 
     def test_a_proof_that_wrote_no_report_or_only_tripped_over_itself_says_nothing(self):
+        self.assertEqual(rehearsal.PROOF_SECONDS, 2700)
         report, script = self.state / "report.json", self.state / "prove-update"
         harness = {"kind": "harness_exception", "area": "harness", "detail": ""}
         lost = {"kind": "draft_lost", "area": "windows", "detail": ""}
-        whole = {"draft_left": True, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9, "legs": [{"way": "by itself"}]}
+        whole = {"draft_left": True, "restarted_ms": 1200, "app": [{"part": "window"}],
+                 "stopped_chats": {"took_s": 5}, "github_bytes": 9, "legs": [{"way": "by itself"}]}
         headless, elsewhere = whole | {"draft_left": False}, whole | {"github_bytes": 0}
         installer = elsewhere | {"legs": [{"way": "install"}]}
         for failures, status, expected, rest in (
@@ -619,7 +623,11 @@ class Runner(unittest.TestCase):
                 ([harness, lost], 1, [lost], whole), ([harness], 1, None, whole), ([], 1, None, whole),
                 ([lost], 0, None, whole), (None, 0, None, whole), ([], 0, None, headless),
                 ([], 0, None, whole | {"restarted_ms": None}), ([], 0, None, elsewhere), ([], 0, [], installer),
-                ([], 0, None, whole | {"app": [{"part": "bot"}]}), ([], 0, None, {})):
+                ([], 0, None, whole | {"app": [{"part": "bot"}]}),
+                ([], 0, None, whole | {"stopped_chats": None}),
+                ([], 0, None, whole | {"stopped_chats": {}}),
+                ([], 0, None, whole | {"stopped_chats": {"waited_s": 200}}),
+                ([], 0, None, {})):
             script.write_text("#!/bin/sh\n" + ("" if failures is None else
                               f"echo '{json.dumps({'failures': failures, **rest})}' > {report}\n") + f"exit {status}\n")
             script.chmod(0o755)
@@ -634,6 +642,9 @@ class Runner(unittest.TestCase):
             self.assertIn("--restart --steps --providers", (self.state / "arguments").read_text())
             self.assertEqual("--app" in (self.state / "arguments").read_text(), bool(walk))
             self.assertIn("--hold 24", (self.state / "arguments").read_text())
+        script.write_text(f"#!/bin/sh\necho '{json.dumps({'failures': [], **(whole | {'stopped_chats': None})})}' > {report}\n")
+        with patch.object(rehearsal, "SCRIPTS", self.state):
+            self.assertEqual(rehearsal.prove("old", "feed", report, self.state / "log", walk=None), [])
 
 
 if __name__ == "__main__":

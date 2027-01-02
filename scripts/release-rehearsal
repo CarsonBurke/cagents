@@ -87,7 +87,7 @@ SPARE_SLOTS = 2
 MEMORY_KIB = 8 << 20
 # How long an update waits at most for the host to be less busy.
 QUIET_SECONDS = 600
-PROOF_SECONDS = 1500 + QUIET_SECONDS
+PROOF_SECONDS = 2100 + QUIET_SECONDS
 # All of a rehearsal, and when a verdict that is still pending will never come: ending one takes a while.
 REHEARSAL_SECONDS = 2 * 3600
 OVERDUE = timedelta(seconds=REHEARSAL_SECONDS + 900)
@@ -546,7 +546,8 @@ def prove(source, feed, report, log, walk):
 def got_to_the_end(said, walk):
     # A release up to 0.2.19 has an installer fetch the next one from a file.
     return (said["draft_left"] is True and said["restarted_ms"] is not None
-            and (not walk or any(done["part"] == "window" for done in said["app"]))
+            and (not walk or (any(done["part"] == "window" for done in said["app"])
+                              and "took_s" in (said.get("stopped_chats") or {})))
             and bool(said["github_bytes"] or said["legs"][0]["way"] == "install"))
 
 

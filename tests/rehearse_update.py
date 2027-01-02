@@ -641,6 +641,19 @@ esac
         self.assertEqual(environment["HOME"], str(desktop / "home"))
         self.assertEqual(environment["PATH"], str(desktop / "tools")+":/usr/local/bin:/usr/bin:/bin")
 
+    @unittest.skipIf(sys.platform == "darwin", "desktop is Linux-only")
+    def test_desktop_limit_allows_up_to_2400_seconds(self):
+        self.assertEqual(self.call("init").returncode, 0)
+        desktop = self.root / "desktop"
+        desktop.mkdir()
+        (desktop / "pid").write_text(f"{os.getpid()}\n")
+        rejected = self.call("desktop", "start", "--limit", "2401")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("at most 2400 seconds", rejected.stderr)
+        accepted = self.call("desktop", "start", "--limit", "2400")
+        self.assertEqual(accepted.returncode, 1)
+        self.assertIn("desktop is already running", accepted.stderr)
+
 
 class DarwinRehearsalShell(unittest.TestCase):
     def test_darwin_feed_install_stop_and_desktop_refusal(self):

@@ -462,6 +462,41 @@ class Ending(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             opened("chat-2 · Initial", "chat-2 · Initial", "chat-2 · Initial")
 
+    def test_open_chat_scrolls_the_sidebar_for_out_of_view_chats(self):
+        pages = [
+            {"t1": "Initial check for chat-1"},
+            {"t2": "Work of codex-1"},
+            {"t3": "Work of claude-ended-1"},
+        ]
+
+        def open_target(start_index, target):
+            run = object.__new__(proof.InstalledProof)
+            position, scrolls, clicks = [start_index], [], []
+            run.version = "0.2.28"
+            run.windows = SimpleNamespace(wait_for=lambda met, what, _: self.assertTrue(met([target]), what))
+            run.seen = lambda: pages[position[0]]
+
+            def drive(*what):
+                if what[0] == "scroll":
+                    notches = int(what[-1])
+                    scrolls.append(notches)
+                    step = 1 if notches > 0 else -1
+                    position[0] = max(0, min(len(pages) - 1, position[0] + step))
+
+            def rehearse(*args):
+                clicks.append(args)
+
+            run.drive, run.rehearse = drive, rehearse
+            name = run.open_chat(target)
+            return name, scrolls, clicks
+
+        self.assertEqual(open_target(0, "claude-ended-1"),
+                         ("claude-ended-1", [8, 8], [("drive", "click", "--stale-ok", "t3")]))
+        self.assertEqual(open_target(2, "chat-1"),
+                         ("chat-1", [8, -8, -8], [("drive", "click", "--stale-ok", "t1")]))
+        with self.assertRaisesRegex(RuntimeError, "lists no chat"):
+            open_target(0, "missing-1")
+
 
 class Environment(unittest.TestCase):
     def test_a_service_that_is_asked_to_update_has_its_supervisor(self):
@@ -2142,6 +2177,47 @@ class AppPass(unittest.TestCase):
                 self.assertEqual(list(wrong), ["bad"])
                 self.assertRegex(wrong["bad"], says)
 
+    def test_opens_stopped_polls_settings_and_handles_codex_plain_model_id(self):
+        service = self.Service()
+        service.open_chat = lambda name: None
+        service.in_chat = lambda: "Completed prompt a"
+        run = proof.app.App(service, kill=None)
+
+        # Transient settings on the first poll succeed once the window finishes filling them in.
+        polls = iter([
+            ["Choose a model, now Haiku", "Choose permissions, now Default"],
+            ["Choose a model, now Haiku", "Choose permissions, now Bypass permissions"],
+        ])
+        run.settings = lambda: next(polls)
+        with patch.object(proof.app, "until", twice):
+            run.opens_stopped("claude-idle-1", {
+                "provider": "claude",
+                "settings": ["Choose a model, now Haiku", "Choose permissions, now Bypass permissions"],
+            })
+
+        # Stopped Codex chats show plain ID when not in the live list, matching display name and effort.
+        codex_live = ["Choose a model, now Offline Mini · High", "Choose permissions, now Never ask · Danger full access"]
+        for stopped_model in ("offline-mini · High", "Offline Mini · High"):
+            run.settings = lambda m=stopped_model: [f"Choose a model, now {m}", codex_live[1]]
+            with patch.object(proof.app, "until", twice):
+                run.opens_stopped("codex-idle-1", {"provider": "codex", "settings": codex_live})
+
+        run.settings = lambda: ["Choose a model, now fixture-mini", codex_live[1]]
+        with patch.object(proof.app, "until", twice):
+            run.opens_stopped("codex-killed-1", {
+                "provider": "codex",
+                "settings": ["Choose a model, now Fixture Codex", codex_live[1]],
+            })
+
+        for bad_actual in (
+            ["Choose a model, now offline-mini · Low", codex_live[1]],
+            ["Choose a model, now other-model · High", codex_live[1]],
+            ["Choose a model, now offline-mini · High", "Choose permissions, now Default"],
+        ):
+            run.settings = lambda actual=bad_actual: actual
+            with patch.object(proof.app, "until", twice), self.assertRaises(proof.app.Unexpected):
+                run.opens_stopped("codex-idle-1", {"provider": "codex", "settings": codex_live})
+
     def tabs(self, closes=lambda focused: True, focuses=True):
         """The buttons and tabs of a window whose x closes a tab or not and whose titles focus theirs or not."""
         service, tabs, focused, clicked, pointed = self.Service(), [], [None], [], [None]
@@ -2448,7 +2524,7 @@ class AppPass(unittest.TestCase):
             run.root, run.failures, run.seed, run.legs = Path(folder), [], 1, [{"leg": 1}]
             log = Path(folder, "logs/desktop.log")
             log.parent.mkdir()
-            for said in (None, "holding native slot 1\n", "holding native slot 1\ndesktop reached its 1800s limit\n"):
+            for said in (None, "holding native slot 1\n", "holding native slot 1\ndesktop reached its 2400s limit\n"):
                 if said:
                     log.write_text(said)
                 run.record_failure("app_tabs", "windows", "gone")
@@ -2456,7 +2532,7 @@ class AppPass(unittest.TestCase):
         self.assertEqual([failure["area"] for failure in run.failures], ["windows", "chats"] * 2 + ["harness", "chats"])
         self.assertEqual(run.failures[-2]["detail"], "the desktop had reached its limit: gone")
         limit = re.search(r"printf '(.*) %ss limit", (ROOT / "scripts/rehearse-update").read_text())[1]
-        self.assertTrue("desktop reached its 1800s limit".startswith(limit))
+        self.assertTrue("desktop reached its 2400s limit".startswith(limit))
 
     def test_the_file_named_is_what_goes_through_the_app(self):
         with tempfile.TemporaryDirectory() as folder:

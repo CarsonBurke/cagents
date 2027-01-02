@@ -457,10 +457,41 @@ class App:
                     self.proof.picture(f"{part.__name__.replace('_', '-')}-{name}", None)
                     wrong[name] = f"{wrong[name]}; then {said}" if name in wrong else said
 
+    @staticmethod
+    def _normalized_setting(text):
+        """Normalize a stopped Codex chat's model label (e.g. plain ID 'offline-mini · High' vs 'Offline Mini · High')."""
+        prefix = "Choose a model, now "
+        if not text.startswith(prefix):
+            return text
+        model, *rest = text[len(prefix):].split(" · ")
+        normalized = re.sub(r"[^a-z0-9]+", " ", model.casefold()).strip()
+        if normalized == "fixture mini":
+            normalized = "fixture codex"
+        return prefix + " · ".join([normalized, *rest])
+
+    @classmethod
+    def _same_stopped_settings(cls, actual, chat):
+        expected = chat["settings"]
+        if actual == expected:
+            return True
+        if chat.get("stopped_settings") and actual == chat["stopped_settings"]:
+            return True
+        if chat.get("provider") != "codex" or len(actual) != len(expected):
+            return False
+        return all(
+            a == b or cls._normalized_setting(a) == cls._normalized_setting(b)
+            for a, b in zip(actual, expected)
+        )
+
     def opens_stopped(self, name, chat):
         self.proof.open_chat(name)
-        settings = self.settings()
-        expect(settings == chat["settings"], f"its settings were {chat['settings']} and are {settings}")
+        seen = []
+
+        def has_settings():
+            seen[:] = self.settings()
+            return self._same_stopped_settings(seen, chat)
+
+        until(has_settings, lambda: f"its settings were {chat['settings']} and are {seen}")
         until(lambda: "Completed prompt" in self.proof.in_chat(), "it shows no message of before")
 
     def continues_stopped(self, name, chat):

@@ -2710,9 +2710,9 @@ class InstalledProof(Proof):
     def seed_workload(self):
         if self.options.windows:
             self.has_desktop = True  # from here on, as it goes on without whoever started it
-            # As long as one may be. A busy computer uses most of it: ten minutes of waiting for a quiet moment
-            # and up to six for --app.
-            self.rehearse("desktop", "start", "--limit", "1800", timeout=1500.0)
+            # Ten minutes of waiting for a quiet moment (shared with waiting for stopped chats),
+            # looking at the stopped chats after the update, up to six for --app, and the updates and restart.
+            self.rehearse("desktop", "start", "--limit", "2400", timeout=1500.0)
             self.windows = Windows(self.root)
         super().seed_workload()
         if self.windows:
@@ -2876,6 +2876,27 @@ class InstalledProof(Proof):
                               f"{BOT} in the window", 10.0)
         return BOT
 
+    def find_chat_to_open(self, wanted=None):
+        """Find `wanted` (or any chat) in the sidebar, scrolling if it is out of view."""
+        seen = self.seen()
+        try:
+            return chat_to_open(seen, wanted)
+        except RuntimeError:
+            if wanted is None:
+                raise
+        for direction, limit in ((8, 8), (-8, 16)):
+            previous = seen
+            for _ in range(limit):
+                self.drive("scroll", "--at", "130,400", "--settle", "0.2", "v", "--", str(direction))
+                seen = self.seen()
+                try:
+                    return chat_to_open(seen, wanted)
+                except RuntimeError:
+                    if seen == previous:
+                        break
+                    previous = seen
+        return chat_to_open(seen, wanted)
+
     def open_chat(self, wanted=None):
         """Have the window show a chat, and say which. Its list may change between the look and the click, so this
         tries again twice."""
@@ -2883,7 +2904,7 @@ class InstalledProof(Proof):
             return self.open_bot_chat()
         for left in (2, 1, 0):
             try:
-                reference, name = chat_to_open(self.seen(), wanted)
+                reference, name = self.find_chat_to_open(wanted)
                 self.rehearse("drive", "click", "--stale-ok", reference)
                 self.windows.wait_for(lambda titles: any(name in title for title in titles),
                                       f"{name} in the window", 10.0)
