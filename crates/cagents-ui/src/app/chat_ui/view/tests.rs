@@ -19119,6 +19119,62 @@ fn fork_chat_popover_bounds_many_branch_points_in_scrollable_menu_rows() {
     );
 }
 
+/// A Claude chat's own messages are rows like any other fork point, and each
+/// is edited in a new chat.
+#[test]
+fn fork_chat_popover_lists_a_claude_chats_own_messages() {
+    use iced::advanced::{Layout, mouse};
+
+    let (mut runtime, handle) = frame_cost::live_runtime(&frame_cost::transcript(2));
+    handle.fixture_branches_before();
+    Arc::make_mut(&mut runtime.snapshot).ready = true;
+    runtime.composer_actions = true;
+    runtime.branch_picker = true;
+    let (name, newest) = runtime
+        .forks_at_messages()
+        .map(|(name, item)| (name, item.id.clone()))
+        .next()
+        .expect("the person's messages are fork points");
+
+    let (_, popup) = runtime
+        .composer_actions(false, false)
+        .expect("composer actions available");
+    let mut popup = popup.expect("fork picker popup open");
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 900.0));
+    let (mut tree, node) = laid_out(&mut popup, &renderer, viewport.size());
+    let accessible =
+        popup
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let row = a11y_nodes(&accessible)
+        .map(iced_accessibility::A11yNode::node)
+        .find(|node| {
+            node.role() == iced_accessibility::accesskit::Role::ListBoxOption
+                && node.label() == Some(name.as_str())
+        })
+        .and_then(|node| node.bounds())
+        .expect("the newest message is listed");
+    let mut messages = vec![];
+    click(
+        &mut popup,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(row)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::EditInNewChat(target, row))]
+                if *target == runtime.target && row.id == newest
+        ),
+        "{messages:?}"
+    );
+}
+
 #[test]
 fn composer_note_tones_keep_progress_and_info_calm() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);

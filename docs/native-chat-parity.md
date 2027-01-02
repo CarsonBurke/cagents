@@ -15,7 +15,7 @@ app-server 0.159.3, and Oh My Pi 18.2.9.
 | Remove a queued message, or take it back into the composer to revise | Supported, with attachments | Supported, with local images | RPC unavailable |
 | Start selected queue entry next | API unavailable | Supported | RPC unavailable |
 | Queue entry shows its delivery | Next step or next turn | Next turn | Next turn |
-| Branch conversation | No native branch control | Separate conversation, optionally after a completed turn | Before a user message; restores its draft |
+| Branch conversation | Before a user message; puts it in the new chat's message box | Separate conversation, optionally after a completed turn | Before a user message; restores its draft |
 | Child transcripts and lifecycle | Supported | Supported, including nested children | Supported |
 | Child approvals | Provider permission requests | Explicit, labeled child requests | Provider input dialogs |
 | Direct child messaging, stop and restart controls | No native controls | Remaining native UI gap | RPC unavailable |
