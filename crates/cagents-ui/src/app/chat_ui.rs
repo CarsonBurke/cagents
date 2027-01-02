@@ -714,8 +714,9 @@ impl ProjectionInputs {
 
     /// What the action changed for `scope`. A changed title reaches only the
     /// chrome, as a terminal's does; a change confined to a chat's activity,
-    /// attention, schedule, background work or decision count reaches only the
-    /// sidebar status rows; any other change reaches the whole projection.
+    /// attention, unread update/preview, schedule, background work or decision
+    /// count reaches only the sidebar status rows; any other change reaches the
+    /// whole projection.
     fn projection(&self, after: &Self, scope: LocalScope) -> Projection {
         let same_durable = Arc::ptr_eq(&self.durable, &after.durable);
         let card_id = match scope {
@@ -723,8 +724,6 @@ impl ProjectionInputs {
             LocalScope::Visible => None,
         };
         let structural_changed = self.presence != after.presence
-            || self.update != after.update
-            || self.preview != after.preview
             || self.focused != after.focused
             || self.worktree_owners_rev != after.worktree_owners_rev
             || (!same_durable
@@ -744,7 +743,9 @@ impl ProjectionInputs {
             || self.attention != after.attention
             || self.decisions != after.decisions
             || self.resting != after.resting
-            || self.attention_stale != after.attention_stale;
+            || self.attention_stale != after.attention_stale
+            || self.update != after.update
+            || self.preview != after.preview;
         let sidebar_status = || {
             Projection::SidebarStatus(match scope {
                 LocalScope::Card(card) => SidebarStatusScope::Card(card),

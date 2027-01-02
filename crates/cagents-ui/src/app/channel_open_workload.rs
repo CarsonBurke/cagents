@@ -524,6 +524,7 @@ fn incremental_sidebar_status_matches_full_projection_across_channel_scheduled_a
     // 3. Hidden channeled chat starts and stops beside an open pane inspector.
     let visible_card = chats[0].0.card;
     app.open_pane_inspector_now(visible_card);
+    app.owed_projection = None;
     drop(app.project_workspace(false));
     assert!(app.pane_inspectors.is_open(visible_card));
 
