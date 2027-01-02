@@ -184,7 +184,7 @@ pub(in crate::host) fn keep(
 
 /// Refuses a copy of the conversation of `chat` that would leave the sandbox
 /// this one is in. A copy is launched as its chat was, and of an agent that an
-/// earlier version accepted only the registry knows the setting.
+/// earlier version started only the registry knows the setting.
 pub(in crate::host) fn stays_with_copy(
     host: &SharedHost,
     chat: TerminalId,

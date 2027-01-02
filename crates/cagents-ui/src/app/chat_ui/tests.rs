@@ -26341,8 +26341,7 @@ fn an_edited_codex_copy_opens_once_and_is_not_taken_for_a_later_fork() {
 /// defaults. So a copy is launched with what was chosen in the chat since.
 #[test]
 fn a_copied_antigravity_chat_keeps_the_model_and_mode_chosen_in_it() {
-    let (mut app, _) = crate::app::tests::test_app();
-    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.ready = true;
         snapshot.capabilities.branch = true;
@@ -26374,8 +26373,7 @@ fn a_copied_antigravity_chat_keeps_the_model_and_mode_chosen_in_it() {
 /// It would open in the mode this chat was launched in, which can allow more.
 #[test]
 fn a_copy_in_a_mode_that_cannot_be_launched_stays_closed() {
-    let (mut app, _) = crate::app::tests::test_app();
-    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.ready = true;
         snapshot.capabilities.branch = true;
