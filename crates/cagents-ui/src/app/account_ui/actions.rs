@@ -542,6 +542,17 @@ impl Cagents {
         self.reload_registry()
     }
 
+    /// Takes the registry returned by a saved change to the accounts, and
+    /// withdraws any earlier failure to read this computer's accounts.
+    fn accept_saved_registry(&mut self, registry: Registry) {
+        self.account_ui.set_registry(registry);
+        // A device's answer to this holds only the list. Which agents it
+        // has, and what its accounts used, are still unread.
+        if !crate::device::is_remote() {
+            self.resolve_notice(NoticeKey::AccountsRead);
+        }
+    }
+
     /// Applies `change` to the registry on the blocking pool and reports the
     /// result as [`Action::Saved`].
     pub(super) fn save_registry(
@@ -1745,11 +1756,14 @@ impl Cagents {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
-                        self.status = Some(TransientNotice::failure(
-                            Raised::asked_if(requested),
-                            "Couldn't read the device's accounts. Try again.",
-                            error,
-                        ));
+                        self.status = Some(
+                            TransientNotice::failure(
+                                Raised::asked_if(requested),
+                                "Couldn't read the device's accounts. Try again.",
+                                error,
+                            )
+                            .with_key(NoticeKey::AccountsRead),
+                        );
                         return self
                             .settle_resume_unread_accounts()
                             .unwrap_or_else(Task::none);
@@ -1883,6 +1897,7 @@ impl Cagents {
                             );
                         }
                         self.account_ui.set_registry(registry);
+                        self.resolve_notice(NoticeKey::AccountsRead);
                         recovery = self.recover_logins();
                     }
                     Err(error) if current_discovery => {
@@ -1891,8 +1906,10 @@ impl Cagents {
                         } else {
                             "Couldn't read your added accounts, so they aren't listed yet."
                         };
-                        self.status =
-                            Some(TransientNotice::failure(Raised::Background, message, error));
+                        self.status = Some(
+                            TransientNotice::failure(Raised::Background, message, error)
+                                .with_key(NoticeKey::AccountsRead),
+                        );
                         if let Some(settled) = self.settle_resume_unread_accounts() {
                             recovery = settled;
                         }
@@ -2222,6 +2239,7 @@ impl Cagents {
             }
             Action::RegistryLoaded(result) => {
                 if let Ok(mut registry) = result {
+                    self.resolve_notice(NoticeKey::AccountsRead);
                     let projects = self
                         .sidebar_model
                         .projects
@@ -2276,7 +2294,7 @@ impl Cagents {
             Action::Saved { origin, result } => {
                 let raised = Raised::asked_if(matches!(origin, RegistrySaveOrigin::Requested));
                 match result {
-                    Ok(registry) => self.account_ui.set_registry(*registry),
+                    Ok(registry) => self.accept_saved_registry(*registry),
                     // Refused before anything was saved: the accounts still
                     // show what the device has, and the same change can be
                     // made again.
@@ -2425,7 +2443,7 @@ impl Cagents {
                         // reads as added.
                         let recovered = self.account_ui.registry.find(key).is_some()
                             && !self.account_ui.registry.is_archived(key);
-                        self.account_ui.set_registry(registry);
+                        self.accept_saved_registry(registry);
                         self.account_ui.table.link = None;
                         self.status = Some(
                             TransientNotice::success(
@@ -2930,7 +2948,7 @@ impl Cagents {
                 let notice = match result {
                     Ok((registry, left_behind)) => {
                         self.account_ui.table.neighbour = table::neighbour(&self.account_ui, &id);
-                        self.account_ui.set_registry(registry);
+                        self.accept_saved_registry(registry);
                         // It is forgotten; only what it left behind went
                         // wrong. A clean removal withdraws what an earlier
                         // attempt said.
@@ -5040,7 +5058,7 @@ impl Cagents {
                 identity,
                 snapshot,
             }) => {
-                self.account_ui.set_registry(registry);
+                self.accept_saved_registry(registry);
                 let id = login.account().id();
                 let now = now_ms();
                 let name = identity
@@ -5072,7 +5090,7 @@ impl Cagents {
             }
             Ok(Settled::Duplicate { existing, registry }) => {
                 if let Some(registry) = registry {
-                    self.account_ui.set_registry(registry);
+                    self.accept_saved_registry(registry);
                 }
                 // Whatever is said here replaces what was said while saving.
                 self.resolve_notice(NoticeKey::SignIn(key));
@@ -5108,7 +5126,7 @@ impl Cagents {
             }
             Ok(Settled::Abandoned(registry)) => {
                 if let Some(registry) = registry {
-                    self.account_ui.set_registry(registry);
+                    self.accept_saved_registry(registry);
                 }
                 // Nothing is left to save, so an earlier retry warning is moot.
                 self.resolve_notice(NoticeKey::SignIn(key));

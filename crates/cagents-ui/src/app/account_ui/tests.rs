@@ -466,11 +466,16 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
         "still unreadable".into(),
     )))));
     assert!(!app.account_ui.registry_ready);
+    assert!(app.notices.has(NoticeKey::AccountsRead));
     drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(
         Box::default(),
     )))));
     assert_eq!(app.account_ui.accounts.len(), count);
     assert!(app.account_ui.registry_ready);
+    assert!(
+        !app.notices.has(NoticeKey::AccountsRead),
+        "the accounts are listed now"
+    );
     let other = Account::system(Provider::Codex).id();
     assert!(
         app.account_ui
@@ -480,6 +485,169 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
             .in_flight(now_ms()),
         "a successful retry admits eligible probes even with unchanged account count"
     );
+}
+
+#[test]
+fn saved_local_link_removal_and_sign_in_withdraw_unread_accounts_notice() {
+    let fail_read = |app: &mut Cagents| {
+        drop(
+            app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
+                generation: app.account_ui.discovery_generation,
+                registry: Err("registry unreadable".into()),
+                restored: Vec::new(),
+                catalogs: BTreeMap::new(),
+                account_catalogs: BTreeMap::new(),
+                installed: BTreeMap::new(),
+                provisional: false,
+            })))),
+        );
+        assert!(app.notices.has(NoticeKey::AccountsRead));
+    };
+    let push_login = |app: &mut Cagents, key_num: u128, phase: LoginPhase| {
+        let key = uuid::Uuid::from_u128(key_num);
+        let mut login = Login::new(
+            Provider::Claude,
+            key,
+            PathBuf::from("/cagents-fixture/accounts/claude").join(key.to_string()),
+        );
+        login.phase = phase;
+        app.account_ui.logins.push(login);
+        key
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+
+    // LinkReady after an initial read failure clears AccountsRead only on Ok.
+    let mut app = context_inspector_test_app(false);
+    app.account_ui = State::new(None, None, None).into();
+    fail_read(&mut app);
+    assert!(!app.account_ui.registry_ready);
+    let mut linked = app.account_ui.registry.clone();
+    let linked_key = linked
+        .link(Provider::Codex, uuid::Uuid::new_v4(), home, None, None, 1)
+        .unwrap();
+    drop(app.update(Message::AccountUi(Action::LinkReady {
+        key: linked_key,
+        result: Err(RequestError::Failed("not linked".into())),
+    })));
+    assert!(app.notices.has(NoticeKey::AccountsRead));
+    drop(app.update(Message::AccountUi(Action::LinkReady {
+        key: linked_key,
+        result: Ok(Box::new(linked)),
+    })));
+    assert!(app.account_ui.registry_ready);
+    assert!(!app.notices.has(NoticeKey::AccountsRead));
+    assert!(app.notices.has(NoticeKey::AccountLink));
+
+    // Removed after a refresh read failure clears AccountsRead on Ok (with or
+    // without left-behind files), and leaves it standing on Err.
+    let linked_id = app
+        .account_ui
+        .accounts
+        .iter()
+        .find(|state| state.account.registry_key() == Some(linked_key))
+        .unwrap()
+        .id
+        .clone();
+    fail_read(&mut app);
+    drop(app.update(Message::AccountUi(Action::Removed {
+        id: linked_id.clone(),
+        result: Err(RequestError::Refused(Refusal::Busy)),
+    })));
+    assert!(app.notices.has(NoticeKey::AccountsRead));
+    let mut after_remove = app.account_ui.registry.clone();
+    let _ = after_remove.unregister(linked_key);
+    assert!(after_remove.find(linked_key).is_none());
+    drop(app.update(Message::AccountUi(Action::Removed {
+        id: linked_id.clone(),
+        result: Ok(Box::new((after_remove, None))),
+    })));
+    assert!(app.account_ui.account(&linked_id).is_none());
+    assert!(!app.notices.has(NoticeKey::AccountsRead));
+
+    let extra_id = app.account_ui.add_managed_fixture(Provider::Claude, 1000);
+    fail_read(&mut app);
+    let mut without_extra = app.account_ui.registry.clone();
+    let _ = without_extra.unregister(uuid::Uuid::from_u128(1000));
+    drop(app.update(Message::AccountUi(Action::Removed {
+        id: extra_id.clone(),
+        result: Ok(Box::new((without_extra, Some("files kept".into())))),
+    })));
+    assert!(!app.notices.has(NoticeKey::AccountsRead));
+    assert!(app.notices.has(NoticeKey::AccountRemove(extra_id)));
+
+    // LoginSettled clears AccountsRead when a saved registry is returned.
+    let mut app = context_inspector_test_app(false);
+    app.account_ui = State::new(None, None, None).into();
+    fail_read(&mut app);
+    let reg_key = push_login(&mut app, 1001, LoginPhase::Settling);
+    let mut registered = app.account_ui.registry.clone();
+    registered
+        .register(
+            registry::Registered {
+                key: reg_key,
+                provider: Provider::Claude,
+                linked_home: None,
+                label: None,
+                email: Some("new@example.com".into()),
+                organization: None,
+                added_at: NOW,
+            },
+            &[],
+        )
+        .unwrap();
+    drop(app.update(Message::AccountUi(Action::LoginSettled {
+        key: reg_key,
+        result: Ok(Box::new(Settled::Registered {
+            registry: registered,
+            identity: None,
+            snapshot: None,
+        })),
+    })));
+    assert!(app.account_ui.registry_ready);
+    assert!(!app.notices.has(NoticeKey::AccountsRead));
+
+    fail_read(&mut app);
+    let existing = Account::system(Provider::Claude).id();
+    let dup_none = push_login(&mut app, 1002, LoginPhase::Settling);
+    drop(app.update(Message::AccountUi(Action::LoginSettled {
+        key: dup_none,
+        result: Ok(Box::new(Settled::Duplicate {
+            existing: existing.clone(),
+            registry: None,
+        })),
+    })));
+    assert!(app.notices.has(NoticeKey::AccountsRead));
+
+    let dup_some = push_login(&mut app, 1003, LoginPhase::Settling);
+    let saved = app.account_ui.registry.clone();
+    drop(app.update(Message::AccountUi(Action::LoginSettled {
+        key: dup_some,
+        result: Ok(Box::new(Settled::Duplicate {
+            existing,
+            registry: Some(saved),
+        })),
+    })));
+    assert!(!app.notices.has(NoticeKey::AccountsRead));
+
+    fail_read(&mut app);
+    let abandoned_none = push_login(&mut app, 1004, LoginPhase::Discarding);
+    drop(app.update(Message::AccountUi(Action::LoginSettled {
+        key: abandoned_none,
+        result: Ok(Box::new(Settled::Abandoned(None))),
+    })));
+    assert!(app.notices.has(NoticeKey::AccountsRead));
+
+    let abandoned_some = push_login(&mut app, 1005, LoginPhase::Discarding);
+    let saved = app.account_ui.registry.clone();
+    drop(app.update(Message::AccountUi(Action::LoginSettled {
+        key: abandoned_some,
+        result: Ok(Box::new(Settled::Abandoned(Some(saved)))),
+    })));
+    assert!(!app.notices.has(NoticeKey::AccountsRead));
 }
 
 #[test]
