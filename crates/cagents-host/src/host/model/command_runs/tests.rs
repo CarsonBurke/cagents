@@ -877,10 +877,12 @@ fn an_agent_a_command_started_is_named_by_the_command() {
         .registry
         .reserve_agent_launch(agent.id, &session)
         .unwrap();
+    assert!(fixture.registry.has_given_name(session.id()).unwrap());
     fixture
         .registry
         .bind_agent(agent.id, None, session.clone())
         .unwrap();
+    assert!(fixture.registry.has_given_name(session.id()).unwrap());
     assert_eq!(
         fixture
             .registry

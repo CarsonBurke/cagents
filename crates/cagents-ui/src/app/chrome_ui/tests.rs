@@ -1,10 +1,8 @@
 fn pane_menu_labels(app: &crate::app::Cagents, card: CardId) -> Vec<String> {
-    app.pane_menu_entries(card)
+    app.pane_menu_entries(card, MenuFrom::Tab)
         .into_iter()
-        .filter_map(|entry| match entry {
-            widget::menu::Item::Button(label, _, _) => Some(label),
-            _ => None,
-        })
+        .flatten()
+        .map(|entry| entry.label.into_owned())
         .collect()
 }
 
@@ -25,7 +23,7 @@ fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
         drop(app.open_utility_card(kind.clone()));
         let page = app.utility_card(&kind).unwrap();
         let labels = pane_menu_labels(&app, page);
-        for absent in ["Clone pane", "Copy path", "Reveal in Projects", "Move to"] {
+        for absent in ["Clone pane", "Copy path", "Show in sidebar", "Move to"] {
             assert!(
                 !labels.iter().any(|label| label.starts_with(absent)),
                 "{kind:?} offers {absent}: {labels:?}"
@@ -45,7 +43,7 @@ fn the_palette_sends_what_the_tab_menu_sends() {
     assert_eq!(app.workspace.focused(), Some(chat));
 
     let offered = app.palette_entries();
-    let menu = app.pane_menu_entries(chat);
+    let menu = app.pane_menu_entries(chat, MenuFrom::Tab);
     // A chat's action is written without what it holds.
     let written = |message: &Message| match message {
         Message::ChatUi(chat_ui::Action::BranchPicker(target, open)) => {
@@ -58,12 +56,11 @@ fn the_palette_sends_what_the_tab_menu_sends() {
             .iter()
             .find(|(label, ..)| label.as_str() == wanted)
             .map(|(_, _, message)| written(message));
-        let in_menu = menu.iter().find_map(|entry| match entry {
-            widget::menu::Item::Button(label, _, action) if label.as_str() == wanted => {
-                Some(written(&widget::menu::Action::message(action)))
-            }
-            _ => None,
-        });
+        let in_menu = menu
+            .iter()
+            .flatten()
+            .find(|entry| entry.label == wanted)
+            .map(|entry| written(&widget::menu::Action::message(&entry.does)));
         assert!(in_menu.is_some(), "the menu has {wanted}");
         assert_eq!(in_palette, in_menu, "{wanted}");
     }
@@ -189,6 +186,93 @@ fn pressed_along(app: &Cagents, width: f32, path: &[iced::Point]) -> Vec<Message
         )
     });
     messages
+}
+
+/// A right click opens the menu of the tab it is on, also while another tab's
+/// is open, and none on the header beside them.
+#[test]
+fn a_right_click_on_a_tab_opens_that_tabs_menu() {
+    use iced::runtime::{UserInterface, user_interface::Cache};
+    use iced::{Event, keyboard, mouse, window};
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let first = app.workspace.focused().expect("focused pane");
+    drop(app.open_utility_card(CardKind::Settings));
+    let second = app.workspace.focused().expect("focused pane");
+    assert_ne!(first, second);
+    let (width, height) = (1200.0, 600.0);
+    let (bounds, strip) = mounted_header(&app, width);
+    let tab = |card| bounds[&card_control_id(card, "tab").to_string()].center();
+    let beside = iced::Point::new(strip.x + strip.width - 4.0, strip.center_y());
+    assert!(
+        [first, second]
+            .iter()
+            .all(|card| !bounds[&card_control_id(*card, "tab").to_string()].contains(beside)),
+        "{beside:?} is beside the tabs"
+    );
+
+    // Renames the tab whose menu is open after right clicks at `places`.
+    let renamed = |places: &[iced::Point]| {
+        let mut renderer = super::super::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            app.workspace_chrome(widget::Space::new().height(Length::Fill).into()),
+            iced::Size::new(width, height),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let mut send = |event, at| {
+            let _ = ui.update(
+                &[event],
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+        };
+        let drawn = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+        for &at in places {
+            for event in [
+                Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+                drawn(),
+            ] {
+                send(event, at);
+            }
+        }
+        for named in [keyboard::key::Named::ArrowDown, keyboard::key::Named::Enter] {
+            let key = keyboard::Key::Named(named);
+            let at = places[places.len() - 1];
+            send(
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                at,
+            );
+            send(drawn(), at);
+        }
+        messages
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::ChromeUi(Action::Rename(card)) => Some(card),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(renamed(&[tab(first)]), [first]);
+    assert_eq!(renamed(&[tab(second)]), [second]);
+    assert_eq!(renamed(&[tab(first), tab(second)]), [second]);
+    assert_eq!(renamed(&[tab(second), tab(first)]), [first]);
+    assert_eq!(renamed(&[tab(first), beside]), [] as [CardId; 0]);
 }
 
 #[test]
@@ -1143,6 +1227,7 @@ fn a_closed_terminal_leaving_the_workspace_releases_its_number() {
     );
 }
 use super::*;
+use crate::app::pane_actions::{MenuFrom, PaneAction};
 
 #[test]
 fn pane_menu_hints_follow_configured_focused_target_only() {
@@ -1153,10 +1238,10 @@ fn pane_menu_hints_follow_configured_focused_target_only() {
         ..crate::settings::KeyboardShortcuts::default()
     };
     let chat = Some(workspace_widget::FocusedPane::Chat);
-    let bindings = pane_menu_bindings(id, chat, false, &shortcuts);
+    let bindings = pane_actions::bindings(id, chat, false, &shortcuts);
     let (key, action) = bindings
         .iter()
-        .find(|(_, action)| matches!(action.1, PaneMenuCommand::Close))
+        .find(|(_, action)| action.action == PaneAction::Close)
         .unwrap();
     assert!(key.matches(
         keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT,
@@ -1164,12 +1249,12 @@ fn pane_menu_hints_follow_configured_focused_target_only() {
         None
     ));
     assert!(matches!(action.message(), Message::CloseCard(target) if target == id));
-    assert!(pane_menu_bindings(id, None, false, &shortcuts).is_empty());
+    assert!(pane_actions::bindings(id, None, false, &shortcuts).is_empty());
     shortcuts.close_focused_column.clear();
     assert!(
-        !pane_menu_bindings(id, chat, false, &shortcuts)
+        !pane_actions::bindings(id, chat, false, &shortcuts)
             .values()
-            .any(|action| matches!(action.1, PaneMenuCommand::Close))
+            .any(|action| action.action == PaneAction::Close)
     );
 }
 
@@ -1181,18 +1266,18 @@ fn a_terminals_pane_menu_names_the_shortcuts_that_work_in_it() {
     let id = CardId::new();
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let key_of = |keeps_shell_keys, wanted| {
-        pane_menu_bindings(
+        pane_actions::bindings(
             id,
             Some(workspace_widget::FocusedPane::Terminal { keeps_shell_keys }),
             false,
             &shortcuts,
         )
         .into_iter()
-        .find_map(|(key, action)| (action.1 == wanted).then(|| key.to_string()))
+        .find_map(|(key, action)| (action.action == wanted).then(|| key.to_string()))
     };
-    assert!(key_of(false, PaneMenuCommand::Rename).is_some());
-    assert!(key_of(true, PaneMenuCommand::Rename).is_none());
-    let close = key_of(true, PaneMenuCommand::Close).expect("another chord closes it");
+    assert!(key_of(false, PaneAction::Rename).is_some());
+    assert!(key_of(true, PaneAction::Rename).is_none());
+    let close = key_of(true, PaneAction::Close).expect("another chord closes it");
     assert!(close.contains("Shift"), "{close}");
 }
 
@@ -2437,6 +2522,80 @@ fn the_window_controls_say_what_they_do() {
     assert_eq!(names(true), named(["Minimize", "Restore", "Close"]));
 }
 
+/// An icon found nowhere left an empty space where it stood.
+#[test]
+fn an_icon_found_nowhere_still_draws() {
+    use cosmic::widget::icon::{Data, from_name};
+
+    let named = || from_name("cagentsneverinstalled");
+    assert!(named().found().is_none());
+    let icon = named().handle();
+    assert!(icon.symbolic, "it takes the color of the text beside it");
+    assert!(matches!(
+        icon.data,
+        Data::Svg(svg) if matches!(
+            svg.data(),
+            iced::advanced::svg::Data::Bytes(bytes) if !bytes.is_empty()
+        )
+    ));
+}
+
+/// A computer without the COSMIC icons drew the window's close button empty.
+#[test]
+fn the_widgets_icons_need_no_icon_theme() {
+    use cosmic::widget::icon::{Data, from_name};
+    use iced::advanced::svg;
+
+    fn names(directory: &std::path::Path, found: &mut std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                names(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                // The list of what is embedded, which draws nothing.
+                && !path.ends_with("icon/bundle.rs")
+            {
+                let source = std::fs::read_to_string(&path).unwrap();
+                found.extend(
+                    source
+                        .split('"')
+                        .filter(|text| {
+                            text.ends_with("-symbolic")
+                                && text
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+                                && !text.starts_with('-')
+                        })
+                        .map(str::to_owned),
+                );
+            }
+        }
+    }
+
+    let widgets =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/libcosmic/src/widget");
+    let mut found = std::collections::BTreeSet::new();
+    names(&widgets, &mut found);
+    // Only the About page draws it, which cagents doesn't show, and COSMIC has
+    // no such icon.
+    found.remove("link-symbolic");
+    assert!(found.contains("window-close-symbolic"), "{found:?}");
+
+    // `found`, because what stands in for a missing one would hide it here.
+    let missing: Vec<_> = found
+        .into_iter()
+        .filter(
+            |name| match from_name(name.as_str()).found().map(|icon| icon.data) {
+                Some(Data::Svg(handle)) => {
+                    !matches!(handle.data(), svg::Data::Bytes(bytes) if !bytes.is_empty())
+                }
+                Some(Data::Image(_)) | None => true,
+            },
+        )
+        .collect();
+    assert!(missing.is_empty(), "not embedded: {missing:?}");
+}
+
 #[test]
 fn showing_a_switch_failure_keeps_its_explanation_open() {
     let mut app = super::super::tests::context_inspector_test_app(true);
@@ -2674,7 +2833,7 @@ fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
         // Use the actual pane tab and terminal find strip. The native
         // runtime dispatches the menu overlay before its focused field.
         let content = widget::column::with_children(vec![
-            app.column_header(card, true, WINDOW.width),
+            app.with_tab_menus(app.column_header(card, true, WINDOW.width)),
             app.terminal_find_view(card).unwrap(),
         ])
         .width(Length::Fill)
@@ -4429,5 +4588,82 @@ fn a_project_is_renamed_or_takes_its_folders_name_back() {
         app.sidebar_model.project(project).unwrap().name,
         "Field notes",
         "the registry's edge renames it"
+    );
+}
+
+#[test]
+fn retained_workspace_chrome_header_skips_unchanged_frames_and_invalidates_on_change() {
+    use iced::advanced::layout;
+    use iced::advanced::widget::Tree;
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().expect("focused pane");
+    let renderer = super::super::tests::headless_renderer();
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(1200.0, 600.0));
+
+    let before = WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get);
+    let mut element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+    let mut tree = Tree::new(element.as_widget());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        1
+    );
+
+    // Unchanged frames reuse the retained header subtree without rebuilding.
+    for _ in 0..5 {
+        element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+        tree.diff(element.as_widget_mut());
+        let _ = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+    }
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        1,
+        "unchanged workspace_chrome frames must reuse retained header"
+    );
+
+    drop(element);
+
+    // Hovering a tab invalidates and rebuilds the header once.
+    drop(app.update_chrome(Action::HoverTab(Some(card))));
+    element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        2,
+        "tab hover change must invalidate retained header"
+    );
+
+    drop(element);
+
+    // Opening and closing NewTab popup transitions cleanly to live and back to retained.
+    drop(app.update_chrome(Action::ToggleNewTab));
+    element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        2
+    );
+
+    drop(element);
+    drop(app.update_chrome(Action::Close));
+    element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        3
     );
 }

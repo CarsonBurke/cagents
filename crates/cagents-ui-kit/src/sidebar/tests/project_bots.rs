@@ -18,7 +18,7 @@ fn bot_of(project: Option<ProjectId>, id: u128, name: &str) -> SidebarBot {
 fn project_bots() -> (SidebarModel, SidebarState, [SelectionRow; 2]) {
     let entry = display_project();
     let asks = SidebarBot {
-        end: Some(crate::bot::End::WaitsForInput),
+        end: Some(crate::bot::End::Asks(AttentionState::Waiting)),
         ..bot_of(Some(entry.id), 50, "Asks")
     };
     let quiet = bot_of(Some(entry.id), 51, "Quiet");
@@ -110,7 +110,7 @@ fn a_folded_project_shows_the_most_pressing_mark() {
         ..SidebarBot::default()
     };
     let asks = SidebarBot {
-        end: Some(End::WaitsForInput),
+        end: Some(End::Asks(AttentionState::Waiting)),
         ..SidebarBot::default()
     };
     let waiting = News::Agent(AttentionState::Waiting);
@@ -264,9 +264,8 @@ fn a_project_makes_a_bot_from_its_own_menu() {
         .any(|(_, _, command)| *command == ProjectCommand::NewBot)
     };
     assert!(offered(None, None));
-    assert!(!offered(None, Some("studio")));
-    assert!(!offered(
-        Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
-        None
-    ));
+    assert!(offered(None, Some("studio")));
+    let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
+    assert!(!offered(worktree, None));
+    assert!(!offered(worktree, Some("studio")));
 }

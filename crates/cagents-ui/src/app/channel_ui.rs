@@ -1608,7 +1608,7 @@ impl Cagents {
         };
         let channel = &self.durable.channels[index];
         let Some(sign_in) = channel.focused.filter(|card| {
-            self.card_signs_in_to(*card).is_some() && self.ended_terminal(*card).is_some()
+            self.card_signs_in_service(*card).is_some() && self.ended_terminal(*card).is_some()
         }) else {
             return;
         };
@@ -4436,6 +4436,17 @@ impl Cagents {
             .filter(|channel| channel.internal)
             .map(|channel| channel.id)
             .collect()
+    }
+
+    /// Whether the currently active channel is marked internal in the shared
+    /// workspace model.
+    pub(super) fn active_channel_is_internal(&self) -> bool {
+        self.durable.active_channel.is_some_and(|active| {
+            self.workspace_model
+                .channels
+                .iter()
+                .any(|channel| channel.id == active && channel.internal)
+        })
     }
 
     /// Whether the window still shows a channel the model now marks

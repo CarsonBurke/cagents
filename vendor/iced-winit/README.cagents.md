@@ -516,3 +516,16 @@ before the previous window lets go and applies saved placement afterwards),
 `maximize_when_shown` records the requested state so it is applied once the
 window becomes visible with its first frame. Remove this when the pinned
 dependency preserves maximize requests across unmapped X11 windows.
+
+## Skip unchanged DnD destination registrations
+
+`build_user_interface` previously called `clipboard.register_dnd_destination` on
+every rebuild that had any drag-and-drop destination, even when the rectangles
+were identical to the previous frame, and never updated
+`prev_dnd_destination_rectangles_count`. Each window now keeps a
+`dnd_cache::DndRectanglesCache` of its last registered destination rectangles
+(skipping collection while the clipboard is unconnected and invalidating on
+clipboard reconnect or explicit `RegisterDndDestination`), calling
+`clipboard.register_dnd_destination` only when the destination list changes.
+Covered by `dnd_registration` in `crates/iced-contracts`. Remove this when the
+pinned dependency diffs DnD destination registrations itself.

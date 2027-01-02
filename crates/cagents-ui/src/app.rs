@@ -48,7 +48,9 @@ mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
 mod decision_inbox;
+mod device_asking;
 mod device_copy;
+mod device_daemon_settings;
 mod device_github;
 mod device_health;
 mod device_keys;
@@ -100,7 +102,9 @@ mod file_ui;
 mod fixture_seed;
 mod folder_projects;
 mod git_ui;
+mod github_sign_in;
 mod held_key;
+mod held_press;
 mod history_ui;
 mod key_filter;
 mod keyboard_focus;
@@ -199,6 +203,7 @@ mod opening;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
+mod pane_actions;
 #[cfg(test)]
 mod pane_divider_tests;
 mod pane_follow;
@@ -474,6 +479,7 @@ pub struct Cagents {
     device_ui: device_ui::State,
     device_update_ui: device_update_ui::State,
     device_github: device_github::State,
+    github_sign_in: github_sign_in::State,
     phone_ui: phone_ui::State,
     /// What the workspace shows while no pane is open.
     start_ui: start_ui::State,
@@ -651,9 +657,9 @@ pub struct Cagents {
     bot_chat_sought: Option<uuid::Uuid>,
     bot_places: bot_place::State,
     project_page: project_page::State,
-    /// The [`account_ui::Accounts`] revision the Automations pane last took
-    /// its account names from.
-    automation_accounts: u64,
+    /// The [`account_ui::Accounts`] revision, and how usage is stated, that the
+    /// Automations pane last took its accounts from.
+    automation_accounts: Option<(u64, settings::AccountUsageDisplay)>,
     /// The model lists the bot and command forms were last given.
     form_models: u64,
     automation_reads_ahead: automation_ui::ReadsAhead,
@@ -726,6 +732,8 @@ pub struct Cagents {
     pending_panel_open: Option<PendingPanelOpen>,
     /// Diff panes whose "Save and stage" is waiting on its save.
     stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
+    /// Presses waiting for what is in their way to end.
+    held_presses: held_press::State,
     /// When a diff's header last staged a file and went on to the next.
     review_advanced: Option<Instant>,
     /// Each pane's search of its worktree's files.
@@ -1750,6 +1758,8 @@ impl Application for Cagents {
             .map(|device| device_project_trust::State::new(device.name.clone()));
         settings_ui.device_worktree_cleanup = crate::device::selected()
             .map(|device| device_worktree_cleanup::State::new(device.name.clone()));
+        settings_ui.device_daemon_settings = crate::device::selected()
+            .map(|device| device_daemon_settings::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -1877,6 +1887,7 @@ impl Application for Cagents {
             device_ui: device_ui::State::default(),
             device_update_ui: device_update_ui::State::default(),
             device_github: device_github::State::default(),
+            github_sign_in: github_sign_in::State::default(),
             phone_ui: phone_ui::State::default(),
             start_ui: start_ui::State::default(),
             account_ui: account_ui::State::installation().into(),
@@ -1886,7 +1897,7 @@ impl Application for Cagents {
             bot_chat_sought: None,
             bot_places: bot_place::State::default(),
             project_page: project_page::State::default(),
-            automation_accounts: 0,
+            automation_accounts: None,
             form_models: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),
@@ -1943,6 +1954,7 @@ impl Application for Cagents {
             tab_moves_focus: false,
             pending_panel_open: None,
             stage_after_save: HashMap::new(),
+            held_presses: held_press::State::default(),
             review_advanced: None,
             file_searches: file_search::Searches::default(),
             deferred_navigation: VecDeque::new(),
@@ -2449,6 +2461,10 @@ impl Application for Cagents {
             },
         )
         .map(Message::Sidebar);
+        let sidebar =
+            crate::interaction::context_menu_of(sidebar, self.sidebar_state.pane_menu(), |card| {
+                self.pane_menu(card, pane_actions::MenuFrom::Sidebar)
+            });
         drop(sidebar_part);
         let sidebar = crate::input_trace::sidebar(crate::ui_trace::region("sidebar", sidebar));
         let workspace_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "workspace");

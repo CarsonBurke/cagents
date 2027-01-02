@@ -16,7 +16,7 @@ pub(super) fn report(
     // keeps its accounts, which another computer's agents have no need of.
     if crate::host::device_trust::peer_origin(host, &authority).is_some() {
         return Err(refused(
-            "A linked computer can't read what this one used. Run cagents usage on this computer."
+            "An agent can't read what another computer used. Ask the person to run `cagents usage`."
                 .into(),
         ));
     }

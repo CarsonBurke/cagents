@@ -1,5 +1,5 @@
 use super::*;
-use crate::sidebar::GitHubOffer;
+use crate::sidebar::{GitHubOffer, GitHubRefusal};
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -204,7 +204,9 @@ fn an_older_device_says_to_update_it() {
     assert!(!device.project().github_ready);
     assert_eq!(
         device.project().github_offer(),
-        GitHubOffer::Refused("Update cagents to open pull requests from here.")
+        GitHubOffer::Refused(GitHubRefusal::Because(
+            "Update cagents to open pull requests from here."
+        ))
     );
     assert_eq!(device.badge(&device.linked.clone()), None);
     assert!(
@@ -250,7 +252,7 @@ fn a_device_read_failure_is_shown_as_github_unavailable() {
     let reason = "Could not connect to GitHub. Check your connection and try again.";
     assert_eq!(
         device.project().github_offer(),
-        GitHubOffer::Refused(reason)
+        GitHubOffer::Refused(GitHubRefusal::Because(reason))
     );
     assert_eq!(device.project().github_status, reason);
     drop(device.app.open_device_github(device.project_id));
@@ -1221,7 +1223,7 @@ fn device_transport_loss_does_not_blame_gh_auth_preserves_badges_and_self_heals_
     assert_eq!(device.project().github_status, expected_loss);
     assert_eq!(
         device.project().github_offer(),
-        GitHubOffer::Refused(expected_loss)
+        GitHubOffer::Refused(GitHubRefusal::Because(expected_loss))
     );
     assert!(!device.project().github_status.contains("gh auth status"));
     assert!(!device.project().github_status.contains("IPC frame"));

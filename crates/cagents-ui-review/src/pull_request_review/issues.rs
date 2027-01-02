@@ -4,7 +4,7 @@
 use super::{
     activity::{
         Row, conversation_row, counted, label_views, listed, names, quiet_caption, read_texts,
-        rows, someone, tinted,
+        rows, someone, tinted, unique_timeline_key,
     },
     discussion_ui::{SEND_KEYS, is_blank, sends},
     *,
@@ -1127,7 +1127,8 @@ impl State {
     ) -> Element<'a, super::Action> {
         let mut controls = widget::column::with_capacity(4)
             .spacing(space::S)
-            .padding(space::M);
+            // The fields' edges are those of the rows' highlights.
+            .padding(Padding::from([space::M, list::GUTTER]));
         let line = || {
             widget::row::with_capacity(3)
                 .spacing(space::S)
@@ -1147,7 +1148,7 @@ impl State {
             switch => controls.push_maybe(switch).push(find).push(filter),
         };
         if !notes.is_empty() {
-            controls = controls.push(quiet_caption(notes.join(" · ")));
+            controls = controls.push(among_rows(quiet_caption(notes.join(" · "))));
         }
         controls.into()
     }
@@ -1168,7 +1169,7 @@ impl State {
         let controls = self.list_controls(width, find, filter.into(), Vec::new(), modal_open);
         let listed = issues.rows.as_deref().unwrap_or_default();
         let note = |text: &'static str| {
-            widget::container(quiet_caption(text)).padding([space::S, space::M])
+            widget::container(quiet_caption(text)).padding([space::S, list::INSET])
         };
         let mut windowed = 0;
         let rows: Vec<Element<'_, super::Action>> = match &issues.rows {
@@ -1213,10 +1214,7 @@ impl State {
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::container(widget::column::with_children(rows))
-                        .padding(design::with_vertical_rail(Padding::from([
-                            space::XS,
-                            space::S,
-                        ])))
+                        .padding(design::list::scroll_padding(space::XS))
                         .width(Length::Fill),
                 )
                 .id(self.issue_list_id())
@@ -1252,7 +1250,7 @@ impl State {
                         .then_some(super::Action::Issues(Action::LoadMore)),
                 ),
             )
-            .padding([0.0, space::M, space::S, space::M])
+            .padding(list::edge_padding(0.0, space::S).left(list::icon_x()))
         });
         let numbered = number_in(&issues.query).map(|number| {
             opens_number(
@@ -1388,7 +1386,7 @@ impl State {
         let Some(detail) = &open.detail else {
             let said = error.unwrap_or_else(|| {
                 widget::container(quiet_caption("Loading the issue…"))
-                    .padding(space::M)
+                    .padding([space::M, page_header::MARGIN])
                     .into()
             });
             return Some(
@@ -1444,21 +1442,49 @@ impl State {
                     .view(width)
                     .map(|action| super::Action::Issues(Action::Body(action)))
             };
-            let mut said = widget::column::with_capacity(1 + open.rows.len()).spacing(space::M);
-            if detail.earlier {
-                said = said.push(
-                    crate::ui_controls::button::quiet("Earlier activity on GitHub")
-                        .on_press(super::Action::Issues(Action::OnGitHub)),
-                );
-            }
-            for row in &open.rows {
-                said = said.push(conversation_row(row, &open.texts, width, text_action));
-            }
             let mut page = widget::column::with_capacity(4)
                 .push_maybe(facts)
                 .push(body)
                 .spacing(space::L);
             if detail.earlier || !open.rows.is_empty() {
+                enum IssueEntry {
+                    Earlier,
+                    Row(usize),
+                }
+                let mut entries = Vec::with_capacity(usize::from(detail.earlier) + open.rows.len());
+                let mut keys = Vec::with_capacity(entries.capacity());
+                let mut used = std::collections::HashSet::with_capacity(entries.capacity());
+                if detail.earlier {
+                    entries.push(IssueEntry::Earlier);
+                    keys.push(unique_timeline_key(&mut used, (0u8,), 0));
+                }
+                for (index, row) in open.rows.iter().enumerate() {
+                    entries.push(IssueEntry::Row(index));
+                    keys.push(match row {
+                        Row::Said { id, .. } if !id.is_empty() => {
+                            unique_timeline_key(&mut used, (1u8, id.as_str()), index)
+                        }
+                        _ => unique_timeline_key(&mut used, (2u8, index), index),
+                    });
+                }
+                let calendar = crate::ui_controls::Calendar::now();
+                let said = crate::ui_controls::culled_column(keys, move |at| match entries[at] {
+                    IssueEntry::Earlier => {
+                        crate::ui_controls::button::quiet("Earlier activity on GitHub")
+                            .on_press(super::Action::Issues(Action::OnGitHub))
+                            .into()
+                    }
+                    IssueEntry::Row(row) => conversation_row(
+                        &open.rows[row],
+                        &open.texts,
+                        width,
+                        &calendar,
+                        text_action,
+                    ),
+                })
+                .spacing(space::M)
+                .estimate(96.0)
+                .section(0.0);
                 page = page.push(design::horizontal_rule()).push(said);
             }
             page.into()
@@ -1576,8 +1602,8 @@ impl State {
         }
         widget::container(answer.push(buttons))
             .width(Length::Fill)
-            .max_width(room + 2.0 * space::M)
-            .padding([space::S, space::M])
+            .max_width(room + 2.0 * page_header::MARGIN)
+            .padding([space::S, page_header::MARGIN])
             .into()
     }
 

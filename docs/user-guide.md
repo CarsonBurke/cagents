@@ -162,9 +162,9 @@ What the project forbids still holds where the agent has a way to be told, and c
   showing **Files** to pick one from. **New editor** is also in
   the command palette, and on a worktree with nothing open.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
-  terminals launch a separate process, chats start a separate
-  chat, and browser and repository panes open at the same location.
-  Clones never share the original process or chat.
+  terminals launch a separate process, and browser and repository panes open at
+  the same location. On a chat it is **New chat like this one**: an empty chat
+  with the same agent in the same folder. **Fork chat** copies what was said.
 - A pull request pane's tab says where it is: the pull request or issue you are
   reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
@@ -288,9 +288,7 @@ use cagents on that device or ask an agent.
   checkout cannot be deleted, nor one locked with `git worktree lock`; a lock
   that an interrupted creation left behind is cleared for you. The dialog names
   any [candidate](#candidates) filed from the worktree that is still open.
-  Pending editor saves must finish first. **Delete worktree** in another
-  computer's own worktree tools asks in the same dialog, so its repository has
-  to be open as a project.
+  Pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -336,7 +334,7 @@ and `Ctrl`-click.
 | Previous / next channel or worktree | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` | `Option+Shift+Tab` / `Option+Tab`, or `Cmd+Option+PageUp` / `Cmd+Option+PageDown` |
 | Show or hide Projects | `Ctrl+Shift+B` | `Cmd+Shift+B` |
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
-| Show or hide every pane's inspector (also the button at each pane's top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
+| Show or hide every pane's inspector (also the button at the window's top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
 | Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, out of usage, unknown outcome, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
@@ -429,7 +427,7 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. **New worktree** and **New browser** are there, and
+  nothing now is left out. **New worktree**, **New browser** and **New bot** are there, and
   for the pane in front **Copy path**, **Close other panes** and **Fork chat**,
   as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
@@ -511,11 +509,10 @@ determine which models and permissions are available.
 
 ## Inspector and source control
 
-Each pane's inspector stacks collapsible sections. The button at a pane's top right
-shows or hides every pane's, in other channels and in panes you open later too;
-**Alt+I** does so in one pane. To give the button to its own pane alone, turn off
-**Settings → Inspector → Show or hide it in every pane at once**: one for all of
-them is then at the window's top right. Each header counts what its section holds, so
+Each pane's inspector stacks collapsible sections. The button at a pane's top right,
+or **Alt+I**, shows or hides that pane's. The one at the window's top right, or
+**Alt+Shift+I**, shows or hides every pane's, in other channels and in panes you
+open later too; you can still change one pane afterwards. Each header counts what its section holds, so
 a collapsed one still reads at a glance, and every header keeps its chevron.
 Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
@@ -1781,14 +1778,19 @@ page too. What you open there stays with the bot, and the channel you came from 
 as you left it. Choose the bot again to go to its latest chat.
 
 To make one, right-click its project and choose **New bot**, or choose **+** above
-the **Bots** list. Say what the agent should do, when, and in which project or
-worktree, then choose **Save and turn on**, or **Save** to leave it off. With
-**None** as its **Project**, its runs share a folder of their own, and it goes on
-with no project open. It can
-start every hour, day, weekday or week, or on a cron expression. A time can be
-typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,
-and typing a city or region searches the known ones. The form shows when the
-schedule as entered runs next, in its timezone and, if that differs, in yours.
+the **Bots** list. Say what the agent should do, when, and in which project, then
+choose **Save and turn on**, or **Save** to leave it off. With **None** as its
+**Project**, its runs share a folder of their own, and it goes on with no project
+open. It can start every hour, day, weekday or week, or on a cron expression. A time
+can be typed as `9`, `9:30`, `21:30` or `9:30 pm`, in this computer's timezone. The
+form shows when the schedule as entered runs next.
+
+Runs work in the project's main checkout itself, uncommitted changes included. Some
+bots work in another worktree, such as one an agent asked for from there, or go by
+another timezone, such as one you imported or made before you traveled. Each keeps
+its own when you save it. Its form then has a **Worktree** or **Timezone** menu, to
+move it to the main checkout or to this computer's timezone. For any other, use
+`cagents bot edit`.
 
 Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
@@ -1805,8 +1807,7 @@ the next run doesn't start, and the automation pauses and says why.
 
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
-answer it, and later scheduled runs are skipped until then. Changing the agent
-sets it back to that agent's default.
+answer it, and later scheduled runs are skipped until then.
 
 Left empty, the **Name** is made from how the instructions begin. For **Run a
 command first**, see [When runs start, wait or are
@@ -1819,14 +1820,19 @@ removed in the meantime, the form says so, and saving once more adds it as a new
 one. An automation you open from a chat while another is being saved or changed
 opens once that is done.
 
-**Account** is where you choose the agent, by its icon, and which of its accounts runs
-use. With **Auto**, a run uses the account set for its project, if there is one. Next
-comes the account you chose for new chats under **Settings → Accounts**, until it is out
-of usage or signed out. Otherwise cagents picks each run's account by the usage each has
-left. When runs [keep one chat](#keep-one-chat-across-runs), that chat
-keeps the account it is on. Choose an account to keep every run on it. A line
-under the account says so where runs may still move, as they can for automations
-saved by an older cagents; choose the account again there to keep every run on it.
+**Agent** is which agent runs it, and **Account** which of that agent's accounts runs
+use, with what each has left. An agent with one account shows no **Account**, unless the
+automation was kept to it. Another agent starts on **Auto**, and keeps the model, effort
+and permissions that go by the same names there. While the form is open, going back to
+an agent brings back what you had chosen for it.
+
+With **Auto**, a run uses the account set for its project, if there is one. Next comes
+the account you chose for new chats under **Settings → Accounts**, until it is out of
+usage or signed out. Otherwise cagents picks each run's account by the usage each has
+left. When runs [keep one chat](#keep-one-chat-across-runs), that chat keeps the account
+it is on. Choose an account to keep every run on it. A line under the account says so
+where runs may still move, as they can for automations saved by an older cagents; choose
+the account again there to keep every run on it.
 
 A new automation starts with **Save and turn on**, or stays off with **Save**.
 Saving a change to one that is on leaves it on, and one that is off stays off
@@ -1868,9 +1874,14 @@ other devices as you. The switch in the inspector beside a bot's chat does the s
 allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
+A bot's row ends in [the marks a chat's does](#see-which-agents-are-working-or-waiting),
+for what it is doing now. A grey clock is a run that starts by itself later, as once an
+agent slot is free. Point at the row to read what it waits for, and what its chat is
+still running.
+
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.
+`cagents bot list` and `show`. Once that is seen to, turn it on again to carry on.
 
 ### Where an automation's runs appear
 
@@ -1889,7 +1900,8 @@ next run goes on in it. Where each run has a chat
 of its own, writing a message in one, or opening an earlier run again, makes that
 chat yours: it stays, and the next run starts a new one. So does selecting a run
 that works in a terminal.
-Closing the tab while the run waits only puts the tab away; **End chat** ends it.
+Closing the tab while the run works only puts the tab away; **End chat** ends it.
+Closing it while the run waits for you ends the run, and asks first.
 
 ### When runs start, wait or are skipped
 
@@ -1899,6 +1911,11 @@ on and cagents' background service is running: see
 run it missed in the last 15 minutes and skips older ones. An automation has one
 run at a time; one that comes due meanwhile is skipped. A time that a clock change
 leaves out is skipped, and one it repeats runs once.
+
+A scheduled run that waits to start isn't given up for a later one. Times that come
+due meanwhile are skipped, and the history says that the waiting run does their work:
+scheduled runs are all told the same. What the other triggers found, such as a merge or
+a command's output, is kept until the bot has room for it.
 
 You get a notification on this computer when a scheduled run is skipped, or fails
 before its agent starts, at most one a day for each automation. It opens the
@@ -1955,11 +1972,19 @@ what for:
 
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
-1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
-busy with other work starts once it is free, and one that was refused before it was
-given an agent starts once it can. If one waits for a minute, you get a
+1, 5 and 15 minutes, and fails if none of those works. One that was refused before it
+was given an agent starts once it can, and if it waits for a minute, you get a
 notification. A run that never could start, such as one whose instructions are too
 long, fails and pauses the automation.
+
+A run that goes on in [the chat of the last one](#keep-one-chat-across-runs) may have to
+wait for that, however long it takes. It is looked at again every minute, and its page
+says more:
+
+- **Waiting for its chat**: the agent is at work there, waits for your answer or has
+  messages of yours queued.
+- **Waiting for a command in its chat**: nothing but a command that the agent left
+  running in the background keeps the run. Stop the command to start the run sooner.
 
 If the automation's folder or account is gone, the run fails without a new agent or
 channel, and the automation pauses until you fix it. After a folder was moved or
@@ -2029,13 +2054,24 @@ leave out from now on. The chat stays the automation's, and the next run knows w
 you said. A run that comes due while the agent works on your message, waits for your
 answer or has messages of yours queued starts once that is done.
 
-What you set in the chat is for your own messages. Before each run, cagents opens
-the agent again with the permissions and model the automation was saved with, so
-neither a wider permission mode nor an **Always allow** you gave for the session
-carries over to a run nobody is watching. Rules you saved to the project's or your
-own settings apply to every chat there, and so to runs too. If those permissions can't
-be confirmed, nothing is sent. Afterwards the chat keeps the automation's settings
-until you change them again.
+What you set in the chat is for your own messages. Each run has the permissions and
+model the automation was saved with, so neither a wider permission mode nor an
+**Always allow** you gave for the session carries over to a run nobody is watching.
+Rules you saved to the project's or your own settings apply to every chat there, and so
+to runs too. If those permissions can't be confirmed, nothing is sent. Afterwards the
+chat keeps the automation's settings until you change them again.
+
+If all you did in a Claude Code chat was write, or change the model or the permission
+mode, the run changes that back and starts at once, also while a command that the agent
+left running goes on. Otherwise cagents opens the agent again first, which would end the
+command, so the run waits for that instead. That is so after you:
+
+- allowed something for the session, or approved a plan
+- chose **YOLO**, or the automation itself runs with that and you chose
+  another mode
+- chose another mode, model, effort or speed where the automation itself plans
+- used a slash command
+- used the chat in any way, where the agent is Codex
 
 The chat becomes yours, and the next run starts a new one, when you:
 
@@ -2097,41 +2133,45 @@ a run is under way or was interrupted, end or settle it first.
 The same operations are available without a window:
 
 ```sh
-cagents automation create --definition automation.json
-cagents automation show AUTOMATION_ID
-cagents automation enable AUTOMATION_ID --revision REVISION --confirm
-cagents automation run-now AUTOMATION_ID --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
-cagents automation enable AUTOMATION_ID --revision REVISION --command-revision COMMAND_REVISION --confirm
-cagents automation history
-cagents automation history AUTOMATION_ID --limit 50
-cagents automation audit AUTOMATION_ID --limit 50
-cagents automation run FIRING_ID
+cagents bot create --definition automation.json
+cagents bot show BOT
+cagents bot enable BOT --revision REVISION --confirm
+cagents bot run-now BOT --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
+cagents bot enable BOT --revision REVISION --command-revision COMMAND_REVISION --confirm
+cagents bot history
+cagents bot history BOT --limit 50
+cagents bot audit BOT --limit 50
+cagents bot run FIRING_ID
 ```
+
+`BOT` is the bot's name, in any case, or its ID or the first four or more
+characters of it. Where several bots fit, the command does nothing and lists
+them. `cagents automation` still works as `cagents bot` does.
 
 For an automation that runs a saved command, `enable` and `run-now` also take the
 command's revision that `show` gave, so that what you agree to is what you read.
 
-**Show changes** in an automation's details, or `automation audit`, lists each
+**Show changes** in an automation's details, or `bot audit`, lists each
 change, pause and recovery, with when and why it happened; `audit` also says
 whether it was you or cagents.
 
 When an automation is paused because of its folder, `show` says so, and with
 `--json` in `paused_because`. If the folder now at its path is the right one,
-`cagents automation edit AUTOMATION_ID --revision REVISION`, without
+`cagents bot edit BOT --revision REVISION`, without
 `--definition`, saves the automation as it is with that folder;
-`cagents automation enable` then turns it on.
+`cagents bot enable` then turns it on.
 
 Read both revisions from `show`. Use the same request UUID when you retry a run
 whose answer was lost; a new one means a new run. `run-now` returns once the run
 is accepted, without waiting for it to end, so a run that fails later still exits
 0. It exits 4 only if the run could not start, or a retry finds it already failed,
-cancelled or interrupted. `cagents automation run FIRING_ID`, with the ID it prints
+cancelled or interrupted. `cagents bot run FIRING_ID`, with the ID it prints
 first, shows how the run ended. For an automation that answers permission prompts,
 `run-now` has it answer what is waiting, and says so when nothing is.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
-To make another like it, `cagents automation duplicate AUTOMATION_ID` adds a
+To make another like it, `cagents bot duplicate BOT` adds a
 paused copy.
 
 #### Change what starts a bot
@@ -2168,9 +2208,9 @@ output, a permission request or an item in the steward queue waits for that run 
 #### Share automations as a file
 
 ```sh
-cagents automation export --output bots.json
-cagents automation export AUTOMATION_ID AUTOMATION_ID --output bots.json
-cagents automation import bots.json
+cagents bot export --output bots.json
+cagents bot export BOT BOT --output bots.json
+cagents bot import bots.json
 ```
 
 Without an ID, `export` writes all of them, up to 100 in a file. The file is JSON
@@ -2201,10 +2241,10 @@ but it can't import or duplicate any.
 An agent can't create or change an automation. It can ask you to:
 
 ```sh
-cagents automation propose --definition automation.json --wait
+cagents bot propose --definition automation.json --wait
 ```
 
-`cagents automation propose --help` shows what a definition looks like. Unless
+`cagents bot propose --help` shows what a definition looks like. Unless
 it says otherwise, the automation works in the folder the agent asked from.
 
 The request appears in the chat that asked, above its message box, or above the
@@ -2219,10 +2259,10 @@ which then runs whenever one of its triggers starts it; **Decline** adds nothing
 You can also answer from a terminal:
 
 ```sh
-cagents automation proposals
-cagents automation proposals REQUEST_ID
-cagents automation approve REQUEST_ID --revision REVISION
-cagents automation decline REQUEST_ID --revision REVISION
+cagents bot proposals
+cagents bot proposals REQUEST_ID
+cagents bot approve REQUEST_ID --revision REVISION
+cagents bot decline REQUEST_ID --revision REVISION
 ```
 
 The first lists the unanswered requests of every open project. With an ID it
@@ -2308,16 +2348,16 @@ couldn't decide this: …" when its runs failed or its answer couldn't be given,
 decided nothing, such as failed ones, are under **Runs**; **Run history** has
 them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
 answer prompts it left for you or that waited before you turned it on. In a terminal,
-use `cagents automation run-now`. A waiting prompt says whether an automation will
+use `cagents bot run-now`. A waiting prompt says whether an automation will
 decide it or has left it for you, and offers **Turn off for this chat**, which also
 holds when you resume it; when no prompt is waiting, use
-`cagents automation session SESSION_ID off` (or `on`). Only you can change these
+`cagents bot session SESSION_ID off` (or `on`). Only you can change these
 settings.
 
 ```sh
-cagents automation session SESSION_ID off
-cagents automation decisions --session SESSION_ID
-cagents automation decisions --automation AUTOMATION_ID --limit 50
+cagents bot session SESSION_ID off
+cagents bot decisions --session SESSION_ID
+cagents bot decisions --bot BOT --limit 50
 ```
 
 Their chats quote the prompts they answer, so `cagents ls` leaves them out and
@@ -2519,7 +2559,8 @@ helpers, whether it ran in a chat, in a terminal or outside cagents.
   account.
 
 **Share** adds up different agents and models by weighing each response's
-tokens by their API prices. **Reported cost** is what an agent said its work
+tokens by their API prices, and is **unknown** for a model without a known
+price or a reported cost. **Reported cost** is what an agent said its work
 cost, which it may say on a subscription too. **At API prices** is an estimate,
 which a subscription isn't charged. Beside a reported cost it covers only the
 other turns, and is headed **Rest at API prices**. See
@@ -3068,6 +3109,11 @@ works where the agent can read a message midway and waits for the turn to end
 otherwise, and `Ctrl+Shift+Enter` sends
 the other way. Claude Code reads messages midway from version 2.1.286; with an
 older one they wait and are sent together when the turn ends.
+
+When Antigravity has nothing left to do but wait for a command it runs in the
+background, it takes every message at once, also what you queued for when it's done.
+The command keeps running. If you've changed its permissions for the next turn, what
+you queued waits for that turn.
 
 From Claude Code 2.1.354, a message sent this way doesn't wait for one long shell
 command either: after a few seconds the command goes on in the background, Claude
@@ -3644,7 +3690,7 @@ path.
 Chat work keeps running in the background when you switch worktrees or close
 the window.
 
-Closing a tab never stops a chat. One that is working, waiting for you,
+Closing a tab never stops a chat that is working. One that is working,
 scheduled, or has something you haven't seen only loses its tab: it stays in
 the sidebar and carries on, and nothing of it is deleted. The tab stays closed
 until the chat asks you something or has something you haven't seen; then
@@ -3660,6 +3706,12 @@ from every project. **Delete**, or the bin on the chosen row, throws a message
 away; **Undo** beneath the list brings it back until you close it or open a
 chat. Queued messages can't be thrown away there.
 
+A chat that waits for you, with a question, a plan or something to allow, ends
+with its tab. cagents asks first, unless you chose **Don't ask again**, and says
+so if another chat gave it the work. What it waited for is withdrawn without an
+answer, so nothing it asked to do is allowed, and **Next decision** no longer
+counts it. **Ctrl+Shift+Z** or **Resume chat** opens it again.
+
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents
 says so and stops the chat once it does; **Keep it running** in that notice, or
@@ -3669,7 +3721,7 @@ that went on meanwhile, with a new message or on another account, isn't stopped,
 and neither is one whose window closed first, on this computer or another: the
 notice then offers **Stop it** and **Open**. If the chat runs somewhere else by
 then, the notice says so and offers **Open**, to end it there. A terminal that
-runs an agent follows the same rule while the agent is known to be working or
+runs an agent follows the same rules while the agent is known to be working or
 waiting for you.
 
 A chat whose agent isn't running looks like any other, whether it had been idle, you had closed
@@ -3759,8 +3811,8 @@ dropped, a notice says how many. Closing the terminal deletes its output.
 
 ### Close a terminal
 
-- Closing the tab of an agent known to be working or waiting for you keeps the
-  terminal: see
+- Closing the tab of an agent known to be working keeps the terminal, while an
+  agent that waits for you ends with it: see
   [Chats in the background](#chats-in-the-background-closing-and-reconnecting).
 - Closing an idle shell needs no confirmation, nor does one that runs only a command
   built into the shell. One that is running a program, in front or in the
@@ -3789,6 +3841,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   - A **small dot**: something finished, and you haven't looked at it. The
     row's tooltip says how much is new. Unread work isn't listed under
     **Show projects needing attention**, which is for the first two.
+  - A **turning ring**: an agent is at work. An **hourglass** of the same
+    color: its turn is over or waits, and something it started still runs in the
+    background.
 - A failed mark outlasts looking at the chat, closing the window and restarting,
   and every window shows it. It goes once you retry or continue the chat, or
   choose **Mark as done** in the row's menu.

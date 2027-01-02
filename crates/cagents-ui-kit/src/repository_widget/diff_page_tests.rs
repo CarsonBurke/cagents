@@ -1,7 +1,10 @@
 //! What a diff keeps of the rows it has mounted as it scrolls, unfolds and is
 //! laid out again.
 use super::tests::{staged_text_diff, working_diff_runtime};
-use super::view::{DIFF_PAGES_BUILT, DiffMount, Unsettled};
+use super::view::{
+    DIFF_PAGES_BUILT, DiffMount, ReviewCardPins, ReviewCards, TEST_CLOCK_MINUTE,
+    TEST_FENCE_GENERATION,
+};
 use super::*;
 use crate::text_selection::SHAPED;
 use cosmic::iced::advanced::widget::{Operation, Tree, operation};
@@ -315,11 +318,39 @@ fn a_page_differs_when_any_one_thing_it_reads_does() {
         cards: None,
     };
     assert_eq!(page, page.clone());
+    let cards = ReviewCards {
+        revision: (1, 2),
+        fences: 3,
+        clock_minute: 4,
+    };
     let discussed = DiffMount {
-        cards: Some(Unsettled),
+        cards: Some(cards),
         ..page.clone()
     };
-    assert_ne!(discussed, discussed.clone(), "discussions are never kept");
+    assert_eq!(
+        discussed,
+        discussed.clone(),
+        "unchanged discussions keep their built page"
+    );
+    for changed_cards in [
+        ReviewCards {
+            revision: (1, 3),
+            ..cards
+        },
+        ReviewCards { fences: 4, ..cards },
+        ReviewCards {
+            clock_minute: 5,
+            ..cards
+        },
+    ] {
+        assert_ne!(
+            DiffMount {
+                cards: Some(changed_cards),
+                ..page.clone()
+            },
+            discussed
+        );
+    }
     for changed in [
         DiffMount {
             theme: cosmic::Theme::light(),
@@ -352,4 +383,117 @@ fn a_page_differs_when_any_one_thing_it_reads_does() {
     ] {
         assert_ne!(changed, page);
     }
+}
+
+struct ReactiveReview {
+    basis: DiffBasis,
+    revision: Cell<(u64, u64)>,
+}
+
+impl DiffReviewHost for ReactiveReview {
+    type Action = ();
+
+    fn waits_to_open(&self) -> bool {
+        false
+    }
+    fn shown_part(&self, _: &Path, _: &DiffBasis) -> Option<DiffShownPart> {
+        None
+    }
+    fn show_whole_action(&self, _: RepoPath, _: bool) {}
+    fn select_file_action(&self, _: RepoPath) {}
+    fn has_discussion_authority(&self) -> bool {
+        true
+    }
+    fn read_only_comment_refusal(&self) -> &'static str {
+        "Read-only"
+    }
+    fn is_current(&self, basis: &DiffBasis) -> bool {
+        *basis == self.basis
+    }
+    fn has_annotation(&self, _: &str, _: Option<u32>, new: Option<u32>, _: bool) -> bool {
+        new == Some(1)
+    }
+    fn has_leading_annotation(&self, _: &str, _: [usize; 2]) -> bool {
+        false
+    }
+    fn leading_annotation<'a>(&'a self, _: &'a str, _: [usize; 2]) -> Element<'a, ()> {
+        iced::widget::Space::new().into()
+    }
+    fn annotation<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<u32>,
+        _: Option<u32>,
+        _: bool,
+    ) -> Element<'a, ()> {
+        iced::widget::Space::new().height(24.0).into()
+    }
+    fn line_comment_fence(&self) -> ReviewLineFence {
+        ReviewLineFence {
+            generation: 1,
+            authority_revision: 1,
+        }
+    }
+    fn discussions_within(
+        &self,
+        _: &str,
+        _: std::ops::RangeInclusive<u32>,
+        _: std::ops::RangeInclusive<u32>,
+    ) -> usize {
+        0
+    }
+    fn annotation_revision(&self) -> (u64, u64) {
+        self.revision.get()
+    }
+}
+
+#[test]
+fn a_diff_with_visible_review_comments_keeps_its_page_until_cards_change() {
+    let _pins = ReviewCardPins::set(100, 1);
+    let card = CardId::new();
+    let (before, after) = (lines(40, |_| false), lines(40, |_| true));
+    let (runtime, _) = working_diff_runtime(card, &before, &after);
+    let review = ReactiveReview {
+        basis: runtime.diff_basis.clone(),
+        revision: Cell::new((1, 1)),
+    };
+    scroll(&runtime.diff_scroll_seen, 0.0);
+    let model = runtime.diff_model().expect("a text comparison");
+    let mut element: Element<'_, DiffViewAction<()>> =
+        diff_model_view_with_review(card, &runtime, model, "HEAD", "Index", Some(&review));
+    let mut tree = Tree::new(element.as_widget());
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut builds = || {
+        let before = DIFF_PAGES_BUILT.get();
+        element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, SIZE),
+        );
+        DIFF_PAGES_BUILT.get() - before
+    };
+
+    assert_eq!(builds(), 1, "first layout builds the page");
+    assert_eq!(builds(), 0, "repeated unchanged layout reuses the page");
+    scroll(
+        &runtime.diff_scroll_seen,
+        0.1 * runtime.diff_typography().line_height,
+    );
+    assert_eq!(builds(), 0, "sub-line scroll reuses the page");
+
+    review.revision.set((1, 2));
+    assert_eq!(builds(), 1, "composer or thread change rebuilds the page");
+    assert_eq!(builds(), 0, "reuses again once settled");
+
+    TEST_FENCE_GENERATION.set(Some(2));
+    assert_eq!(
+        builds(),
+        1,
+        "newly highlighted code fence rebuilds the page"
+    );
+    assert_eq!(builds(), 0);
+
+    TEST_CLOCK_MINUTE.set(Some(101));
+    assert_eq!(builds(), 1, "minute tick rebuilds relative timestamps");
+    assert_eq!(builds(), 0);
 }

@@ -262,9 +262,6 @@ pub(super) fn work_search_id(card: CardId) -> widget::Id {
     super::card_control_id(card, "inspector.work.search")
 }
 
-/// Above and below the Work and Mentioned sections' lists.
-pub(super) const WORK_LIST_PADDING: f32 = space::XS;
-
 /// A pane's conversation's work, as its sections need it.
 #[derive(Debug, Default)]
 pub(super) struct WorkSummary {
@@ -1634,10 +1631,7 @@ impl Cagents {
             rows,
             conversation::ROW_SPACING,
         ));
-        widget::container(column)
-            .padding(design::list::scroll_padding(WORK_LIST_PADDING))
-            .width(Length::Fill)
-            .into()
+        column.into()
     }
 
     /// `card`'s Work search field, holding `text`: Escape clears and closes

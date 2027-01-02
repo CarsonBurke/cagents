@@ -276,6 +276,7 @@ mod linux {
             fd::{AsRawFd, FromRawFd, OwnedFd},
             unix::net::UnixStream,
         },
+        sync::OnceLock,
     };
 
     use super::{
@@ -294,6 +295,40 @@ mod linux {
         "attr/apparmor/current",
         "attr/smack/current",
     ];
+
+    /// The daemon's own `/proc/self/*` confinement evidence, captured once per
+    /// PID. Because Linux confinement is monotonic and the daemon never mutates
+    /// its own credentials, namespaces, root, seccomp, capabilities, or LSM
+    /// label after startup, reusing this snapshot eliminates ~25 `/proc/self/*`
+    /// syscalls per hosted peer connection.
+    struct DaemonEvidence {
+        pid: u32,
+        ns_names: Vec<String>,
+        snapshot: ProcessSnapshot,
+    }
+
+    static DAEMON_EVIDENCE: OnceLock<DaemonEvidence> = OnceLock::new();
+
+    fn read_daemon_evidence(
+        procfs: &Procfs,
+        own_pid: u32,
+    ) -> Result<DaemonEvidence, ConfinementReason> {
+        let own_status_text = procfs
+            .read_text("self/status", MAX_PROC_TEXT_BYTES)
+            .map_err(|_| ConfinementReason::UnreadableEvidence)?;
+        if parse_single_nspid(&own_status_text).as_deref() != Some(&[own_pid]) {
+            return Err(ConfinementReason::ProcfsUnavailable);
+        }
+        let ns_names = procfs
+            .list_namespace_names()
+            .map_err(|_| ConfinementReason::UnreadableEvidence)?;
+        let snapshot = procfs.snapshot("self", Some(&own_status_text), &ns_names)?;
+        Ok(DaemonEvidence {
+            pid: own_pid,
+            ns_names,
+            snapshot,
+        })
+    }
 
     pub(super) fn socket_peer_confinement(
         stream: &UnixStream,
@@ -326,14 +361,24 @@ mod linux {
             Err(_) => return Confinement::Confined(ConfinementReason::ProcfsUnavailable),
         };
 
-        let own_status_text = match procfs.read_text("self/status", MAX_PROC_TEXT_BYTES) {
-            Ok(text) => text,
-            Err(_) => return Confinement::Confined(ConfinementReason::UnreadableEvidence),
-        };
         let own_pid = std::process::id();
-        if parse_single_nspid(&own_status_text).as_deref() != Some(&[own_pid]) {
-            return Confinement::Confined(ConfinementReason::ProcfsUnavailable);
-        }
+        let uncached;
+        let daemon = match DAEMON_EVIDENCE.get() {
+            Some(cached) if cached.pid == own_pid => cached,
+            _ => match read_daemon_evidence(&procfs, own_pid) {
+                Ok(fresh) => match DAEMON_EVIDENCE.set(fresh) {
+                    Ok(()) => DAEMON_EVIDENCE.get().expect("daemon evidence just set"),
+                    Err(fresh) => match DAEMON_EVIDENCE.get() {
+                        Some(cached) if cached.pid == own_pid => cached,
+                        _ => {
+                            uncached = fresh;
+                            &uncached
+                        }
+                    },
+                },
+                Err(reason) => return Confinement::Confined(reason),
+            },
+        };
 
         let fdinfo_path = format!("self/fdinfo/{}", pidfd.as_raw_fd());
         let fdinfo_text = match procfs.read_text(&fdinfo_path, MAX_PROC_TEXT_BYTES) {
@@ -346,17 +391,8 @@ mod linux {
             return Confinement::Confined(ConfinementReason::NamespaceMismatch);
         }
 
-        let ns_names = match procfs.list_namespace_names() {
-            Ok(names) => names,
-            Err(_) => return Confinement::Confined(ConfinementReason::UnreadableEvidence),
-        };
-
-        let daemon_snapshot = match procfs.snapshot("self", Some(&own_status_text), &ns_names) {
-            Ok(snapshot) => snapshot,
-            Err(reason) => return Confinement::Confined(reason),
-        };
         let peer_prefix = peer.pid.to_string();
-        let peer_snapshot = match procfs.snapshot(&peer_prefix, None, &ns_names) {
+        let peer_snapshot = match procfs.snapshot(&peer_prefix, None, &daemon.ns_names) {
             Ok(snapshot) => snapshot,
             Err(reason) => return Confinement::Confined(reason),
         };
@@ -369,7 +405,7 @@ mod linux {
             return Confinement::Confined(ConfinementReason::PeerExited);
         }
 
-        evaluate_confinement(&daemon_snapshot, &peer_snapshot)
+        evaluate_confinement(&daemon.snapshot, &peer_snapshot)
     }
 
     fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
@@ -1009,6 +1045,12 @@ Seccomp_filters:\t0
             assert_eq!(&tag, b"ready");
             let plain_peer = peer_credentials(&plain_stream).expect("peer creds");
             let plain_result = socket_peer_confinement(&plain_stream, plain_peer);
+            // Second call hits the cached daemon `/proc/self/*` snapshot and
+            // must produce the identical classification.
+            assert_eq!(
+                socket_peer_confinement(&plain_stream, plain_peer),
+                plain_result
+            );
             let _ = plain_stream.write_all(b"x");
             let _ = plain_child.wait();
             assert!(

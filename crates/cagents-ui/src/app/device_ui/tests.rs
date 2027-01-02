@@ -1347,7 +1347,6 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
             command: sidebar::FileCommand::RevealInFileManager,
         })));
         assert!(app.device_ui.open, "{row}");
-        assert_eq!(app.device_ui.panel, Panel::Files);
         assert_eq!(
             PathBuf::from(&app.device_ui.path),
             key.canonical_path.join(folder),
@@ -2173,7 +2172,6 @@ fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
             directory: false,
             symlink: false,
         }];
-        app.device_ui.output = "old Git output".into();
         drop(app.update_device(Action::Path("/remote/other".into())));
         drop(app.update_device(Action::OpenProject));
         drop(app.update_device(Action::Path("/remote/draft".into())));
@@ -2196,7 +2194,6 @@ fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
         assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
         assert_eq!(app.device_ui.path, "/remote/draft");
         assert!(app.device_ui.entries.is_empty());
-        assert!(app.device_ui.output.is_empty());
         assert!(
             matches!(&app.device_ui.pending, Some(Operation::List { path })
             if path == Path::new("/remote/other"))
@@ -2440,23 +2437,6 @@ fn a_device_discovery_cannot_open_its_result_in_a_replacement_registry() {
             ));
         }
     }
-}
-
-#[test]
-fn git_uses_the_browsed_directory_while_the_address_is_a_draft() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.open = true;
-    app.device_ui.directory = "/remote/project".into();
-    app.device_ui.path = "/remote/project".into();
-    drop(app.update_device(Action::Path("/remote/other-checkout".into())));
-    drop(app.update_device(Action::Git(GitOperation::Commit {
-        message: "change".into(),
-    })));
-    assert!(
-        matches!(&app.device_ui.pending, Some(Operation::Git { root, .. })
-        if root == Path::new("/remote/project"))
-    );
-    assert_eq!(app.device_ui.directory, Path::new("/remote/project"));
 }
 
 #[test]
@@ -3612,7 +3592,6 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     );
     assert!(app.device_ui.open);
     assert!(app.device_ui.worktree_source.is_none());
-    assert_eq!(app.device_ui.panel, Panel::Files);
     assert_eq!(app.device_ui.path, main.display().to_string());
 }
 
@@ -3794,81 +3773,16 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         command: sidebar::ProjectCommand::Reveal,
     })));
     assert!(app.device_ui.open);
-    assert_eq!(app.device_ui.panel, Panel::Files);
     assert_eq!(app.device_ui.path, linked.display().to_string());
     settle(&mut app);
 
-    // New worktree asks in the same dialog as on this computer. A device
-    // too old for it offers its own worktree tools, at the main checkout.
-    let outdated = |app: &mut Cagents| {
-        assert!(!app.device_ui.open);
-        let dialog = app.dialogs.worktree.as_ref().unwrap().id;
-        drop(app.update(Message::WorktreeProjectLoaded {
-            dialog,
-            result: Err(crate::device_service::Unanswered::Outdated(
-                "demo runs an older cagents.".into(),
-            )),
-        }));
-        assert!(app.dialogs.worktree.is_none());
-        assert!(app.device_ui.open);
-        assert_eq!(
-            app.device_ui.notice.as_deref(),
-            Some("demo runs an older cagents.")
-        );
-    };
+    // New worktree asks in the same dialog as on this computer.
     drop(app.update(Message::Sidebar(SidebarAction::NewWorktree {
         project_id,
         repository: main.join(".git"),
     })));
-    outdated(&mut app);
-    assert_eq!(app.device_ui.panel, Panel::Worktrees);
-    assert_eq!(app.device_ui.path, main.display().to_string());
-    settle(&mut app);
-
-    // The selected checkout supplies the base branch and the project
-    // supplies its managed directory, independent of the file browser.
-    drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
-        project_id,
-        worktree_id: Some(linked_id),
-        command: sidebar::ProjectCommand::NewWorktreeFromBranch,
-    })));
-    outdated(&mut app);
-    app.device_ui.directory = PathBuf::from("/unrelated");
-    assert!(app.device_ui.open);
-    drop(app.update_device(Action::WorktreeBranch("topic/derived".into())));
-    drop(app.update_device(Action::CreateWorktreeFromBranch));
-    assert_eq!(
-        app.device_ui.pending,
-        Some(Operation::Git {
-            root: main.clone(),
-            operation: GitOperation::CreateWorktreeFromBranch {
-                repository: main.join(".git"),
-                name: "topic-derived".into(),
-                branch: "topic/derived".into(),
-                base: "feature".into(),
-            },
-        })
-    );
-    let generation = app.device_ui.generation;
-    drop(app.update_device(Action::Loaded {
-        generation,
-        result: Err("The starting branch no longer exists.".into()),
-    }));
-    assert!(app.device_ui.open);
-    assert_eq!(
-        app.device_ui.worktree_source.as_ref().unwrap().branch,
-        "topic/derived"
-    );
-    assert!(
-        app.device_ui
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains("starting branch")
-    );
-    drop(app.update_device(Action::Close));
     assert!(!app.device_ui.open);
-    assert!(app.device_ui.worktree_source.is_none());
+    assert!(app.dialogs.worktree.take().is_some());
 
     // Deleting a linked worktree asks first, in the same confirmation
     // as a local one, rather than sending the user to the device tools.
@@ -3889,20 +3803,6 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         assert!(app.project_ui.modal_open(), "{action:?}");
         dismiss(&mut app);
     }
-    // So does Device worktrees' own Remove, for a checkout the sidebar
-    // lists; the dialog gives way to the confirmation.
-    drop(app.update_device(Action::OpenIn {
-        path: Some(main.clone()),
-        panel: Panel::Worktrees,
-    }));
-    app.device_ui.busy = false;
-    app.device_ui.directory = main.clone();
-    drop(app.update_device(Action::Git(GitOperation::RemoveWorktree {
-        name: "feature".into(),
-    })));
-    assert!(!app.device_ui.open);
-    assert!(app.project_ui.modal_open());
-    dismiss(&mut app);
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
@@ -3913,9 +3813,8 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         project_id,
         repository: main.join(".git"),
     })));
-    outdated(&mut app);
-    assert!(app.device_ui.worktree_name.is_empty());
-    settle(&mut app);
+    assert!(!app.device_ui.open);
+    assert!(app.dialogs.worktree.take().is_some());
 
     // Selecting the main checkout with one linked worktree leaves the main
     // checkout out and opens the single-worktree confirmation noting that it
@@ -3991,21 +3890,16 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     drop(app.update(Message::Sidebar(SidebarAction::ClearRowSelection)));
 
     // A routed command waits behind an open dialog, as it does locally.
-    drop(app.update_device(Action::OpenIn {
-        path: Some(main.clone()),
-        panel: Panel::Files,
-    }));
+    drop(app.update_device(Action::OpenAt(main.clone())));
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
         command: sidebar::ProjectCommand::NewWorktree,
     })));
-    assert_eq!(app.device_ui.panel, Panel::Files);
     assert!(app.dialogs.worktree.is_none());
     settle(&mut app);
 
-    // Before its checkouts load, a project's worktree tools still open in
-    // its main checkout, never its Git directory.
+    // Before its checkouts load, a project is still asked for one.
     let unloaded = ProjectId::new();
     app.sidebar_model.projects.push(SidebarProject::new(
         unloaded,
@@ -4019,9 +3913,8 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         project_id: unloaded,
         repository: "/srv/device-only/other/.git".into(),
     })));
-    outdated(&mut app);
-    assert_eq!(app.device_ui.path, "/srv/device-only/other");
-    settle(&mut app);
+    assert!(!app.device_ui.open);
+    assert!(app.dialogs.worktree.take().is_some());
 
     // Confirming a worktree's deletion passes the device window's gate
     // rather than being refused as local work. Here, without session
@@ -4096,174 +3989,111 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     assert_eq!(project_ui::scope_resolutions(), resolutions);
 }
 
+/// A message typed in the Source control tools this dialog once had is put
+/// back where the checkout's message is written. One for another device, or
+/// where another is begun, is neither put there nor lost.
 #[test]
-fn opening_source_control_browses_the_requested_root_before_loading_status() {
-    for (panel, expected) in [
-        (Panel::Changes, GitOperation::Status),
-        (Panel::Worktrees, GitOperation::Worktrees),
-    ] {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        drop(app.update_device(Action::OpenIn {
-            path: Some("/remote/project".into()),
-            panel,
-        }));
-        assert!(
-            matches!(&app.device_ui.pending, Some(Operation::List { path }) if path == &PathBuf::from("/remote/project"))
-        );
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Ok(Reply::Directory {
-                path: "/remote/project".into(),
-                entries: Vec::new(),
-            }),
-        }));
-        assert_eq!(app.device_ui.panel, panel);
-        assert!(
-            matches!(&app.device_ui.pending, Some(Operation::Git { root, operation }) if root == &PathBuf::from("/remote/project") && operation == &expected)
-        );
-    }
-}
+fn a_commit_message_from_the_old_dialog_moves_to_source_control() {
+    use crate::device_service::{Navigation, NavigationWorktree};
 
-#[test]
-fn changes_keeps_drafts_typed_while_loading_the_root_and_git_status() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    drop(app.update_device(Action::OpenIn {
-        path: Some("/remote/project".into()),
-        panel: Panel::Changes,
-    }));
-    drop(app.update_device(Action::Pathspec("src/lib.rs".into())));
-    drop(app.update_device(Action::CommitMessage("Fix startup".into())));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Directory {
-            path: "/remote/project".into(),
-            entries: Vec::new(),
-        }),
-    }));
-    assert_eq!(app.device_ui.pathspec, "src/lib.rs");
-    assert_eq!(app.device_ui.commit_message, "Fix startup");
-
-    let generation = app.device_ui.generation;
-    drop(app.update_device(Action::CommitMessage("Fix startup ordering".into())));
-    drop(app.update_device(Action::Git(GitOperation::Commit {
-        message: app.device_ui.commit_message.clone(),
-    })));
-    assert_eq!(app.device_ui.generation, generation);
-    drop(app.update_device(Action::Loaded {
-        generation,
-        result: Ok(Reply::Text("Git status".into())),
-    }));
-    assert_eq!(app.device_ui.output, "Git status");
-    assert_eq!(app.device_ui.commit_message, "Fix startup ordering");
-}
-
-/// A saved commit message comes back in the folder it was typed for, and in no
-/// other, where it could be committed to the wrong repository.
-#[test]
-fn a_saved_commit_message_comes_back_only_in_its_folder() {
-    let open = |app: &mut Cagents, asked: &str, path: &str| {
-        drop(app.update_device(Action::OpenIn {
-            path: Some(asked.into()),
-            panel: Panel::Files,
-        }));
-        path.to_owned()
+    let typed =
+        |device: Option<&str>, directory: &str, message: &str| crate::model::UnsentDeviceCommit {
+            device: device.map(str::to_owned),
+            directory: directory.into(),
+            message: message.into(),
+        };
+    let begun = crate::model::UnsentCommit {
+        message: "Begun".into(),
+        amend: false,
+        amends: None,
+        prepared: None,
     };
-    let listed = |app: &mut Cagents, path: String| {
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Ok(Reply::Directory {
-                path: path.into(),
-                entries: Vec::new(),
-            }),
-        }));
-    };
+    let elsewhere = typed(Some("workstation"), "/remote/project", "Elsewhere");
     let mut app = super::super::tests::context_inspector_test_app(false);
-    let path = open(&mut app, "/remote/link", "/remote/project");
-    drop(app.update_device(Action::CommitMessage("Fix startup".into())));
-    listed(&mut app, path);
-    let saved = app.device_ui.unsent_commits();
-    assert_eq!(
-        saved,
-        [crate::model::UnsentDeviceCommit {
-            device: None,
-            directory: "/remote/project".into(),
-            message: "Fix startup".into(),
-        }]
-    );
-
-    let mut back = super::super::tests::context_inspector_test_app(false);
-    let mut elsewhere = saved.clone();
-    elsewhere[0].device = Some("workstation".into());
-    elsewhere.extend(saved);
-    back.device_ui.restore_unsent_commits(elsewhere.clone());
-    let path = open(&mut back, "/remote/other", "/remote/other");
-    listed(&mut back, path);
-    assert_eq!(back.device_ui.commit_message, "");
-    assert_eq!(back.device_ui.unsent_commits(), elsewhere, "still saved");
-
-    // One being written here isn't replaced, and neither is lost.
-    drop(back.update_device(Action::CommitMessage("Other".into())));
-    let path = open(&mut back, "/remote/project", "/remote/project");
-    listed(&mut back, path);
-    assert_eq!(back.device_ui.commit_message, "Other");
-    assert_eq!(back.device_ui.unsent_commits().len(), 3);
-
-    drop(back.update_device(Action::CommitMessage(String::new())));
-    let path = open(&mut back, "/remote/project", "/remote/project");
-    listed(&mut back, path);
-    assert_eq!(back.device_ui.commit_message, "Fix startup");
-    assert_eq!(back.device_ui.unsent_commits(), elsewhere);
-}
-
-#[test]
-fn committing_clears_only_an_unedited_message_on_success() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.directory = "/remote/project".into();
-    drop(app.update_device(Action::CommitMessage("Fix startup".into())));
-    for (edit, result, expected) in [
-        (None, Err("Commit rejected".into()), "Fix startup"),
-        (
-            Some("Next change"),
-            Ok(Reply::Text("Committed".into())),
-            "Next change",
-        ),
-        (None, Ok(Reply::Text("Committed again".into())), ""),
-    ] {
-        drop(app.update_device(Action::Git(GitOperation::Commit {
-            message: app.device_ui.commit_message.clone(),
-        })));
-        if let Some(edit) = edit {
-            drop(app.update_device(Action::CommitMessage(edit.into())));
+    app.restore_unsent_text(crate::model::UnsentText {
+        commits: [("/remote/begun".into(), begun)].into(),
+        device_commits: vec![
+            elsewhere.clone(),
+            typed(None, "/remote/project", "An earlier one"),
+            typed(None, "/remote/project/nested/src", "Fix startup"),
+            typed(None, "/remote/project/src", "The latest"),
+            typed(None, "/remote/begun", "Other"),
+        ],
+        ..Default::default()
+    });
+    let open = |app: &mut Cagents, path: &str, kind| {
+        let id = ProjectId::new();
+        let mut project = SidebarProject::new(
+            id,
+            RepositoryId(id.as_uuid()),
+            path.into(),
+            Path::new(path).join(".git"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(kind);
+        if kind == ProjectKind::Folder {
+            project.repository = path.into();
         }
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result,
-        }));
-        assert_eq!(app.device_ui.commit_message, expected);
-        assert!(!app.device_ui.busy);
-    }
-}
-
-#[test]
-fn worktrees_keeps_drafts_typed_while_listing_worktrees() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.directory = "/remote/project".into();
-    drop(app.update_device(Action::Panel(Panel::Worktrees)));
-    let generation = app.device_ui.generation;
-    drop(app.update_device(Action::WorktreeName("fix-startup".into())));
-    drop(app.update_device(Action::WorktreeBranch("fix/startup".into())));
-    drop(app.update_device(Action::Git(GitOperation::CreateWorktree {
-        name: app.device_ui.worktree_name.clone(),
-        branch: app.device_ui.worktree_branch.clone(),
-    })));
-    assert_eq!(app.device_ui.generation, generation);
-    drop(app.update_device(Action::Loaded {
-        generation,
-        result: Ok(Reply::Text("Existing worktrees".into())),
-    }));
-    assert_eq!(app.device_ui.worktree_output, "Existing worktrees");
-    assert_eq!(app.device_ui.worktree_name, "fix-startup");
-    assert_eq!(app.device_ui.worktree_branch, "fix/startup");
+        app.sidebar_model.projects.push(project);
+        app.repository_load.generations.insert(id, 1);
+        id
+    };
+    let read = |app: &mut Cagents, id, path: &str| {
+        let repository = app.sidebar_model.project(id).unwrap().repository.clone();
+        let worktrees = vec![NavigationWorktree {
+            path: path.into(),
+            ..Default::default()
+        }];
+        drop(app.device_project_loaded(
+            id,
+            1,
+            Ok(Navigation {
+                repository,
+                worktrees,
+            }),
+        ));
+    };
+    app.sidebar_model.projects.clear();
+    // A plain folder around them all has nowhere to write one.
+    let folder = open(&mut app, "/remote", ProjectKind::Folder);
+    read(&mut app, folder, "/remote");
+    assert_eq!(app.unsent_text().device_commits.len(), 5);
+    let outer = open(&mut app, "/remote/project", ProjectKind::Git);
+    let nested = open(&mut app, "/remote/project/nested", ProjectKind::Git);
+    let other = open(&mut app, "/remote/begun", ProjectKind::Git);
+    read(&mut app, outer, "/remote/project");
+    read(&mut app, other, "/remote/begun");
+    assert_eq!(
+        app.unsent_text().device_commits.len(),
+        5,
+        "one may be for the project that wasn't read yet"
+    );
+    drop(app.device_project_loaded(nested, 1, Err(disconnected("reset"))));
+    assert_eq!(app.unsent_text().device_commits.len(), 5, "nor while lost");
+    // One that can't be read keeps its own.
+    let failed = ReadFailure::Failed("No permission".into());
+    drop(app.device_project_loaded(nested, 1, Err(failed)));
+    let back = app.unsent_text();
+    let waiting = [
+        elsewhere,
+        typed(None, "/remote/project", "An earlier one"),
+        typed(None, "/remote/begun", "Other"),
+    ];
+    assert_eq!(back.device_commits, waiting);
+    let messages: Vec<_> = back
+        .commits
+        .iter()
+        .map(|(path, commit)| (path.to_str().unwrap(), commit.message.as_str()))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            ("/remote/begun", "Begun"),
+            ("/remote/project", "The latest"),
+            ("/remote/project/nested", "Fix startup")
+        ]
+    );
 }
 
 /// A dialog on `/remote/project` listing a PDF, a text file, an image,
@@ -4635,18 +4465,16 @@ fn the_file_an_older_dialog_had_open_opens_in_a_pane() {
         });
         (pane, app.device_ui.open)
     };
-    let kept = |panel: &str, file: &str| {
+    let kept = |file: &str| {
         serde_json::json!({
-            "device": null, "directory": "/remote/project", "file": file, "panel": panel,
+            "device": null, "directory": "/remote/project", "file": file, "panel": "Files",
         })
     };
     assert_eq!(
-        opened(kept("Files", "logo.svg")),
+        opened(kept("logo.svg")),
         (Some("/remote/project/logo.svg".into()), false)
     );
-    for other in [kept("Changes", "logo.svg"), kept("Files", "../logo.svg")] {
-        assert_eq!(opened(other), (None, true));
-    }
+    assert_eq!(opened(kept("../logo.svg")), (None, true));
 }
 
 /// A restored pane that is still reading its file may have unsaved edits to
@@ -4943,66 +4771,6 @@ fn chooser_and_files_browse_the_latest_submitted_folder_after_a_directory_read()
         assert_eq!(app.device_ui.path, "/remote/third");
         assert!(!app.device_ui.busy);
     }
-}
-
-#[test]
-fn a_late_window_reply_cannot_let_browse_swallow_a_commit_result() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.directory = "/remote/project".into();
-    drop(app.update_device(Action::OpenIn {
-        path: Some("/remote/project".into()),
-        panel: Panel::Changes,
-    }));
-    let listing = app.device_ui.generation;
-    // Replay the reply independently of the window-open admission guard.
-    drop(app.update_device(Action::DeviceOpened {
-        device: "other-device".into(),
-        result: Ok(None),
-        replace: false,
-        source_token: None,
-    }));
-    drop(app.update_device(Action::CommitMessage("Fix startup".into())));
-    let commit = Action::Git(GitOperation::Commit {
-        message: "Fix startup".into(),
-    });
-    drop(app.update_device(commit.clone()));
-    drop(app.update_device(Action::Path("/remote/queued".into())));
-    drop(app.update_device(Action::Browse));
-    drop(app.update_device(Action::Loaded {
-        generation: listing,
-        result: Ok(Reply::Directory {
-            path: "/remote/project".into(),
-            entries: Vec::new(),
-        }),
-    }));
-    assert!(
-        matches!(&app.device_ui.pending, Some(Operation::List { path })
-        if path == Path::new("/remote/queued"))
-    );
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Directory {
-            path: "/remote/queued".into(),
-            entries: Vec::new(),
-        }),
-    }));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Text("Git status".into())),
-    }));
-
-    drop(app.update_device(commit));
-    let committing = app.device_ui.generation;
-    drop(app.update_device(Action::Path("/remote/later".into())));
-    drop(app.update_device(Action::Browse));
-    drop(app.update_device(Action::Loaded {
-        generation: committing,
-        result: Ok(Reply::Text("Committed".into())),
-    }));
-    assert_eq!(app.device_ui.output, "Committed");
-    assert!(app.device_ui.commit_message.is_empty());
-    assert!(!app.device_ui.busy);
-    assert!(app.device_ui.pending.is_none());
 }
 
 #[test]
@@ -5438,75 +5206,6 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     assert_eq!(app.active_workspace.as_deref(), Some(linked.as_path()));
 }
 
-/// Device tools delete a worktree the sidebar doesn't list yet in the same
-/// dialog as its row would, once the device has listed it. No name reaches
-/// Git unasked.
-#[test]
-fn a_device_worktree_named_before_its_listing_is_asked_about() {
-    let mut app = super::super::tests::context_inspector_test_app(true);
-    let project = ListedProject::install(&mut app);
-    let linked = project.main.join(".worktrees/topic");
-    let remove = |app: &mut Cagents, directory: &Path, name: &str| {
-        app.device_ui.open = true;
-        app.device_ui.busy = false;
-        app.device_ui.directory = directory.to_path_buf();
-        drop(app.update_device(Action::Git(GitOperation::RemoveWorktree {
-            name: name.into(),
-        })));
-        assert!(app.device_ui.pending.is_none(), "{name}");
-    };
-    let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
-        path: path.to_path_buf(),
-        branch: Some(format!("refs/heads/{branch}")),
-        ..Default::default()
-    };
-    let list = |app: &mut Cagents, worktrees| {
-        let generation = app.repository_load.generations[&project.id];
-        drop(app.device_project_loaded(
-            project.id,
-            generation,
-            Ok(crate::device_service::Navigation {
-                repository: project.key.clone(),
-                worktrees,
-            }),
-        ));
-        assert!(app.device_ui.entering.is_none());
-    };
-
-    // Neither a name that can't be one nor a folder that is no open project
-    // reads anything; the tools stay and say why.
-    for (directory, name) in [
-        (project.main.as_path(), "../topic"),
-        (Path::new("/srv/device-only/elsewhere"), "topic"),
-    ] {
-        remove(&mut app, directory, name);
-        assert!(app.device_ui.open, "{name}");
-        assert!(app.device_ui.notice.take().is_some(), "{name}");
-        assert!(app.device_ui.entering.is_none(), "{name}");
-    }
-
-    // A name the device doesn't list either is only said to be missing.
-    let workspace_before = app.active_workspace.clone();
-    remove(&mut app, &project.main, "topic");
-    assert!(!app.device_ui.open);
-    assert!(app.sidebar_model.project(project.id).unwrap().reloading);
-    list(&mut app, vec![row(&project.main, "main")]);
-    assert!(!app.project_ui.modal_open());
-    assert!(noticed(
-        &app,
-        "The device lists no worktree with this name in the project."
-    ));
-
-    remove(&mut app, &project.main, " topic ");
-    assert!(!app.project_ui.modal_open());
-    list(
-        &mut app,
-        vec![row(&project.main, "main"), row(&linked, "topic")],
-    );
-    assert!(app.project_ui.modal_open());
-    assert_eq!(app.active_workspace, workspace_before);
-}
-
 #[test]
 fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
     const CHILD: &str = "CAGENTS_TEST_REMOTE_CHOOSE_PROJECT";
@@ -5546,7 +5245,6 @@ fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
     drop(app.update(Message::OpenRepository));
     assert!(app.device_ui.open);
     assert!(app.device_ui.choosing);
-    assert_eq!(app.device_ui.panel, Panel::Files);
     let generation = app.device_ui.generation;
     drop(app.update_device(Action::Loaded {
         generation,
@@ -5759,10 +5457,7 @@ fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
     }));
     assert!(!app.device_ui.open, "a late listing reopens nothing");
     // Browsing the device afterwards is the ordinary file browser.
-    drop(app.update_device(Action::OpenIn {
-        path: Some("/srv/device-only/demo".into()),
-        panel: Panel::Files,
-    }));
+    drop(app.update_device(Action::OpenAt("/srv/device-only/demo".into())));
     assert!(app.device_ui.open);
     assert!(!app.device_ui.choosing);
 }
@@ -6877,9 +6572,6 @@ fn clicking_listed_file_closes_dialog_and_opens_repository_pane() {
         ),
         ("configure", |app: &mut Cagents| {
             app.device_ui.configure = true
-        }),
-        ("changes panel", |app: &mut Cagents| {
-            app.device_ui.panel = Panel::Changes
         }),
         ("modal over dialog", |app: &mut Cagents| {
             app.dialogs.transient_work_close = Some(window::Id::unique());

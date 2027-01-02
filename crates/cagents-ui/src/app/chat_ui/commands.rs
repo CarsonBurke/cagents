@@ -2800,8 +2800,12 @@ impl Runtime {
 
     /// The model whose efforts the effort control offers: the one shown, or
     /// where a draft's settings name one the list lacks, such as `opusplan`,
-    /// the default.
+    /// the default. There is none while nothing tells which model the chat has,
+    /// since an effort is set along with its model.
     pub(super) fn effort_model(&self) -> Option<&chat::Model> {
+        if self.model_unheard() {
+            return None;
+        }
         self.shown_model()
             .model(&self.snapshot)
             .or_else(|| self.chosen_model().model(&self.snapshot))

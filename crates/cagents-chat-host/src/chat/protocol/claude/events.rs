@@ -53,6 +53,7 @@ impl Claude {
         if let Some(titles) = &mut self.titles {
             titles.reset();
         }
+        self.naming.reset();
         // Where the conversation compacts is the session's setting, not the
         // cleared conversation's.
         self.usage = Usage {
@@ -363,6 +364,7 @@ impl Claude {
                 activity,
                 login,
                 titles,
+                naming,
                 usage,
                 context_usage_stale,
                 submissions,
@@ -985,6 +987,9 @@ impl Claude {
                     return Err("Unsupported Claude control response subtype".into());
                 } else {
                     match string(&request, "subtype") {
+                        naming::REQUEST => {
+                            self.title_answered(&request, &response["response"], &mut step);
+                        }
                         "side_question" => {
                             let id = string(&request, "_cagents_side");
                             step.events
@@ -1697,6 +1702,9 @@ impl Claude {
                         },
                         &mut step,
                     );
+                    if can_suggest {
+                        self.ask_title(string(&frame, "result"), &mut step);
+                    }
                 }
                 self.end_stream("", &mut step);
                 // Result input totals span multiple API calls; they are not the

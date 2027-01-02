@@ -12,6 +12,7 @@ knows, and the rest from a newer one: it imports nothing of the repository's.
 `tests/prove_update_controls.py` holds the names against the window's source."""
 
 import contextlib
+import difflib
 import json
 import re
 import subprocess
@@ -212,7 +213,8 @@ class App:
         nothing else. A tooltip goes once the pointer does."""
         for left in (1, 0):
             controls = self.proof.named()
-            if whole := any(control["text"] == "New tab" for control in controls):
+            # On a busy computer the names may also have been read only up to somewhere.
+            if whole := any(control["text"] == "New tab" for control in controls) and not self.proof.unread:
                 break
             if left:
                 self.proof.drive("hover", ASIDE)
@@ -221,8 +223,16 @@ class App:
     def controls(self, called):
         return [control for control in self.named()[0] if re.fullmatch(called, control["text"], re.DOTALL)]
 
+    def instead(self, called):
+        """What a control not found may be called, or why it may not have been found."""
+        if self.proof.unread:
+            return f": {self.proof.unread}"
+        names = {control["text"] for control in self.named()[0]}
+        near = difflib.get_close_matches(called, names, 3, 0.4)
+        return f", but {', '.join(map(repr, near))}" if near else ""
+
     def shown(self, called):
-        return until(lambda: self.controls(called), f"the window shows no {called!r}")
+        return until(lambda: self.controls(called), lambda: f"the window shows no {called!r}{self.instead(called)}")
 
     def gone(self, called, said):
         def away():
@@ -242,7 +252,8 @@ class App:
         # Tabs keep their width while the pointer is over them, as in browsers, and every press here comes from
         # a new mouse: the app would see the pointer leave, and move them, just before it.
         self.proof.drive("hover", ASIDE)
-        until(still, lambda: f"the window shows {len(found)} controls called {called!r}, not one that stands still")
+        until(still, lambda: f"the window shows {len(found)} controls called {called!r}, not one that stands still"
+                             f"{'' if found else self.instead(called)}")
         at = found[0]
         return f"{at['x'] + at['width'] // 2},{at['y'] + at['height'] // 2}"
 

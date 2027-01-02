@@ -301,8 +301,6 @@ fn focused_stop(
 }
 
 /// Steps from the current control until `until` and answers what it stopped at.
-/// An answer has a Copy of its own and one on the row that closes the exchange,
-/// one after the other; adjacent identical stops are collapsed.
 fn walk_stops(
     ui: &mut Ui<'_>,
     renderer: &mut cosmic::Renderer,
@@ -328,7 +326,7 @@ fn walk_stops(
         let (id, stop) = focused_stop(ui, renderer, composer, pictures);
         assert_ne!(id, last, "each press moves on: {passed:?}");
         last = id;
-        if stop != Stop::Other && passed.last() != Some(&stop) {
+        if stop != Stop::Other {
             passed.push(stop.clone());
         }
         if stop == *until {
@@ -561,8 +559,13 @@ fn shift_tab_and_tab_reach_loaded_answer_and_attached_pictures() {
     );
     assert_eq!(
         to_attached,
-        vec![answer_picture.clone(), Stop::Copy, attached_picture.clone(),],
-        "Shift+Tab continues past the prompt's Copy to the attached picture"
+        vec![
+            answer_picture.clone(),
+            Stop::Copy,
+            Stop::Copy,
+            attached_picture.clone(),
+        ],
+        "Shift+Tab continues past the prompt's Copy and the picture's own to the attached picture"
     );
     ui.draw(
         &mut renderer,
@@ -592,6 +595,7 @@ fn shift_tab_and_tab_reach_loaded_answer_and_attached_pictures() {
         down,
         vec![
             attached_picture,
+            Stop::Copy,
             Stop::Copy,
             answer_picture,
             Stop::Copy,

@@ -186,8 +186,11 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     {
         return Err("workspace registry is read-only".into());
     }
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
-        .map_err(|e| e.to_string())?;
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
+         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;",
+    )
+    .map_err(|e| e.to_string())?;
     if db
         .pragma_query_value(None, "foreign_keys", |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())?
@@ -348,8 +351,11 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     {
         return Err("workspace registry is read-only".into());
     }
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
-        .map_err(|e| e.to_string())?;
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
+         PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;",
+    )
+    .map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;

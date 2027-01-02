@@ -2455,14 +2455,18 @@ fn humanize_words(identifier: &str, separators: &[char]) -> String {
     label
 }
 
-/// A window's length as a label: `5h`, `Weekly`, `30d`.
+/// A window's length as a label: `5h`, `Weekly`, `3-day`. Any calendar
+/// month's length is `Monthly`.
 pub fn span_label(span_secs: u64) -> String {
     const HOUR: u64 = 3_600;
     const DAY: u64 = 24 * HOUR;
     match span_secs {
         seconds if seconds == 7 * DAY => "Weekly".into(),
         seconds if seconds == DAY => "Daily".into(),
-        seconds if seconds % DAY == 0 => format!("{}d", seconds / DAY),
+        seconds if seconds % DAY == 0 => match seconds / DAY {
+            28..=31 => "Monthly".into(),
+            days => format!("{days}-day"),
+        },
         seconds if seconds % HOUR == 0 => format!("{}h", seconds / HOUR),
         seconds => format!("{}m", seconds.div_ceil(60)),
     }
@@ -3690,7 +3694,16 @@ mod tests {
         assert_eq!(plan_display(Provider::Codex, None, Some("Pro"), None), None);
         assert_eq!(span_label(300 * 60), "5h");
         assert_eq!(span_label(10_080 * 60), "Weekly");
-        assert_eq!(span_label(30 * 86_400), "30d");
+        for (days, label) in [
+            (3, "3-day"),
+            (14, "14-day"),
+            (28, "Monthly"),
+            (30, "Monthly"),
+            (31, "Monthly"),
+            (90, "90-day"),
+        ] {
+            assert_eq!(span_label(days * 86_400), label);
+        }
         assert_eq!(span_label(90), "2m");
     }
 
