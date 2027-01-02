@@ -281,12 +281,9 @@ impl Draft {
                 &self.trigger_interval,
                 Field::TriggerInterval,
             ));
-            rows.push(seconds_row(
-                "Stop it after",
-                "30",
-                &self.trigger_timeout,
-                Field::TriggerTimeout,
-            ));
+            if self.shows_trigger_timeout() {
+                rows.push(timeout_row(&self.trigger_timeout, Field::TriggerTimeout));
+            }
         } else if !self.answers_prompts() && !self.runs_on_merges() {
             rows.extend(self.schedule_rows());
         }
@@ -653,6 +650,31 @@ fn seconds_row<'a>(
     )
 }
 
+/// How long a command may run before it is stopped, with a way back to 30
+/// seconds when another limit or an invalid value is entered.
+fn timeout_row<'a>(value: &'a str, typed: Field) -> Setting<'a, Action> {
+    let row = field(
+        "Stop it after",
+        "",
+        amount(
+            crate::ui_controls::field::text("30", value)
+                .name("Stop it after, seconds")
+                .id(timeout_input_id(typed))
+                .on_input(move |value| Action::Field(typed, value)),
+            "seconds",
+        ),
+    );
+    if value.trim() != DEFAULT_TIMEOUT_TEXT {
+        row.beside(
+            crate::ui_controls::button::secondary("Reset to 30")
+                .on_press(Action::ResetTimeout(typed))
+                .into(),
+        )
+    } else {
+        row
+    }
+}
+
 const UNKNOWN_TIMEZONE: &str = "This computer doesn’t know this timezone. Choose this computer’s.";
 
 const CHANGED_ELSEWHERE: &str = "This bot was changed elsewhere since you opened it. Save again to replace those changes with yours, or leave without saving to see them.";
@@ -915,12 +937,9 @@ impl Draft {
                 rows.extend(written_out(crate::hidden_text::reveal_command(
                     &self.shell.text(),
                 )));
-                rows.push(seconds_row(
-                    "Stop it after",
-                    "30",
-                    &self.timeout,
-                    Field::Timeout,
-                ));
+                if self.shows_precheck_timeout() {
+                    rows.push(timeout_row(&self.timeout, Field::Timeout));
+                }
             }
         }
         rows

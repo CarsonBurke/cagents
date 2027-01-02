@@ -12304,3 +12304,318 @@ fn automation_ui_jargon_cleanup_progress_precheck_and_removal_question() {
         "{shown:?}"
     );
 }
+
+/// A new bot keeps 30 seconds without asking, in both places; one saved with
+/// another limit (or an invalid unsent value) shows the limit with a way back
+/// to 30.
+#[test]
+fn command_time_limits_hide_when_default_and_show_with_reset_when_changed() {
+    let shows_stop_after = |state: &State| Outline::of(state, 900.0, 2400.0).says("Stop it after");
+    let has_reset = |state: &State| {
+        buttons(state, 900.0)
+            .iter()
+            .any(|(label, usable)| label == "Reset to 30" && *usable)
+    };
+
+    // New bot: hidden for both shell trigger and command to run first, yet saves 30s.
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Trigger(SHELL_COMMAND_TRIGGER));
+    assert!(!shows_stop_after(&state));
+    state.update(Action::Field(Field::TriggerCommand, "test -f ok".into()));
+    state.update(Action::Precheck(true));
+    assert!(!shows_stop_after(&state));
+    state.update(Action::Shell(text_editor::Action::Edit(
+        text_editor::Edit::Paste(Arc::new("git status".into())),
+    )));
+    let built = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&state.models, &state.commands)
+        .unwrap();
+    assert_eq!(
+        built.when,
+        When::ShellCommand {
+            command: "test -f ok".into(),
+            interval_seconds: 60,
+            timeout_seconds: 30,
+        }
+    );
+    assert_eq!(built.precheck.unwrap().timeout_seconds, 30);
+
+    // Saved with another trigger timeout: shown with Reset to 30.
+    let mut bot = automation();
+    bot.definition.when = When::ShellCommand {
+        command: "test -f ok".into(),
+        interval_seconds: 60,
+        timeout_seconds: 75,
+    };
+    bot.definition.precheck = Some(crate::automations::Precheck {
+        command: "git status".into(),
+        timeout_seconds: 90,
+    });
+    let mut state = State {
+        selected: Some(bot.clone()),
+        ..State::default()
+    };
+    state.set_choices(atlas_and_notes(), Vec::new(), Models::default());
+    state.update(Action::Edit);
+    assert!(shows_stop_after(&state));
+    assert!(has_reset(&state));
+
+    // Resetting both fields back to 30 keeps the rows visible while editing,
+    // removes Reset to 30, and saves 30.
+    state.update(Action::ResetTimeout(Field::TriggerTimeout));
+    state.update(Action::ResetTimeout(Field::Timeout));
+    assert!(shows_stop_after(&state));
+    assert!(!has_reset(&state));
+    let built = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&state.models, &state.commands)
+        .unwrap();
+    assert_eq!(
+        built.when,
+        When::ShellCommand {
+            command: "test -f ok".into(),
+            interval_seconds: 60,
+            timeout_seconds: 30,
+        }
+    );
+    assert_eq!(built.precheck.unwrap().timeout_seconds, 30);
+
+    // Saved back at 30: reopening Edit hides them again.
+    bot.definition = built;
+    let mut state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    state.set_choices(atlas_and_notes(), Vec::new(), Models::default());
+    state.update(Action::Edit);
+    assert!(!shows_stop_after(&state));
+
+    // An unsent draft restored with an invalid timeout still shows the row and Reset to 30.
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Precheck(true));
+    state.update(Action::Shell(text_editor::Action::Edit(
+        text_editor::Edit::Paste(Arc::new("git status".into())),
+    )));
+    state.update(Action::Field(Field::Timeout, "0".into()));
+    let unsent = state.unsent();
+    let mut restored = State::default();
+    restored.set_choices(atlas_and_notes(), Vec::new(), Models::default());
+    restored.restore_unsent(unsent);
+    restored.update(Action::New);
+    assert!(shows_stop_after(&restored));
+    assert!(has_reset(&restored));
+}
+
+/// When a trigger command timed out, the trigger row says so clearly, offers
+/// the time limit right there (for both primary and extra triggers), and
+/// opening Edit also reveals the setting.
+#[test]
+fn timed_out_trigger_command_says_so_and_offers_time_limit_on_bot_page() {
+    for legacy in [false, true] {
+        let mut bot = paused_bot();
+        bot.enabled = true;
+        bot.definition.when = When::ShellCommand {
+            command: "slow-primary".into(),
+            interval_seconds: 60,
+            timeout_seconds: 30,
+        };
+        bot.definition.bot.extra_triggers = vec![When::ShellCommand {
+            command: "slow-extra".into(),
+            interval_seconds: 60,
+            timeout_seconds: 30,
+        }];
+        bot.trigger_notes = vec![
+            crate::automations::TriggerNote {
+                index: 0,
+                said: if legacy {
+                    "Its command took longer than 30 seconds.".into()
+                } else {
+                    "Its command was stopped because it took longer than 30 seconds.".into()
+                },
+                holds: None,
+            },
+            crate::automations::TriggerNote {
+                index: 1,
+                said: "Its command was stopped because it took longer than 30 seconds.".into(),
+                holds: None,
+            },
+        ];
+        let mut state = State {
+            rows: vec![bot.summary(None)].into(),
+            selected: Some(bot.clone()),
+            list_status: ListStatus::Loaded,
+            history_status: HistoryStatus::Loaded,
+            ..State::default()
+        };
+        let outline = Outline::of(&state, 900.0, 2400.0);
+        assert!(outline.says("Its command was stopped because it took longer than 30 seconds."));
+        assert_eq!(
+            buttons(&state, 900.0)
+                .iter()
+                .filter(|(label, usable)| label == "Change time limit" && *usable)
+                .count(),
+            2
+        );
+
+        // Open inline editor on the extra trigger (index 1).
+        state.update(Action::OpenTimeLimit {
+            bot: bot.id,
+            target: TimeLimitTarget::Trigger(1),
+            seconds: 30,
+        });
+        state.update(Action::TimeLimitInput("0".into()));
+        assert!(state.update(Action::SaveTimeLimit).is_none());
+        assert!(Outline::of(&state, 900.0, 2400.0).says("from 1 to 300 seconds"));
+
+        state.update(Action::TimeLimitInput("90".into()));
+        assert_eq!(
+            sent(state.update(Action::SaveTimeLimit)),
+            Some(Request::SetEnabled {
+                id: bot.id,
+                revision: bot.revision,
+                enabled: true,
+                confirmed: false,
+                shown_command: None,
+            })
+        );
+        let Some(Request::Edit { definition, .. }) =
+            answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()))
+        else {
+            panic!("saving edited trigger time limit");
+        };
+        assert_eq!(
+            definition.bot.extra_triggers[0],
+            When::ShellCommand {
+                command: "slow-extra".into(),
+                interval_seconds: 60,
+                timeout_seconds: 90,
+            }
+        );
+        let mut now = saved(&state, false);
+        now.definition = definition;
+        let next = answer(&mut state, Ok(Response::Automation(Box::new(now.clone()))));
+        assert!(matches!(
+            next,
+            Some(Request::SetEnabled {
+                enabled: true,
+                confirmed: true,
+                ..
+            })
+        ));
+        assert!(state.time_limit_form.is_none());
+
+        // Opening Edit while trigger 0 has a timeout note also shows Stop it after
+        // without marking the unchanged form dirty.
+        let mut for_edit = State {
+            selected: Some(bot),
+            ..State::default()
+        };
+        for_edit.set_choices(atlas_and_notes(), Vec::new(), Models::default());
+        for_edit.update(Action::Edit);
+        assert!(Outline::of(&for_edit, 900.0, 2400.0).says("Stop it after"));
+        assert!(!for_edit.draft_dirty());
+    }
+}
+
+/// When a first command timed out, the run page says so clearly, offers the
+/// time limit right there (even when opened from Run history), and opening Edit
+/// also reveals the setting.
+#[test]
+fn timed_out_first_command_says_so_and_offers_time_limit_on_run_page() {
+    for legacy_diagnostic in [
+        "Its first command was stopped because it took longer than 30 seconds.",
+        "operation timed out after 30s\nstill working",
+        "Precheck exceeded its deadline",
+    ] {
+        let mut bot = paused_bot();
+        bot.definition.precheck = Some(crate::automations::Precheck {
+            command: "slow-precheck".into(),
+            timeout_seconds: 30,
+        });
+        let mut firing = firing(&bot);
+        firing.state = crate::automations::FiringState::Failed;
+        firing.run = None;
+        firing.diagnostic = Some(legacy_diagnostic.into());
+        let detail = RunDetail {
+            definition: bot.definition.clone(),
+            firing: firing.clone(),
+            agent: None,
+            run: None,
+            chat_detached: false,
+            prompt: None,
+        };
+
+        // Case 1: opened from Run history (selected is None) -> fetches Show first
+        // without replacing selected or breaking Back to Run history.
+        let mut state = State {
+            section: Section::RunHistory,
+            history: vec![firing.clone()].into(),
+            history_status: HistoryStatus::Loaded,
+            run: Some(detail.clone()),
+            ..State::default()
+        };
+        let outline = Outline::of(&state, 900.0, 2400.0);
+        assert!(
+            outline.says("Its first command was stopped because it took longer than 30 seconds.")
+        );
+        if legacy_diagnostic.contains("still working") {
+            assert!(outline.says("still working"));
+        }
+        assert!(
+            buttons(&state, 900.0)
+                .iter()
+                .any(|(label, usable)| label == "Change time limit" && *usable)
+        );
+        assert_eq!(
+            sent(state.update(Action::OpenTimeLimit {
+                bot: bot.id,
+                target: TimeLimitTarget::Precheck,
+                seconds: 30,
+            })),
+            Some(Request::Show { id: bot.id })
+        );
+        answer(&mut state, Ok(Response::Automation(Box::new(bot.clone()))));
+        assert!(state.time_limit_form.is_some());
+        assert!(state.selected.is_none());
+
+        // Reject invalid input, then save 120 seconds.
+        state.update(Action::TimeLimitInput("999".into()));
+        assert!(state.update(Action::SaveTimeLimit).is_none());
+        assert!(Outline::of(&state, 900.0, 2400.0).says("from 1 to 300"));
+        state.update(Action::TimeLimitInput("120".into()));
+        let Some(Request::Edit { definition, .. }) = sent(state.update(Action::SaveTimeLimit))
+        else {
+            panic!("saving precheck time limit");
+        };
+        assert_eq!(definition.precheck.as_ref().unwrap().timeout_seconds, 120);
+        let mut now = bot.clone();
+        now.revision += 1;
+        now.definition = definition;
+        answer(&mut state, Ok(Response::Automation(Box::new(now))));
+        assert!(state.time_limit_form.is_none());
+        assert!(state.selected.is_none());
+        assert!(Outline::of(&state, 900.0, 2400.0).says("The time limit is now 2 minutes."));
+        state.update(Action::CloseRun);
+        assert!(state.selected.is_none());
+        assert!(state.shows_all_history());
+        assert_eq!(state.title(), "Run history");
+
+        // Opening Edit while the latest run timed out on its first command shows Stop it after
+        // without marking the unchanged form dirty.
+        let mut for_edit = State {
+            selected: Some(bot),
+            history: vec![firing].into(),
+            history_status: HistoryStatus::Loaded,
+            ..State::default()
+        };
+        for_edit.set_choices(atlas_and_notes(), Vec::new(), Models::default());
+        for_edit.update(Action::Edit);
+        assert!(Outline::of(&for_edit, 900.0, 2400.0).says("Stop it after"));
+        assert!(!for_edit.draft_dirty());
+    }
+}

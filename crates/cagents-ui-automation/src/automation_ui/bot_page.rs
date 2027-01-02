@@ -370,7 +370,7 @@ impl State {
         }
         for note in &automation.trigger_notes {
             if let Some(row) = rows.get_mut(note.index) {
-                row.note(&note.said);
+                row.note(&normalize_command_timeout_note(&note.said));
             }
         }
         rows
@@ -538,16 +538,16 @@ impl State {
     ) -> Element<'a, Action> {
         let definition = &selected.definition;
         let its: Vec<_> = definition.triggers().collect();
-        let controls = |index: usize| {
+        let row_extras = |index: usize| {
             let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(3);
             let Some((trigger, when)) = its.get(index).copied() else {
-                return controls;
+                return (controls, None);
             };
-            let found = selected
+            let note = selected
                 .trigger_notes
                 .iter()
-                .find(|note| note.index == index)
-                .and_then(|note| note.holds.clone());
+                .find(|note| note.index == index);
+            let found = note.and_then(|note| note.holds.clone());
             controls.extend(found.map(|found| {
                 button(
                     "Discard what it found",
@@ -558,6 +558,27 @@ impl State {
                     !busy,
                 )
             }));
+            let editing_timeout = self.time_limit_form.as_ref().filter(|form| {
+                form.bot == selected.id && form.target == TimeLimitTarget::Trigger(index)
+            });
+            if let When::ShellCommand {
+                timeout_seconds, ..
+            } = when
+                && note.is_some_and(|note| is_command_timeout_note(&note.said))
+                && editing_timeout.is_none()
+            {
+                let target = TimeLimitTarget::Trigger(index);
+                controls.push(
+                    crate::ui_controls::button::secondary("Change time limit")
+                        .id(time_limit_opener_id(target))
+                        .on_press_maybe((!busy).then_some(Action::OpenTimeLimit {
+                            bot: selected.id,
+                            target,
+                            seconds: *timeout_seconds,
+                        }))
+                        .into(),
+                );
+            }
             if when.is_external() {
                 controls.push(
                     crate::ui_controls::icon_button(Icon::Copy, "Copy the command that starts it")
@@ -577,7 +598,8 @@ impl State {
                         .into(),
                 );
             }
-            controls
+            let below = editing_timeout.map(|form| time_limit_editor(form, busy));
+            (controls, below)
         };
         let form = self
             .trigger_form
@@ -595,7 +617,7 @@ impl State {
                         .into()
                 }),
         };
-        triggers_card("Triggers", triggers, controls, last)
+        triggers_card_with("Triggers", triggers, row_extras, last)
     }
 
     /// What isn't among its settings: what it is for, what turning it on would

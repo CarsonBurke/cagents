@@ -75,6 +75,22 @@ use trigger_form::TriggerForm;
 pub use triggers::Glance;
 use triggers::{KINDS, TriggerRow, trigger_rows, triggers_card};
 
+pub(super) const DEFAULT_TIMEOUT_TEXT: &str = "30";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeLimitTarget {
+    Trigger(usize),
+    Precheck,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TimeLimitForm {
+    pub(super) bot: Uuid,
+    pub(super) target: TimeLimitTarget,
+    pub(super) value: String,
+    pub(super) error: Option<String>,
+}
+
 const PAGE: usize = 50;
 const CANCELLATION_REQUESTED: &str =
     "Cancellation requested. The run updates when the cancellation is confirmed.";
@@ -405,6 +421,17 @@ pub enum Action {
     },
     /// Shows the pane's Commands view, which the application draws.
     ShowCommands,
+    /// Resets a command time limit field back to 30 seconds.
+    ResetTimeout(Field),
+    /// Opens the inline time limit control for a command that timed out.
+    OpenTimeLimit {
+        bot: Uuid,
+        target: TimeLimitTarget,
+        seconds: u32,
+    },
+    TimeLimitInput(String),
+    CloseTimeLimit,
+    SaveTimeLimit,
     Received {
         sequence: u64,
         result: std::sync::Arc<Result<Response, String>>,
@@ -651,6 +678,15 @@ enum Pending {
     EditTriggers {
         adds: bool,
     },
+    /// Loads the automation for a timed-out run opened from history or a
+    /// notification so its time limit can be edited.
+    LoadForTimeLimit {
+        target: TimeLimitTarget,
+    },
+    /// Looks at the automation's folder before saving an edited time limit.
+    CheckTimeLimit,
+    /// Saves an edited trigger or first-command time limit.
+    SaveTimeLimit,
     /// Has the daemon look at the folder of the automation being edited, which
     /// saving it to be on would agree to.
     CheckSave,
@@ -750,8 +786,15 @@ impl Pending {
                 | Self::Turn { .. }
                 | Self::CheckTriggers { .. }
                 | Self::EditTriggers { .. }
+                | Self::LoadForTimeLimit { .. }
+                | Self::CheckTimeLimit
+                | Self::SaveTimeLimit
                 | Self::OpenRun
         ) || self.folder_press().is_some()
+    }
+
+    fn mutates_time_limit(self) -> bool {
+        matches!(self, Self::CheckTimeLimit | Self::SaveTimeLimit)
     }
 
     fn adds_trigger(self) -> bool {
@@ -976,10 +1019,12 @@ pub struct Draft {
     minute: String,
     cron: String,
     timeout: String,
+    show_timeout: bool,
     trigger_label: String,
     trigger_command: String,
     trigger_interval: String,
     trigger_timeout: String,
+    show_trigger_timeout: bool,
     provider: usize,
     account: DraftAccount,
     /// The one meant by [`DraftAccount::Gone`] where it isn't the saved one:
@@ -1086,11 +1131,13 @@ impl Draft {
             time: clock_time(9, 0),
             minute: "0".into(),
             cron: "0 9 * * 1-5".into(),
-            timeout: "30".into(),
+            timeout: DEFAULT_TIMEOUT_TEXT.into(),
+            show_timeout: false,
             trigger_label: String::new(),
             trigger_command: String::new(),
             trigger_interval: "60".into(),
-            trigger_timeout: "30".into(),
+            trigger_timeout: DEFAULT_TIMEOUT_TEXT.into(),
+            show_trigger_timeout: false,
             provider: 0,
             account: DraftAccount::Auto,
             unlisted_account: None,
@@ -1263,10 +1310,14 @@ impl Draft {
             .and_then(|command| command.question.clone());
         self.builtin = definition.builtin.clone();
         self.precheck = definition.precheck.is_some();
+        self.show_timeout = false;
         if let Some(precheck) = &definition.precheck {
             self.shell = text_editor::Content::with_text(&precheck.command);
             self.timeout = precheck.timeout_seconds.to_string();
+            self.show_timeout =
+                precheck.timeout_seconds != crate::automations::DEFAULT_PRECHECK_SECONDS;
         }
+        self.show_trigger_timeout = false;
         self.loaded_trigger = triggers::kind(&definition.when);
         let schedule = match &definition.when {
             When::Schedule(schedule) => schedule,
@@ -1294,6 +1345,8 @@ impl Draft {
                 self.trigger_command = command.clone();
                 self.trigger_interval = interval_seconds.to_string();
                 self.trigger_timeout = timeout_seconds.to_string();
+                self.show_trigger_timeout =
+                    *timeout_seconds != crate::automations::DEFAULT_PRECHECK_SECONDS;
                 return;
             }
             When::StewardQueue { scope, at_once } => {
@@ -1923,6 +1976,14 @@ impl Draft {
             || self.changes_devices()
     }
 
+    fn shows_trigger_timeout(&self) -> bool {
+        self.show_trigger_timeout || self.trigger_timeout.trim() != DEFAULT_TIMEOUT_TEXT
+    }
+
+    fn shows_precheck_timeout(&self) -> bool {
+        self.show_timeout || self.timeout.trim() != DEFAULT_TIMEOUT_TEXT
+    }
+
     /// The timezones to choose from, which are one when there is nothing to
     /// choose: this computer's, then any other that this was saved with or is
     /// set to and that keeps another clock.
@@ -2471,6 +2532,11 @@ pub struct State {
     instructions_open: Option<Uuid>,
     /// The trigger being written on an automation's page.
     trigger_form: Option<TriggerForm>,
+    /// The inline time limit being edited where a command timed out.
+    time_limit_form: Option<TimeLimitForm>,
+    /// The bot loaded to edit a precheck time limit from a run page when the
+    /// bot's own page is not underneath (e.g. Run history or a notification).
+    time_limit_bot: Option<Box<Automation>>,
     /// The computers whose prompts each paused bot answers, if not only its
     /// own, and the revision of the bot they were read for.
     answers: HashMap<Uuid, (u64, Option<String>)>,
@@ -3285,7 +3351,40 @@ impl State {
                 })
                 .cloned(),
         );
-        Draft::new(&self.targets, &accounts, Some(automation))
+        let mut draft = Draft::new(&self.targets, &accounts, Some(automation));
+        if automation
+            .trigger_notes
+            .iter()
+            .any(|note| note.index == 0 && is_command_timeout_note(&note.said))
+        {
+            draft.show_trigger_timeout = true;
+        }
+        if automation.definition.precheck.is_some() {
+            let newest = self
+                .history
+                .iter()
+                .find(|firing| firing.automation == automation.id);
+            let current_run = self
+                .run
+                .as_ref()
+                .filter(|detail| detail.firing.automation == automation.id)
+                .map(|detail| &detail.firing);
+            let timed_out = |firing: &Firing| {
+                firing.state == crate::automations::FiringState::Failed
+                    && firing.run.is_none()
+                    && firing.diagnostic.as_deref().is_some_and(|diagnostic| {
+                        precheck_timeout_diagnostic(
+                            diagnostic,
+                            crate::automations::DEFAULT_PRECHECK_SECONDS,
+                        )
+                        .is_some()
+                    })
+            };
+            if newest.is_some_and(timed_out) || current_run.is_some_and(timed_out) {
+                draft.show_timeout = true;
+            }
+        }
+        draft
     }
 
     pub fn can_open_run(&self) -> bool {
@@ -3476,6 +3575,9 @@ impl State {
             | Action::RemoveTrigger { .. }
             | Action::Remove
             | Action::RestoreDefault => self.selected.is_some(),
+            Action::OpenTimeLimit { .. } | Action::SaveTimeLimit | Action::CloseTimeLimit => {
+                self.selected.is_some() || self.run.is_some()
+            }
             Action::Pause(id) => self.selected.as_ref().is_some_and(|it| it.id == *id),
             Action::AddBuiltin(_) => true,
             Action::Trigger(index) => self.draft.is_some() && *index < KINDS.len(),
@@ -3490,6 +3592,7 @@ impl State {
             | Action::Save
             | Action::SaveAndEnable
             | Action::Field(..)
+            | Action::ResetTimeout(..)
             | Action::Model(..)
             | Action::Effort(..)
             | Action::Command(..)
@@ -3693,13 +3796,61 @@ impl State {
         adds: bool,
         looked: Result<Response, String>,
     ) -> Result<Option<Effect>, String> {
+        self.checked_edit(Pending::EditTriggers { adds }, looked)
+    }
+
+    pub(super) fn time_limit_target_bot(&self, bot: Uuid) -> Option<&Automation> {
+        self.selected
+            .as_ref()
+            .filter(|selected| selected.id == bot && !self.is_all_history())
+            .or_else(|| {
+                self.time_limit_bot
+                    .as_deref()
+                    .filter(|loaded| loaded.id == bot)
+            })
+    }
+
+    fn edit_time_limit(&mut self, bot: Uuid, definition: Definition) -> Option<Effect> {
+        let target = self.time_limit_target_bot(bot)?;
+        let (id, revision, enabled) = (target.id, target.revision, target.enabled);
+        if enabled {
+            self.other_triggers = Some(Box::new(definition));
+            let request = Request::SetEnabled {
+                id,
+                revision,
+                enabled: true,
+                confirmed: false,
+                shown_command: None,
+            };
+            return self.request(Pending::CheckTimeLimit, request);
+        }
+        let request = Request::Edit {
+            id,
+            revision,
+            definition,
+        };
+        self.request(Pending::SaveTimeLimit, request)
+    }
+
+    fn checked_edit(
+        &mut self,
+        next: Pending,
+        looked: Result<Response, String>,
+    ) -> Result<Option<Effect>, String> {
         let definition = self.other_triggers.take();
         match looked {
             Err(refusal) if refusal.contains(crate::automations::CONFIRM_ENABLING) => {}
             Err(refusal) => return Err(refusal),
             Ok(_) => return Err("Its folder couldn’t be checked, so nothing was saved.".into()),
         }
-        let Some((selected, definition)) = self.selected.as_ref().zip(definition) else {
+        let target = if next == Pending::SaveTimeLimit {
+            self.time_limit_form
+                .as_ref()
+                .and_then(|form| self.time_limit_target_bot(form.bot))
+        } else {
+            self.selected.as_ref()
+        };
+        let Some((selected, definition)) = target.zip(definition) else {
             return Ok(None);
         };
         let request = Request::Edit {
@@ -3707,7 +3858,21 @@ impl State {
             revision: selected.revision,
             definition: *definition,
         };
-        Ok(self.request(Pending::EditTriggers { adds }, request))
+        Ok(self.request(next, request))
+    }
+
+    pub(super) fn current_precheck_timeout(&self, run: &RunDetail) -> Option<u32> {
+        self.time_limit_target_bot(run.firing.automation)
+            .map_or_else(
+                || run.definition.precheck.as_ref().map(|p| p.timeout_seconds),
+                |selected| {
+                    selected
+                        .definition
+                        .precheck
+                        .as_ref()
+                        .map(|p| p.timeout_seconds)
+                },
+            )
     }
 
     /// The ID to ask for a run of `id` by hand with. One whose reply was lost is
@@ -4950,6 +5115,115 @@ impl State {
                 self.focus = Some(trigger_form::opener_id());
                 return None;
             }
+            Action::TimeLimitInput(_) | Action::CloseTimeLimit
+                if self
+                    .pending
+                    .is_some_and(|(_, pending)| pending.mutates_time_limit()) =>
+            {
+                return None;
+            }
+            Action::OpenTimeLimit {
+                bot,
+                target,
+                seconds: _,
+            } => {
+                self.notice = None;
+                if let Some(selected) = self.time_limit_target_bot(bot) {
+                    let Some(current) = time_limit_of(&selected.definition, target) else {
+                        self.set_error("This bot no longer has that command.".into(), true);
+                        return None;
+                    };
+                    self.time_limit_form = Some(TimeLimitForm {
+                        bot,
+                        target,
+                        value: current.to_string(),
+                        error: None,
+                    });
+                    self.focus = Some(time_limit_input_id());
+                    return None;
+                }
+                return self.request(
+                    Pending::LoadForTimeLimit { target },
+                    Request::Show { id: bot },
+                );
+            }
+            Action::TimeLimitInput(value) => {
+                if let Some(form) = &mut self.time_limit_form {
+                    form.value = value;
+                    form.error = None;
+                }
+                return None;
+            }
+            Action::CloseTimeLimit => {
+                let target = self.time_limit_form.take().map(|form| form.target);
+                if let Some(target) = target {
+                    self.focus = Some(time_limit_opener_id(target));
+                }
+                return None;
+            }
+            Action::SaveTimeLimit => {
+                let (bot, target, value) = {
+                    let form = self.time_limit_form.as_mut()?;
+                    let parsed = form
+                        .value
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|s| (1..=crate::automations::MAX_PRECHECK_SECONDS).contains(s));
+                    let Some(seconds) = parsed else {
+                        form.error = Some(match form.target {
+                            TimeLimitTarget::Trigger(_) => format!(
+                                "Enter how long the command may take, from 1 to {} seconds",
+                                crate::automations::MAX_PRECHECK_SECONDS
+                            ),
+                            TimeLimitTarget::Precheck => format!(
+                                "Enter how many seconds the first command may run, from 1 to {}",
+                                crate::automations::MAX_PRECHECK_SECONDS
+                            ),
+                        });
+                        return None;
+                    };
+                    (form.bot, form.target, seconds)
+                };
+                let Some(selected) = self.time_limit_target_bot(bot) else {
+                    return None;
+                };
+                let mut definition = selected.definition.clone();
+                let invalid = match target {
+                    TimeLimitTarget::Precheck => match definition.precheck.as_mut() {
+                        Some(precheck) => {
+                            precheck.timeout_seconds = value;
+                            None
+                        }
+                        None => Some("This bot no longer runs a command first.".into()),
+                    },
+                    TimeLimitTarget::Trigger(index) => {
+                        let when = if index == 0 {
+                            Some(&mut definition.when)
+                        } else {
+                            definition.bot.extra_triggers.get_mut(index - 1)
+                        };
+                        match when {
+                            Some(When::ShellCommand {
+                                timeout_seconds, ..
+                            }) => {
+                                *timeout_seconds = value;
+                                None
+                            }
+                            _ => Some("That trigger is no longer a command trigger.".into()),
+                        }
+                    }
+                };
+                let error = invalid.or_else(|| definition.validate().err());
+                if let Some(error) = error {
+                    if let Some(form) = &mut self.time_limit_form {
+                        form.error = Some(error);
+                    }
+                    return None;
+                }
+                self.notice = None;
+                return self.edit_time_limit(bot, definition);
+            }
             _ => {}
         }
         if let Action::SelectProposal(id) = action {
@@ -5216,6 +5490,12 @@ impl State {
                     Ok(saves) => return saves,
                     Err(refusal) => Err(refusal),
                 },
+                Pending::CheckTimeLimit => {
+                    match self.checked_edit(Pending::SaveTimeLimit, result) {
+                        Ok(saves) => return saves,
+                        Err(refusal) => Err(refusal),
+                    }
+                }
                 _ => result,
             };
             let pending = match pending {
@@ -5276,15 +5556,30 @@ impl State {
                         Pending::Show { .. } => true,
                         _ => false,
                     };
-                    match &mut self.trigger_form {
+                    match (&mut self.trigger_form, &mut self.time_limit_form) {
                         // Beside what was written, which stays.
-                        Some(form)
+                        (Some(form), _)
                             if pending.adds_trigger()
                                 && StartProblem::folder_doubt(&error).is_none() =>
                         {
                             form.error = Some(error);
                         }
-                        _ => self.set_error(error, pending.command() || opening),
+                        (_, Some(form))
+                            if pending.mutates_time_limit()
+                                && StartProblem::folder_doubt(&error).is_none()
+                                && self.selected.as_ref().is_some_and(|s| {
+                                    s.id == form.bot && !self.is_all_history()
+                                }) =>
+                        {
+                            form.error = Some(error);
+                        }
+                        _ => {
+                            if pending.mutates_time_limit() {
+                                self.time_limit_bot = None;
+                                self.time_limit_form = None;
+                            }
+                            self.set_error(error, pending.command() || opening);
+                        }
                     }
                     if let Pending::ViewRun(run) = pending
                         && opening
@@ -5304,6 +5599,8 @@ impl State {
                             | Pending::Turn { .. }
                             | Pending::CheckTriggers { .. }
                             | Pending::EditTriggers { .. }
+                            | Pending::CheckTimeLimit
+                            | Pending::SaveTimeLimit
                     ) {
                         self.unconfirmed = self.selected.as_ref().map(|open| open.id);
                         self.changed = true;
@@ -5389,9 +5686,6 @@ impl State {
                     if self.agrees_by(&pending, &automation) {
                         self.agree_to(&automation);
                     }
-                    if self.selected.as_ref().map(|selected| selected.id) != Some(id) {
-                        self.forget_lifecycle();
-                    }
                     if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
                         *row = Summary {
                             waiting: row.waiting.take(),
@@ -5401,14 +5695,35 @@ impl State {
                         self.rows.push(automation.summary(None));
                         self.rows.sort_by_key(|row| row.id);
                     }
-                    let before = self
-                        .selected
-                        .replace(*automation)
-                        .filter(|before| before.id == id && before.enabled);
-                    self.show_read_first();
-                    if matches!(pending, Pending::Show { .. }) && !self.is_returning() {
-                        self.opened = Some(id);
-                    }
+                    let for_time_limit_bot = (matches!(
+                        pending,
+                        Pending::LoadForTimeLimit { .. }
+                            | Pending::CheckTimeLimit
+                            | Pending::SaveTimeLimit
+                    ) && (self.is_all_history()
+                        || self.selected.as_ref().is_none_or(|s| s.id != id)))
+                        || (matches!(pending, Pending::EnableSaved { .. })
+                            && self.time_limit_bot.as_ref().is_some_and(|b| b.id == id));
+                    let before = if for_time_limit_bot {
+                        self.time_limit_bot
+                            .replace(automation)
+                            .filter(|before| before.id == id && before.enabled)
+                            .map(|before| *before)
+                    } else {
+                        if self.selected.as_ref().map(|selected| selected.id) != Some(id) {
+                            self.forget_lifecycle();
+                        }
+                        self.time_limit_bot = None;
+                        let before = self
+                            .selected
+                            .replace(*automation)
+                            .filter(|before| before.id == id && before.enabled);
+                        self.show_read_first();
+                        if matches!(pending, Pending::Show { .. }) && !self.is_returning() {
+                            self.opened = Some(id);
+                        }
+                        before
+                    };
                     if matches!(pending, Pending::Save) {
                         if let Some(choose) = self.choose_devices() {
                             return Some(choose);
@@ -5431,6 +5746,53 @@ impl State {
                             "Saved and turned on."
                         };
                         self.notice = Some(saved_notice(saved, dropped_devices));
+                    } else if let Pending::LoadForTimeLimit { target } = pending {
+                        let current = self
+                            .time_limit_target_bot(id)
+                            .and_then(|saved| time_limit_of(&saved.definition, target));
+                        if let Some(current) = current {
+                            self.time_limit_form = Some(TimeLimitForm {
+                                bot: id,
+                                target,
+                                value: current.to_string(),
+                                error: None,
+                            });
+                            self.focus = Some(time_limit_input_id());
+                        } else {
+                            self.set_error("This bot no longer has that command.".into(), true);
+                        }
+                        return None;
+                    } else if let Pending::SaveTimeLimit = pending {
+                        let target = self.time_limit_form.take().map(|form| form.target);
+                        if let Some(target) = target {
+                            self.focus = Some(time_limit_opener_id(target));
+                        }
+                        if let Some((before, saved)) =
+                            before.as_ref().zip(self.time_limit_target_bot(id))
+                            && !saved.enabled
+                        {
+                            if !bot_action::in_same_folder(before, saved) {
+                                self.set_error(
+                                    format!("{SAVED_STILL_PAUSED} Its folder changed. Check it before turning it on."),
+                                    true,
+                                );
+                                return None;
+                            }
+                            let request = Request::SetEnabled {
+                                id,
+                                revision: saved.revision,
+                                enabled: true,
+                                confirmed: true,
+                                shown_command: shown_command(before),
+                            };
+                            let pending = Pending::EnableSaved {
+                                was_on: true,
+                                dropped_devices: false,
+                            };
+                            return self.request(pending, request);
+                        }
+                        self.notice = Some("Saved.".into());
+                        return None;
                     } else if let Pending::EditTriggers { adds } = pending {
                         // The row or the form the keyboard was in is gone.
                         if adds {
@@ -5764,6 +6126,8 @@ impl State {
             // read. Supersede reads using the request sequence; never discard
             // a user's draft, consent, or an in-flight mutation.
             self.selected = None;
+            self.time_limit_form = None;
+            self.time_limit_bot = None;
             self.forget_lifecycle();
             self.set_section(Section::Automations);
             self.run = None;
@@ -5988,6 +6352,8 @@ impl State {
             }
             Action::New => {
                 self.notice = None;
+                self.time_limit_form = None;
+                self.time_limit_bot = None;
                 let mut draft = Draft::new(&self.targets, &self.accounts, None);
                 // A new automation starts on the first provider still in use.
                 if let Some(index) = AUTOMATION_PROVIDERS
@@ -6070,6 +6436,8 @@ impl State {
                     self.notice = None;
                 }
                 self.draft = None;
+                self.time_limit_form = None;
+                self.time_limit_bot = None;
                 self.read_first = None;
                 self.set_section(Section::Automations);
                 self.selected = None;
@@ -6088,6 +6456,8 @@ impl State {
                 return self.request(Pending::Show { id }, Request::Show { id });
             }
             Action::Edit => {
+                self.time_limit_form = None;
+                self.time_limit_bot = None;
                 let draft = self.selected.as_ref().map(|value| self.draft_of(value));
                 if let Some(draft) = draft {
                     self.open_draft(draft);
@@ -6095,6 +6465,8 @@ impl State {
                 }
             }
             Action::Duplicate => {
+                self.time_limit_form = None;
+                self.time_limit_bot = None;
                 if let Some(original) = &self.selected {
                     // What was left in a form of a new one isn't this one's.
                     self.draft = Some(self.duplicate_of(&original.definition));
@@ -6123,6 +6495,17 @@ impl State {
             Action::ReadCommand => {
                 if let Some(draft) = &mut self.draft {
                     draft.command_read = None;
+                }
+            }
+            Action::ResetTimeout(field) => {
+                if let Some(draft) = &mut self.draft {
+                    let value = match field {
+                        Field::Timeout => &mut draft.timeout,
+                        Field::TriggerTimeout => &mut draft.trigger_timeout,
+                        _ => return None,
+                    };
+                    *value = DEFAULT_TIMEOUT_TEXT.into();
+                    self.focus = Some(timeout_input_id(field));
                 }
             }
             Action::Field(field, value) => {
@@ -6432,6 +6815,8 @@ impl State {
                         self.notice = None;
                     }
                     self.draft = None;
+                    self.time_limit_form = None;
+                    self.time_limit_bot = None;
                     self.set_section(Section::RunHistory);
                     self.history.clear();
                     self.history_next = None;
@@ -6460,6 +6845,8 @@ impl State {
                 if self.run.as_ref().map(|detail| detail.firing.id) != Some(id) {
                     self.notice = None;
                 }
+                self.time_limit_form = None;
+                self.time_limit_bot = None;
                 return self.request(
                     Pending::ViewRun(AskedRun::Listed(id)),
                     Request::ShowFiring { id },
@@ -6468,6 +6855,14 @@ impl State {
             Action::CloseRun => {
                 if self.run.is_some() {
                     self.notice = None;
+                }
+                self.time_limit_bot = None;
+                if self
+                    .time_limit_form
+                    .as_ref()
+                    .is_some_and(|form| form.target == TimeLimitTarget::Precheck)
+                {
+                    self.time_limit_form = None;
                 }
                 self.run = None;
             }
@@ -7135,6 +7530,21 @@ pub mod test_support {
             blocked: None,
             requested_by: None,
         }
+    }
+}
+
+fn time_limit_of(definition: &Definition, target: TimeLimitTarget) -> Option<u32> {
+    match target {
+        TimeLimitTarget::Precheck => definition
+            .precheck
+            .as_ref()
+            .map(|precheck| precheck.timeout_seconds),
+        TimeLimitTarget::Trigger(index) => match definition.all_triggers().nth(index)? {
+            When::ShellCommand {
+                timeout_seconds, ..
+            } => Some(*timeout_seconds),
+            _ => None,
+        },
     }
 }
 

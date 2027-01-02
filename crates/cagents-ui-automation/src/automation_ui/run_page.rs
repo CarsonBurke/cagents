@@ -59,7 +59,7 @@ impl State {
                     .map(|note| crate::design::caption(note).into()),
             );
         }
-        page.extend(self.run_reasons(run));
+        page.extend(self.run_reasons(run, busy));
         page.extend(self.run_prompt(run));
         page.extend(self.run_work(run));
         page.extend(self.run_answer(run));
@@ -117,7 +117,7 @@ impl State {
     }
 
     /// Why the run stopped, waits or never started, and what to do about it.
-    fn run_reasons<'a>(&'a self, run: &'a RunDetail) -> Vec<Element<'a, Action>> {
+    fn run_reasons<'a>(&'a self, run: &'a RunDetail, busy: bool) -> Vec<Element<'a, Action>> {
         let firing = &run.firing;
         let failed = matches!(firing.state, FiringState::Failed | FiringState::Interrupted);
         let reason = |text: &'a str| -> Element<'a, Action> {
@@ -135,7 +135,52 @@ impl State {
         {
             reasons.push(crate::design::body(skip.why()).into());
         }
-        reasons.extend(firing.note().map(&reason));
+        let precheck_timeout = (firing.state == FiringState::Failed && firing.run.is_none())
+            .then(|| {
+                firing.diagnostic.as_deref().and_then(|diagnostic| {
+                    let seconds = run
+                        .definition
+                        .precheck
+                        .as_ref()
+                        .map_or(crate::automations::DEFAULT_PRECHECK_SECONDS, |precheck| {
+                            precheck.timeout_seconds
+                        });
+                    precheck_timeout_diagnostic(diagnostic, seconds)
+                })
+            })
+            .flatten();
+        if let Some(note) = precheck_timeout {
+            reasons.push(crate::design::failure(note));
+            if let Some(form) = self.time_limit_form.as_ref().filter(|form| {
+                form.bot == firing.automation && form.target == TimeLimitTarget::Precheck
+            }) {
+                reasons.push(time_limit_editor(form, busy));
+            } else if let Some(seconds) = self.current_precheck_timeout(run) {
+                if let Some(snapshot) = run.definition.precheck.as_ref()
+                    && snapshot.timeout_seconds != seconds
+                {
+                    reasons.push(
+                        crate::design::caption(format!(
+                            "The time limit is now {}.",
+                            lasting(seconds)
+                        ))
+                        .into(),
+                    );
+                }
+                reasons.push(
+                    crate::ui_controls::button::secondary("Change time limit")
+                        .id(time_limit_opener_id(TimeLimitTarget::Precheck))
+                        .on_press_maybe((!busy).then_some(Action::OpenTimeLimit {
+                            bot: firing.automation,
+                            target: TimeLimitTarget::Precheck,
+                            seconds,
+                        }))
+                        .into(),
+                );
+            }
+        } else {
+            reasons.extend(firing.note().map(&reason));
+        }
         // What else its agent's process reported.
         reasons.extend(
             run.run
