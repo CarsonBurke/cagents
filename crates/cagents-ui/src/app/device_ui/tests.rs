@@ -5339,7 +5339,10 @@ fn a_read_failing_while_held_drops_the_device_project_entry() {
     let replay = released_device_entry(&mut app);
     drop(app.update(replay));
     assert_eq!(app.active_workspace, workspace_before);
-    assert!(noticed(&app, "Git refused the listing"));
+    assert!(noticed(
+        &app,
+        "Couldn’t read project demo: Git refused the listing"
+    ));
 }
 
 /// A worktree created from a branch on the device is entered once the
@@ -6047,7 +6050,7 @@ fn a_lost_connection_reads_plainly_and_is_probed_until_it_returns() {
     assert!(!app.device_ui.disconnected.contains(&project_id));
     assert_eq!(
         app.status.as_ref().unwrap().message,
-        "Project directory is unavailable"
+        "Couldn’t read project repositories: Project directory is unavailable"
     );
 
     app.repository_load.generations.insert(project_id, 3);
@@ -6428,9 +6431,7 @@ fn the_outage_banner_withdraws_lost_projects_filed_notices() {
     let filed = |app: &Cagents| {
         (
             [website, notes].map(|project| app.notices.has(NoticeKey::ProjectLost(project))),
-            app.notices
-                .recent()
-                .any(|entry| entry.notice.message == "Project directory is unavailable"),
+            app.notices.has(NoticeKey::ProjectLost(broken)),
         )
     };
     assert_eq!(filed(&app), ([true, true], true));
@@ -6474,6 +6475,11 @@ fn a_project_read_again_withdraws_that_it_could_not_be() {
         load(&mut app, project, result);
     }
     assert_eq!(filed(&app), [false, false, true]);
+    // Each has a notice of its own, so it says which project it is about.
+    assert!(noticed(
+        &app,
+        "Couldn’t read project still broken: Project directory is unavailable"
+    ));
 }
 
 /// Another project answering means the device is back, so a lost one is
