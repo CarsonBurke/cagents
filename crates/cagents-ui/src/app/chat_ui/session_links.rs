@@ -230,10 +230,10 @@ fn unique_destination(
     }
 }
 
-/// Notice when an agent has neither an open pane on this computer nor a saved
-/// chat this window remembers.
+/// Notice when an agent has neither an open pane on the computer this window
+/// works on nor a saved chat this window remembers.
 const AGENT_NOT_OPEN_OR_SAVED: &str =
-    "This agent isn't open on this computer and has no saved chat in this window.";
+    "This agent isn't open here and has no saved chat in this window.";
 
 /// Finds a closed saved chat in this window's store whose card (agent) ID
 /// starts with `prefix`.
@@ -478,7 +478,7 @@ impl Cagents {
             }
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "This agent is closed or not open on this computer.",
+                "This agent is closed or not open here.",
             ));
             return Task::none();
         };
