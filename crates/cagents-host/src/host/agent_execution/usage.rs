@@ -138,9 +138,9 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn next_gen(&mut self) -> u64 {
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        self.next_generation
+    fn advance_generation(next_generation: &mut u64) -> u64 {
+        *next_generation = next_generation.wrapping_add(1).max(1);
+        *next_generation
     }
 
     fn observe<H>(
@@ -169,7 +169,7 @@ impl Watcher {
                 if known.is_over(chat.process.as_ref()) {
                     // A new provider process started over for this chat; its
                     // running totals begin from nothing even on turn 2+.
-                    let generation = self.next_gen();
+                    let generation = Self::advance_generation(&mut self.next_generation);
                     let began = began_ms(&chat);
                     *known = First {
                         process: chat.process.clone(),
@@ -182,7 +182,7 @@ impl Watcher {
                 (known.seen, known.generation)
             } else {
                 let fresh = chat.finished_ms.is_none() && chat.turn_generation <= 1;
-                let generation = self.next_gen();
+                let generation = Self::advance_generation(&mut self.next_generation);
                 let began = fresh.then(|| began_ms(&chat)).flatten();
                 let entry = First {
                     process: chat.process.clone(),
