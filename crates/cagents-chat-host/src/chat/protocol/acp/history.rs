@@ -6,6 +6,7 @@
 //! fit the bounds, and published as one `History` event once the load is
 //! answered. A long conversation therefore costs a bounded buffer rather
 //! than one transcript event per chunk.
+use super::super::image_references::restore_list;
 use super::super::saved_plan::SavedPlan;
 use crate::chat::{Event, Item, ItemContent, OpeningTitle, Phase, PlanStep, Role};
 use std::collections::{HashMap, VecDeque};
@@ -173,6 +174,11 @@ impl Replay {
         self.close_user_unless(false);
         self.trim();
         let mut items = Vec::from(self.items);
+        // A message of images alone has no words once their list is off it.
+        items.retain(|item| {
+            item.role != Role::User
+                || !matches!(&item.content, ItemContent::Text { text, .. } if text.is_empty())
+        });
         if self.dropped {
             items.insert(
                 0,
@@ -287,13 +293,13 @@ impl Replay {
             return;
         }
         let index = |ordinal: u64| ordinal.checked_sub(self.first).map(|index| index as usize);
-        let sources = images
+        let (ordinals, sources): (Vec<u64>, Vec<String>) = images
             .iter()
             .filter_map(|ordinal| match &self.items.get(index(*ordinal)?)?.content {
-                ItemContent::Image { path, .. } => Some(path.clone()),
+                ItemContent::Image { path, .. } => Some((*ordinal, path.clone())),
                 _ => None,
             })
-            .collect::<Vec<_>>();
+            .unzip();
         if sources.len() != images.len() {
             return;
         }
@@ -307,12 +313,23 @@ impl Replay {
         else {
             return;
         };
-        let Some((plain, references)) =
-            super::super::image_references::restore_list(text, &sources)
-        else {
+        let restored = match restore_list(text, &sources) {
+            Some((plain, references)) => Some((plain.to_owned(), ordinals, references)),
+            // The list has only the images that went inline, not what went
+            // beside them as links.
+            None => {
+                let (ordinals, sources): (Vec<u64>, Vec<String>) = ordinals
+                    .into_iter()
+                    .zip(sources)
+                    .filter(|(_, source)| source.starts_with("data:"))
+                    .unzip();
+                restore_list(text, &sources)
+                    .map(|(plain, references)| (plain.to_owned(), ordinals, references))
+            }
+        };
+        let Some((plain, ordinals, references)) = restored else {
             return;
         };
-        let plain = plain.to_owned();
         if let Some(Item {
             content: ItemContent::Text { text, .. },
             ..
@@ -320,7 +337,7 @@ impl Replay {
         {
             *text = plain;
         }
-        for (ordinal, restored) in images.into_iter().zip(references) {
+        for (ordinal, restored) in ordinals.into_iter().zip(references) {
             if let Some(Item {
                 content:
                     ItemContent::Image {
