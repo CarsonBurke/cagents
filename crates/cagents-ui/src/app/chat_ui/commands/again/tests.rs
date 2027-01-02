@@ -202,10 +202,7 @@ impl Chat {
     /// `change`.
     fn is_back(&mut self, change: impl FnOnce(&mut Snapshot)) {
         self.turn = self.turn.next();
-        // A message sent meanwhile has asked for it already.
-        if attempt(&self.app, self.card).is_none() {
-            make_attempt(&mut self.app, self.card);
-        }
+        make_attempt(&mut self.app, self.card);
         self.connects(change);
     }
 
@@ -838,28 +835,20 @@ fn allow_edits_goes_again_only_where_it_still_fits() {
         // The other window allowed them too.
         (EDITING_MODE, false, false),
     ] {
-        for (fate, written, away) in CAUGHT.into_iter().flat_map(|fate| {
-            [
-                (fate, false, false),
-                (fate, true, false),
-                // Sent while the chat was away.
-                (fate, true, true),
-            ]
-        }) {
-            let case = format!("{mode}, {fate:?}, written: {written}, away: {away}");
+        for (fate, written) in CAUGHT
+            .into_iter()
+            .flat_map(|fate| [(fate, false), (fate, true)])
+        {
+            let case = format!("{mode}, {fate:?}, written: {written}");
             let mut chat = Chat::open();
             chat.publish(|snapshot| snapshot.permission_mode = Some("readOnly".into()));
             chat.give(edits.clone());
             let runtime = chat_runtime_mut(&mut chat.app, chat.card);
             runtime.commands.pressed_as_edits(runtime.next_command);
-            if written && !away {
+            if written {
                 chat.say("Fix it");
             }
             chat.service_goes(fate, true);
-            if away {
-                chat.say("Fix it");
-                assert!(chat.going().is_empty(), "{case}");
-            }
             chat.is_back(|snapshot| snapshot.permission_mode = Some(mode.into()));
 
             assert_eq!(chat.goes(&edits), goes, "{case}: {:?}", chat.going());
@@ -885,6 +874,34 @@ fn allow_edits_goes_again_only_where_it_still_fits() {
             assert_eq!(runtime.composer_note(), Some(note.as_str()), "{case}");
         }
     }
+}
+
+/// A message that waits for the turn to end was written to be answered with
+/// edits allowed too, so it comes back with an "Allow edits" that doesn't fit.
+#[test]
+fn a_message_waiting_for_the_turn_comes_back_where_allow_edits_no_longer_fits() {
+    let mut chat = Chat::open();
+    chat.publish(|snapshot| snapshot.permission_mode = Some("readOnly".into()));
+    chat.begins_a_turn();
+    chat.give(Command::SetPermissionMode {
+        mode: EDITING_MODE.into(),
+    });
+    let runtime = chat_runtime_mut(&mut chat.app, chat.card);
+    runtime.commands.pressed_as_edits(runtime.next_command);
+    write(&mut chat.app, chat.card, "Fix it");
+    let target = chat.target();
+    chat.update(Action::Submit(target, PromptMode::Queue));
+    assert_eq!(chat.runtime().followups.len(), 1);
+
+    chat.service_goes(Fate::NotTaken, true);
+    chat.is_back(|snapshot| snapshot.permission_mode = Some("yolo".into()));
+    let runtime = chat.runtime();
+    assert!(runtime.commands.is_idle() && runtime.followups.is_empty());
+    assert_eq!(runtime.composer.text().trim(), "Fix it");
+    assert_eq!(
+        runtime.composer_note(),
+        Some(format!("{EDITS_NO_LONGER_FIT} Your message wasn't sent.").as_str())
+    );
 }
 
 /// A mode chosen in the menu was chosen whatever the chat was in, so it goes
