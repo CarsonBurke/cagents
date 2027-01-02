@@ -368,15 +368,15 @@ fn pane_reorder_at_the_retry_limit_settles_or_survives_disconnect() {
         app.shared_views
             .initialize(scope.clone(), view.panes.clone());
 
-        let requests = intercept_publishes(&mut app);
+        let published = intercept_publishes(&mut app);
         drop(app.reorder_pane(second_id, Some(first)));
         assert_eq!(
             app.workspace.order().collect::<Vec<_>>(),
             [second_id, first]
         );
         rename_channel(&mut app, channel, "Release work");
-        let reorder = requests.try_recv_request().unwrap();
-        let rename = requests.try_recv_request().unwrap();
+        let reorder = published.try_recv_request().unwrap();
+        let rename = published.try_recv_request().unwrap();
         let ModelEdit::ChangeView { operation, .. } = reorder.edit else {
             panic!("moving a pane must publish a view edit")
         };
@@ -396,7 +396,7 @@ fn pane_reorder_at_the_retry_limit_settles_or_survives_disconnect() {
             matches!(&rename.edit, ModelEdit::RetitleChannel { id, title }
             if *id == channel && title == "Release work")
         );
-        assert!(requests.try_recv().is_err());
+        assert!(published.try_recv().is_err());
 
         let mut mirror = Mirror::for_model(&model);
         let identity = model.identity;
@@ -536,22 +536,50 @@ fn pane_reorder_at_the_retry_limit_settles_or_survives_disconnect() {
             );
         }
         drop(app.apply_workspace_model_update(settled));
-        let order = if exhausts {
-            [first, second_id]
-        } else {
-            [second_id, first]
-        };
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
-        assert!(app.shared_views.pending.is_empty());
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            [second_id, first],
+            "a move refused once is asked for again, unsaid"
+        );
         if exhausts {
+            assert_eq!(app.status, None);
+            let again = published.try_recv().unwrap();
+            let ModelEdit::ChangeView {
+                operation: retry,
+                change,
+                ..
+            } = again
+            else {
+                panic!("the move is asked for again, not {again:?}");
+            };
+            assert_ne!(retry, operation, "the daemon remembers the first answer");
+            assert_eq!(
+                change,
+                Change::Move {
+                    id: second_id,
+                    before: Some(first)
+                }
+            );
+            drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation: retry,
+                error: "Changed view".into(),
+            }));
+            let moved = app.notice_pane_name(second_id).unwrap();
             assert_eq!(
                 app.status,
                 Some(TransientNotice::warning(
                     Raised::Background,
-                    super::super::shared_views::PANE_CHANGE_NOT_SAVED
+                    format!("{moved} couldn't be moved to its new place. Try it again.")
                 ))
             );
+            assert_eq!(
+                app.workspace.order().collect::<Vec<_>>(),
+                [first, second_id]
+            );
         }
+        assert!(app.shared_views.pending.is_empty());
+        assert!(published.try_recv().is_err());
         drop(app.apply_workspace_model_update(updates.try_recv().unwrap()));
         assert_eq!(
             app.workspace_model.channel(channel).unwrap().title,
