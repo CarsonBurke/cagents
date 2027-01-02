@@ -57,20 +57,10 @@ impl Outbox {
             .any(|comment| comment.outcome == CommentOutcome::Sending)
     }
 
-    /// Whether any didn't arrive, or may not have.
-    pub(super) fn has_unsent(&self) -> bool {
-        self.unsent().next().is_some()
-    }
-
     pub(super) fn unsent(&self) -> impl Iterator<Item = &SentComment> {
         self.comments
             .iter()
             .filter(|comment| comment.outcome != CommentOutcome::Sending)
-    }
-
-    pub(super) fn discard_unsent(&mut self) {
-        self.comments
-            .retain(|comment| comment.outcome == CommentOutcome::Sending);
     }
 
     /// Forgets that comments arrived on pull requests that got another commit
@@ -234,9 +224,13 @@ impl State {
         !self.outbox.comments.is_empty()
     }
 
-    /// The comments not known to have arrived, for the window to save.
+    /// The comments not known to have arrived, for the window to save, without
+    /// those the person gave up with it.
     pub fn unsent_comments(&self) -> Vec<SentComment> {
-        self.outbox.comments.clone()
+        (self.outbox.comments.iter())
+            .filter(|comment| !self.given_up.comments.contains(comment))
+            .cloned()
+            .collect()
     }
 
     /// Takes the comments a window saved, as it comes back.
@@ -360,7 +354,11 @@ mod tests {
         state.reset();
         state.comment_answered(id, failed("no agent"));
         assert!(state.comment_to_return(ONE).is_some());
-        assert!(state.discard_unsent());
+        assert!(state.give_up_unsent());
         assert!(state.unsent_comments().is_empty());
+        // The window stays, so it is there to send again.
+        state.keep_unsent();
+        assert_eq!(state.unsent_comments().len(), 1);
+        assert!(state.comment_to_return(ONE).is_some());
     }
 }

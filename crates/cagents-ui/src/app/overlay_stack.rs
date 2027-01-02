@@ -774,7 +774,7 @@ impl Cagents {
                 .on_press(Message::CancelTransientWorkClose)
                 .into(),
         ];
-        if self.automation_ui.draft_close_blocker().is_some() {
+        if self.automation_ui.close_blocker().is_some() {
             controls.push(
                 crate::ui_controls::button::primary("Keep editing bot")
                     .on_press(Message::ReturnToAutomationBeforeClose)
@@ -791,7 +791,7 @@ impl Cagents {
                 );
             }
         }
-        if self.commands.pane.draft_close_blocker().is_some() {
+        if self.commands.pane.close_blocker().is_some() {
             controls.push(
                 crate::ui_controls::button::primary("Keep editing command")
                     .on_press(Message::ReturnToCommandBeforeClose)

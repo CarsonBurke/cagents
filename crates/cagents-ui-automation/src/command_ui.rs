@@ -536,6 +536,9 @@ impl Draft {
 pub struct State {
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::commands::UnsentCommand>,
+    /// What the open form held as the person gave it up to close the window.
+    /// The form stays, since the window may too.
+    given_up: Option<crate::commands::UnsentCommand>,
     /// What it showed in the window's last process, until it shows that.
     returning: Option<Returning>,
     rows: Vec<Summary>,
@@ -727,8 +730,8 @@ impl State {
             .then_some("Wait for the command save to finish.")
     }
 
-    /// Whether the window's close waits for this pane: a save in flight, or
-    /// a changed draft to save or discard.
+    /// Whether the open form would be lost: a save in flight, or a changed
+    /// draft to save or discard.
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
         self.save_blocker().or_else(|| {
             self.draft
@@ -741,16 +744,6 @@ impl State {
     /// Whether the draft can be dropped now: it isn't being saved.
     pub fn can_discard_draft(&self) -> bool {
         self.draft.is_some() && !matches!(self.pending, Some((_, Pending::Save)))
-    }
-
-    /// Drops the draft so the window can close.
-    pub fn discard_draft_before_close(&mut self) -> bool {
-        if !self.can_discard_draft() {
-            return false;
-        }
-        self.draft = None;
-        self.discarding = None;
-        true
     }
 
     /// Opens a command's editor, as the palette's Edit does.

@@ -2376,6 +2376,9 @@ pub struct State {
     import: Option<import_review::ImportReview>,
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::automations::UnsentAutomation>,
+    /// What the open form held as the person gave it up to close the window.
+    /// The form stays, since the window may too.
+    given_up: Option<crate::automations::UnsentAutomation>,
     /// What each automation did as the person last saved it or turned it on
     /// here; see [`State::agree_to`].
     agreed: BTreeMap<Uuid, String>,
@@ -3081,14 +3084,6 @@ impl State {
     }
     pub fn can_discard_draft(&self) -> bool {
         self.draft.is_some() && !self.saving()
-    }
-    pub fn discard_draft_before_close(&mut self) -> bool {
-        if !self.can_discard_draft() {
-            return false;
-        }
-        self.draft = None;
-        self.discard_draft = None;
-        true
     }
     /// The question the pane asks in place of its content, and which asking
     /// of it this is.
@@ -6837,6 +6832,12 @@ impl State {
             Place::Project(index) => Some(&draft.targets[index].target.repository),
             Place::OwnFolder | Place::KeptCheckout => None,
         }
+    }
+
+    /// Leaves an open draft, whatever was written in it.
+    pub fn drop_draft_for_test(&mut self) {
+        self.draft = None;
+        self.discard_draft = None;
     }
 
     /// What an open draft can choose its model from.

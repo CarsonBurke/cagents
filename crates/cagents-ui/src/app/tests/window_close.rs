@@ -231,7 +231,7 @@ fn window_close_keeps_the_window_if_the_writer_is_unavailable() {
     assert!(app.window_exit.exit.is_none());
     assert_eq!(app.dialogs.transient_work_close, Some(window));
     assert!(app.dialogs.close_save_error.is_none());
-    assert!(app.automation_ui.discard_draft_before_close());
+    assert!(app.automation_ui.give_up_draft());
 
     drop(app.update(Message::WindowCloseRequested(window)));
     drop(app.update(Message::CloseWithoutSaving));

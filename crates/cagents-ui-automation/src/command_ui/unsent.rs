@@ -81,15 +81,44 @@ impl Draft {
 }
 
 impl State {
-    /// What is written and not saved: in the open form, and in any the person
-    /// has not opened again since the window came back.
+    /// What is written and not saved: in the open form, unless it was given up
+    /// with the window, and in any the person has not opened again since the
+    /// window came back.
     pub fn unsent(&self) -> Vec<UnsentCommand> {
         let open = self.draft.as_ref().filter(|draft| draft.dirty());
         self.unsent
             .iter()
             .cloned()
-            .chain(open.map(Draft::unsent))
+            .chain(
+                open.map(Draft::unsent)
+                    .filter(|open| self.given_up.as_ref() != Some(open)),
+            )
             .collect()
+    }
+
+    /// Why the window can't close yet. A form that was given up holds it again
+    /// once it is written on.
+    pub fn close_blocker(&self) -> Option<&'static str> {
+        self.save_blocker().or_else(|| {
+            self.draft_close_blocker().filter(|_| {
+                self.given_up.is_none() || self.draft.as_ref().map(Draft::unsent) != self.given_up
+            })
+        })
+    }
+
+    /// The person closes the window without what the open form holds, which is
+    /// still there if the window stays. False where it is being saved.
+    pub fn give_up_draft(&mut self) -> bool {
+        if !self.can_discard_draft() {
+            return false;
+        }
+        self.given_up = self.draft.as_ref().map(Draft::unsent);
+        true
+    }
+
+    /// The window stays after all, so the next close asks about it again.
+    pub fn keep_draft(&mut self) {
+        self.given_up = None;
     }
 
     pub fn restore_unsent(&mut self, unsent: Vec<UnsentCommand>) {

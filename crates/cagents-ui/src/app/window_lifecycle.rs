@@ -1374,12 +1374,13 @@ impl Cagents {
         if self.window_exit.window_close_save.is_some() {
             return Task::none();
         }
-        if self.core.main_window_id() != Some(window)
-            || self.window_exit.exit.is_some()
-            || self.window_exit.update_prepared
-        {
+        if self.window_exit.exit.is_some() {
             self.window_exit.reopen_on_exit = false;
             return Task::none();
+        }
+        if self.core.main_window_id() != Some(window) || self.window_exit.update_prepared {
+            self.window_exit.reopen_on_exit = false;
+            return self.keep_unsent_changes(LeavingBy::Close);
         }
         // A retry supersedes the previous failure so an identical second
         // failure changes the status bar's live region and is announced again.
@@ -1867,8 +1868,8 @@ impl Cagents {
     /// again would take with it.
     fn draft_blocker(&self) -> Option<&'static str> {
         self.automation_ui
-            .draft_close_blocker()
-            .or_else(|| self.commands.pane.draft_close_blocker())
+            .close_blocker()
+            .or_else(|| self.commands.pane.close_blocker())
             .or_else(|| self.candidates_ui.close_blocker())
             .or_else(|| self.feedback_close_blocker())
     }
@@ -1911,7 +1912,7 @@ impl Cagents {
             })
             .find_map(|(_, runtime)| runtime.restart_blocker())
             .or_else(|| self.parked_chat_restart_blocker())
-            .or_else(pull_request_review::issues::restart_blocker)
+            .or_else(pull_request_review::issues::close_blocker)
     }
 
     pub(super) fn begin_dirty_close(

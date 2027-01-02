@@ -1881,15 +1881,6 @@ impl Page {
         .then_some(unsent)
     }
 
-    /// Drops what the person wrote and has not sent.
-    pub(super) fn discard_unsent(&mut self) {
-        self.composer = text_editor::Content::new();
-        self.drafts.clear();
-        self.editing = None;
-        self.failed = None;
-        self.relines();
-    }
-
     /// Takes what the person wrote and has not sent, as the page is left.
     /// A line comment being written is kept as a draft. Feedback on its way
     /// is kept as such, so its answer still settles it.

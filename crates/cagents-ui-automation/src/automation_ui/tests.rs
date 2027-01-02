@@ -451,7 +451,7 @@ fn automation_draft_close_cannot_discard_an_inflight_save() {
     state.pending = Some((7, Pending::Save));
     assert!(state.draft_close_blocker().unwrap().contains("save"));
     assert!(!state.can_discard_draft());
-    assert!(!state.discard_draft_before_close());
+    assert!(!state.give_up_draft());
     state.update(Action::Received {
         sequence: 7,
         result: std::sync::Arc::new(Err("Save failed".into())),
@@ -460,8 +460,17 @@ fn automation_draft_close_cannot_discard_an_inflight_save() {
     not_made(&mut state);
     assert!(state.draft_dirty());
     assert!(state.can_discard_draft());
-    assert!(state.discard_draft_before_close());
-    assert!(state.draft_close_blocker().is_none());
+    assert!(state.give_up_draft());
+    assert!(state.close_blocker().is_none());
+    assert!(state.unsent().is_empty(), "the window saves none of it");
+
+    // Written on, it holds the window again, as it does once that stays.
+    state.update(Action::Field(Field::Name, "Unsaved still".into()));
+    assert!(state.close_blocker().is_some());
+    assert!(state.give_up_draft());
+    state.keep_draft();
+    assert!(state.close_blocker().is_some());
+    assert_eq!(state.unsent()[0].name, "Unsaved still");
 }
 
 #[test]

@@ -330,16 +330,27 @@ impl Cagents {
     }
 
     /// The window stays after all, so the next time the person is `leaving`
-    /// asks about these again. A worktree's deletion that hadn't begun stays
-    /// given up, as they were told.
+    /// asks about these again, and about what they wrote and gave up with it.
+    /// A worktree's deletion that hadn't begun stays given up, as they were
+    /// told.
     pub(in crate::app) fn keep_unsent_changes(&mut self, leaving: LeavingBy) -> Task<Message> {
         self.channel_ui.keep_deletions(leaving);
+        let saved = if leaving == LeavingBy::Close {
+            pull_request_review::issues::keep_unposted();
+            self.automation_ui.keep_draft();
+            self.commands.pane.keep_draft();
+            self.candidates_ui.keep_unsent();
+            // The window had been saved without them.
+            self.save_unsent_text_soon()
+        } else {
+            Task::none()
+        };
         for change in self.workspace_model_tx.unsent.held() {
             change
                 .given_up
                 .fetch_and(!leaving.mark(), Ordering::Relaxed);
         }
-        self.keep_worktree_deletions(leaving)
+        Task::batch([saved, self.keep_worktree_deletions(leaving)])
     }
 }
 
