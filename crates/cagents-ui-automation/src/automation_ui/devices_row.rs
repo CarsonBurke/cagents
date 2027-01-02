@@ -5,8 +5,8 @@
 use cosmic::iced::Task;
 
 use super::{
-    Automation, BTreeSet, Draft, Effect, PAGE, Pending, PromptScope, State, Uuid, When,
-    formatting::button,
+    Automation, BTreeSet, Draft, Effect, PAGE, Pending, PromptScope, SAVED_PAUSED,
+    SAVED_STILL_PAUSED, State, Uuid, When, formatting::button,
 };
 use crate::{
     automations::{
@@ -606,8 +606,21 @@ impl State {
         };
         let told = draft.devices.told;
         draft.devices.read(result);
-        if told && !draft.devices.told {
-            self.save_devices_again();
+        // A save under way says itself what came of it.
+        if self.saving() || !self.says_devices_unsaved() {
+            return;
+        }
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        match (&draft.devices.row, draft.devices.failure.clone()) {
+            (Some(_), _) if draft.devices.unsent().is_none() => self.say_devices_kept(),
+            (Some(_), _) if told => self.say_devices_unsaved(None, false),
+            (None, Some(why)) if !told && draft.has_unread_devices() => {
+                draft.devices.told = true;
+                self.say_devices_unsaved(Some(&why), true);
+            }
+            _ => {}
         }
     }
 
@@ -624,10 +637,14 @@ impl State {
     /// Saving again no longer goes on without the devices chosen, as the form
     /// said. It still has to say that the bot is saved, which may have paused it.
     fn save_devices_again(&mut self) {
-        let said = self.error.as_deref();
-        if said.is_some_and(|error| error.starts_with(DEVICES_UNSAVED)) {
+        if self.says_devices_unsaved() {
             self.say_devices_unsaved(None, false);
         }
+    }
+
+    fn says_devices_unsaved(&self) -> bool {
+        let said = self.error.as_deref();
+        said.is_some_and(|error| error.starts_with(DEVICES_UNSAVED))
     }
 
     pub(super) fn act_on_devices(&mut self, action: Action) -> Option<Effect> {
@@ -704,17 +721,36 @@ impl State {
         Some(id)
     }
 
-    /// `goes_on` if saving again leaves the devices as they were.
-    fn say_devices_unsaved(&mut self, why: Option<&str>, goes_on: bool) {
+    /// What to press to save the form again, and that it turns the bot on, if
+    /// it does.
+    fn save_again(&self) -> (&'static str, &'static str) {
         let off = self.selected.as_ref().is_some_and(|saved| !saved.enabled);
-        let draft = self.draft.as_ref();
         // One that was on has only Save, which turns it on again.
-        let (press, on) = match draft.filter(|_| off) {
+        match self.draft.as_ref().filter(|_| off) {
             Some(draft) if draft.enabled => ("Save again", " to turn it on"),
             Some(draft) if draft.enables => ("Save and turn on again", " to turn it on"),
             _ => ("Save again", ""),
-        };
-        let new = draft.is_some_and(|draft| draft.devices.new);
+        }
+    }
+
+    /// The bot already has the devices chosen in the form, as is seen once they
+    /// are read, so nothing of it is left to save. It may still be off.
+    fn say_devices_kept(&mut self) {
+        let (press, on) = self.save_again();
+        if !on.is_empty() {
+            self.set_error(format!("{SAVED_STILL_PAUSED} {press}{on}."), true);
+            return;
+        }
+        self.clear_error();
+        let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
+        let saved = if enabled { "Saved." } else { SAVED_PAUSED };
+        self.notice = Some(saved.into());
+    }
+
+    /// `goes_on` if saving again leaves the devices as they were.
+    fn say_devices_unsaved(&mut self, why: Option<&str>, goes_on: bool) {
+        let (press, on) = self.save_again();
+        let new = self.draft.as_ref().is_some_and(|draft| draft.devices.new);
         let here = host().map(shown_line);
         let devices = match (goes_on, new) {
             (false, _) => String::new(),

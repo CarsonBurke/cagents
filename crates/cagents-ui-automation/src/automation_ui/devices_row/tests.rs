@@ -744,6 +744,65 @@ fn each_press_decides_anew_what_becomes_of_the_ticks() {
     assert_eq!(state.error.as_deref(), Some(NOT_YET));
 }
 
+/// The next press goes on without the ticks as soon as they can't be read, as
+/// the form says by then: after "Try again", and after a save that was pressed
+/// before the first read was answered.
+#[test]
+fn ticks_that_still_cannot_be_read_are_said_to_be_left_out_at_once() {
+    for early in [false, true] {
+        let (mut state, mut saved) = unread_form();
+        if early {
+            state.update(super::super::Action::ReadDevices);
+        }
+        press_save(&mut state, &mut saved);
+        received(&mut state, &saved);
+        if !early {
+            state.update(super::super::Action::ReadDevices);
+        }
+        assert_eq!(state.error.as_deref(), Some(NOT_YET));
+        cannot_read(&mut state);
+        assert_eq!(state.error.as_deref(), Some(WITH_THOSE_IT_HAD));
+        press_save(&mut state, &mut saved);
+        let effect = received(&mut state, &saved);
+        assert!(turns_on(effect.as_ref()), "{:?}", state.error);
+        assert!(!state.has_draft());
+    }
+}
+
+/// The ticks may be what is stored by the time the devices are read. Nothing of
+/// them is left to save then, though the bot may still be off.
+#[test]
+fn ticks_that_are_stored_already_are_not_said_to_be_unsaved() {
+    for enabled in [false, true] {
+        let (mut state, mut saved) = unread_form();
+        press_save(&mut state, &mut saved);
+        saved.enabled = enabled;
+        received(&mut state, &saved);
+        let read = state.devices_to_read().expect("they are read again");
+        state.update(super::super::Action::DevicesRead {
+            form: read.form,
+            result: Arc::new(Ok(Devices {
+                every: false,
+                devices: ["laptop", "office"]
+                    .map(|name| device(name, Standing::Allowed))
+                    .into(),
+            })),
+        });
+        if enabled {
+            assert_eq!(state.error, None);
+            assert_eq!(state.notice.as_deref(), Some("Saved."));
+            continue;
+        }
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Saved, but it’s off. Save again to turn it on.")
+        );
+        press_save(&mut state, &mut saved);
+        let effect = received(&mut state, &saved);
+        assert!(turns_on(effect.as_ref()), "{:?}", state.error);
+    }
+}
+
 /// Its page, the inspector and the form say it alike.
 #[test]
 fn turning_it_on_says_on_which_devices_it_answers() {
