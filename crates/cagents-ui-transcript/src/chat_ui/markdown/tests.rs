@@ -91,6 +91,44 @@ fn tex_delimiters_are_typeset_and_copy_as_written() {
     }
 }
 
+/// Indented code in a list or a quote, which is not fenced before it is
+/// parsed, showed as an empty box with its text in the next paragraph.
+#[test]
+fn indented_code_in_a_list_or_a_quote_keeps_its_text() {
+    let shown = |body: &str| {
+        let content = Content::parse(&super::super::markdown_source::rewrite(body));
+        let items = match content.items() {
+            [Item::Quote(items)] => items.as_slice(),
+            [Item::List { bullets, .. }] => bullets[0].items(),
+            items => panic!("{body:?}: {items:?}"),
+        };
+        match items {
+            [
+                Item::Paragraph(before),
+                Item::CodeBlock { code, .. },
+                rest @ ..,
+            ] => {
+                assert_eq!(before.plain().as_ref(), "Run:", "{body:?}");
+                let rest = shown_items(rest).into_iter().map(|(plain, ..)| plain);
+                (code.to_string(), rest.collect::<Vec<_>>())
+            }
+            items => panic!("{body:?}: {items:?}"),
+        }
+    };
+    assert_eq!(
+        shown("- Run:\n\n      make <all>\n      ls\n\n  Then stop.\n"),
+        ("make <all>\nls\n".to_owned(), vec!["Then stop.".to_owned()])
+    );
+    assert_eq!(
+        shown("> Run:\n>\n>     make <all>\n"),
+        ("make <all>\n".to_owned(), vec![])
+    );
+    // The rewrite puts what reads as display math on one line.
+    let (code, rest) = shown("- Run:\n\n      $$\n      a <- b\n      $$\n");
+    let lines: Vec<_> = code.lines().map(str::trim).collect();
+    assert_eq!((lines, rest), (vec!["$$", "a <- b", "$$"], vec![]));
+}
+
 /// Lines inside display math that Markdown would read as a list item,
 /// a heading or a paragraph break stay TeX (#6655).
 #[test]

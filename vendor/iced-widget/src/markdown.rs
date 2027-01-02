@@ -908,9 +908,13 @@ fn parse_with<'a>(
 
                 prev
             }
-            pulldown_cmark::Tag::CodeBlock(
-                pulldown_cmark::CodeBlockKind::Fenced(language),
-            ) if !metadata => {
+            pulldown_cmark::Tag::CodeBlock(kind) if !metadata => {
+                // Indented code is a fence that names no language.
+                let language = match kind {
+                    pulldown_cmark::CodeBlockKind::Fenced(language) => language,
+                    pulldown_cmark::CodeBlockKind::Indented => "".into(),
+                };
+
                 #[cfg(feature = "highlighter")]
                 if prepare_code_lines {
                     highlighter = Some({

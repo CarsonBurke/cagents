@@ -231,6 +231,16 @@ formula. crates/cagents-ui-kit/src/code_fence/math.rs reads the formulas and
 
 Remove this when upstream lets an application read and draw math itself.
 
+## Indented code in Markdown is a code block (cagents #12350)
+
+`markdown::parse` and its variants read a code block written with four spaces
+of indentation as a fence that names no language. Upstream starts a block only
+at a fence but ends one for either, so indented code is an empty block whose
+text runs into the next paragraph, or is lost. Coverage:
+`code_fence::math::tests` in crates/cagents-ui-kit.
+
+Remove this when upstream reads `CodeBlockKind::Indented`.
+
 ## Smooth mouse-wheel notch animation (cagents #3501)
 
 `Scrollable` animates discrete mouse-wheel notches (`ScrollDelta::Lines`)

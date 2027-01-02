@@ -2491,6 +2491,9 @@ fn parse_with<'a>(
     let mut strikethrough = false;
     let mut metadata = false;
     let mut code_block = false;
+    // Indented code in a list or a quote, which the rewrite does not fence and
+    // so reads as prose.
+    let mut indented_code = false;
     let mut link = None;
     let mut image = None;
     let mut stack = Vec::new();
@@ -2774,11 +2777,15 @@ fn parse_with<'a>(
 
                     prev
                 }
-                pulldown_cmark::Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(language))
-                    if !metadata =>
-                {
+                pulldown_cmark::Tag::CodeBlock(kind) if !metadata => {
                     code_block = true;
-                    code_language = (!language.is_empty()).then(|| language.into_string());
+                    indented_code = matches!(kind, pulldown_cmark::CodeBlockKind::Indented);
+                    code_language = match kind {
+                        pulldown_cmark::CodeBlockKind::Fenced(language) if !language.is_empty() => {
+                            Some(language.into_string())
+                        }
+                        _ => None,
+                    };
 
                     if spans.is_empty() {
                         None
@@ -3001,7 +3008,11 @@ fn parse_with<'a>(
             },
             pulldown_cmark::Event::Text(text) if !metadata => {
                 if code_block {
-                    code.push_str(&text);
+                    if indented_code {
+                        code.push_str(&math_source(&text));
+                    } else {
+                        code.push_str(&text);
+                    }
                     return None;
                 }
                 let text = if after_display && spans.is_empty() {
@@ -3205,26 +3216,27 @@ fn push_formula(
     }
 }
 
-/// `tex` as it was written, from source as [`super::markdown_source`] hands
-/// it over: with the line ends of display math it put on one line back,
-/// and without the backslash it escapes each `<` outside code with, which
-/// math, read verbatim, would otherwise keep.
+/// `tex`, or indented code, as it was written, from source as
+/// [`super::markdown_source`] hands it over: with the line ends of display
+/// math it put on one line back, and without the backslash it escapes each
+/// `<` outside code with, which either, read verbatim, would otherwise keep.
 fn math_source(tex: &str) -> Cow<'_, str> {
     math::lines(unescaped(tex))
 }
 
-/// `tex` without the backslash the rewrite escapes each `<` with.
+/// `source`, TeX or indented code, without the backslash the rewrite escapes
+/// each `<` with.
 ///
 /// The rewrite leaves a `<` after an odd run of backslashes: one it escaped
-/// had an even run, and one already escaped an odd run. TeX has no `\<`, so
-/// the odd run is taken to be the rewrite's.
-fn unescaped(tex: &str) -> Cow<'_, str> {
-    if !tex.contains("\\<") {
-        return Cow::Borrowed(tex);
+/// had an even run, and one already escaped an odd run. TeX has no `\<`, and
+/// code seldom does, so the odd run is taken to be the rewrite's.
+fn unescaped(source: &str) -> Cow<'_, str> {
+    if !source.contains("\\<") {
+        return Cow::Borrowed(source);
     }
-    let mut out = String::with_capacity(tex.len());
+    let mut out = String::with_capacity(source.len());
     let mut backslashes = 0;
-    for character in tex.chars() {
+    for character in source.chars() {
         if character == '<' && backslashes % 2 == 1 {
             out.pop();
         }
