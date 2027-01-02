@@ -1061,6 +1061,207 @@ fn forge_tools_create_update_and_name_pull_requests() {
             "{name}"
         );
     }
+    // Reading what others said of it, or how it stands, reviews and updates
+    // nothing, including camelCase, acronym-prefixed, version-suffixed, and
+    // resource-noun names.
+    for name in [
+        "mcp__github__get_pull_request_comments",
+        "mcp__github__get_pull_request_reviews",
+        "mcp__github__get_pull_request_reviews__v2",
+        "mcp__github__get_pull_request_merge_status",
+        "mcp__forge__listPullRequestComments",
+        "mcp__forge__pullRequestRead",
+        "mcp__forge__githubGetPullRequest",
+        "mcp__forge__pullRequestCommentsList",
+        "mcp__forge__PRGetPullRequestComments",
+        "github / get_pull_request_review_comments",
+        "GITHUB_LIST_REVIEW_COMMENTS_ON_A_PULL_REQUEST",
+        "GITHUB_CHECK_IF_A_PULL_REQUEST_HAS_BEEN_MERGED",
+        "check_pull_request_mergeability",
+        "show_pull_request_comments",
+        "describePullRequestComments",
+        "retrieve_pull_request_comments",
+        "inspect_pull_request_comments",
+        "query_pull_request_reviews",
+        "summarize_pull_request_reviews",
+        "lookup_pull_request_comments",
+        "get_pull_request_comment_reply",
+        "get_pull_request_review_reply",
+        "list_pull_request_comment_edit_history",
+        "get_pull_request_review_edit_history",
+        "pull_request_merge_status_get",
+        "pull_request_merge_status_get_v2_alpha",
+        "pull_request_update_history_list",
+        "pull_request_review_get_by_id",
+        "pull_request_comment_get_by_id",
+        "pull_request_review_comments_get_all",
+        "pull_request_review_list_for_user",
+        "is_pull_request_merged",
+        "has_pull_request_reviews",
+        "count_pull_request_comments",
+        "get_pull_request_details_and_review_comments",
+        "get_pull_request_and_review_comments",
+        "get_pull_request_status_and_comment_count",
+        "get_pull_request_diff_or_comment_thread",
+        "get_pull_request_comments_and_merge_status",
+        "get_pull_request_checks_and_merge_status",
+        "get_pull_request_files_and_update_time",
+        "pull_request_review_read",
+        "mark_pull_request_as_read",
+        "add_read_only_label_to_pull_request",
+    ] {
+        assert_eq!(
+            of(&tool(
+                name,
+                r#"{"owner":"o","repo":"r","pullNumber":12}"#,
+                r#"[{"body":"Rename this"}]"#,
+                Some(true),
+            )),
+            vec![(key("o", "r", 12), Relation::Mentioned)],
+            "{name}"
+        );
+    }
+    assert!(only_reads("pullRequestRead"));
+    assert!(only_reads("githubGetPullRequest"));
+    assert!(only_reads("pullRequestCommentsList"));
+    assert!(only_reads("PRGetComments"));
+    assert!(only_reads("mcp__github__get_pull_request_merge_status"));
+    assert!(only_reads("mcp__github__get_pull_request_reviews__v2"));
+    assert!(only_reads("get_pull_request_comment_reply"));
+    assert!(only_reads("list_pull_request_comment_edit_history"));
+    assert!(only_reads("pull_request_merge_status_get"));
+    assert!(only_reads("pull_request_merge_status_get_v2_alpha"));
+    assert!(only_reads("pull_request_update_history_list"));
+    assert!(only_reads("pull_request_review_get_by_id"));
+    assert!(only_reads("pull_request_comment_get_by_id"));
+    assert!(only_reads("pull_request_review_comments_get_all"));
+    assert!(only_reads("pull_request_review_list_for_user"));
+    assert!(only_reads("pull_request_reviews_for_user_list"));
+    assert!(only_reads("pull_request_comments_by_author_get"));
+    assert!(only_reads("pull_request_comments_on_line_get"));
+    assert!(only_reads("pull_request_read_comment_reply"));
+    assert!(only_reads("pull_request_view_comment_reply"));
+    assert!(only_reads("pull_request_comment_reply_get"));
+    assert!(only_reads("pull_request_review_reply_read"));
+    assert!(only_reads("is_pull_request_merged"));
+    assert!(only_reads("has_pull_request_reviews"));
+    assert!(only_reads("count_pull_request_comments"));
+    assert!(only_reads("get_pull_request_details_and_review_comments"));
+    assert!(only_reads("get_pull_request_and_review_comments"));
+    assert!(only_reads("get_pull_request_status_and_comment_count"));
+    assert!(only_reads("get_pull_request_diff_or_comment_thread"));
+    assert!(only_reads("get_pull_request_comments_and_merge_status"));
+    assert!(only_reads("get_pull_request_checks_and_merge_status"));
+    assert!(only_reads("get_pull_request_files_and_update_time"));
+    assert!(!only_reads("mark_pull_request_as_read"));
+    assert!(!only_reads("pull_request_mark_as_read"));
+    assert!(!only_reads("pull_request_set_read"));
+    assert!(!only_reads("pull_request_review_mark_read"));
+    assert!(!only_reads("pull_request_create_from_search"));
+    assert!(!only_reads("pull_request_update_from_view"));
+    assert!(!only_reads("github_pull_request_update_from_view"));
+    assert!(!only_reads("pull_request_merge_from_search"));
+    assert!(!only_reads("pull_request_review_post_from_read"));
+    assert!(!only_reads("review_pull_request_from_search"));
+    assert!(!only_reads("comment_on_pull_request_after_read"));
+    assert!(!only_reads("reply_to_pull_request_comment"));
+    assert!(!only_reads("get_pull_request_and_update_title"));
+    assert!(!only_reads("get_pull_request_and_update_body"));
+    assert!(!only_reads("pull_request_get_and_update_body"));
+    assert!(!only_reads("get_pull_request_and_edit_body"));
+    assert!(!only_reads("pull_request_review_and_get"));
+    assert!(!only_reads("pull_request_comment_and_get"));
+    assert!(!only_reads("add_read_only_label_to_pull_request"));
+    assert!(!only_reads("create_pull_request_from_search"));
+    assert!(!only_reads("update_pull_request_from_view"));
+    assert!(!only_reads("find_and_update_pull_request"));
+    assert!(!only_reads("get_or_update_pull_request"));
+    assert!(!only_reads("read_and_merge_pull_request"));
+    assert!(!only_reads("get_pull_request_and_comment"));
+    assert!(!only_reads("read_and_review_pull_request"));
+    assert!(!only_reads(
+        "mcp__github__get_pull_request_and_request_review"
+    ));
+    assert!(!only_reads("pull_request_view_update"));
+    assert!(!only_reads("pull_request_review_read_mark"));
+    // State-mutating and compound tools that mention a read word retain their
+    // write relation.
+    for (name, expected) in [
+        (
+            "mcp__github__create_pull_request_from_search",
+            Relation::Created,
+        ),
+        ("pull_request_create_from_search", Relation::Created),
+        (
+            "mcp__github__update_pull_request_from_view",
+            Relation::Updated,
+        ),
+        ("pull_request_update_from_view", Relation::Updated),
+        ("github_pull_request_update_from_view", Relation::Updated),
+        ("pull_request_merge_from_search", Relation::Updated),
+        (
+            "mcp__github__merge_pull_request_after_search",
+            Relation::Updated,
+        ),
+        (
+            "mcp__github__post_pull_request_review_from_read",
+            Relation::Reviewed,
+        ),
+        ("pull_request_review_post_from_read", Relation::Reviewed),
+        ("review_pull_request_from_search", Relation::Reviewed),
+        ("comment_on_pull_request_after_read", Relation::Reviewed),
+        ("reply_to_pull_request_comment", Relation::Reviewed),
+        ("get_pull_request_and_update_title", Relation::Updated),
+        ("get_pull_request_and_edit_body", Relation::Mentioned),
+        ("find_and_update_pull_request", Relation::Updated),
+        ("get_or_update_pull_request", Relation::Updated),
+        ("read_and_merge_pull_request", Relation::Updated),
+        ("get_pull_request_and_comment", Relation::Reviewed),
+        ("read_and_review_pull_request", Relation::Reviewed),
+        (
+            "mcp__github__get_pull_request_and_request_review",
+            Relation::Reviewed,
+        ),
+        ("pull_request_view_update", Relation::Updated),
+        ("mcp__code-review__merge_pull_request", Relation::Updated),
+        ("code-review / create_pull_request", Relation::Created),
+    ] {
+        assert_eq!(
+            of(&tool(
+                name,
+                r#"{"owner":"o","repo":"r","pullNumber":12}"#,
+                r#"{"html_url":"https://github.com/o/r/pull/12"}"#,
+                Some(true),
+            )),
+            vec![(key("o", "r", 12), expected)],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        of(&tool(
+            "mcp__github__pull_request_review_write",
+            r#"{"owner":"o","repo":"r","pullNumber":12,"method":"create"}"#,
+            "",
+            Some(true),
+        )),
+        vec![(key("o", "r", 12), Relation::Reviewed)]
+    );
+    // What the server is called says nothing of the tool.
+    for name in [
+        "mcp__github-read-write__create_pull_request",
+        "github-read-write / create_pull_request",
+    ] {
+        assert_eq!(
+            of(&tool(
+                name,
+                r#"{"owner":"o","repo":"r","title":"Digits"}"#,
+                r#"{"html_url":"https://github.com/o/r/pull/12"}"#,
+                Some(true),
+            )),
+            vec![(key("o", "r", 12), Relation::Created)],
+            "{name}"
+        );
+    }
     assert_eq!(
         of(&tool(
             "mcp__github__get_pull_request",
