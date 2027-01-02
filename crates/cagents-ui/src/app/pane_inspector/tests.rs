@@ -3165,6 +3165,105 @@ fn terminal_and_fileless_repository_keep_floating_toggle_without_resting_clearan
     assert!((toggle.y - TOGGLE_INSET).abs() <= 0.5, "{toggle:?}");
 }
 
+/// Where `element` lays out the text `wanted`, if it shows it.
+fn shown_text(
+    mut element: Element<'_, Message>,
+    size: iced::Size,
+    wanted: &str,
+) -> Option<iced::Rectangle> {
+    use cosmic::iced::advanced::widget::{Operation, Tree};
+    use cosmic::iced::advanced::{Layout, layout};
+
+    struct Find<'a>(&'a str, Option<iced::Rectangle>);
+    impl Operation for Find<'_> {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
+            if text == self.0 {
+                self.1 = Some(bounds);
+            }
+        }
+    }
+
+    let renderer = super::super::tests::headless_renderer();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let mut find = Find(wanted, None);
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+    find.1
+}
+
+/// An editor with no file says so in the part of its pane that an inspector
+/// over it leaves uncovered, or not at all where that is too narrow.
+#[test]
+fn an_empty_editor_says_so_beside_the_inspector_that_covers_it() {
+    let descriptor = crate::model::RepositoryView {
+        project: ProjectId::new(),
+        repository: PathBuf::from("/srv/demo/.git"),
+        worktree: PathBuf::from("/srv/demo"),
+        selected_file: None,
+        reveal: None,
+    };
+    for (width, layout) in [
+        (1200.0, InspectorLayout::Docked),
+        (600.0, InspectorLayout::Overlay),
+        (440.0, InspectorLayout::Overlay),
+    ] {
+        let size = iced::Size::new(width, 800.0);
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.card_state_mut(card).unwrap().kind = CardKind::Repository(descriptor.clone());
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(
+                crate::repository_widget::RepositoryRuntime::file_list_fixture(
+                    descriptor.clone(),
+                    &["src/main.rs"],
+                ),
+            )),
+        );
+        drop(app.workspace.resize_viewport(size.width));
+        app.sync_pane_inspectors();
+        drop(app.set_pane_inspector_open(card, false));
+        app.settle_pane_inspectors();
+        let text = |app: &Cagents| {
+            // An inspector over the pane keeps operations from all beneath
+            // it, so what it lies over is laid out by itself.
+            let over = app.pane_inspector_layout(card) == Some(InspectorLayout::Overlay);
+            let element = match app.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) if over => {
+                    app.repository_body(card, runtime)
+                }
+                _ => app.card_view(card, true, false),
+            };
+            shown_text(element, size, "No file selected")
+        };
+        let middle = text(&app).expect("the pane is empty").center_x();
+        assert!((middle - width / 2.0).abs() <= 1.0, "{width}: {middle}");
+
+        app.open_pane_inspector_now(card);
+        assert_eq!(app.pane_inspector_layout(card), Some(layout), "{width}");
+        let (panel, _) = panel_and_controls(&app, card, size);
+        if panel.x < EMPTY_PANE_MIN_WIDTH {
+            assert_eq!(width, 440.0);
+            assert_eq!(text(&app), None);
+        } else {
+            let middle = text(&app).expect("the pane is empty").center_x();
+            assert!(
+                (middle - panel.x / 2.0).abs() <= 1.0,
+                "{width}: {middle} beside {panel:?}"
+            );
+        }
+    }
+}
+
 /// A chord pressed on a control in the inspector is known to be there, so
 /// the terminal beside it keeps none of the window's shortcuts.
 #[test]

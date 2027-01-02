@@ -42,6 +42,10 @@ pub(super) const ALL_INSPECTORS_CONTROL_ID: &str = "inspectors.all";
 /// compact inspector together closes it.
 pub(super) const PANE_CONTENT_MIN_WIDTH: f32 = 400.0;
 
+/// The narrowest an empty pane's words are still worth reading beside an
+/// inspector drawn over the rest of it.
+const EMPTY_PANE_MIN_WIDTH: f32 = 200.0;
+
 /// The space between what the inspector holds and the edges of its column:
 /// the list grid's gutter, which its header and every section share.
 pub(super) const CARD_GAP: f32 = design::list::GUTTER;
@@ -1312,6 +1316,19 @@ impl Cagents {
                 InspectorLayout::Docked
             },
         )
+    }
+
+    /// How much of the pane's trailing side an inspector drawn over its
+    /// content covers now, for an empty pane to say so beside it. `None` where
+    /// the inspector leaves too little room to read that in.
+    pub(super) fn pane_inspector_cover(&self, card: CardId) -> Option<f32> {
+        if self.pane_inspector_layout(card) != Some(InspectorLayout::Overlay) {
+            return Some(0.0);
+        }
+        let inspector = self.pane_inspector_width(card);
+        let pane = pane_width(&self.workspace, self.pane_tiling(), card).unwrap_or(f32::MAX);
+        (pane - inspector >= EMPTY_PANE_MIN_WIDTH)
+            .then(|| inspector * self.pane_inspector_progress(card))
     }
 
     pub(super) fn pane_inspector_progress(&self, card: CardId) -> f32 {

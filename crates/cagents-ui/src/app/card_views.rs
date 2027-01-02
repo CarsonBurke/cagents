@@ -295,6 +295,32 @@ impl Cagents {
         pane_retention::wrap_card_chrome_view(id, &props, surface)
     }
 
+    /// What an editor pane shows below its toolbar: the file, or that there is
+    /// none.
+    pub(super) fn repository_body<'a>(
+        &'a self,
+        id: CardId,
+        runtime: &'a repository_widget::RepositoryRuntime,
+    ) -> Element<'a, Message> {
+        // A file stays put under an inspector drawn over it. With none open,
+        // what the pane says instead is centred beside it.
+        let covered = if runtime.selected_path().is_none() {
+            self.pane_inspector_cover(id)
+        } else {
+            Some(0.0)
+        };
+        let body: Element<'a, Message> = match covered {
+            Some(_) => repository_widget::view_with_tab_focus(id, runtime, self.tab_focus())
+                .map(Message::Repository),
+            None => iced::widget::Space::new().into(),
+        };
+        widget::container(body)
+            .padding(Padding::ZERO.right(covered.unwrap_or_default()))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
     pub(super) fn card_view<'a>(
         &'a self,
         id: CardId,
@@ -685,14 +711,7 @@ impl Cagents {
                     None => page,
                 }
             }
-            Some(CardRuntime::Repository(runtime)) => {
-                let body = repository_widget::view_with_tab_focus(id, runtime, self.tab_focus())
-                    .map(Message::Repository);
-                widget::container(body)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into()
-            }
+            Some(CardRuntime::Repository(runtime)) => self.repository_body(id, runtime),
             Some(CardRuntime::PullRequests(pane)) => self.pull_request_card_view(id, pane),
             Some(CardRuntime::Settings) => self.settings_pane(),
             Some(CardRuntime::Accounts) => self.accounts_pane(),
