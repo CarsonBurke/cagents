@@ -413,7 +413,8 @@ impl Registry {
 
     /// Whether `session` goes by a name that no title of its conversation
     /// would take the place of: one somebody gave it, or that of the bot or
-    /// the saved command it was started by.
+    /// the saved command it was started by. An agent's name doesn't say what
+    /// that agent is about, so its chat is titled as any other.
     pub(in crate::host) fn has_given_name(&self, session: TerminalId) -> Result<bool, String> {
         let names = self.saved_names(session)?;
         if [names.person, names.agent, names.channel]

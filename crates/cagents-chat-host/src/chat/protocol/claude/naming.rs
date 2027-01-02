@@ -25,7 +25,8 @@ pub(super) struct Naming {
     offered: bool,
     /// Somebody named the chat, or it goes by its bot's or command's name.
     pub(super) named: bool,
-    /// A title was asked for in this conversation, whatever came of it.
+    /// A title was asked of this process for this conversation, whatever
+    /// came of it.
     asked: bool,
     /// The start of the first message that names a task.
     request: Option<String>,
@@ -47,6 +48,11 @@ impl Naming {
         {
             self.request = Some(start(words, REQUEST_BYTES).to_owned());
         }
+    }
+
+    /// The process that was asked ends before it answered.
+    pub(super) fn unanswered(&mut self) {
+        self.asked = false;
     }
 
     /// The conversation was cleared. What the chat was named stays.

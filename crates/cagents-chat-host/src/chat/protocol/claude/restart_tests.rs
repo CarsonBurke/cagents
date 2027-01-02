@@ -373,6 +373,35 @@ fn a_send_now_left_unanswered_does_not_hold_the_switch() {
     assert!(restart.adapter.recovery_queue().unwrap().is_empty());
 }
 
+/// A title only adds to what the chat shows, so the switch doesn't wait for
+/// one. The process that takes its place is asked instead.
+#[test]
+fn a_title_left_unanswered_does_not_hold_the_switch() {
+    fn asks_title(step: &Step) -> bool {
+        let mut writes = step.writes.iter();
+        writes.any(|write| write["request"]["subtype"] == "generate_session_title")
+    }
+    let mut adapter = asking();
+    adapter.naming.connected("2.1.354");
+    adapter.naming.observe("Fix the history paging");
+    assert!(asks_title(&end_turn(&mut adapter)));
+    choose_bypass(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    open(&mut restart);
+    let adapter = restart.adapter.as_mut();
+    adapter
+        .send_prompt("Go on".into(), vec![], PromptMode::Send)
+        .unwrap();
+    adapter
+        .receive(json!({"type":"stream_event",
+            "event":{"type":"message_start","message":{"id":"next"}}}))
+        .unwrap();
+    let ended = adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false}))
+        .unwrap();
+    assert!(asks_title(&ended));
+}
+
 #[test]
 fn a_restart_leaves_a_queue_the_reader_stopped_to_them() {
     let mut adapter = asking();

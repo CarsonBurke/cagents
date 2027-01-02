@@ -440,10 +440,11 @@ impl Claude {
     }
 
     /// Whether the answer to `request` would be missed. The next process is
-    /// asked for the context's use anew, and a Send now has nothing left to
-    /// send once the queue is empty, which a restart waits for.
+    /// asked for the context's use and a title anew, and a Send now has
+    /// nothing left to send once the queue is empty, which a restart waits for.
     fn owed_before_restart(&self, request: &Value, now: Instant) -> bool {
         request["subtype"] != "get_context_usage"
+            && !naming::is_title_request(request)
             && request["send_now"] != true
             && self.given_up_at(request).is_none_or(|at| now < at)
     }
@@ -491,6 +492,9 @@ impl Claude {
     /// that process confirms the new one.
     pub(super) fn restarted(&mut self) -> Result<super::super::ProviderRestart, String> {
         let mut left = Step::default();
+        if self.controls.values().any(naming::is_title_request) {
+            self.naming.unanswered();
+        }
         self.controls.clear();
         // Nothing fallible follows it.
         let mut initial = self.handshake()?;
