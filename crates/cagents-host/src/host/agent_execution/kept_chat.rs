@@ -1,13 +1,22 @@
 //! Sends a run of an automation to the chat its last one was in, once a person
-//! used that. The chat's provider is opened again first, with what the
-//! automation is defined to run with: the permission mode and model a person
-//! chose are for their own turns, and what they allowed for the rest of the
-//! session ends with its process.
+//! used that. It runs with what the automation is defined to run with: the
+//! permission mode and model a person chose are for their own turns, and so is
+//! what they allowed for the rest of the session.
+//!
+//! What they allowed ends only with the chat's process, which nobody can ask
+//! for it. So the provider is opened again, once nothing is under way there. But
+//! a command left running in the background can keep that from happening for
+//! hours, and Claude's goes on with what it was started with whatever the chat
+//! has after. So where a person is known to have allowed a Claude chat nothing
+//! that lasts, its process is [given back](as_defined) what the chat shows to be
+//! different, and goes on. Codex's agent can type into a terminal that it
+//! started under a person's permissions, so its chat is always opened again.
 use super::*;
 use crate::agent_execution::permission::allows_no_more;
+use crate::automations::{CHAT_AT_WORK, CHAT_RUNS_COMMAND};
 use crate::host::{
     chat::capacity::provider_retirement::{self, Parking},
-    model::{PutBack, RanWith},
+    model::{Did, PutBack, RanWith},
 };
 
 /// Why a run fails whose chat can't be put back. The next one starts a chat.
@@ -15,6 +24,18 @@ const NOT_PUT_BACK: &str = "You used this automation's chat, and it couldn't be 
 
 /// Why a run waits whose chat was opened for it. It is tried again there.
 const STILL_STARTING: &str = "The chat is still starting, so nothing was sent yet";
+
+/// Why a run waits whose chat has to be opened for it after all.
+const NOT_TAKEN_BACK: &str =
+    "The chat didn't go back to the automation's permissions, so nothing was sent yet";
+
+/// The mode of Claude's that an approved plan leaves again. What it is left for
+/// depends on the modes its process had before.
+const PLAN: &str = "plan";
+
+/// The mode of Claude's that a process has only where it was started in it, and
+/// of which one that was keeps something in any other.
+const BYPASS: &str = "bypassPermissions";
 
 /// What became of the process of a chat that a person used.
 pub(super) enum Ended {
@@ -89,14 +110,43 @@ pub(super) fn before_use(
     })
 }
 
+/// What a person does in a chat with `request`, which directs its agent.
+/// Anything that isn't known to leave no permission behind may.
+pub(super) fn did(request: &ClientRequest) -> Did {
+    let (ClientRequest::ChatCommand { command, .. } | ClientRequest::ChatDeliver { command, .. }) =
+        request
+    else {
+        return Did::Allowed;
+    };
+    match command {
+        // The provider takes it for a command of its own, as the adapter does.
+        Command::Prompt { text, .. } if text.trim_start().starts_with('/') => Did::Allowed,
+        Command::Prompt { .. }
+        | Command::Interrupt
+        | Command::StopSubagent { .. }
+        | Command::RemoveQueued { .. }
+        | Command::StartQueued { .. }
+        | Command::SendQueuedNow
+        | Command::SetInterruptMode { .. }
+        | Command::Compact
+        | Command::RevisePlan { .. } => Did::Wrote,
+        // The process may have to be started in it, and keeps some of it then.
+        Command::SetPermissionMode { mode } if mode == BYPASS => Did::Allowed,
+        Command::SetPermissionMode { .. } => Did::SetMode,
+        Command::SetModel { .. } | Command::SetFastMode { .. } => Did::Set,
+        _ => Did::Allowed,
+    }
+}
+
 /// A person is about to allow or set something in the chat of `agent`, which
-/// stays with its automation. `before` is what it ran with before they first
-/// did, where that was read already. The caller holds the agent's gate, and
-/// neither the host nor the registry.
+/// stays with its automation, as `did` says. `before` is what it ran with before
+/// they first did, where that was read already. The caller holds the agent's
+/// gate, and neither the host nor the registry.
 pub(in crate::host) fn note_use(
     host: &SharedHost,
     registry: &SharedRegistry,
     agent: &Agent,
+    did: Did,
     before: Option<RanWith>,
 ) -> Result<(), String> {
     let before = match before {
@@ -106,7 +156,7 @@ pub(in crate::host) fn note_use(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .note_person_use(agent.id, &before, now())
+        .note_person_use(agent.id, did, &before, now())
 }
 
 /// As [`note_use`], for an answer given from outside the conversation `chat`.
@@ -128,7 +178,9 @@ pub(in crate::host) fn note_answer(host: &SharedHost, chat: TerminalId) -> Resul
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     // Read under the gate: an adoption may have moved the agent since.
     match agent()? {
-        Some(agent) if agent.id == bound.id => note_use(host, &registry, &agent, None),
+        Some(agent) if agent.id == bound.id => {
+            note_use(host, &registry, &agent, Did::Allowed, None)
+        }
         _ => Ok(()),
     }
 }
@@ -150,6 +202,129 @@ pub(in crate::host) fn is_at_work(host: &SharedHost, agent: &Agent) -> bool {
     hosted_chat(agent)
         .and_then(|session| live_chat(host, session))
         .is_some_and(|handle| !handle.is_idle())
+}
+
+/// What in the chat of `agent` a run waits for that has to have its process
+/// started again. The caller holds neither the host nor the registry.
+pub(super) fn waits_for(host: &SharedHost, agent: &Agent) -> &'static str {
+    let only_runs_a_command = hosted_chat(agent)
+        .and_then(|session| live_chat(host, session))
+        .is_some_and(|handle| {
+            handle.is_idle()
+                && handle.background_subagents().is_empty()
+                && !handle.background_commands().is_empty()
+        });
+    if only_runs_a_command {
+        CHAT_RUNS_COMMAND
+    } else {
+        CHAT_AT_WORK
+    }
+}
+
+/// Has the chat of `agent` go on in the process it has for `run`, `with` what
+/// its automation is defined to run with, where that leaves nothing of what a
+/// person did there. What its last turn left running goes on. Whether it does;
+/// if not, its process has to be started again. The caller holds the agent's
+/// start gate and shared control admission, and neither the host nor the
+/// registry.
+///
+/// This gives back the model, effort and speed. The permission mode is given
+/// back by [`confirm`], right before the run is sent.
+pub(super) fn as_defined(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+    source: &chat::Session,
+    run: RunId,
+    with: &PutBack,
+) -> Result<bool, String> {
+    let PutBack::To(with) = with else {
+        return Ok(false);
+    };
+    let (crate::agent::Provider::Claude, Some(mode)) =
+        (agent.spec.provider, with.permission_mode.as_deref())
+    else {
+        return Ok(false);
+    };
+    let Some(handle) = live_chat(host, source) else {
+        return Ok(false);
+    };
+    // A person who does something meanwhile does it before this or after.
+    let gate = agent_gate(host, agent.id);
+    let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let did = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .person_did_in_kept_chat(agent)?;
+    let changed = match did {
+        Some(Did::SetMode | Did::Set) if same_mode(mode, PLAN) => return Ok(false),
+        Some(Did::Wrote | Did::SetMode) => false,
+        Some(Did::Set) => true,
+        Some(Did::Allowed) | None => return Ok(false),
+    };
+    #[cfg(target_os = "linux")]
+    if ownership::deferred_use(&host.lock().unwrap_or_else(|p| p.into_inner()), source.id) {
+        return Ok(false);
+    }
+    // What the person chose last is noted before the other takes its place.
+    continuation::last_look(host, source.id);
+    let conversation = continuation::conversation(host, source);
+    let modes = host.services().owed_modes();
+    let Some(_held) = modes.hold(&conversation, SETTLING) else {
+        return Ok(false);
+    };
+    if !provider_retirement::rests_for_run(host, registry, agent.id, source)?
+        || !takes_mode(&handle, modes.kept(&conversation), mode)
+    {
+        return Ok(false);
+    }
+    if changed && let Err(error) = settings::give_back(&handle, agent.spec.provider, with) {
+        tracing::info!(agent = %agent.id, error = %error.message, "an automation's chat doesn't take its model back as it is");
+        start_again(registry, agent)?;
+        return Ok(false);
+    }
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .open_chat_as_defined(agent.id, run, with)?;
+    owed_modes::owe(host, &conversation, Some(mode))?;
+    Ok(true)
+}
+
+/// Whether the process of `handle` can go over to `mode`, if it isn't in that,
+/// and then has nothing left of the one it had. `chosen` is one that a person
+/// chose, which the process may not show yet.
+fn takes_mode(handle: &chat::runtime::Handle, chosen: Option<String>, mode: &str) -> bool {
+    let (Some(now), next) = handle.permission_modes() else {
+        return false;
+    };
+    let has = || {
+        [Some(&now), next.as_ref(), chosen.as_ref()]
+            .into_iter()
+            .flatten()
+    };
+    has().all(|has| same_mode(has, mode))
+        || !same_mode(mode, BYPASS) && !has().any(|has| same_mode(has, BYPASS))
+}
+
+fn same_mode(one: &str, other: &str) -> bool {
+    crate::chat::permission_mode::same_mode(crate::agent::Provider::Claude, one, other)
+}
+
+/// Has the next try of a run start the process of the chat of `agent` again, if
+/// it was to go on in the one it has, which didn't take back what a person
+/// changed. Whether that is so. The caller holds the agent's gate, and neither
+/// the host nor the registry.
+fn start_again(registry: &SharedRegistry, agent: &Agent) -> Result<bool, String> {
+    let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    match store.person_did_in_kept_chat(agent)? {
+        Some(did) if did < Did::Allowed => {
+            // What it ran with is known since they first did something.
+            store.note_person_use(agent.id, Did::Allowed, &RanWith::default(), now())?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Ends the process of the chat of `agent` once nothing is under way there. The
@@ -212,8 +387,8 @@ pub(super) fn reopen(
 
 /// Refuses a run its turn in `session` unless the chat has the permissions of
 /// `with`, or less, which its process says once it has started. A Codex thread
-/// keeps its model, so that is given back first, each time it is tried. The caller holds the agent's gate, so nobody changes them
-/// before the run is sent.
+/// keeps its model, so that is given back first, each time it is tried. The
+/// caller holds the agent's gate, so nobody changes them before the run is sent.
 pub(super) fn confirm(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -235,7 +410,7 @@ pub(super) fn confirm(
             std::thread::sleep(Duration::from_millis(20));
         }
         if let PutBack::To(with) = with
-            // Claude takes its model as it starts.
+            // Claude has its model by now: see `as_defined` and `reopen`.
             && agent.spec.provider == crate::agent::Provider::Codex
             && let Err(error) = settings::put_back(host, session, with)
         {
@@ -246,21 +421,39 @@ pub(super) fn confirm(
             give_away(host, registry, agent.id)?;
             return Err(NOT_PUT_BACK.into());
         }
-        continuation::restored(host, session.id, handle, until, until, false).map_err(
-            |rejection| match rejection {
-                Rejection::Refused(error) | Rejection::Unacknowledged(error) => error,
-            },
-        )?;
+        if let Err(Rejection::Refused(error) | Rejection::Unacknowledged(error)) =
+            continuation::restored(host, session.id, handle, until, until, false)
+        {
+            start_again(registry, agent)?;
+            return Err(error);
+        }
+    }
+    // A person can use a chat that was just found after a restart before its
+    // agent's record can say so.
+    #[cfg(target_os = "linux")]
+    if ownership::deferred_use(&host.lock().unwrap_or_else(|p| p.into_inner()), session.id) {
+        return Err(CHAT_AT_WORK.into());
     }
     let (now, next) = handle.permission_modes();
     let within = wanted.zip(now.as_deref()).is_some_and(|(wanted, now)| {
         let within = |mode| allows_no_more(agent.spec.provider, wanted, mode);
         within(now) && next.as_deref().is_none_or(within)
     });
-    if within {
+    // A process that was to take a wider mode back and has less is opened anew.
+    let has_less = agent.spec.provider == crate::agent::Provider::Claude
+        && wanted
+            .zip(now.as_deref())
+            .is_some_and(|(wanted, now)| !same_mode(wanted, now));
+    if within && !has_less {
         return Ok(());
     }
     tracing::warn!(agent = %agent.id, ?wanted, ?now, ?next, "an automation's chat has other permissions than its run");
+    if start_again(registry, agent)? {
+        return Err(NOT_TAKEN_BACK.into());
+    }
+    if within {
+        return Ok(());
+    }
     give_away(host, registry, agent.id)?;
     Err(NOT_PUT_BACK.into())
 }

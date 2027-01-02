@@ -678,6 +678,170 @@ fn fts5_trigram_search_matches_full_scan_and_handles_fallbacks() {
 }
 
 #[test]
+fn batched_transcript_and_passage_loading_matches_full_scan_and_wipes_rewrites() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let mut paths = Vec::new();
+    for number in 0..15 {
+        let path = folder.join(format!("{}.jsonl", id(number)));
+        let records = match number % 4 {
+            0 => vec![
+                asks(&format!("alpha beta together in chat {number}")),
+                answers("ordinary reply"),
+            ],
+            1 => vec![
+                asks(&format!("first alpha secret-{number:02}-token")),
+                answers("second beta across turns"),
+            ],
+            2 => vec![asks(&format!("only alpha appears in chat {number}"))],
+            _ => vec![asks("completely unrelated conversation")],
+        };
+        std::fs::write(&path, lines(&records)).unwrap();
+        paths.push(path);
+    }
+    let accounts = [claude];
+    assert_eq!(read(&store, &accounts, STRETCH), 15);
+
+    let deadline = Instant::now() + Duration::from_secs(600);
+    for query in ["alpha beta", "alpha", "beta", "secret-05-token"] {
+        let parsed = Query::new(query);
+        let (indexed, indexed_whole) = store::search(&store, &parsed, deadline).unwrap();
+        let (scanned, scanned_whole) = store::search_full_scan(&store, &parsed, deadline).unwrap();
+        assert_eq!(indexed_whole, scanned_whole, "query={query:?}");
+        assert_eq!(indexed, scanned, "query={query:?}");
+    }
+
+    // Rewrite multiple transcripts in one Store session (exercising repeated
+    // `stretch.anew` incremental FTS5 merges + deferred optimize on drop) and
+    // confirm every replaced secret is purged from both `.sqlite3` and `-wal`.
+    let later = std::time::SystemTime::now() + Duration::from_secs(2);
+    for idx in [1_usize, 5, 9] {
+        let path = &paths[idx];
+        std::fs::write(path, lines(&[asks("sanitized replacement content")])).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+    }
+    assert_eq!(read(&store, &accounts, STRETCH), 3);
+    for secret in ["secret-01-token", "secret-05-token", "secret-09-token"] {
+        assert!(found(&store, secret).is_empty(), "still indexed: {secret}");
+        assert!(!holds(&store, secret), "still on disk: {secret}");
+    }
+    assert_eq!(found(&store, "sanitized replacement").len(), 3);
+}
+
+/// Reading what is left can take minutes more, so what a transcript no longer
+/// says doesn't wait for that.
+#[test]
+fn a_rewritten_transcript_is_erased_when_it_is_read_and_not_with_the_last_one() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let write = |number: usize, said: &str| {
+        let path = folder.join(format!("{}.jsonl", id(number)));
+        std::fs::write(&path, lines(&[asks(said), answers("reply")])).unwrap();
+    };
+    for number in 0..3 {
+        write(number, &format!("quokka-{number}-secret"));
+    }
+    let accounts = [claude];
+    assert_eq!(read(&store, &accounts, STRETCH), 3);
+    for number in 0..3 {
+        write(number, &format!("the sanitized words of {number}"));
+    }
+
+    let cancel = AtomicBool::new(false);
+    let mut open = Store::open(&store).unwrap();
+    let (left, _) = look_over(&mut open, &accounts, &cancel).unwrap();
+    assert_eq!(left.len(), 3);
+    let kept = || (0..3).filter(|number| holds(&store, &format!("quokka-{number}-secret")));
+    for read in 1..=3 {
+        assert_eq!(
+            read_on(&mut open, &left[read - 1], STRETCH, &cancel).unwrap(),
+            Reached::End
+        );
+        assert_eq!(kept().count(), 3 - read);
+        if read == 1 {
+            // Its trigrams went too, as nothing was written anew before.
+            let marker: i32 = rusqlite::Connection::open(&store)
+                .unwrap()
+                .query_row("PRAGMA application_id", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(marker, 0);
+        }
+    }
+}
+
+#[test]
+fn crash_before_wipe_rest_persists_fts_optimize_marker_until_next_open() {
+    let root = tempfile::tempdir().unwrap();
+    let store_path = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let path = folder.join(format!("{}.jsonl", id(0)));
+    std::fs::write(
+        &path,
+        lines(&[asks("crash-durable-secret-token"), answers("reply")]),
+    )
+    .unwrap();
+    let accounts = [claude];
+    assert_eq!(read(&store_path, &accounts, STRETCH), 1);
+    assert_eq!(found(&store_path, "crash-durable-secret-token"), [id(0)]);
+
+    // Rewrite the transcript in place and read the first stretch of it, then
+    // simulate a crash before its end is reached via `simulate_crash`.
+    let later = std::time::SystemTime::now() + Duration::from_secs(2);
+    std::fs::write(
+        &path,
+        lines(&[asks("replaced after crash"), answers("reply")]),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    {
+        let mut open = Store::open(&store_path).unwrap();
+        let (left, _) = look_over(&mut open, &accounts, &cancel).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            read_on(&mut open, &left[0], 1, &cancel).unwrap(),
+            Reached::More
+        );
+        // `application_id` must be non-zero on disk before `wipe_rest` runs.
+        let marker: i32 = rusqlite::Connection::open(&store_path)
+            .unwrap()
+            .query_row("PRAGMA application_id", [], |row| row.get(0))
+            .unwrap();
+        assert_ne!(marker, 0, "pending FTS optimize marker must be persisted");
+        // Simulate abrupt process exit skipping `wipe_rest` without leaking the FD.
+        open.simulate_crash();
+    }
+
+    // Reopening the store picks up the persisted marker; `wipe_rest` runs
+    // full FTS5 optimize, clears `application_id`, and truncates the WAL so
+    // the deleted secret is erased from disk.
+    let mut reopened = Store::open(&store_path).unwrap();
+    reopened.wipe_rest().unwrap();
+    drop(reopened);
+
+    let marker_after: i32 = rusqlite::Connection::open(&store_path)
+        .unwrap()
+        .query_row("PRAGMA application_id", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(marker_after, 0);
+    assert!(found(&store_path, "crash-durable-secret-token").is_empty());
+    assert!(!holds(&store_path, "crash-durable-secret-token"));
+    assert_eq!(found(&store_path, "replaced after crash"), [id(0)]);
+}
+
+#[test]
 #[ignore = "measurement benchmark for FTS5 trigram vs full-table scan across 2,000 conversations"]
 fn measure_fts5_vs_full_scan_two_thousand_conversations() {
     const CONVERSATIONS: usize = 2_000;

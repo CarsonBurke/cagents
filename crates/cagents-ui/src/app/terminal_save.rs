@@ -290,6 +290,11 @@ impl Cagents {
         })
     }
 
+    /// Whether `card`'s started terminal couldn't be saved.
+    pub(super) fn terminal_save_failed(&self, card: CardId) -> bool {
+        self.terminal_save.entries.contains_key(&card)
+    }
+
     pub(super) fn record_terminal_save_failure(
         &mut self,
         raised: Raised,

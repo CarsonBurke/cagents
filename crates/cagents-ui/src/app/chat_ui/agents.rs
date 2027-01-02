@@ -135,14 +135,13 @@ fn state_mark<'a>(state: Icon) -> Option<Element<'a, Message>> {
     })
 }
 
-/// The chevron of a row that shows or hides others, under the states that
-/// end theirs.
+/// The chevron of a row that shows or hides others, ending under those of the
+/// sections' headings.
 pub(super) fn end_chevron<'a>(icon: Icon) -> Element<'a, Message> {
     widget::container(crate::ui_controls::passive_icon(
         icon,
         design::COMPACT_ICON_SIZE,
     ))
-    .center_x(Length::Fixed(design::list::ICON))
     .center_y(Length::Fill)
     .into()
 }
@@ -1372,9 +1371,6 @@ impl Runtime {
             }
         }
         let list = crate::interaction::keyed_list_rows_with_spacing(children, space::XXS);
-        let list = widget::container(list)
-            .padding(design::list::scroll_padding(space::XS))
-            .width(Length::Fill);
         crate::interaction::hover_region(list, self.agents_hold.is_some(), move |over| {
             action(Action::AgentsHover(target, over))
         })

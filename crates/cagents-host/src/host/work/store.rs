@@ -134,7 +134,9 @@ impl Store {
             .execute_batch(
                 "PRAGMA busy_timeout=1000;
                  PRAGMA journal_mode=WAL;
-                 PRAGMA synchronous=NORMAL;",
+                 PRAGMA synchronous=NORMAL;
+                 PRAGMA temp_store=MEMORY;
+                 PRAGMA cache_size=-16000;",
             )
             .map_err(failed)?;
         if version != SCHEMA_VERSION

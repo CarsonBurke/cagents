@@ -105,7 +105,7 @@ whether anything was cut off, both commands say so (`data.stopped_unknown`).
 In a terminal you opened you can also act on an agent you didn't start, one that
 another agent or an automation did, or that a person took over: `agent status`,
 `requests`, `answer`, `interrupt` and `close` take its ID, which
-`cagents automation run` and `cagents work steward` give while a run waits for
+`cagents bot run` and `cagents work steward` give while a run waits for
 you. They also take the session ID `cagents ls --all` lists, of an agent or of a
 chat a person started. An agent with Full approvals can do the same from its
 session, read when it runs the command. One with limited approvals, or on a
@@ -117,7 +117,7 @@ which session, in its `status`. An interrupt withdraws the prompts waiting for t
 agent only for its owner; for anyone else they stay, and the first of them runs
 next. Interrupting an automation's run cancels it, and the automation starts
 again when it is next due. If its run waits and hasn't started, use
-`cagents automation cancel`. A chat no agent record is of has no runs: its
+`cagents bot cancel`. A chat no agent record is of has no runs: its
 `status` is its line in `cagents ls` and what it waits on.
 
 An agent with Full approvals can answer so that an agent it didn't start may do
@@ -290,9 +290,9 @@ report the current activity alongside the saved run. Their JSON includes a
 
 `wait` without a handle is for every agent of yours that is working, queued or waiting for input. It returns once every handle has settled or is waiting for input, or with `--any` once one has. An agent handle waits for its standing run and checks the live turn. An explicit run ID waits for that run's recorded outcome. `--wait` on spawn or send does the same for the run just accepted. Both are bounded by `--timeout` seconds (60 by default) and report the last known state when it passes; a waiting run is polled until then, so one answered meanwhile is not reported stale.
 
-Waiting commands outlast the background service. When an update, a crash, a lost device link or `cagents daemon restart` interrupts the connection, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` retry reconnecting up to their timeout and re-read the real state if the connection returns. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol. If the connection is not regained before `--timeout`, the wait fails with a connection error (exit **1**, `error.kind = "connection"`) instead of reporting a stale exit-**3** timeout; `agent wait` includes the last known state in the error message. `send`, `ask` and `reply` also look for the service that takes over, for 90 seconds, and leave their message once even if the first had already kept it. Where that can't be told, as with an older service, the error says the message may or may not have been sent. `agent spawn`, `agent send` and `command run`, `create` and `edit` in a session look for it as long, and their key does the work once.
+Waiting commands outlast the background service. When an update, a crash, a lost device link or `cagents daemon restart` interrupts the connection, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `bot propose --wait`, `bot proposal --wait`, `terminal wait` and `transcript --follow` retry reconnecting up to their timeout and re-read the real state if the connection returns. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol. If the connection is not regained before `--timeout`, the wait fails with a connection error (exit **1**, `error.kind = "connection"`) instead of reporting a stale exit-**3** timeout; `agent wait` includes the last known state in the error message. `send`, `ask` and `reply` also look for the service that takes over, for 90 seconds, and leave their message once even if the first had already kept it. Where that can't be told, as with an older service, the error says the message may or may not have been sent. `agent spawn`, `agent send` and `command run`, `create` and `edit` in a session look for it as long, and their key does the work once.
 
-Waiting commands use exit code **0** for success, **3** for timeout (when the service is reachable and the work has not settled by `--timeout`), **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. `send` exits **6** where it sent nothing because waking the recipient is costly ([Messages](#messages-between-sessions)). This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `automation run-now` exits 4 only when the run it answers with has already failed, been cancelled or been interrupted, since it doesn't wait for the run to end ([Automations](#automations)). Non-wait commands exit **3** when their request or `daemon stop` deadline runs out; connection failures and other errors exit **1** and usage errors **2**. `ask`, `reply --wait`, `inbox --wait`, `compact --wait` and `terminal wait` return 3 as well when their time runs out while the service is reachable, and so do `ask` and `reply --wait` when nobody can answer yet. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
+Waiting commands use exit code **0** for success, **3** for timeout (when the service is reachable and the work has not settled by `--timeout`), **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. `send` exits **6** where it sent nothing because waking the recipient is costly ([Messages](#messages-between-sessions)). This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `bot propose --wait` / `bot proposal --wait` (pending at the deadline is 3; declined is 4). `bot run-now` exits 4 only when the run it answers with has already failed, been cancelled or been interrupted, since it doesn't wait for the run to end ([Automations](#automations)). Non-wait commands exit **3** when their request or `daemon stop` deadline runs out; connection failures and other errors exit **1** and usage errors **2**. `ask`, `reply --wait`, `inbox --wait`, `compact --wait` and `terminal wait` return 3 as well when their time runs out while the service is reachable, and so do `ask` and `reply --wait` when nobody can answer yet. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
 
 `requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. When the daemon knows when a request was first observed, human output shows how long it has been waiting (for example, `(waiting 12 min)` in `agent requests` and `needs (waiting 12 min): …` in `cagents ls`) and `--json` includes an optional `asked_at_ms` field (Unix milliseconds), omitted when unavailable. It offers an agent only the answers that would be accepted from it, and the request's description ends with why others are missing and what to do instead. A person sees them all. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run and withdraws, unsent, the prompts its owner left waiting behind it, naming them; messages other sessions sent stay, and the earliest runs next. With `--json` these are `data.withdrawn` and `data.next`, run IDs that a daemon older than the command leaves out. An owner's `answer` and `interrupt` work only while the agent's latest run is active, except that it may still decline a request that run left waiting. They don't count as a person taking the agent over, so it stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. Such an agent may give any answer the request offers, also one that lasts past it, such as **Allow in this chat** or **Always allow**. A request that Codex marks as one a person has to decide it may only refuse. A session of a linked computer gives none that is kept for later chats here. Any other agent may only refuse a tool request, for that request alone, and approves a plan only into a mode it could start its child in. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that an agent that is asked itself may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, an agent that owns it is refused both: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
 
@@ -411,7 +411,7 @@ With `--json`, `error.details` has `running`, `limit`, `retryable: true`, `yours
 
 `cagents agent close --interrupted` closes every open agent of yours whose interrupted run nobody has continued, freeing any slot it holds.
 
-An automation's run waits in its own way. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing the automation, or closing its project, skips the firing, and resuming the automation doesn't bring it back. A firing you requested while the automation was paused keeps waiting, also when you resume it.
+An automation's run waits in its own way. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents bot cancel` ends the wait. Pausing the automation, or closing its project, skips the firing, and resuming the automation doesn't bring it back. A firing you requested while the automation was paused keeps waiting, also when you resume it.
 
 Nobody needs to set the limit. To have another, write `total = 64`, from 1 to 256, in `agent-concurrency.toml` in the configuration directory. The daemon reads the file again at its next submission after it changes. Deleting the file returns to the limit chosen for the computer. The daemon applies that at a submission at least 2 seconds after the first one that found the file gone, since an editor that replaces the file leaves it missing for a moment. If the file is invalid, unreadable or empty, as while an editor rewrites it, the last valid limit stays in effect, or 32 if the daemon started with the file like that, and it logs a warning. As with the other configuration files, the daemon does not follow a symbolic link in its path. Earlier versions also limited each caller; a `per_caller` left in the file is ignored.
 
@@ -496,16 +496,16 @@ SESSION   PROVIDER  STATE    ACCOUNT   CONTEXT
 7c0fba49  claude    idle     work      "Fix flaky login test"; active 14 hr ago; cache cold (160k tokens); .worktrees/fix
 3e81d0aa  claude    idle               "Port the parser"; active 5 min ago; my agent 51c3e8a2, run succeeded
 +14 more chats and terminals (idle 12, exited 2)
-(project cagents at ~/src/cagents; claude on system unless a row names another)
+(project cagents at ~/src/cagents; claude on its own login unless a row names another)
 
-ACCOUNT   LEFT          RESETS
-work      6% of Weekly  in 3 days
+PROVIDER  ACCOUNT  LEFT          RESETS
+claude    work     6% of Weekly  in 3 days
 hint: `cagents ls --limit 0` lists them all; `cagents transcript SESSION` reads one;
       `cagents send SESSION MESSAGE` messages one; `cagents work show 123` says who holds pull request 123;
       `cagents ls --all` lists every project; `cagents account list` shows what is left of every account
 ```
 
-A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix, and the `terminal` commands do for a plain shell. A prefix that has come to fit several is refused, naming each. A shell, a terminal where no agent has been observed, has no state, so its STATE reads `-` unless it has exited. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. An account that needs attention is listed once, below the rows, with what is left of it: one a listed row is limited on, or whose reading says it is limited, running low or signed out. A stale reading alone lists none; `cagents account list` shows every account. A row names its account only where that account is in this list or isn't the one most of its provider's rows use, which the line below the rows names. A row without room for everything keeps its title, when it was last active and `cache cold`, and shortens why the chat stopped or waits. An account is named by its label, without characters that show nothing and cut to 24 columns, or else by its key, shortened as IDs are. A label that would read as another account's name keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.
+A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix, and the `terminal` commands do for a plain shell. A prefix that has come to fit several is refused, naming each. A shell, a terminal where no agent has been observed, has no state, so its STATE reads `-` unless it has exited. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. An account that needs attention is listed once, below the rows, with what is left of it: one a listed row is limited on, or whose reading says it is limited, running low or signed out. A stale reading alone lists none; `cagents account list` shows every account. A row names its account only where that account is in this list or isn't the one most of its provider's rows use, which the line below the rows names. A row without room for everything keeps its title, when it was last active and `cache cold`, and shortens why the chat stopped or waits. An account is named by its label or email, without characters that show nothing and cut to 24 columns, or else as its provider's `own login` or by its key, shortened as IDs are. A label that would read as another account of the same provider keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.
 
 A cold cache means a message may make the provider read the whole context again. The row shows `cache cold` once at least 10,000 tokens would be read again. If the provider gives no cache estimate, the listing counts an hour from the later of the chat's last activity and the pending request shown in the row. In `--json`, `cache.basis` then reads `guessed`. A chat waiting for background work gets no guess.
 
@@ -1195,7 +1195,7 @@ a wrong repository name's form.
 
 ### Automations
 
-`cagents automation list`, `history` and `audit` read 20 rows, or 50 with
+`cagents bot list`, `history` and `audit` read 20 rows, or 50 with
 `--json`, unless given `--limit`, and a page with more after it
 ends with the command that lists the next one: History's `next` is the paired
 `--before-ms` and `--before-id` cursor, and a full `list` page continues with
@@ -1228,11 +1228,11 @@ this shape (the repository must already be open):
 }
 ```
 
-`automation create` and `automation propose` fill in what a definition leaves
+`bot create` and `bot propose` fill in what a definition leaves
 out: `target` is the folder they run in, or the one of `repository` and
 `directory` that is named; `surface` is `"Chat"` and `session_mode` is
 `"fresh"`. Their `--help` shows the shortest definition. With `--device`, name
-the target. `automation edit` replaces the saved definition, so it fills in nothing. A field
+the target. `bot edit` replaces the saved definition, so it fills in nothing. A field
 automations don't have is refused, as in a saved command.
 
 With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
@@ -1259,31 +1259,31 @@ default, or name a level the model offers, such as `"low"`. The app's
 **Reasoning effort** picker lists the levels of the chosen model.
 
 An omitted or `null` `account` is **Auto**: each run's account is chosen as it
-starts. `cagents automation run` says which account a run went to and why. Name
-an account to keep every run on it. `cagents automation show` prints both
+starts. `cagents bot run` says which account a run went to and why. Name
+an account to keep every run on it. `cagents bot show` prints both
 `revision` and `execution revision` in text, and with `--json` lists
 `"account_chosen": true`. An automation saved before Auto was offered lacks it.
 Editing one leaves it so while the definition names the same account; add
 `"account_chosen": true` to keep every run there.
 
-`cagents automation run-now` answers once the firing is accepted and does not
+`cagents bot run-now` answers once the firing is accepted and does not
 wait for it to end. It exits 0 when the firing is accepted, active, finished, or
 skipped, and exits 4 (with `data.outcome: "failed"` in `--json`) when the firing
 is already `failed`, `interrupted`, or `cancelled`: it could not start, or a retry
 with the same `--request-id` finds it ended so. A firing that fails later still
-exits 0; `cagents automation run FIRING_ID`, with `data.firing.id`, shows how it
+exits 0; `cagents bot run FIRING_ID`, with `data.firing.id`, shows how it
 ended. For an automation that answers permission prompts there is no firing to
 name yet: it takes the prompts waiting now, and `data.answering` says, as for
-`automation session`, what each session's prompts are waiting for. It fails while
+`bot session`, what each session's prompts are waiting for. It fails while
 the automation is paused or no prompt it can answer waits.
 
 A proposal's defaults are resolved when the request is prepared, and approval
 verifies the account, where one is named, the directory and the channel again.
 Reusing a request ID returns the same definition and receipt; use a new ID for
-changed settings. After a wait ends, `cagents automation proposal UUID --wait`
+changed settings. After a wait ends, `cagents bot proposal UUID --wait`
 resumes reading that chat's request.
 
-`cagents automation export` prints a [shared file](user-guide.md#share-automations-as-a-file),
+`cagents bot export` prints a [shared file](user-guide.md#share-automations-as-a-file),
 which `import` reads back; `--json` has it as `data.file`, and with `--output`
 `data.exported` lists the IDs written. What to know of the file before sharing it
 goes to standard error when the file itself is the output. `data.failed` has the
@@ -1295,7 +1295,7 @@ if any failed. Repeat it with that `--request-id` and the unchanged file to add
 only what is missing; `data.imported_before` has the `name` of each the person has
 since `changed` or `removed`, which is left as it is.
 
-`cagents automation audit` returns one receipt for each committed change:
+`cagents bot audit` returns one receipt for each committed change:
 
 Each receipt identifies its exact revision, time, cause and actor class; these
 classes describe an admitted user management request or a system operation,

@@ -80,6 +80,9 @@ pub(super) fn measure_tab_title(title: &str) -> f32 {
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) hovered_tab: Option<CardId>,
+    /// Which tab a menu is about. The strip is built once and kept, so its
+    /// tabs only say whose menu it is, and the header around them builds it.
+    tab_menu: crate::interaction::MenuSubject<CardId>,
     /// Where `hovered_tab` sits in the strip, so the tab that takes its
     /// place under the pointer when it closes can be hovered in its stead.
     hovered_slot: Option<usize>,
@@ -334,10 +337,13 @@ impl Popup {
         matches!(self, Self::Device | Self::Phone | Self::Accounts(_))
     }
 
-    /// Whether the popup's body scrolls as a whole, in a
+    /// Whether the popup's body, or a list in it, scrolls in a
     /// [`crate::ui_controls::scrolling_popover`]'s frame.
     pub(super) fn scrolls(self) -> bool {
-        matches!(self, Self::Phone | Self::Accounts(_))
+        matches!(
+            self,
+            Self::Notices | Self::Device | Self::Phone | Self::Accounts(_)
+        )
     }
 
     /// Whether plain Up and Down arrows step through the popup's controls
@@ -421,6 +427,8 @@ pub enum Action {
     CloseToRight(CardId),
     Clone(CardId),
     CopyPath(CardId),
+    /// Goes to a pane, then does this to it.
+    InPane(super::pane_actions::OnPane),
     /// Copies a command a notice names.
     CopyCommand(String),
     Reveal(CardId),
@@ -465,31 +473,6 @@ pub(super) enum RenameDraft {
     Named,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PaneMenuCommand {
-    Rename,
-    Clone,
-    CopyPath,
-    Reveal,
-    CloseOthers,
-    CloseToRight,
-    Close,
-    EndChat,
-    Switch,
-    Fork(chat_ui::Target),
-    ReviewChanges(chat_ui::Target),
-    MoveTo(crate::model::ChannelId),
-    MoveToChannel,
-    MoveToAnotherProject,
-    MoveBack(crate::model::ProjectId),
-    PickSlotPane,
-    OpenInChannel,
-    RemoveFromWorkspace,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PaneMenu(CardId, PaneMenuCommand);
-
 /// Where a chat is listed beside others.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum ChatPlace {
@@ -508,88 +491,6 @@ fn untitled_card_title(kind: &CardKind) -> &'static str {
     }
 }
 
-/// The shortcuts a tab's menu names: those that act on the pane, which only
-/// the focused one, `focused`, has, and that the pane leaves to the
-/// application, as a terminal doesn't leave the keys shells use.
-///
-/// In the workspace, the close shortcut takes the pane's slot away.
-fn pane_menu_bindings(
-    id: CardId,
-    focused: Option<workspace_widget::FocusedPane>,
-    workspace_slot: bool,
-    shortcuts: &crate::settings::KeyboardShortcuts,
-) -> HashMap<widget::menu::KeyBind, PaneMenu> {
-    use workspace_widget::GlobalShortcut;
-    let Some(focused) = focused else {
-        return HashMap::new();
-    };
-    let close = if workspace_slot {
-        PaneMenuCommand::RemoveFromWorkspace
-    } else {
-        PaneMenuCommand::Close
-    };
-    let keys = [
-        (GlobalShortcut::RenamePane, PaneMenuCommand::Rename),
-        (GlobalShortcut::ClonePane, PaneMenuCommand::Clone),
-        (GlobalShortcut::CloseFocusedCard, close),
-    ]
-    .map(|(action, command)| {
-        (
-            workspace_widget::shortcut_keys_in(action, shortcuts, focused),
-            command,
-        )
-    });
-    crate::interaction::menu_shortcuts(
-        keys.iter()
-            .map(|(chords, command)| (&**chords, PaneMenu(id, *command))),
-    )
-}
-
-impl widget::menu::Action for PaneMenu {
-    type Message = Message;
-    fn message(&self) -> Message {
-        let id = self.0;
-        Message::ChromeUi(match self.1 {
-            PaneMenuCommand::Rename => Action::Rename(id),
-            PaneMenuCommand::Clone => Action::Clone(id),
-            PaneMenuCommand::CopyPath => Action::CopyPath(id),
-            PaneMenuCommand::Reveal => Action::Reveal(id),
-            PaneMenuCommand::CloseOthers => Action::CloseOthers(id),
-            PaneMenuCommand::CloseToRight => Action::CloseToRight(id),
-            PaneMenuCommand::Close => return Message::CloseCard(id),
-            PaneMenuCommand::EndChat => return Message::EndCard(id),
-            PaneMenuCommand::PickSlotPane => {
-                return Message::Slots(slots::Action::Pick(slots::Pick::Replace(id)));
-            }
-            PaneMenuCommand::OpenInChannel => {
-                return Message::Slots(slots::Action::OpenInChannel(id));
-            }
-            PaneMenuCommand::RemoveFromWorkspace => {
-                return Message::Slots(slots::Action::Remove(id));
-            }
-            PaneMenuCommand::Switch => return Message::ChatUi(chat_ui::Action::Switch(id)),
-            PaneMenuCommand::Fork(target) => {
-                return Message::ChatUi(chat_ui::Action::BranchPicker(target, true));
-            }
-            PaneMenuCommand::ReviewChanges(target) => {
-                return Message::ChatUi(chat_ui::Action::ChangesPicker(target, true));
-            }
-            PaneMenuCommand::MoveTo(channel) => {
-                return Message::MovePaneToChannel { card: id, channel };
-            }
-            PaneMenuCommand::MoveToChannel => {
-                return Message::Palette(palette_ui::Action::MovePane(id));
-            }
-            PaneMenuCommand::MoveToAnotherProject => {
-                return Message::Palette(palette_ui::Action::MovePaneElsewhere(id));
-            }
-            PaneMenuCommand::MoveBack(project) => {
-                return Message::MovePaneBack { card: id, project };
-            }
-        })
-    }
-}
-
 const NOTICES_CONTROL_ID: &str = "chrome.notices";
 /// The rename's controls, and how wide the rename is drawn.
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
@@ -597,13 +498,14 @@ const RENAME_CANCEL: &str = "chrome.rename.cancel";
 const RENAME_SUBMIT: &str = "chrome.rename.submit";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
-/// What Notices keeps free around its notices, beside the scrollbar's rail.
-pub(super) const NOTICES_LIST_PADDING: iced::Padding = iced::Padding {
-    top: 0.0,
-    right: 6.0,
-    bottom: 6.0,
-    left: 6.0,
-};
+/// How far Notices keeps its notices from its frame.
+const NOTICES_INSET: f32 = space::M;
+/// How tall Notices is before its notices scroll.
+pub(super) const NOTICES_CEILING: f32 = 418.0;
+/// How wide Notices draws each notice, so it is as wide as the update's
+/// popover beside it.
+pub(super) const NOTICES_WIDTH: f32 =
+    design::NOTICE_POPOVER_WIDTH - 2.0 * (NOTICES_INSET - space::XS);
 const NOTICES_CLOSE_ID: &str = "chrome.notices.close";
 const NOTICES_DISMISS_ALL_ID: &str = "chrome.notices.dismiss";
 
@@ -708,6 +610,10 @@ pub(super) fn notice_undo_id(id: u64) -> String {
     format!("chrome.notices.undo.{id}")
 }
 
+pub(super) fn notice_call_off_id(id: u64) -> String {
+    format!("chrome.notices.call-off.{id}")
+}
+
 pub(super) fn notice_why_missed_id(id: u64) -> String {
     format!("chrome.notices.why-missed.{id}")
 }
@@ -740,6 +646,638 @@ const TITLEBAR_OVERFLOW_CONTROL_ID: &str = "chrome.overflow.control";
 /// the compact close target without crowding out clicks to select the tab.
 /// The focused tab keeps its close control at every width.
 const COMPACT_HOVER_CLOSE_MIN_WIDTH: f32 = 84.0;
+
+/// Closed-popover shell matching [`Cagents::chrome_popover`] with `open == false`,
+/// usable inside pure retained subtrees without borrowing `&Cagents`.
+pub(super) fn closed_chrome_popover(
+    popup: Popup,
+    anchor: impl Into<Element<'static, Message>>,
+) -> Element<'static, Message> {
+    #[cfg(target_os = "linux")]
+    if super::chrome_popup::surfaces() {
+        return crate::ui_controls::surface_popover(anchor, None, popup.close());
+    }
+    let position = if popup.opens_above() {
+        widget::popover::Position::Top
+    } else {
+        widget::popover::Position::Bottom
+    };
+    if popup.scrolls() {
+        crate::ui_controls::scrolling_popover(anchor, None, position, popup.close())
+    } else {
+        crate::ui_controls::popover(anchor, None, position, popup.close())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the pure retained workspace chrome header builder ran.
+    static WORKSPACE_CHROME_HEADER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, PartialEq)]
+struct WorkspaceHeaderProps {
+    app_theme: settings::AppTheme,
+    system_is_dark: bool,
+    system_is_high_contrast: bool,
+    window_focused: bool,
+    is_maximized: bool,
+    window_corners_sharp: bool,
+    leading_controls: u32,
+    trailing_inset: u32,
+    close_window: Option<iced::window::Id>,
+    show_maximize: bool,
+    show_minimize: bool,
+    #[cfg(target_os = "linux")]
+    popup_surfaces: bool,
+    #[cfg(target_os = "linux")]
+    chrome_tip_hosts: bool,
+    tabs: std::rc::Rc<TabStripProps>,
+    workflow: WorkflowHeaderProps,
+}
+
+#[derive(Clone, PartialEq)]
+struct TabStripProps {
+    tabs_held: bool,
+    tabs_hold: Option<crate::interaction::hover_hold::HeldWidth<CardId>>,
+    natural_width: u32,
+    workspace_view_generation: u64,
+    reorder_enabled: bool,
+    modal_open: bool,
+    new_tab_tip: crate::interaction::RichTip<'static>,
+    menu: crate::interaction::MenuSubject<CardId>,
+    tabs: Vec<TabProps>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum OwnTabMark {
+    Bot(String),
+    Ceditor,
+    Provider(crate::agent::Provider),
+    Icon(Icon),
+}
+
+impl OwnTabMark {
+    fn view(&self) -> Element<'static, Message> {
+        match self {
+            Self::Bot(bot) => sidebar::bot_chip(bot, f32::from(design::ROW_ICON_SIZE), false),
+            Self::Ceditor => crate::ui_controls::ceditor_icon()
+                .icon()
+                .size(design::ROW_ICON_SIZE)
+                .into(),
+            Self::Provider(provider) => crate::ui_controls::provider_icon(*provider)
+                .icon()
+                .size(design::ROW_ICON_SIZE)
+                .into(),
+            Self::Icon(icon) => icon.handle().icon().size(design::ROW_ICON_SIZE).into(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TabSwitchProps {
+    icon_is_terminal: bool,
+    label: &'static str,
+    blocker: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TabProps {
+    id: CardId,
+    focused: bool,
+    hovered: bool,
+    focus_id: widget::Id,
+    tab_id: widget::Id,
+    close_id: widget::Id,
+    visible_title: String,
+    suffix: Option<String>,
+    status_mark: Option<TabMark>,
+    own_mark: OwnTabMark,
+    marked: sidebar::AttentionSummary,
+    accessible_name: String,
+    tooltip: String,
+    unsaid: String,
+    slot_mark: Option<(usize, bool)>,
+    works_in: bool,
+    stop_dictating: Option<chat_ui::Target>,
+    switch: Option<TabSwitchProps>,
+    close_label: String,
+    close_shortcut: Option<String>,
+    close_enabled: bool,
+    is_workspace_slot: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct SlotsControlProps {
+    shown: bool,
+    tip: crate::interaction::RichTip<'static>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SlotsAddProps {
+    compact: bool,
+    full: bool,
+    used: usize,
+    most: usize,
+}
+
+#[derive(Clone, PartialEq)]
+struct InspectorsControlProps {
+    open: bool,
+    tip: crate::interaction::RichTip<'static>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct NoticeControlProps {
+    severity: NoticeSeverity,
+    retiring_marker: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct WorkflowHeaderProps {
+    overflow_folded: bool,
+    modal_open: bool,
+    reviews_waiting: usize,
+    slots_control: Option<SlotsControlProps>,
+    slots_add_control: Option<SlotsAddProps>,
+    inspectors_control: Option<InspectorsControlProps>,
+    commands_selected: bool,
+    commands_tip: crate::interaction::RichTip<'static>,
+    candidates_selected: bool,
+    candidates_tip: crate::interaction::RichTip<'static>,
+    notice_control: Option<NoticeControlProps>,
+    update_control: Option<super::update_ui::UpdateButtonProps>,
+}
+
+fn build_retained_tab(
+    tab: &TabProps,
+    width: f32,
+    menu: &crate::interaction::MenuSubject<CardId>,
+) -> Element<'static, Message> {
+    let id = tab.id;
+    let focused = tab.focused;
+    let compact = width < design::TAB_MIN_WIDTH;
+    let resolved_status_mark = tab
+        .status_mark
+        .filter(|mark| !(compact && tab.marked.pages != 0 && *mark == TabMark::Spinner));
+    let mark: Element<'static, Message> = match resolved_status_mark {
+        Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
+            design::TAB_STATUS_ICON_SIZE as f32,
+            design::accent_color,
+        ),
+        Some(TabMark::Warning) => Icon::Warning
+            .handle()
+            .icon()
+            .size(design::TAB_STATUS_ICON_SIZE)
+            .into(),
+        Some(TabMark::Own) | None => tab.own_mark.view(),
+    };
+    let mut title_children: Vec<Element<'static, Message>> = vec![
+        widget::container(mark)
+            .center_x(f32::from(design::ROW_ICON_SIZE))
+            .into(),
+        crate::ui_controls::fade_text(tab.visible_title.clone())
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some(suffix) = &tab.suffix {
+        title_children.push(
+            design::caption(suffix.trim().to_owned())
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        );
+    }
+    let title_control = widget::button::custom(
+        widget::row::with_children(title_children)
+            .spacing(if compact { space::XS } else { space::S })
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
+    )
+    .id(tab.focus_id.clone())
+    .name(tab.accessible_name.clone())
+    .class(crate::tab_strip::title_style())
+    .padding(if compact {
+        [0.0, 0.0]
+    } else {
+        [0.0, space::XS]
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .on_press(Message::FocusCard(id));
+    let title_control = crate::interaction::focused_key(title_control, move |event| {
+        crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
+    });
+    let title_entry: Element<'static, Message> = crate::interaction::tooltip_described(
+        crate::reorder::handle(title_control, id),
+        tab.tooltip.clone(),
+        tab.unsaid.clone(),
+    );
+    let leading: Element<'static, Message> = match tab.slot_mark {
+        Some((slot, target)) => {
+            widget::row::with_children(vec![slots::slot_number(slot, target), title_entry])
+                .align_y(Alignment::Center)
+                .height(Length::Fill)
+                .spacing(space::XXS)
+                .width(Length::Fill)
+                .into()
+        }
+        None => title_entry,
+    };
+
+    let mut mark_items: Vec<Element<'static, Message>> = Vec::new();
+    if tab.works_in {
+        mark_items.push(crate::ui_controls::passive_icon(
+            Icon::Folder.handle(),
+            design::TAB_STATUS_ICON_SIZE,
+        ));
+    }
+    mark_items.extend(sidebar::pane_attention_indicator(tab.marked));
+    let marks = (!mark_items.is_empty()).then(|| {
+        widget::row::with_children(mark_items)
+            .align_y(Alignment::Center)
+            .spacing(space::XXS)
+            .into()
+    });
+    let stop_dictating: Option<Element<'static, Message>> = tab.stop_dictating.map(|target| {
+        crate::ui_controls::icon_button(Icon::Microphone, "Microphone on: stop dictating")
+            .selected(true)
+            .tone(crate::design::Tone::Themed(design::accent_color))
+            .id(card_control_id(id, "stop-dictating"))
+            .on_press(Message::ChatUi(chat_ui::Action::DictationStop(target)))
+            .into()
+    });
+
+    let close_message = if tab.is_workspace_slot {
+        Message::Slots(slots::Action::Remove(id))
+    } else {
+        Message::CloseCard(id)
+    };
+    let mut action_items: Vec<Element<'static, Message>> = Vec::with_capacity(2);
+    let show_actions = focused || width >= COMPACT_HOVER_CLOSE_MIN_WIDTH;
+    if show_actions && let Some(switch_props) = &tab.switch {
+        let ready = switch_props.blocker.is_none();
+        let switch = crate::ui_controls::icon_button(
+            if switch_props.icon_is_terminal {
+                Icon::Terminal
+            } else {
+                Icon::Chat
+            },
+            switch_props.label,
+        )
+        .id(card_control_id(id, "switch"))
+        .on_press_maybe(ready.then_some(Message::ChatUi(chat_ui::Action::Switch(id))));
+        let switch = if compact {
+            switch.compact()
+        } else {
+            switch.dense()
+        };
+        action_items.push(match &switch_props.blocker {
+            Some(reason) => switch.disabled_reason(reason.clone()).into(),
+            None => switch.into(),
+        });
+    }
+    if show_actions {
+        let close_label: crate::interaction::TipBody<'static> = if focused {
+            crate::interaction::RichTip::new(tab.close_label.clone())
+                .shortcut_maybe(tab.close_shortcut.clone())
+                .into()
+        } else {
+            crate::interaction::TipBody::from(tab.close_label.clone())
+        };
+        let close = crate::ui_controls::icon_button(Icon::Close, close_label)
+            .on_press_maybe(tab.close_enabled.then(|| close_message.clone()))
+            .id(tab.close_id.clone());
+        action_items.push(if compact {
+            close.compact().into()
+        } else {
+            close.dense().into()
+        });
+    }
+
+    let tab_hovered = tab.hovered;
+    let region = crate::ui_controls::hover_reveal::Region::new();
+    let mut body = crate::ui_controls::row_end(leading, marks)
+        .gap(space::XXS)
+        .end_inset(space::XS)
+        .height(Length::Fill);
+    if !action_items.is_empty() {
+        let actions = widget::container(
+            widget::row::with_children(action_items)
+                .align_y(Alignment::Center)
+                .spacing(0.0),
+        )
+        .padding(Padding::ZERO.right(space::XXS));
+        body = body.tab_actions(actions, &region, id, focused, tab_hovered);
+    }
+    let tab_content: Element<'static, Message> = match stop_dictating {
+        Some(mic) => widget::row::with_children(vec![body.into(), mic])
+            .align_y(Alignment::Center)
+            .height(Length::Fill)
+            .spacing(space::XXS)
+            .into(),
+        None => body.into(),
+    };
+    let tab_box = widget::container(tab_content)
+        .padding(Padding::ZERO.left(space::XS))
+        .height(design::PRIMARY_CONTROL_SIZE)
+        .id(tab.tab_id.clone())
+        .width(width)
+        .class(cosmic::theme::Container::custom(move |theme| {
+            crate::tab_strip::tab_style(theme, focused, tab_hovered)
+        }));
+    let tab_el = crate::tab_strip::middle_click_close(
+        crate::ui_controls::hover_reveal::region(tab_box, &region),
+        close_message,
+    );
+    let tab_el = crate::tab_strip::focus_outline(tab_el, tab.focus_id.clone());
+    let tab_el = iced::widget::mouse_area(tab_el)
+        .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
+        .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));
+    crate::interaction::names_menu(tab_el, menu.clone(), id)
+}
+
+fn build_retained_tab_strip(props: &TabStripProps, strip: f32) -> Element<'static, Message> {
+    let available = (strip - design::PRIMARY_CONTROL_SIZE).max(0.0);
+    let natural = f32::from_bits(props.natural_width);
+    let live = crate::tab_strip::shared_tab_width(props.tabs.len(), natural, available);
+    let order: Vec<CardId> = props.tabs.iter().map(|tab| tab.id).collect();
+    let tab_width = crate::tab_strip::tab_width(props.tabs_hold.as_ref(), live, &order, available);
+    let tabs = props
+        .tabs
+        .iter()
+        .map(|tab| build_retained_tab(tab, tab_width, &props.menu))
+        .collect();
+    let generation = props.workspace_view_generation;
+    let new_tab = closed_chrome_popover(
+        Popup::NewTab,
+        command(
+            Icon::Plus,
+            props.new_tab_tip.clone(),
+            widget::Id::new(TOOLBAR_FOCUS_ID),
+            (!props.modal_open).then_some(Message::ChromeUi(Action::ToggleNewTab)),
+        ),
+    );
+    crate::tab_strip::reorderable(
+        tabs_id(),
+        tabs,
+        design::PRIMARY_CONTROL_SIZE,
+        design::HEADER_HEIGHT,
+        Some(Box::new(|viewport| {
+            Message::ChromeUi(Action::TabsScrolled(viewport.absolute_offset().x))
+        })),
+        crate::tab_strip::Reordering {
+            order,
+            tab_width,
+            enabled: props.reorder_enabled,
+            select: Box::new(Message::FocusCard),
+            dropped: Box::new(move |card, before| Message::Viewport {
+                generation,
+                event: WorkspaceViewportEvent::Reordered { card, before },
+            }),
+        },
+        new_tab,
+    )
+}
+
+fn build_retained_notice_control(
+    props: &NoticeControlProps,
+    modal_open: bool,
+) -> Element<'static, Message> {
+    let severity = props.severity;
+    let label = match severity {
+        NoticeSeverity::Success => "Notices: done",
+        NoticeSeverity::News => "Notices: something new",
+        NoticeSeverity::Progress => "Notices: in progress",
+        NoticeSeverity::Warning => "Notices: needs attention",
+        NoticeSeverity::Error => "Notices: something failed",
+    };
+    let tone = match severity {
+        NoticeSeverity::Success => design::success_color,
+        NoticeSeverity::News => design::muted_color,
+        NoticeSeverity::Progress => design::activity_color,
+        NoticeSeverity::Warning => design::warning_color,
+        NoticeSeverity::Error => design::destructive_color,
+    };
+    let control = match severity.icon() {
+        Some(icon) => crate::ui_controls::icon_button(icon, label),
+        None => crate::ui_controls::activity_button(tone, label),
+    }
+    .selected(false)
+    .on_press_maybe((!modal_open).then_some(Message::ChromeUi(Action::ToggleNotices)))
+    .id(widget::Id::new(NOTICES_CONTROL_ID))
+    .tone(design::Tone::Themed(tone));
+    closed_chrome_popover(
+        Popup::Notices,
+        widget::container(control).id(widget::Id::new(if props.retiring_marker {
+            RETIRING_NOTICES_ID
+        } else {
+            "chrome.notices.anchor"
+        })),
+    )
+}
+
+fn build_retained_workflow_header(props: &WorkflowHeaderProps) -> Vec<Element<'static, Message>> {
+    let enabled = !props.modal_open;
+    let mut items: Vec<Element<'static, Message>> = Vec::new();
+    if props.overflow_folded {
+        let reviews = props.reviews_waiting;
+        let name: Cow<'static, str> = match reviews {
+            0 => Cow::Borrowed("More window tools"),
+            1 => Cow::Borrowed("More window tools, 1 pull request needs your review"),
+            count => Cow::Owned(format!(
+                "More window tools, {count} pull requests need your review"
+            )),
+        };
+        let button = crate::ui_controls::counted(
+            crate::ui_controls::icon_button(Icon::More, name)
+                .id(widget::Id::new(TITLEBAR_OVERFLOW_CONTROL_ID))
+                .selected(false)
+                .on_press_maybe(enabled.then_some(Message::ChromeUi(Action::ToggleOverflow))),
+            reviews,
+        );
+        items.push(closed_chrome_popover(Popup::TitleBarOverflow, button));
+        if let Some(notice) = &props.notice_control {
+            items.push(build_retained_notice_control(notice, props.modal_open));
+        }
+        if let Some(update) = &props.update_control {
+            items.push(super::update_ui::build_update_button(update));
+        }
+        return items;
+    }
+
+    let mut slots: Vec<Element<'static, Message>> = Vec::new();
+    if let Some(add) = &props.slots_add_control {
+        let pressable = !add.full && enabled;
+        let full_reason = format!(
+            "Slots full ({} of {}): raise Most panes side by side in Settings > Appearance",
+            add.used, add.most
+        );
+        let open_tip = format!("Add slot ({} of {})", add.used, add.most);
+        if add.compact {
+            let mut control = crate::ui_controls::icon_button(Icon::Plus, open_tip)
+                .name(slots::ADD_SLOT)
+                .id(widget::Id::new(slots::ADD_CONTROL_ID))
+                .on_press_maybe(
+                    pressable.then_some(Message::Slots(slots::Action::Pick(slots::Pick::Add))),
+                );
+            if add.full {
+                control = control.disabled_reason(full_reason);
+            }
+            slots.push(control.into());
+        } else {
+            let mut control = crate::ui_controls::button::quiet(slots::ADD_SLOT)
+                .icon(Icon::Plus)
+                .compact()
+                .id(widget::Id::new(slots::ADD_CONTROL_ID))
+                .on_press_maybe(
+                    pressable.then_some(Message::Slots(slots::Action::Pick(slots::Pick::Add))),
+                );
+            if add.full {
+                control = control.disabled_reason(full_reason);
+                slots.push(control.into());
+            } else {
+                slots.push(crate::interaction::tooltip(control, open_tip));
+            }
+        }
+    }
+    if let Some(slot_toggle) = &props.slots_control {
+        slots.push(
+            crate::ui_controls::icon_button(Icon::Grid, slot_toggle.tip.clone())
+                .id(widget::Id::new(slots::CONTROL_ID))
+                .selected(slot_toggle.shown)
+                .on_press_maybe(enabled.then_some(Message::Slots(slots::Action::Toggle)))
+                .into(),
+        );
+    }
+    if !slots.is_empty() {
+        items.extend(slots);
+        items.push(Cagents::workflow_header_divider().into());
+    }
+
+    let mut controls: Vec<Element<'static, Message>> = Vec::with_capacity(4);
+    if let Some(inspectors) = &props.inspectors_control {
+        controls.push(
+            crate::ui_controls::icon_button(Icon::SplitPanel, inspectors.tip.clone())
+                .id(widget::Id::new(pane_inspector::ALL_INSPECTORS_CONTROL_ID))
+                .name("Inspectors")
+                .pressed(inspectors.open)
+                .on_press_maybe(enabled.then_some(Message::RunCommand(
+                    workspace_widget::GlobalShortcut::ToggleAllInspectors,
+                )))
+                .into(),
+        );
+    }
+    controls.push(
+        crate::ui_controls::icon_button(Icon::Command, props.commands_tip.clone())
+            .id(widget::Id::new("commands.control"))
+            .selected(props.commands_selected)
+            .on_press_maybe(enabled.then_some(Message::RunCommand(
+                workspace_widget::GlobalShortcut::RunSavedCommand,
+            )))
+            .into(),
+    );
+    controls.push(crate::ui_controls::counted(
+        crate::ui_controls::icon_button(Icon::DraftPullRequest, props.candidates_tip.clone())
+            .id(widget::Id::new("candidates.control"))
+            .selected(props.candidates_selected)
+            .on_press_maybe(enabled.then_some(Message::RunCommand(
+                workspace_widget::GlobalShortcut::OpenCandidates,
+            ))),
+        props.reviews_waiting,
+    ));
+    if let Some(notice) = &props.notice_control {
+        controls.push(build_retained_notice_control(notice, props.modal_open));
+    }
+    items.push(
+        widget::row::with_children(controls)
+            .spacing(space::XXS)
+            .into(),
+    );
+    if let Some(update) = &props.update_control {
+        items.push(super::update_ui::build_update_button(update));
+    }
+    items
+}
+
+fn build_workspace_chrome_header(props: &WorkspaceHeaderProps) -> Element<'static, Message> {
+    #[cfg(test)]
+    WORKSPACE_CHROME_HEADER_BUILDS.with(|builds| builds.set(builds.get() + 1));
+
+    let tabs_props = std::rc::Rc::clone(&props.tabs);
+    let tabs = crate::tab_strip::laid_out(
+        tab_strip_id(),
+        crate::tab_strip::Hover {
+            held: props.tabs.tabs_held,
+            on_hover: Box::new(|over| Message::ChromeUi(Action::TabsHover(over))),
+        },
+        |width| Message::ChromeUi(Action::TabsMeasured(width)),
+        move |width| build_retained_tab_strip(&tabs_props, width),
+    );
+    let workflow = build_retained_workflow_header(&props.workflow);
+    let actions: Option<Element<'static, Message>> = (!workflow.is_empty()).then(|| {
+        widget::row::with_children(workflow)
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into()
+    });
+
+    let leading_controls = f32::from_bits(props.leading_controls);
+    let inset = f32::from_bits(props.trailing_inset);
+    let mut header = widget::header_bar()
+        .density(cosmic::cosmic_theme::Density::Compact)
+        .focused(props.window_focused)
+        .maximized(props.is_maximized)
+        .sharp_corners(props.window_corners_sharp)
+        .start(tabs)
+        .on_drag(Message::NativeWindowAction(cosmic::app::Action::Drag))
+        .on_double_click(Message::NativeWindowAction(cosmic::app::Action::Maximize))
+        .on_right_click(Message::NativeWindowAction(
+            cosmic::app::Action::ShowWindowMenu,
+        ));
+    if leading_controls <= 0.0 {
+        header = header.leading_padding(0);
+    }
+    let mut has_window_controls = false;
+    if let Some(window) = props.close_window {
+        header = header.on_close(Message::WindowCloseRequested(window));
+        has_window_controls = true;
+    }
+    if props.show_maximize {
+        header = header.on_maximize(Message::NativeWindowAction(cosmic::app::Action::Maximize));
+        has_window_controls = true;
+    }
+    if props.show_minimize {
+        header = header.on_minimize(Message::NativeWindowAction(cosmic::app::Action::Minimize));
+        has_window_controls = true;
+    }
+    if let Some(end) = actions {
+        header = header.end(end);
+        if has_window_controls {
+            header = header.end(
+                Cagents::workflow_header_divider()
+                    .id(widget::Id::new("chrome.window-controls-divider")),
+            );
+        }
+    }
+    let header = widget::container(header)
+        .center_y(design::HEADER_CONTENT_HEIGHT)
+        .padding(Padding::ZERO.left(leading_controls).right(inset))
+        .width(Length::Fill);
+    let rounded = !props.window_corners_sharp;
+    let header: Element<'static, Message> = design::chrome_layer(
+        widget::column::with_children(vec![header.into(), design::chrome_horizontal_rule()]),
+        move |radius| iced::border::Radius::default().top_right(if rounded { radius } else { 0.0 }),
+    )
+    .into();
+    #[cfg(target_os = "linux")]
+    let header = crate::interaction::tip_host(header, props.chrome_tip_hosts, |tip| {
+        Message::ChromeTip(super::chrome_tip::Action::Shown(
+            super::chrome_tip::TipSource::TitleBar,
+            tip.map(Box::new),
+        ))
+    });
+    header
+}
 
 fn command<'a>(
     icon: impl Into<widget::icon::Handle>,
@@ -853,7 +1391,7 @@ impl Cagents {
             Popup::Notices => {
                 let listed = self.listed_notices();
                 let mut ring = Vec::new();
-                if !listed.is_empty() {
+                if listed.iter().any(Listed::can_be_dismissed) {
                     ring.push(Cow::Borrowed(NOTICES_DISMISS_ALL_ID));
                 }
                 ring.push(Cow::Borrowed(NOTICES_CLOSE_ID));
@@ -886,7 +1424,9 @@ impl Cagents {
                             continue;
                         }
                     };
-                    ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
+                    if entry.notice.can_be_dismissed() {
+                        ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
+                    }
                     ring.extend(
                         self.entry_actions(entry)
                             .into_iter()
@@ -1430,6 +1970,14 @@ impl Cagents {
                 } else {
                     focus
                 }
+            }
+            Action::InPane(wanted) => {
+                let focus = self.dispatch(Message::FocusCard(wanted.card));
+                if self.workspace.focused() != Some(wanted.card) {
+                    return focus;
+                }
+                let does = widget::menu::Action::message(&wanted);
+                Task::batch([focus, self.dispatch(does)])
             }
             Action::CopyPath(id) => self.pane_path(id).map_or_else(Task::none, |path| {
                 chat_ui::copy_saying(path.display().to_string(), "Copied path")
@@ -2226,7 +2774,7 @@ impl Cagents {
             notice.view(source, self.chrome_ui.notice_details.open(source))
         }));
         let listed = self.listed_notices();
-        let dismissible = !listed.is_empty();
+        let dismissible = listed.iter().any(Listed::can_be_dismissed);
         for listed in listed {
             let entry = match listed {
                 Listed::One(entry) => entry,
@@ -2331,12 +2879,14 @@ impl Cagents {
             notices.push(super::notice_surface_with_footer(
                 entry.notice.severity,
                 body,
-                Some(super::notice_surface_quiet_action(
-                    "Dismiss",
-                    "Dismiss notice",
-                    widget::Id::new(notice_dismiss_id(entry.id)),
-                    Message::DismissNotice(entry.id),
-                )),
+                entry.notice.can_be_dismissed().then(|| {
+                    super::notice_surface_quiet_action(
+                        "Dismiss",
+                        "Dismiss notice",
+                        widget::Id::new(notice_dismiss_id(entry.id)),
+                        Message::DismissNotice(entry.id),
+                    )
+                }),
                 footer,
             ));
         }
@@ -2373,31 +2923,21 @@ impl Cagents {
         let heading = widget::row::with_children(heading_children)
             .align_y(Alignment::Center)
             .spacing(space::S);
-        widget::container(
+        widget::container(crate::ui_controls::popover_parts(
             widget::column::with_children(vec![
-                widget::container(heading)
-                    .padding(iced::Padding::new(6.0).bottom(0.0))
-                    .into(),
-                crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(notices)
-                            .spacing(space::M)
-                            // Each notice ends in a Dismiss control on
-                            // its right edge, which the floating thumb
-                            // would otherwise cover.
-                            .padding(design::with_vertical_rail(NOTICES_LIST_PADDING)),
-                    )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Shrink),
-                    design::floating_fill,
+                crate::ui_controls::popover_part(heading, NOTICES_INSET),
+                crate::ui_controls::popover_list(
+                    widget::column::with_children(notices).spacing(space::M),
+                    widget::Id::new("chrome.notices.list"),
+                    NOTICES_CEILING,
+                    NOTICES_INSET,
                 ),
             ])
             .spacing(space::S),
-        )
-        .width(design::NOTICE_POPOVER_WIDTH)
-        .max_height(408)
+            NOTICES_WIDTH,
+            NOTICES_INSET,
+        ))
+        .max_height(NOTICES_CEILING)
         .into()
     }
 
@@ -2538,7 +3078,7 @@ impl Cagents {
         // Same controls `header_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same predicate `all_inspectors_control` mounts behind.
-        let inspectors = if self.header_inspectors_state().is_some() {
+        let inspectors = if self.strip_inspectors_state().is_some() {
             design::PRIMARY_CONTROL_SIZE + 2.0
         } else {
             0.0
@@ -2771,6 +3311,48 @@ impl Cagents {
         &'a self,
         content: Element<'a, Message>,
     ) -> Element<'a, Message> {
+        let header = self.with_tab_menus(self.workspace_chrome_header());
+        widget::column::with_children(vec![header, content])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// `header`, with the menu of the tab in it that a right click or the Menu
+    /// key is on.
+    fn with_tab_menus<'a>(&'a self, header: Element<'a, Message>) -> Element<'a, Message> {
+        crate::interaction::context_menu_of(header, self.chrome_ui.tab_menu.clone(), |card| {
+            self.pane_menu(card, pane_actions::MenuFrom::Tab)
+        })
+    }
+
+    fn workspace_chrome_header(&self) -> Element<'_, Message> {
+        let header_popup_open = matches!(
+            self.chrome_ui.open_popup(),
+            Some(Popup::NewTab | Popup::TitleBarOverflow | Popup::Notices | Popup::Update)
+        );
+        let live_update_control = self.has_live_update_control();
+        let live_tab_keys = self.workspace.shown().any(|id| {
+            self.landed_on(id) || matches!(self.cards.get(&id), Some(CardRuntime::PullRequests(_)))
+        });
+        if header_popup_open || live_update_control || live_tab_keys {
+            return cagents_ui_kit::retained_subtree::RetainedSubtree::<
+                WorkspaceHeaderProps,
+                Message,
+            >::live(self.workspace_chrome_header_live())
+            .with_size(iced::Size::new(Length::Fill, Length::Shrink))
+            .into();
+        }
+        let props = self.workspace_chrome_header_props();
+        cagents_ui_kit::retained_subtree::RetainedSubtree::pure(
+            props,
+            build_workspace_chrome_header,
+        )
+        .with_size(iced::Size::new(Length::Fill, Length::Shrink))
+        .into()
+    }
+
+    fn workspace_chrome_header_live(&self) -> Element<'_, Message> {
         let tabs = crate::tab_strip::laid_out(
             tab_strip_id(),
             crate::tab_strip::Hover {
@@ -2794,10 +3376,327 @@ impl Cagents {
         // the window draws.
         #[cfg(target_os = "linux")]
         let header = self.chrome_tips(super::chrome_tip::TipSource::TitleBar, header);
-        widget::column::with_children(vec![header, content])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        header
+    }
+
+    fn own_tab_mark(&self, id: CardId) -> OwnTabMark {
+        let kind = self.card_state(id).map(|card| &card.kind);
+        if matches!(kind, Some(CardKind::Automations))
+            && let Some(bot) = self.automation_ui.shown_bot()
+        {
+            return OwnTabMark::Bot(bot.to_owned());
+        }
+        if matches!(kind, Some(CardKind::Repository(_))) {
+            return OwnTabMark::Ceditor;
+        }
+        if matches!(kind, Some(CardKind::Automations)) && self.automation_ui.shows_import() {
+            return OwnTabMark::Icon(Icon::Download);
+        }
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&id)
+            && pane.branch.is_none()
+            && pane.review.shows_issues()
+        {
+            return OwnTabMark::Icon(Icon::Issue);
+        }
+        match self.card_provider(id) {
+            Some(provider) => OwnTabMark::Provider(provider),
+            None => OwnTabMark::Icon(self.card_labels(kind).icon),
+        }
+    }
+
+    fn tab_props(&self, id: CardId, focused: bool) -> TabProps {
+        let card = self.card_state(id);
+        let labels = self.card_labels(card.map(|card| &card.kind));
+        let chrome = self.card_chrome.get(&id);
+        let title = chrome.map_or_else(
+            || card.map_or("Column", |card| self.card_display_title(card)),
+            CardChrome::tab_title,
+        );
+        let focus_id = self.card_header_widget_id(id);
+        let caption = chrome
+            .map(|chrome| Cow::Borrowed(chrome.caption.as_str()))
+            .or_else(|| card.map(|card| card_kind_caption(&card.kind)));
+        let suffix = chrome.and_then(|chrome| chrome.number_suffix.as_deref());
+        let visible_title = suffix
+            .and_then(|suffix| title.strip_suffix(suffix))
+            .unwrap_or(title);
+        let status = self.tab_status(id, labels.starting);
+        let attention = self.sidebar_state.card_attention(id);
+        let marked = self.tab_attention(id);
+        let provider_label = self
+            .card_provider(id)
+            .map(crate::agent::Provider::label)
+            .filter(|provider| !visible_title.eq_ignore_ascii_case(provider));
+        let mut name = chrome.map_or_else(
+            || {
+                Cow::Owned(card_accessible_name(
+                    labels.type_label,
+                    title,
+                    caption.as_deref().unwrap_or(""),
+                    focused,
+                ))
+            },
+            |chrome| Cow::Borrowed(chrome.accessible_name(focused)),
+        );
+        if let Some(provider) = provider_label
+            && !name.contains(provider)
+        {
+            name = Cow::Owned(format!("{name}, {provider}"));
+        }
+        if marked.state().is_some() {
+            name = Cow::Owned(format!("{name}, {}", marked.pane_description()));
+        }
+        let mut tip = chrome.map_or_else(
+            || {
+                Cow::Owned(match caption {
+                    Some(caption) => format!("{title}\n{caption}"),
+                    None => title.to_owned(),
+                })
+            },
+            |chrome| Cow::Borrowed(chrome.tooltip.as_str()),
+        );
+        let mut unsaid: Vec<Cow<'_, str>> = Vec::new();
+        let mut add = |line: &str| {
+            let tip = tip.to_mut();
+            tip.push('\n');
+            tip.push_str(line);
+        };
+        if let Some(provider) = provider_label {
+            add(provider);
+        }
+        if attention != sidebar::AttentionSummary::default() {
+            add(&attention.pane_description());
+            if attention.limited != marked.limited {
+                let limited = sidebar::AttentionSummary {
+                    limited: attention.limited,
+                    usage_wait: attention.usage_wait,
+                    ..Default::default()
+                };
+                unsaid.push(Cow::Owned(limited.pane_description()));
+            }
+            if attention.unread != 0
+                && self.settings.notifications.message_previews
+                && let Some(preview) = card
+                    .and_then(super::notification_ui::card_session)
+                    .and_then(|session| self.notification_ui.previews.get(&session))
+            {
+                add(&preview.text);
+                unsaid.push(Cow::Borrowed(preview.beyond(visible_title)));
+            }
+        }
+        let status_mark = status.as_ref().map(|status| status.mark);
+        let status_label = status.map(|status| status.label);
+        let slot_note = self.slots_tab_note(id).map(Cow::Owned);
+        for line in status_label.into_iter().chain(slot_note) {
+            add(&line);
+            unsaid.push(line);
+        }
+        let switch = self.chat_switch_available(id).then(|| TabSwitchProps {
+            icon_is_terminal: matches!(card.map(|state| &state.kind), Some(CardKind::Chat(_))),
+            label: self.chat_switch_label(id),
+            blocker: self.chat_switch_blocker(id).map(Cow::into_owned),
+        });
+        let is_workspace_slot = self.is_workspace_slot(id);
+        let close_label = if is_workspace_slot {
+            format!("Remove {title} from workspace")
+        } else {
+            chrome.map_or_else(
+                || card_close_name(labels.type_label, title),
+                |chrome| chrome.close_name.clone(),
+            )
+        };
+        let close_shortcut = focused
+            .then(|| self.shortcut_here(workspace_widget::GlobalShortcut::CloseFocusedCard))
+            .flatten();
+        TabProps {
+            id,
+            focused,
+            hovered: self.chrome_ui.hovered_tab == Some(id),
+            focus_id,
+            tab_id: chrome.map_or_else(
+                || card_control_id(id, "tab"),
+                |chrome| chrome.tab_id.clone(),
+            ),
+            close_id: chrome.map_or_else(
+                || card_control_id(id, "close"),
+                |chrome| chrome.close_id.clone(),
+            ),
+            visible_title: visible_title.to_owned(),
+            suffix: suffix.map(str::to_owned),
+            status_mark,
+            own_mark: self.own_tab_mark(id),
+            marked,
+            accessible_name: name.into_owned(),
+            tooltip: tip.into_owned(),
+            unsaid: unsaid.join("\n"),
+            slot_mark: self.slots_tab_slot(id),
+            works_in: chrome
+                .and_then(|chrome| chrome.works_in.as_deref())
+                .is_some(),
+            stop_dictating: self.dictation_microphone_in(id),
+            switch,
+            close_label,
+            close_shortcut,
+            close_enabled: self.close_control_enabled(id),
+            is_workspace_slot,
+        }
+    }
+
+    fn workspace_chrome_header_props(&self) -> WorkspaceHeaderProps {
+        let system = self.core.system_theme().cosmic();
+        let natural = self
+            .workspace
+            .shown()
+            .filter_map(|id| self.card_chrome.get(&id))
+            .map(|chrome| chrome.title_width + TAB_CHROME_WIDTH)
+            .fold(design::TAB_MIN_WIDTH, f32::max)
+            .clamp(design::TAB_MIN_WIDTH, design::TAB_MAX_WIDTH);
+        let new_tab_tip = crate::interaction::RichTip::new(if self.slots_shown() {
+            "New pane in slot"
+        } else {
+            "New tab"
+        })
+        .rows(
+            [
+                ("Chat", workspace_widget::GlobalShortcut::NewThread),
+                ("Terminal", workspace_widget::GlobalShortcut::NewTerminal),
+                ("Editor", workspace_widget::GlobalShortcut::NewEditor),
+            ]
+            .into_iter()
+            .filter_map(|(label, action)| {
+                self.shortcut_here(action)
+                    .map(|chord| crate::interaction::TipRow::shortcut(label, chord))
+            }),
+        );
+        let focused_card = self.workspace.focused();
+        let tabs = self
+            .workspace
+            .shown()
+            .map(|id| self.tab_props(id, focused_card == Some(id)))
+            .collect();
+        let tabs_props = std::rc::Rc::new(TabStripProps {
+            tabs_held: self.chrome_ui.tabs_hold.is_held(),
+            tabs_hold: self.chrome_ui.tabs_hold.get().cloned(),
+            natural_width: natural.to_bits(),
+            workspace_view_generation: self.workspace_view_generation,
+            reorder_enabled: !self.workspace_inputs_blocked(),
+            modal_open: self.modal_is_open(),
+            new_tab_tip,
+            menu: self.chrome_ui.tab_menu.clone(),
+            tabs,
+        });
+
+        let modal_open = self.modal_is_open();
+        let overflow_folded = self.titlebar_overflow_folded();
+        let reviews_waiting = self.review_requests_waiting();
+        let notice_control = self
+            .notice_control_severity()
+            .or(self.chrome_ui.retiring_notice_control)
+            .map(|severity| NoticeControlProps {
+                severity,
+                retiring_marker: self.chrome_ui.retiring_notice_control.is_some()
+                    && !self.has_chrome_notices()
+                    && !modal_open
+                    && !self.palette.is_open()
+                    && self.chrome_ui.popup.is_none()
+                    && self.chrome_ui.rename.is_none(),
+            });
+        let slots_control = self.slots_enabled().then(|| {
+            let shown = self.slots_ui.installed;
+            SlotsControlProps {
+                shown,
+                tip: workspace_widget::shortcut_tooltip_named(
+                    workspace_widget::GlobalShortcut::ToggleWorkspace,
+                    &self.settings.keyboard_shortcuts,
+                    if shown {
+                        "Leave workspace"
+                    } else {
+                        "Enter workspace"
+                    },
+                ),
+            }
+        });
+        let slots_add_control =
+            (self.slots_enabled() && self.slots_ui.installed).then(|| SlotsAddProps {
+                compact: self.slots_add_compact(),
+                full: self.slots_full(),
+                used: self.slots_ui.slots.cards().len(),
+                most: self.panes_side_by_side(),
+            });
+        let inspectors_control = self
+            .strip_inspectors_state()
+            .map(|open| InspectorsControlProps {
+                open,
+                tip: workspace_widget::shortcut_tooltip_named(
+                    workspace_widget::GlobalShortcut::ToggleAllInspectors,
+                    &self.settings.keyboard_shortcuts,
+                    pane_inspector::all_inspectors_label(open),
+                ),
+            });
+        let commands_tip = workspace_widget::shortcut_tooltip_named(
+            workspace_widget::GlobalShortcut::RunSavedCommand,
+            &self.settings.keyboard_shortcuts,
+            "Saved commands",
+        );
+        let candidates_name = match reviews_waiting {
+            0 => Cow::Borrowed("Candidates"),
+            1 => Cow::Borrowed("Candidates, 1 pull request needs your review"),
+            count => Cow::Owned(format!(
+                "Candidates, {count} pull requests need your review"
+            )),
+        };
+        let candidates_tip = workspace_widget::shortcut_tooltip_named(
+            workspace_widget::GlobalShortcut::OpenCandidates,
+            &self.settings.keyboard_shortcuts,
+            candidates_name,
+        )
+        .note("Your pull requests and branches in progress");
+        let workflow = WorkflowHeaderProps {
+            overflow_folded,
+            modal_open,
+            reviews_waiting,
+            slots_control,
+            slots_add_control,
+            inspectors_control,
+            commands_selected: self.palette_shows_commands(),
+            commands_tip,
+            candidates_selected: self.work_card_focused(),
+            candidates_tip,
+            notice_control,
+            update_control: self.update_button_props(),
+        };
+
+        let window_focused = self
+            .core
+            .focus_chain()
+            .iter()
+            .any(|id| Some(*id) == self.core.main_window_id());
+        WorkspaceHeaderProps {
+            app_theme: self.settings.app_theme,
+            system_is_dark: system.is_dark,
+            system_is_high_contrast: system.is_high_contrast,
+            window_focused,
+            is_maximized: self.core.window.is_maximized,
+            window_corners_sharp: self.window_corners_sharp(),
+            leading_controls: self
+                .window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
+                .to_bits(),
+            trailing_inset: self.header_trailing_inset().to_bits(),
+            close_window: self
+                .core
+                .window
+                .show_close
+                .then(|| self.core.main_window_id())
+                .flatten(),
+            show_maximize: self.core.window.show_maximize && cosmic::config::show_maximize(),
+            show_minimize: self.core.window.show_minimize && cosmic::config::show_minimize(),
+            #[cfg(target_os = "linux")]
+            popup_surfaces: super::chrome_popup::surfaces(),
+            #[cfg(target_os = "linux")]
+            chrome_tip_hosts: self.chrome_tip_hosts(super::chrome_tip::TipSource::TitleBar),
+            tabs: tabs_props,
+            workflow,
+        }
     }
 
     /// Whether the title bar's workflow tools fold into a single `···` menu:
@@ -2845,156 +3744,78 @@ impl Cagents {
         )
     }
 
-    /// The narrow-window `···` popover menu carrying every folded title-bar
-    /// tool as a compact single-line row with its icon, clear label, and
-    /// shortcut or waiting count when relevant.
+    /// The narrow-window `···` popover menu: every folded title-bar tool, with
+    /// its shortcut or what waits in it.
     pub(super) fn titlebar_overflow_menu(&self) -> Element<'_, Message> {
-        let tip = |action, label: &str| {
-            crate::interaction::RichTip::new(label.to_owned())
-                .shortcut_maybe(self.shortcut_here(action))
-        };
-        let menu_row = |icon: Icon,
-                        label: &'static str,
-                        id: &'static str,
-                        trailing: Option<String>,
-                        disabled_reason: Option<String>,
-                        action: Option<Message>|
-         -> Element<'_, Message> {
-            let mut row = widget::row::with_children(vec![
-                widget::icon::icon(icon.handle())
-                    .size(design::ROW_ICON_SIZE)
-                    .into(),
-                design::body(label).width(Length::Fill).into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(space::S);
-            if let Some(trailing) = trailing {
-                row = row.push(design::caption(trailing));
+        use crate::ui_controls::{popover_item, popover_item_noted, popover_item_unavailable};
+        use workspace_widget::GlobalShortcut;
+        let item = |icon: Icon, label, id, note: Option<String>, command| -> Element<'_, Message> {
+            let run = Message::ChromeUi(Action::RunOverflow(command));
+            match note {
+                Some(note) => popover_item_noted(icon.handle(), label, note, run),
+                None => popover_item(icon.handle(), label, "", run),
             }
-            let mut button = widget::button::custom(row)
-                .id(widget::Id::new(id))
-                .name(label)
-                .class(crate::sidebar::menu_row_style())
-                .padding([space::XS, space::S])
-                .width(Length::Fill);
-            if let Some(reason) = disabled_reason {
-                button = button.description(reason).focus_stop(true);
-            }
-            button.on_press_maybe(action).into()
+            .id(widget::Id::new(id))
+            .into()
         };
-        let mut items: Vec<Element<'_, Message>> = Vec::with_capacity(6);
+        let mut items: Vec<Element<'_, Message>> = Vec::with_capacity(5);
         if self.slots_enabled() {
             if self.slots_ui.installed {
                 let used = self.slots_ui.slots.cards().len();
                 let most = self.panes_side_by_side();
-                let count = Some(format!("{used}/{most}"));
-                if self.slots_full() {
-                    let reason = format!(
-                        "Slots full ({used} of {most}): raise Most panes side by side in Settings > Appearance"
-                    );
-                    items.push(crate::interaction::disabled_tooltip(
-                        menu_row(
-                            Icon::Plus,
-                            "Add workspace slot",
-                            "chrome.overflow.add-slot",
-                            count,
-                            Some(reason.clone()),
-                            None,
+                let (label, id) = ("Add workspace slot", "chrome.overflow.add-slot");
+                items.push(if self.slots_full() {
+                    popover_item_unavailable(
+                        Icon::Plus.handle(),
+                        label,
+                        format!(
+                            "Slots full ({used} of {most}): raise Most panes side by side in Settings > Appearance"
                         ),
-                        crate::interaction::RichTip::new("Add workspace slot").note(reason),
-                    ));
+                    )
+                    .id(widget::Id::new(id))
+                    .into()
                 } else {
-                    items.push(menu_row(
-                        Icon::Plus,
-                        "Add workspace slot",
-                        "chrome.overflow.add-slot",
-                        count,
-                        None,
-                        Some(Message::ChromeUi(Action::RunOverflow(
-                            OverflowCommand::AddSlot,
-                        ))),
-                    ));
-                }
+                    let used = Some(format!("{used}/{most}"));
+                    item(Icon::Plus, label, id, used, OverflowCommand::AddSlot)
+                });
             }
-            let workspace_label = if self.slots_ui.installed {
-                "Leave workspace"
-            } else {
-                "Enter workspace"
-            };
-            items.push(crate::interaction::tooltip(
-                menu_row(
-                    Icon::Grid,
-                    workspace_label,
-                    "chrome.overflow.workspace",
-                    self.shortcut_here(workspace_widget::GlobalShortcut::ToggleWorkspace),
-                    None,
-                    Some(Message::ChromeUi(Action::RunOverflow(
-                        OverflowCommand::ToggleWorkspace,
-                    ))),
-                ),
-                tip(
-                    workspace_widget::GlobalShortcut::ToggleWorkspace,
-                    workspace_label,
-                ),
-            ));
-        }
-        if let Some(open) = self.header_inspectors_state() {
-            let label = pane_inspector::all_inspectors_label(open);
-            items.push(crate::interaction::tooltip(
-                menu_row(
-                    Icon::SplitPanel,
-                    label,
-                    "chrome.overflow.inspectors",
-                    self.shortcut_here(workspace_widget::GlobalShortcut::ToggleAllInspectors),
-                    None,
-                    Some(Message::ChromeUi(Action::RunOverflow(
-                        OverflowCommand::ToggleInspectors,
-                    ))),
-                ),
-                tip(workspace_widget::GlobalShortcut::ToggleAllInspectors, label),
-            ));
-        }
-        items.push(crate::interaction::tooltip(
-            menu_row(
-                Icon::Command,
-                "Saved commands",
-                "chrome.overflow.commands",
-                self.shortcut_here(workspace_widget::GlobalShortcut::RunSavedCommand),
-                None,
-                Some(Message::ChromeUi(Action::RunOverflow(
-                    OverflowCommand::Commands,
-                ))),
-            ),
-            tip(
-                workspace_widget::GlobalShortcut::RunSavedCommand,
-                "Saved commands",
-            ),
-        ));
-        let reviews = self.review_requests_waiting();
-        let candidates_tip = tip(
-            workspace_widget::GlobalShortcut::OpenCandidates,
-            "Candidates",
-        );
-        items.push(crate::interaction::tooltip(
-            menu_row(
-                Icon::DraftPullRequest,
-                "Candidates",
-                "chrome.overflow.candidates",
-                if reviews > 0 {
-                    Some(reviews.to_string())
+            items.push(item(
+                Icon::Grid,
+                if self.slots_ui.installed {
+                    "Leave workspace"
                 } else {
-                    self.shortcut_here(workspace_widget::GlobalShortcut::OpenCandidates)
+                    "Enter workspace"
                 },
-                None,
-                Some(Message::ChromeUi(Action::RunOverflow(
-                    OverflowCommand::Candidates,
-                ))),
-            ),
-            match reviews {
-                0 => candidates_tip,
-                1 => candidates_tip.note("1 pull request needs your review"),
-                count => candidates_tip.note(format!("{count} pull requests need your review")),
+                "chrome.overflow.workspace",
+                self.shortcut_here(GlobalShortcut::ToggleWorkspace),
+                OverflowCommand::ToggleWorkspace,
+            ));
+        }
+        if let Some(open) = self.strip_inspectors_state() {
+            items.push(item(
+                Icon::SplitPanel,
+                pane_inspector::all_inspectors_label(open),
+                "chrome.overflow.inspectors",
+                self.shortcut_here(GlobalShortcut::ToggleAllInspectors),
+                OverflowCommand::ToggleInspectors,
+            ));
+        }
+        items.push(item(
+            Icon::Command,
+            "Saved commands",
+            "chrome.overflow.commands",
+            self.shortcut_here(GlobalShortcut::RunSavedCommand),
+            OverflowCommand::Commands,
+        ));
+        items.push(item(
+            Icon::DraftPullRequest,
+            "Candidates",
+            "chrome.overflow.candidates",
+            match self.review_requests_waiting() {
+                0 => self.shortcut_here(GlobalShortcut::OpenCandidates),
+                waiting => Some(format!("{waiting} to review")),
             },
+            OverflowCommand::Candidates,
         ));
         widget::container(crate::ui_controls::pointer_moves_focus(
             widget::column::with_children(items).spacing(space::XXS),
@@ -3531,7 +4352,9 @@ impl Cagents {
             },
         };
         match self.cards.get(&id) {
-            _ if self.close_waiting_its_turn(id) => Some(busy("Waiting to close")),
+            _ if self.close_waiting_its_turn(id) || self.close_held(id) => {
+                Some(busy("Waiting to close"))
+            }
             _ if self.terminal_close_in_progress(id) => Some(busy("Checking before closing")),
             _ if self.pane_transfer_pending(id) => Some(busy("Moving to channel")),
             _ if self.reopen_preparing(id) => Some(busy("Reopening chat")),
@@ -3952,17 +4775,7 @@ impl Cagents {
         let tab = iced::widget::mouse_area(tab)
             .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
             .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));
-        crate::interaction::context_menu_lazy(tab, move || {
-            widget::menu::items(
-                &pane_menu_bindings(
-                    id,
-                    focused.then(|| self.focused_pane()),
-                    self.is_workspace_slot(id),
-                    &self.settings.keyboard_shortcuts,
-                ),
-                self.pane_menu_entries(id),
-            )
-        })
+        crate::interaction::names_menu(tab, self.chrome_ui.tab_menu.clone(), id)
     }
 
     /// What Copy path copies for pane `id`: the file it shows, or else the
@@ -3981,169 +4794,6 @@ impl Cagents {
                 .and_then(super::worktree_ui::card_directory)
                 .map(Path::to_path_buf),
         }
-    }
-
-    /// The tab menu of pane `id`.
-    fn pane_menu_entries(&self, id: CardId) -> Vec<widget::menu::Item<PaneMenu, String>> {
-        // An application page, such as Settings, is one per window and
-        // belongs to no folder, so it has no copy to make and no path.
-        let page = self
-            .card_state(id)
-            .is_some_and(|card| card.kind.is_utility());
-        let mut entries: Vec<widget::menu::Item<PaneMenu, String>> =
-            vec![widget::menu::Item::Button(
-                "Rename".into(),
-                Some(Icon::Rename.handle()),
-                PaneMenu(id, PaneMenuCommand::Rename),
-            )];
-        if !page {
-            entries.extend([
-                widget::menu::Item::Button(
-                    "Clone pane".into(),
-                    Some(Icon::Copy.handle()),
-                    PaneMenu(id, PaneMenuCommand::Clone),
-                ),
-                widget::menu::Item::Divider,
-                widget::menu::Item::Button(
-                    "Copy path".into(),
-                    Some(Icon::CopyPath.handle()),
-                    PaneMenu(id, PaneMenuCommand::CopyPath),
-                ),
-                widget::menu::Item::Button(
-                    "Reveal in Projects".into(),
-                    Some(Icon::OpenFolder.handle()),
-                    PaneMenu(id, PaneMenuCommand::Reveal),
-                ),
-            ]);
-        }
-        if self.chat_switch_available(id) && self.chat_switch_ready(id) {
-            entries.push(widget::menu::Item::Button(
-                self.chat_switch_label(id).into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::Switch),
-            ));
-        }
-        if let Some(target) = self.chat_fork_target(id) {
-            entries.push(widget::menu::Item::Button(
-                "Fork chat".into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::Fork(target)),
-            ));
-        }
-        if let Some(target) = self.chat_changes_target(id) {
-            entries.push(widget::menu::Item::Button(
-                "Review file changes".into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::ReviewChanges(target)),
-            ));
-        }
-        // The project the pane is shown in keeps its channels at hand; other
-        // projects' channels are one picker away rather than lengthening the
-        // menu with every project's.
-        let destinations = self.pane_move_labeled_destinations(id, false);
-        // A pane shown away from the project it works in can always go back,
-        // even when that project has no channel left to take it.
-        let back = self.pane_move_back_project(id).and_then(|project| {
-            self.sidebar_model
-                .project(project)
-                .map(|listed| (project, listed.name.clone()))
-        });
-        if !destinations.is_empty() || back.is_some() {
-            entries.push(widget::menu::Item::Divider);
-        }
-        if let Some((project, name)) = back {
-            entries.push(widget::menu::Item::Button(
-                format!("Move back to {name}"),
-                None,
-                PaneMenu(id, PaneMenuCommand::MoveBack(project)),
-            ));
-        }
-        let shown_in = self.pane_move_shown_in(id);
-        let (here, elsewhere): (Vec<_>, Vec<_>) = destinations
-            .into_iter()
-            .partition(|(channel, _)| Some(channel.repository.as_path()) == shown_in);
-        if here.len() <= 5 {
-            entries.extend(here.into_iter().map(|(channel, label)| {
-                widget::menu::Item::Button(
-                    format!("Move to {label}"),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::MoveTo(channel.id)),
-                )
-            }));
-            if !elsewhere.is_empty() {
-                entries.push(widget::menu::Item::Button(
-                    "Move to another project's channel".into(),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::MoveToAnotherProject),
-                ));
-            }
-        } else {
-            entries.push(widget::menu::Item::Button(
-                "Move to channel".into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::MoveToChannel),
-            ));
-        }
-        entries.push(widget::menu::Item::Divider);
-        // In the workspace, the other panes belong to other places: closing
-        // them all from here would end sessions this pane has nothing to do
-        // with.
-        if self.is_workspace_slot(id) {
-            entries.push(widget::menu::Item::Button(
-                "Choose another pane".into(),
-                Some(Icon::Repeat.handle()),
-                PaneMenu(id, PaneMenuCommand::PickSlotPane),
-            ));
-            if let Some(label) = self.slot_home_label(id) {
-                entries.push(widget::menu::Item::Button(
-                    label.into(),
-                    Some(Icon::Open.handle()),
-                    PaneMenu(id, PaneMenuCommand::OpenInChannel),
-                ));
-            }
-            entries.push(widget::menu::Item::Button(
-                "Remove from workspace".into(),
-                Some(Icon::Minus.handle()),
-                PaneMenu(id, PaneMenuCommand::RemoveFromWorkspace),
-            ));
-            entries.push(widget::menu::Item::Button(
-                "Close pane".into(),
-                Some(Icon::Close.handle()),
-                PaneMenu(id, PaneMenuCommand::Close),
-            ));
-            entries.extend(self.end_chat_entry(id));
-            return entries;
-        }
-        entries.extend([
-            widget::menu::Item::Button(
-                "Close other panes".into(),
-                Some(Icon::Close.handle()),
-                PaneMenu(id, PaneMenuCommand::CloseOthers),
-            ),
-            widget::menu::Item::Button(
-                "Close panes to the right".into(),
-                Some(Icon::Close.handle()),
-                PaneMenu(id, PaneMenuCommand::CloseToRight),
-            ),
-            widget::menu::Item::Button(
-                "Close pane".into(),
-                Some(Icon::Close.handle()),
-                PaneMenu(id, PaneMenuCommand::Close),
-            ),
-        ]);
-        entries.extend(self.end_chat_entry(id));
-        entries
-    }
-
-    /// End chat, below the closes, which leave a chat at work running.
-    fn end_chat_entry(&self, id: CardId) -> Option<widget::menu::Item<PaneMenu, String>> {
-        self.holds_agent(id).then(|| {
-            widget::menu::Item::Button(
-                "End chat".into(),
-                Some(Icon::Stop.handle()),
-                PaneMenu(id, PaneMenuCommand::EndChat),
-            )
-        })
     }
 
     /// The navigation row the context rail speaks for: the active worktree's

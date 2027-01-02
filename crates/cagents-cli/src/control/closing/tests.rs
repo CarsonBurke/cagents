@@ -713,7 +713,7 @@ fn an_automations_unfinished_run_goes_on() {
     let output = result.unwrap();
     assert_eq!(output.data["left_running"][0]["id"], json!(run));
     assert!(
-        output.human.contains("left to their automations"),
+        output.human.contains("left to their bots"),
         "{}",
         output.human
     );

@@ -120,13 +120,13 @@ impl Cagents {
                     );
                 }
                 // The rest of project management reads this computer's
-                // Git; a device's is in Device files. A repository pane's
+                // Git; a device's is in the sidebar. A repository pane's
                 // actions pass, since the pane works on the device's files,
                 // and so does the worktree dialog, which asks the device.
                 Message::ProjectUi(_) => {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Manage a device's projects and worktrees from the device menu",
+                        "Manage a device's projects and worktrees from the sidebar",
                     ));
                     return ControlFlow::Break(Task::none());
                 }
@@ -394,16 +394,7 @@ impl Cagents {
                 {
                     projection = Projection::Unchanged;
                 }
-                let writes_commit = matches!(
-                    action,
-                    device_ui::Action::CommitMessage(_) | device_ui::Action::Loaded { .. }
-                );
-                let task = self.update_device(action);
-                if writes_commit {
-                    Task::batch([task, self.save_unsent_text_soon()])
-                } else {
-                    task
-                }
+                self.update_device(action)
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
@@ -525,13 +516,15 @@ impl Cagents {
                 self.observe_hosted_lineage_result(query, result)
             }
             Message::WorkspaceModelObserved(update) => {
-                let (task, model_projection) = self.apply_workspace_model_updates(vec![*update]);
+                let (task, model_projection) =
+                    self.apply_workspace_model_updates_for_update(vec![*update]);
                 projection = model_projection;
                 task
             }
             Message::WorkspaceModelArrived(arrival) => {
                 let updates = arrival.drain(&self.workspace_model_rx);
-                let (task, model_projection) = self.apply_workspace_model_updates(updates);
+                let (task, model_projection) =
+                    self.apply_workspace_model_updates_for_update(updates);
                 projection = model_projection;
                 task
             }
@@ -1938,10 +1931,12 @@ impl Cagents {
                 self.give_up_unsent_changes(LeavingBy::Update);
                 keyboard.chain(self.update_update_ui(update))
             }
-            // A tab whose chat still has something going is only put away.
-            Message::CloseCard(id) => self
-                .put_away(id)
-                .unwrap_or_else(|| self.end_chat_asking(id)),
+            // A tab whose chat goes on without the person is only put away.
+            Message::CloseCard(id) => self.put_away(id).unwrap_or_else(|| {
+                let closing = self.end_chat_asking(id);
+                self.held_close_is_of_tab(id);
+                closing
+            }),
             Message::EndCard(id) => self.end_chat_asking(id),
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
             Message::Slots(action) => self.handle_slots(action),
@@ -1981,6 +1976,8 @@ impl Cagents {
                 outcome,
             } => self.terminal_released(card, terminal, outcome),
             Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
+            Message::CloseChatAgain(card, tries) => self.close_chat_again(card, tries),
+            Message::HeldPress(action) => self.update_held_press(action),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
                 if self.dialogs.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();
@@ -3008,6 +3005,7 @@ impl Cagents {
                 self.pull_request_dictation_dismiss();
                 Task::none()
             }
+            Message::SetUpGitHub(project) => self.set_up_github(project),
             Message::PullRequestReadAgain => self.read_pull_request_project(),
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
             Message::PullRequestBranchRead { read_id, result } => {
@@ -3056,6 +3054,12 @@ impl Cagents {
                         _ => {
                             let missing = crate::github::CreationRefusal::of(&failure)
                                 == Some(crate::github::CreationRefusal::HeadMissing);
+                            // The form then offers to sign in.
+                            let signed_out = if super::pull_request_cards::signed_out(&failure) {
+                                self.ask_github_again(dialog.project_id)
+                            } else {
+                                Task::none()
+                            };
                             let notice = if published {
                                 super::pull_request_cards::published_not_created_notice(
                                     &dialog.branch,
@@ -3074,7 +3078,10 @@ impl Cagents {
                                 super::pull_request_cards::not_created_notice(&failure)
                             };
                             self.status = Some(notice);
-                            self.restore_pull_request_dialog(dialog, generation)
+                            Task::batch([
+                                signed_out,
+                                self.restore_pull_request_dialog(dialog, generation),
+                            ])
                         }
                     };
                     Task::batch([promoted, shown])
@@ -3211,15 +3218,13 @@ impl Cagents {
                 Some(card) => self.toggle_pane_inspector(card),
                 None => Task::none(),
             },
-            Message::ToggleInspectorsFrom(_)
-                | Message::TogglePaneInspector(_)
+            Message::TogglePaneInspector(_)
                 | Message::ClosePaneInspector(_)
                 | Message::LeavePaneInspector(_)
                 if self.modal_is_open() =>
             {
                 Task::none()
             }
-            Message::ToggleInspectorsFrom(card) => self.toggle_inspectors_from(card),
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::LeavePaneInspector(card) => self.leave_pane_inspector(card),
@@ -3291,6 +3296,7 @@ impl Cagents {
             Message::ProjectPage(action) => self.update_project_page(action),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::DeviceWorktreeCleanup(action) => self.update_device_worktree_cleanup(action),
+            Message::DeviceDaemonSettings(action) => self.update_device_daemon_settings(action),
             Message::SettingsDraftChanged { field, value } => {
                 if SettingsField::SHORTCUTS.contains(&field) {
                     self.palette.stop_listening();
@@ -3915,7 +3921,9 @@ impl Cagents {
                     self.put_update_failure_aside(None),
                     self.put_update_news_aside(None),
                 ]);
-                self.status = None;
+                if (self.status.as_ref()).is_none_or(TransientNotice::can_be_dismissed) {
+                    self.status = None;
+                }
                 self.notices.clear();
                 // An update or save-health notice can keep the popup open
                 // after the Dismiss all control that held focus is gone.
@@ -4482,6 +4490,7 @@ impl Cagents {
         projection_stage!("automation_accounts", self.sync_automation_accounts());
         let form_models = projection_stage!("form_models", self.sync_form_models());
         let installs = projection_stage!("installs", self.sync_installs());
+        let github_sign_in = projection_stage!("github_sign_in", self.sync_github_sign_in());
         let bot_place = projection_stage!("bot_place", self.sync_bot_place());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         let project_page = projection_stage!("project_page", self.sync_project_page());
@@ -4491,6 +4500,8 @@ impl Cagents {
             "device_worktree_cleanup",
             self.sync_device_worktree_cleanup()
         );
+        let device_daemon_settings =
+            projection_stage!("device_daemon_settings", self.sync_device_daemon_settings());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -4499,6 +4510,8 @@ impl Cagents {
                 .settle_choices(self.settings.account_usage_display)
         );
         let takeover_reveal = self.maybe_reveal_takeover();
+        // After everything above that may end what they wait for.
+        let held_presses = self.settle_held_presses();
         Task::batch([
             settled_projection,
             task,
@@ -4517,12 +4530,15 @@ impl Cagents {
             arrived,
             form_models,
             installs,
+            github_sign_in,
             bot_place,
             project_page,
             start_page,
             device_trust,
             takeover_reveal,
+            held_presses,
             device_worktree_cleanup,
+            device_daemon_settings,
         ])
     }
 }

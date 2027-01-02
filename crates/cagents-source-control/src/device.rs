@@ -94,7 +94,7 @@ fn repository(
         Ok(selected) => selected,
     };
     // A change waits for any other change to the same worktree, from this
-    // window or another, as Device files' Git operations do.
+    // window or another, as Git operations of older windows' Device files do.
     let too_large = match &request {
         RepositoryRequest::Snapshot { files: true, .. } => {
             "This checkout has too many files to list from the device. Use Changes, or choose Browse files on the device in the project's menu."

@@ -3,7 +3,7 @@
 //! caller asks about, and a worktree status that never descends into an
 //! untracked or ignored tree such as `node_modules`.
 use std::{
-    collections::{BTreeSet, HashMap, hash_map},
+    collections::{BTreeSet, HashMap, HashSet, hash_map},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::Duration,
@@ -127,6 +127,89 @@ fn parse_reached(
             ((*head).to_owned(), counts)
         })
         .collect())
+}
+
+/// Answers `(ancestor, descendant)` reachability queries from one `git rev-list
+/// --topo-order --parents` walk over `descendants`, excluding `shared` commits
+/// (the octopus merge-base of all ancestors and descendants in the batch).
+///
+/// Every commit in `shared` is an ancestor of every commit in `ancestors ∪
+/// descendants`, so no commit in `ancestors \ shared` can be a proper ancestor
+/// of any commit in `shared`. Consequently, `rev-list` visits every commit in
+/// `ancestors \ shared` reachable from any `descendant`, propagating the exact
+/// bitset of descendants that reach it.
+fn parse_ancestor_reachability(
+    output: &[u8],
+    descendants: &[&str],
+    shared: &HashSet<&[u8]>,
+    pairs: &[(&str, &str)],
+) -> Result<HashMap<(String, String), bool>, GitParseError> {
+    const FORMAT: &str = "git rev-list --parents";
+    type Reached = Box<[u64]>;
+    let words = descendants.len().div_ceil(64).max(1);
+    let bit = |index: usize| (index / 64, 1_u64 << (index % 64));
+    let nobody = || Reached::from(vec![0; words]);
+
+    let mut desc_index = HashMap::<&[u8], usize>::with_capacity(descendants.len());
+    let mut waiting = HashMap::<&[u8], Reached>::with_capacity(descendants.len());
+    for (index, descendant) in descendants.iter().enumerate() {
+        desc_index.insert(descendant.as_bytes(), index);
+        let (word, mask) = bit(index);
+        waiting.entry(descendant.as_bytes()).or_insert_with(nobody)[word] |= mask;
+    }
+
+    let wanted_ancestors: HashSet<&[u8]> = pairs
+        .iter()
+        .map(|(ancestor, _)| ancestor.as_bytes())
+        .filter(|ancestor| !shared.contains(*ancestor))
+        .collect();
+    let mut reached_by: HashMap<&[u8], Reached> = HashMap::with_capacity(wanted_ancestors.len());
+
+    for (index, line) in output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let mut oids = line.split(|byte| *byte == b' ');
+        let Some(commit) = oids.next() else {
+            continue;
+        };
+        let by = waiting
+            .remove(commit)
+            .ok_or_else(|| malformed(FORMAT, index, "a commit nothing listed reaches"))?;
+        if wanted_ancestors.contains(commit) {
+            reached_by.insert(commit, by.clone());
+        }
+        for parent in oids {
+            match waiting.entry(parent) {
+                hash_map::Entry::Occupied(mut known) => {
+                    for (known, by) in known.get_mut().iter_mut().zip(&by) {
+                        *known |= by;
+                    }
+                }
+                hash_map::Entry::Vacant(new) => {
+                    new.insert(by.clone());
+                }
+            }
+        }
+    }
+
+    let mut results = HashMap::with_capacity(pairs.len());
+    for &(ancestor, descendant) in pairs {
+        let answer = if ancestor == descendant || shared.contains(ancestor.as_bytes()) {
+            true
+        } else if let (Some(by), Some(&index)) = (
+            reached_by.get(ancestor.as_bytes()),
+            desc_index.get(descendant.as_bytes()),
+        ) {
+            let (word, mask) = bit(index);
+            (by[word] & mask) != 0
+        } else {
+            false
+        };
+        results.insert((ancestor.to_owned(), descendant.to_owned()), answer);
+    }
+    Ok(results)
 }
 
 const COMMIT_FORMAT: &str = "%H%x00%P%x00%s%x00%b%x00";
@@ -568,6 +651,86 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
             .local_objects()
             .matching(cancellation)?;
         Ok(matching.is_some())
+    }
+
+    /// Batched version of [`Self::is_ancestor`] for many local `(ancestor,
+    /// descendant)` commit pairs, reusing bitset propagation over a single
+    /// `git rev-list --topo-order --parents --stdin` pass per chunk.
+    ///
+    /// Fails if any commit in the batch is unreadable or the walk exceeds
+    /// output/time limits, allowing the caller to fall back cleanly to
+    /// individual [`Self::is_ancestor`] queries.
+    pub(super) fn batch_is_ancestor(
+        &self,
+        repository: &Path,
+        pairs: &[(&str, &str)],
+        cancellation: &CancellationToken,
+    ) -> Result<HashMap<(String, String), bool>, RepositoryError> {
+        let mut results = HashMap::with_capacity(pairs.len());
+        if pairs.is_empty() {
+            return Ok(results);
+        }
+        // Each chunk has at most MOST_COUNTED_TOGETHER/2 pairs, keeping the
+        // combined unique commit count <= MOST_COUNTED_TOGETHER for argv and
+        // bitset bounds.
+        let chunk_size = (MOST_COUNTED_TOGETHER / 2).max(1);
+        for chunk in pairs.chunks(chunk_size) {
+            let mut descendants = Vec::new();
+            let mut seen_desc = HashSet::new();
+            let mut all_commits = Vec::new();
+            let mut seen_all = HashSet::new();
+            for &(ancestor, descendant) in chunk {
+                if seen_desc.insert(descendant) {
+                    descendants.push(descendant);
+                }
+                if seen_all.insert(ancestor) {
+                    all_commits.push(ancestor);
+                }
+                if seen_all.insert(descendant) {
+                    all_commits.push(descendant);
+                }
+            }
+            let shared_stdout = if all_commits.len() >= 2 {
+                self.git
+                    .query(
+                        repository,
+                        ["merge-base", "--octopus", "--end-of-options"]
+                            .into_iter()
+                            .chain(all_commits.iter().copied()),
+                    )
+                    .local_objects()
+                    .matching(cancellation)?
+                    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let shared_commits: HashSet<&[u8]> = shared_stdout
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(str::as_bytes)
+                .collect();
+            let mut listed = descendants
+                .iter()
+                .flat_map(|tip| [*tip, "\n"])
+                .collect::<String>();
+            for commit in shared_stdout.lines().filter(|line| !line.is_empty()) {
+                listed.extend(["^", commit, "\n"]);
+            }
+            let chunk_results = self
+                .git
+                .query(
+                    repository,
+                    ["rev-list", "--topo-order", "--parents", "--stdin"],
+                )
+                .local_objects()
+                .stdin(listed)
+                .parse(cancellation, |output| {
+                    parse_ancestor_reachability(output, &descendants, &shared_commits, chunk)
+                })?;
+            results.extend(chunk_results);
+        }
+        Ok(results)
     }
 
     /// Whether the object `oid` is here, so Git can answer about it, rather
@@ -1527,5 +1690,77 @@ mod tests {
             census.uncommitted_line_totals(root, &cancellation).unwrap(),
             (2, 1)
         );
+    }
+
+    #[test]
+    fn batch_is_ancestor_matches_individual_queries_across_topologies() {
+        use crate::repository::test_fixture::git::{git, git_output, service};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Test"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        let commit = |msg: &str, file: &str, content: &str| -> String {
+            fs::write(root.join(file), content).unwrap();
+            git(root, &["add", file]);
+            git(root, &["commit", "-qm", msg]);
+            String::from_utf8(git_output(root, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+
+        let c0 = commit("root", "a.txt", "0\n");
+        let c1 = commit("main-1", "a.txt", "1\n");
+        git(root, &["checkout", "-qb", "side", &c0]);
+        let s1 = commit("side-1", "b.txt", "1\n");
+        let s2 = commit("side-2", "b.txt", "2\n");
+        git(root, &["checkout", "-q", "main"]);
+        git(
+            root,
+            &["merge", "-q", "--no-ff", "-m", "merge-side", "side"],
+        );
+        let m1 = String::from_utf8(git_output(root, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        // Unrelated orphan history.
+        git(root, &["checkout", "-q", "--orphan", "orphan"]);
+        git(root, &["rm", "-rfq", "."]);
+        let o1 = commit("orphan-1", "o.txt", "1\n");
+
+        let commits = [&c0, &c1, &s1, &s2, &m1, &o1];
+        let mut pairs = Vec::new();
+        for a in &commits {
+            for d in &commits {
+                pairs.push((a.as_str(), d.as_str()));
+            }
+        }
+
+        let git_service = service();
+        let census = Census::new(&git_service);
+        let cancel = CancellationToken::new();
+
+        // Test both connected subgraph (exercises octopus merge-base pruning,
+        // including ancestor == shared and descendant == shared) and full graph
+        // including the orphan commit (empty octopus merge-base).
+        let connected: Vec<(&str, &str)> = pairs
+            .iter()
+            .copied()
+            .filter(|(a, d)| *a != o1 && *d != o1)
+            .collect();
+        for batch in [&connected[..], &pairs[..]] {
+            let batched = census.batch_is_ancestor(root, batch, &cancel).unwrap();
+            assert_eq!(batched.len(), batch.len());
+            for &(a, d) in batch {
+                let expected = census.is_ancestor(root, a, d, &cancel).unwrap();
+                assert_eq!(
+                    batched.get(&(a.to_owned(), d.to_owned())).copied(),
+                    Some(expected),
+                    "mismatch for ({a}, {d})"
+                );
+            }
+        }
     }
 }

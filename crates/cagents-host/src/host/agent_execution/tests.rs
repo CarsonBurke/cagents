@@ -326,12 +326,14 @@ asked=
 taking=0
 lifecycles=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+model=
 # Confirms the mode it was launched in, as Claude's initialize reply does.
 confirmed='{}'
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --session-id|--resume) shift; session=$1 ;;
     --session-id=*|--resume=*) session=${1#*=} ;;
+    --model) shift; model=$1 ;;
     --permission-mode) shift; confirmed="{\"current_permission_mode\":\"$1\"}" ;;
   esac
   shift
@@ -342,6 +344,10 @@ if [ -e "$HOME/../starts-in-mode" ]; then
 fi
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
+fi
+# Offers the models a test lists, and starts with the one it was launched with.
+if [ -e "$HOME/../models" ]; then
+  confirmed="{\"current_permission_mode\":\"plan\",\"model\":\"$model\",\"models\":$(cat "$HOME/../models"),\"fast_mode_state\":\"off\"}"
 fi
 # A version that takes messages during a turn.
 if [ -e "$HOME/../takes-steers" ]; then
@@ -426,6 +432,7 @@ while IFS= read -r frame; do
             result='{"rate_limits_available":false}'
           fi
           ;;
+        *'"subtype":"set_model"'*) printf '%s\n' "$frame" >> "$HOME/../models-set" ;;
         # Records each permission mode it is given. Ends instead under an
         # account a test spoils, which can't start another from then on.
         *'"subtype":"set_permission_mode"'*)
@@ -435,6 +442,10 @@ while IFS= read -r frame; do
           fi
           mode=${frame#*'"mode":"'}
           printf '%s\n' "${mode%%'"'*}" >> "$HOME/../permission-modes"
+          if [ -e "$HOME/../refuse-modes" ]; then
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not now"}}\n' "$id"
+            continue
+          fi
           # A process takes this mode only when launched for it.
           if [ "${mode%%'"'*}" = bypassPermissions ] && [ -e "$HOME/../refuse-unlaunched-bypass" ]; then
             printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not launched for it","error_code":"bypass_not_launched"}}\n' "$id"
@@ -708,6 +719,9 @@ while IFS= read -r frame; do
         # A command goes on in the background once the turn is over.
         *LEAVE_DEV_SERVER*)
           printf '{"type":"system","subtype":"background_tasks_changed","uuid":"dev-server","tasks":[{"task_id":"dev-server","task_type":"local_bash","description":"Dev server"}]}\n'
+          ;;
+        *END_DEV_SERVER*)
+          printf '{"type":"system","subtype":"background_tasks_changed","uuid":"dev-server-ended","tasks":[]}\n'
           ;;
         *BACKGROUND_PERMISSION*)
           # A background subagent asks, then the main turn ends without it.

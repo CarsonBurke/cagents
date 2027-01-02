@@ -745,6 +745,10 @@ impl SctkEvent {
                                 .is_some_and(|id| w.raw.id() == id)
                             {
                                 *clipboard = Clipboard::unconnected();
+                                for (_, remaining) in window_manager.iter_mut()
+                                {
+                                    remaining.dnd_rectangles_cache.clear();
+                                }
                             }
                         }
                         events.push((
@@ -838,7 +842,7 @@ impl SctkEvent {
                         logical_size,
                         surface_id,
                         window.raw.clone(),
-                        window.prev_dnd_destination_rectangles_count,
+                        &mut window.dnd_rectangles_cache,
                         clipboard,
                     );
 
@@ -965,6 +969,13 @@ impl SctkEvent {
                                         .is_some_and(|id| w.raw.id() == id)
                                     {
                                         *clipboard = Clipboard::unconnected();
+                                        for (_, remaining) in
+                                            window_manager.iter_mut()
+                                        {
+                                            remaining
+                                                .dnd_rectangles_cache
+                                                .clear();
+                                        }
                                     }
                                 }
                                 _ = user_interfaces.remove(&id.inner());
@@ -1067,7 +1078,7 @@ impl SctkEvent {
                             logical_size,
                             surface_id,
                             window.raw.clone(),
-                            window.prev_dnd_destination_rectangles_count,
+                            &mut window.dnd_rectangles_cache,
                             clipboard,
                         );
 
@@ -1336,7 +1347,7 @@ impl SctkEvent {
                     logical_size,
                     surface_id,
                     window.raw.clone(),
-                    window.prev_dnd_destination_rectangles_count,
+                    &mut window.dnd_rectangles_cache,
                     clipboard,
                 );
 
@@ -1653,7 +1664,7 @@ impl SctkEvent {
                         logical_size,
                         surface_id,
                         window.raw.clone(),
-                        window.prev_dnd_destination_rectangles_count,
+                        &mut window.dnd_rectangles_cache,
                         clipboard,
                     );
 
@@ -1736,6 +1747,10 @@ impl SctkEvent {
                                 .is_some_and(|id| w.raw.id() == id)
                             {
                                 *clipboard = Clipboard::unconnected();
+                                for (_, remaining) in window_manager.iter_mut()
+                                {
+                                    remaining.dnd_rectangles_cache.clear();
+                                }
                             }
                         }
                         events.push((

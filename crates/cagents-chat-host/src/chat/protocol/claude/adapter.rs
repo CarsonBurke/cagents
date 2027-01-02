@@ -14,6 +14,7 @@ impl Adapter for Claude {
                 .clone()
                 .map(|identity| PreparedIdentity {
                     limits: self.limits.clone(),
+                    named: self.naming.named,
                     ..identity
                 }),
         }
@@ -39,6 +40,10 @@ impl Adapter for Claude {
             self.restore_settings = prepared.settings.restricted(limits).controls();
         }
         self.limits.clone_from(limits);
+    }
+
+    fn already_named(&mut self) {
+        self.naming.named = true;
     }
 
     fn approval_line(&self, request: &Request) -> Option<chat::ApprovalLine> {
@@ -139,7 +144,8 @@ impl Adapter for Claude {
         !self.deferred_attention.is_empty()
     }
     fn control_pending(&self) -> bool {
-        !self.controls.is_empty()
+        // A title only adds to what the chat shows.
+        !self.controls.values().all(naming::is_title_request)
     }
     fn mode_pending(&self) -> bool {
         self.bypass_awaited

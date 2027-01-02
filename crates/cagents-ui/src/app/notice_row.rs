@@ -129,6 +129,16 @@ pub(super) enum Listed<'a> {
     Joined(Vec<&'a LoggedNotice>),
 }
 
+impl Listed<'_> {
+    pub(super) fn can_be_dismissed(&self) -> bool {
+        match self {
+            Self::One(entry) => entry.notice.can_be_dismissed(),
+            // They failed.
+            Self::Joined(_) => true,
+        }
+    }
+}
+
 /// Whose words the row has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -568,6 +578,10 @@ impl Cagents {
                 .channel_undo_action(*channel, chrome_ui::notice_undo_id(entry.id))
                 .into_iter()
                 .collect(),
+            Some(NoticeKey::HeldPress(id)) => self
+                .held_press_action(*id, chrome_ui::notice_call_off_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::BotRunMissed(bot)) => vec![NoticeAction::new(
                 "See why",
                 "Open the bot's page, which says why the run never began",
@@ -588,6 +602,18 @@ impl Cagents {
                 .collect(),
             Some(key @ (NoticeKey::SignIn(_) | NoticeKey::AccountSignIn(_))) => self
                 .sign_in_notice_action(key, chrome_ui::notice_sign_in_id(entry.id))
+                .into_iter()
+                .collect(),
+            Some(NoticeKey::GitHubMissing(project)) => self
+                .github_remedy(*project)
+                .map(|remedy| {
+                    NoticeAction::new(
+                        remedy,
+                        remedy,
+                        chrome_ui::notice_sign_in_id(entry.id),
+                        Message::SetUpGitHub(*project),
+                    )
+                })
                 .into_iter()
                 .collect(),
             Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {
@@ -679,6 +705,14 @@ impl Cagents {
                 .accounts_popup_scope()
                 .is_none_or(|scope| scope == super::account_ui::PopupScope::All)
             && !self.standing_answers().is_empty()
+    }
+
+    pub(in crate::app) fn has_status_bar_answer(&self) -> bool {
+        self.answer().is_some()
+    }
+
+    pub(in crate::app) fn notice_row_attended(&self) -> bool {
+        self.notice_row.attended
     }
 
     /// The status bar's answer, in what room its other contents leave. Always

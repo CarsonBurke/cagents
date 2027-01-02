@@ -187,6 +187,9 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
+    /// Nothing can be done on GitHub for this project, as its CLI isn't there
+    /// or is signed out. GitHub answering for it withdraws this.
+    GitHubMissing(ProjectId),
     /// Creating a pull request, and publishing its branch first: one key per
     /// submission, so the first to be answered withdraws only its own.
     PullRequestCreation(uuid::Uuid),
@@ -296,6 +299,9 @@ pub(super) enum NoticeKey {
     WindowVersionMismatch,
     /// Something asked for that has to wait. The end of the wait withdraws it.
     Wait(Wait),
+    /// Something asked for that is done by itself once it can be. See
+    /// [`held_press`](super::held_press).
+    HeldPress(u64),
 }
 
 /// What a refusal asks the reader to wait for. The advice is wrong once the
@@ -393,7 +399,6 @@ impl TerminalTopic {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CloseKeptCondition {
     Transferring,
-    TerminalStarting,
     ReviewCheckout,
     ViewsConnecting,
     UpdatePrepared,
@@ -707,7 +712,8 @@ impl NoticeLog {
     }
 
     pub(super) fn clear(&mut self) {
-        self.entries.clear();
+        self.entries
+            .retain(|entry| !entry.notice.can_be_dismissed());
     }
 
     /// Newest first: the log reads downward from the most recent event.
@@ -993,6 +999,12 @@ impl TransientNotice {
     pub(super) fn until_dismissed(mut self) -> Self {
         self.kept = true;
         self
+    }
+
+    /// Whether the person can put it away. One on a press that waits stays
+    /// until that is carried out or called off, for it is where that is done.
+    pub(super) fn can_be_dismissed(&self) -> bool {
+        !matches!(self.key, Some(NoticeKey::HeldPress(_)))
     }
 
     /// How long the notice stays when nobody dismisses it: `None` for a

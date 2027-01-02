@@ -647,6 +647,46 @@ class CodexToolRowsFixture(unittest.TestCase):
                 [f"turn-{earlier.thread}.json",
                  next(name for name in kept if name.startswith("rollout-"))]))
 
+    def test_a_rollout_tells_the_settings_of_each_turn_from_its_start(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            scenario = PEER["Scenario"]()
+            thread = scenario.thread
+            scenario.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}}, str(home))
+
+            def recorded():
+                [path] = home.glob("sessions/*/*/*/rollout-*")
+                records = [json.loads(line) for line in path.read_text().splitlines()][-2:]
+                self.assertEqual([record["type"] for record in records], ["turn_context", "event_msg"])
+                turn, applied = (record["payload"] for record in records)
+                self.assertEqual((applied["type"], applied["thread_id"]),
+                                 ("thread_settings_applied", thread))
+                settings = applied["thread_settings"]
+                self.assertEqual(turn["effort"], settings["reasoning_effort"])
+                for field in ("model", "approval_policy", "permission_profile"):
+                    self.assertEqual(turn[field], settings[field])
+                files = settings["permission_profile"].get("file_system", {}).get("entries", [])
+                return (settings["model"], settings["reasoning_effort"], settings["approval_policy"],
+                        [entry["access"] for entry in files])
+
+            def ask(**params):
+                scenario.request({"id": 2, "method": "turn/start", "params": {
+                    "threadId": thread, **params}}, str(home))
+                scenario.latest["status"] = "completed"
+
+            ask()
+            self.assertEqual(recorded(), ("fixture-mini", None, "on-request", ["read"]))
+            for sandbox, access in (({"type": "workspaceWrite"}, ["read", "write"]),
+                                    ({"type": "dangerFullAccess"}, [])):
+                scenario.request({"id": 3, "method": "thread/settings/update", "params": {
+                    "threadId": thread, "approvalPolicy": "never", "sandboxPolicy": sandbox}}, str(home))
+                ask(model="fixture-large", effort="high")
+                self.assertEqual(recorded(), ("fixture-large", "high", "never", access))
+
     def test_a_server_runs_what_is_still_queued_when_it_resumes_the_thread(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
@@ -850,8 +890,10 @@ class CodexToolRowsFixture(unittest.TestCase):
             records = [json.loads(line) for line in written.read_text().splitlines()]
             kinds = [(record["type"], record["payload"].get("type")) for record in records]
             self.assertEqual(kinds[0], ("session_meta", None))
-            self.assertEqual(kinds[1:3], [("event_msg", "task_started"), ("response_item", "message")])
-            self.assertEqual(records[2]["payload"]["content"][0]["text"], "Fix it")
+            self.assertEqual(kinds[1:5], [
+                ("turn_context", None), ("event_msg", "thread_settings_applied"),
+                ("event_msg", "task_started"), ("response_item", "message")])
+            self.assertEqual(records[4]["payload"]["content"][0]["text"], "Fix it")
             self.assertEqual(kinds[-1], ("event_msg", "task_complete"))
             call = kinds.index(("response_item", "custom_tool_call"))
             self.assertEqual(records[call]["payload"]["name"], "apply_patch")

@@ -4275,6 +4275,52 @@ mod context_menus {
         assert!(frames.menu_is_open(view(false, 3)));
     }
 
+    /// The menu of a surface is about what the click that opens it is on, also
+    /// where another's was open and in front until then, and about nothing
+    /// where the click is on nothing that has one.
+    #[test]
+    fn a_menu_of_what_was_clicked_is_about_nothing_else() {
+        use crate::interaction::{MenuSubject, context_menu_of, names_menu};
+        let subject = MenuSubject::<usize>::default();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        // Two rows, and nothing between them and the end of the surface.
+        let view = || -> Element<'static, Act> {
+            let asked = asked.clone();
+            let rows = (1..=2).map(|row| names_menu(bare_row(), subject.clone(), row));
+            context_menu_of(
+                cosmic::iced::widget::column(rows).height(Length::Fill),
+                subject.clone(),
+                move |row| {
+                    asked.borrow_mut().push(row);
+                    menu(row)
+                },
+            )
+        };
+        let row = |row: usize| Point::new(20.0, ROW_HEIGHT * (row as f32 - 0.5));
+        let nothing = Point::new(20.0, WINDOW.height - 10.0);
+        let mut frames = Frames::new();
+        frames.frame(view(), &[], ANCHOR);
+        let mut click = |at: Point| {
+            asked.borrow_mut().clear();
+            for event in right_click() {
+                frames.frame(view(), &[event], at);
+            }
+            frames.frame(view(), &[redraw()], at);
+            let mut about = asked.borrow().clone();
+            about.dedup();
+            about
+        };
+        // The first press with a menu open closes it, which asks for it again.
+        assert_eq!(click(row(1)), [1]);
+        assert_eq!(click(row(2)).last(), Some(&2));
+        assert_eq!(subject.get(), Some(2));
+        click(row(1));
+        assert_eq!(subject.get(), Some(1));
+        click(nothing);
+        assert_eq!(subject.get(), None);
+        assert_eq!(click(nothing), [] as [usize; 0]);
+    }
+
     /// A menu open beneath a front such as the command palette closes as
     /// the front takes the keyboard, though it has no message of its own
     /// to close with: it isn't there once the front closes.

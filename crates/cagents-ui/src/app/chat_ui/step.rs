@@ -19,14 +19,13 @@ use crate::interaction::Watch;
 ///
 /// Four values, not an ad-hoc number per call site. Everything a reader sees
 /// as "related" sits at `GAP_XS`, "part of the same block" at `GAP_S`, "a
-/// block of its own" at `GAP_M`, and "a different exchange" at `GAP_L`. That
-/// progression is what makes structure legible without drawing a box around
-/// every group.
+/// block of its own" at `GAP_M`, and "a message" at `GAP_L`. That progression
+/// is what makes structure legible without drawing a box around every group.
 pub(super) const GAP_XS: f32 = space::XS;
 pub(super) const GAP_S: f32 = space::S;
 pub(super) const GAP_M: f32 = space::M;
 pub(super) const GAP_L: f32 = design::GRID_UNIT * 7.0;
-/// What an open row leaves beneath its detail: as much as an answer does, so
+/// What an open row leaves beneath its detail: as much as a message does, so
 /// the copy and time that show there stay within the row's own card.
 pub(super) const DETAIL_FOOT: f32 = GAP_L;
 
@@ -1455,7 +1454,6 @@ impl Runtime {
                         Some(Self::OUTPUT_HEIGHT),
                     ),
                     self.message_copy(item),
-                    Alignment::Start,
                     self.row_copy_note_shown(item),
                 ))
                 .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(DETAIL_FOOT))
@@ -1634,7 +1632,6 @@ impl Runtime {
                 widget::container(super::view::message_actions(
                     self.step_detail(item, cached, settings),
                     self.message_copy(item),
-                    Alignment::Start,
                     self.row_copy_note_shown(item),
                 ))
                 .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(DETAIL_FOOT))

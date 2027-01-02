@@ -61,7 +61,7 @@ pub(super) use installs::InstallEnd;
 mod readiness;
 pub(super) mod resets;
 mod sign_in_return;
-pub(super) use sign_in_return::{SignInEnd, sign_in_name};
+pub(super) use sign_in_return::{SignInEnd, sign_in_name, sign_in_service};
 mod status_bar;
 mod table;
 mod views;
@@ -173,6 +173,9 @@ pub(super) struct State {
     device_read: Option<crate::device_service::Operation>,
     /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
+    /// `durable.cards.revision()` when `sync_installs` last scanned cards for
+    /// open provider-install terminals.
+    installs_cards_revision: Option<u64>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -384,6 +387,7 @@ impl State {
     #[cfg(test)]
     pub(in crate::app) fn forget_installs_for_test(&mut self) {
         self.installs.clear();
+        self.installs_cards_revision = None;
     }
 
     /// `provider`'s own account as it is while its home doesn't exist.
@@ -556,6 +560,7 @@ impl State {
             #[cfg(test)]
             device_read: None,
             installs: Vec::new(),
+            installs_cards_revision: None,
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
@@ -687,11 +692,6 @@ impl State {
             self.registry_changed = true;
             self.sync_accounts();
         }
-    }
-
-    /// Whether the registry changed since this was last asked.
-    pub(super) fn take_registry_changed(&mut self) -> bool {
-        std::mem::take(&mut self.registry_changed)
     }
 
     pub(super) fn display_address<'a>(&self, address: &'a str) -> std::borrow::Cow<'a, str> {
@@ -4318,7 +4318,7 @@ fn signs_in(account: &Account, recipe: &LaunchRecipe) -> bool {
 
 /// Whether the sign-in terminal `session` ended with its login finished:
 /// its CLI exited cleanly, rather than being closed or failing.
-fn signed_in(session: &TerminalSession) -> bool {
+pub(super) fn signed_in(session: &TerminalSession) -> bool {
     let exit = match &session.continuity {
         TerminalContinuity::RelaunchAvailable {
             last_exit: Some(exit),
@@ -4466,6 +4466,24 @@ impl Accounts {
         self.revision
     }
 
+    /// Whether the registry changed since this was last asked. Every update
+    /// asks, so unlike other changes to the state this one keeps the revision
+    /// and the choices, which don't depend on it.
+    pub(super) fn take_registry_changed(&mut self) -> bool {
+        std::mem::take(&mut self.state.registry_changed)
+    }
+
+    /// Records the card revision `sync_installs` last scanned without bumping
+    /// the account revision or clearing derived choices. Returns `true` if the
+    /// revision changed and a scan is needed.
+    pub(super) fn note_installs_cards_revision(&mut self, revision: u64) -> bool {
+        if self.state.installs_cards_revision == Some(revision) {
+            return false;
+        }
+        self.state.installs_cards_revision = Some(revision);
+        true
+    }
+
     fn choices(&self, display: AccountUsageDisplay) -> &Choices {
         let slot = match display {
             AccountUsageDisplay::Left => 0,
@@ -4493,6 +4511,21 @@ impl Choices {
                 .map(|provider| (provider, ProviderChoices::of(state, provider, display)))
                 .collect(),
         )
+    }
+
+    /// The usage its account menu states of one account, without its plan. The
+    /// shorter limit is named only where it is what stops work.
+    fn left(&self, provider: Provider, id: &AccountId) -> Option<String> {
+        let choices = self.0.get(&provider)?;
+        let account = choices.accounts.iter().find(|account| account.id == *id)?;
+        let shorter = account.shorter.as_ref().filter(|shorter| shorter.warns);
+        let left: Vec<_> = account
+            .left
+            .as_deref()
+            .into_iter()
+            .chain(shorter.map(|shorter| shorter.text.as_str()))
+            .collect();
+        (!left.is_empty()).then(|| left.join(" · "))
     }
 }
 
@@ -4528,7 +4561,10 @@ pub(super) struct ResetCountdown {
 struct Choice {
     id: AccountId,
     label: String,
+    /// Its plan, and then what is `left`.
     detail: String,
+    /// Its usage in words, where that is known, with its age if that is old.
+    left: Option<String>,
     /// The shorter limit on the same models as the leading window, shown
     /// beside `detail` without a ring of its own.
     shorter: Option<ShorterSummary>,
@@ -4646,25 +4682,27 @@ impl ProviderChoices {
                 }
                 _ => [None; 2],
             };
-            match (snapshot, window.zip(usage.as_ref())) {
+            let left = match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
-                    detail.push("No usage available".into())
+                    Some("No usage available".into())
                 }
-                _ if out.is_some() => detail.extend(out),
+                _ if out.is_some() => out,
                 // Rows of different accounts may lead with different
                 // windows, so each names its own.
-                (_, Some((window, figure))) => detail.push(format!(
+                (_, Some((window, figure))) => Some(format!(
                     "{}: {}",
                     account::summary_label(window),
                     figure.text
                 )),
-                _ if refilled => detail.push("Refilled".into()),
+                _ if refilled => Some("Refilled".into()),
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
-                    detail.push("Signed out".into())
+                    Some("Signed out".into())
                 }
-                _ => detail.extend(off_plan.map(|snapshot| snapshot.off_plan_label().to_owned())),
-            }
-            detail.extend(age);
+                _ => off_plan.map(|snapshot| snapshot.off_plan_label().to_owned()),
+            };
+            let left: Vec<_> = left.into_iter().chain(age).collect();
+            let left = (!left.is_empty()).then(|| left.join(" · "));
+            detail.extend(left.clone());
             let third_party_gauge = (provider == Provider::Antigravity
                 && snapshot.is_some_and(|snapshot| {
                     snapshot.windows.iter().any(account::is_special_allowance)
@@ -4683,6 +4721,7 @@ impl ProviderChoices {
                 id: account.id.clone(),
                 label: state.display_name(account),
                 detail: detail.join(" · "),
+                left,
                 shorter,
                 resets_in,
                 usage_fraction,

@@ -1343,6 +1343,10 @@ pub trait Adapter: Send {
     /// was named. That is no more than its starter had then. Said before the
     /// adapter is initialized.
     fn started_by_agent(&mut self, _mode: Option<&str>) {}
+    /// Somebody named the chat, or it is called after what started it, so the
+    /// provider need not be asked for a title. Said before the adapter is
+    /// initialized.
+    fn already_named(&mut self) {}
     /// Nobody chose the mode just [awaited](Self::await_permission_mode): only
     /// the provider's own record of the conversation names it. So nothing is
     /// refused for want of it, unless the thread allows more than it was opened
@@ -1382,6 +1386,13 @@ pub trait Adapter: Send {
     fn observe(&mut self, _now: Instant) -> Option<Step> {
         None
     }
+    /// Whether [`observe`](Self::observe) now sends queued messages into the
+    /// running turn.
+    fn queue_goes_midturn(&self, _now: Instant) -> bool {
+        false
+    }
+    /// Keeps those messages in the queue for the reader instead.
+    fn hold_midturn_queue(&mut self) {}
     /// Exact inputs still known to be held, in the order they would run.
     /// `None` means this adapter has no verified recovery queue to report.
     fn recovery_queue(&self) -> Option<Vec<super::QueuedMessage>> {

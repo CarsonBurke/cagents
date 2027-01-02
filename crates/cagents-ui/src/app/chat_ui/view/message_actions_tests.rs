@@ -232,51 +232,91 @@ fn a_rows_actions_take_their_room_from_its_words_alone() {
     }
 }
 
-/// In a narrow pane the actions of the reader's message go over neither its
-/// own words nor what follows, whether or not there is room above it.
+/// Every message has its actions in the one place, beneath it at the end of
+/// the column, whoever wrote it, however long it is and whatever the agent
+/// does next, with Copy last there and the time first.
 #[test]
-fn a_narrow_prompts_actions_cover_no_words() {
-    let prompt = said(
-        "prompt",
-        chat::Role::User,
-        "Please make the settings page stop flickering when it loads, and keep the place \
-         it was scrolled to.",
-    );
-    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&prompt));
-    for down in [60.0, 0.0] {
-        let element = runtime.prompt_view(runtime.active_item("prompt").unwrap());
-        let mut drawn = Drawn::new(element, 360.0, down);
-        let bubble = drawn.bounds();
-        let [(_, words)] = &drawn.prose()[..] else {
-            panic!("one text block");
-        };
-        let words = *words;
-        drawn.point_at(words.center());
-        let actions = drawn.floating();
-        assert!(
-            actions.intersection(&words).is_none(),
-            "{actions:?} over {words:?}, {down} down"
-        );
-        if down > 0.0 {
-            assert!(actions.y + actions.height <= bubble.y, "{actions:?}");
-            // And off what comes before it.
-            assert!(actions.y >= bubble.y - step::GAP_L, "{actions:?}");
-        } else {
+fn every_message_has_its_actions_in_the_same_place() {
+    let long = "Please make the settings page stop flickering when it loads, and keep the place \
+                it was scrolled to. ";
+    let text = |id: &str, role, text: &str, phase| chat::Item {
+        at: Some(1_000),
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase,
+        },
+        ..said(id, role, "")
+    };
+    let (reader, agent) = (chat::Role::User, chat::Role::Assistant);
+    let items = [
+        text("one word", reader, "ok", chat::Phase::Final),
+        text("a paragraph", reader, &long.repeat(2), chat::Phase::Final),
+        text("one to fold", reader, &long.repeat(40), chat::Phase::Final),
+        text("a note", agent, "Looking.", chat::Phase::Commentary),
+        text(
+            "a long note",
+            agent,
+            &long.repeat(8),
+            chat::Phase::Commentary,
+        ),
+        text("an answer", agent, "Done.", chat::Phase::Final),
+    ];
+    let (runtime, _handle) = frame_cost::live_runtime(&items);
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let column = super::super::layout::READING_COLUMN - 2.0 * step::GAP_M;
+    for width in [column, 360.0] {
+        for (index, item) in items.iter().enumerate() {
+            let what = &item.id;
+            let element = if item.role == reader {
+                runtime.prompt_view(item)
+            } else {
+                let slot = turn::slot_of(item);
+                runtime.text_view(index, item, &runtime.cache[what], slot, settings)
+            };
+            let mut drawn = Drawn::new(element, width, 20.0);
+            let message = drawn.bounds();
+            // Beside its words, where no one-word message reaches.
+            drawn.point_at(Point::new(message.center_x(), message.center_y()));
+            let actions = drawn.floating();
+            assert_eq!(
+                (actions.x + actions.width, actions.y),
+                (width, message.y + message.height + MESSAGE_ACTION_GAP),
+                "{what} at {width}"
+            );
             assert!(
-                actions.y + actions.height
-                    <= bubble.y + bubble.height + step::GAP_M + LEADING_BLANK,
-                "{actions:?} on what follows {bubble:?}"
+                actions.y + actions.height <= message.y + message.height + step::GAP_L,
+                "{what}'s actions reach what follows it"
+            );
+            let pill: Vec<_> = drawn
+                .texts()
+                .into_iter()
+                .filter(|(text, at)| at.y >= actions.y && text.contains("19"))
+                .collect();
+            let [(_, time)] = &pill[..] else {
+                panic!("{what} has one time: {pill:?}");
+            };
+            assert!(
+                (time.x - actions.x - MESSAGE_ACTION_PADDING[1]).abs() < 0.1,
+                "{what} begins its actions with the time: {time:?} in {actions:?}"
             );
         }
     }
 }
 
-/// Two messages in a row leave room between them for the actions of the
-/// second, which a narrow pane shows above it.
+/// What was sent is as far from what follows as from what it follows,
+/// whether it is words or several pictures or files.
 #[test]
-fn a_prompt_after_a_prompt_leaves_room_for_its_actions() {
+fn messages_are_evenly_apart() {
     let prompt = |id: &str| said(id, chat::Role::User, "Please look at this as well.");
-    let (runtime, _handle) = frame_cost::live_runtime(&[prompt("first"), prompt("second")]);
+    let items = [
+        prompt("first"),
+        prompt("second"),
+        said("note", chat::Role::Assistant, "Looking."),
+        said("answer", chat::Role::Assistant, "It is done."),
+        prompt("third"),
+    ];
+    let (runtime, _handle) = frame_cost::live_runtime(&items);
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
     let mut rows = VirtualRows::new();
     for turn in runtime.turns.iter() {
@@ -288,7 +328,7 @@ fn a_prompt_after_a_prompt_leaves_room_for_its_actions() {
         .filter(|row| row.aliases.is_empty())
         .map(|row| row.estimate)
         .collect();
-    assert_eq!(gaps, [step::GAP_L]);
+    assert_eq!(gaps, [step::GAP_L; 4]);
 }
 
 /// The actions of an open row are within its card, beneath what it opened.

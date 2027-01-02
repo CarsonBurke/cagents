@@ -171,6 +171,13 @@ pub fn updates() -> impl Stream<Item = ()> + Send + 'static {
     JOBS.updates(Job::run)
 }
 
+/// Monotonic generation of the shared fence-highlight cache. Advances whenever
+/// a worker publishes or evicts highlighted fences, so cached views can detect
+/// newly arrived syntax colours without defeating memoization on steady frames.
+pub(crate) fn cache_generation() -> u64 {
+    cache::generation()
+}
+
 impl Job {
     fn run(owner: Weak<Self>) -> bool {
         let Some(job) = owner.upgrade() else {

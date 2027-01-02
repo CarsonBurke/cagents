@@ -1105,6 +1105,12 @@ pub trait ProcessExecutor: Send + Sync {
             stopped_early,
         })
     }
+    /// Whether independent read-only commands may be dispatched concurrently
+    /// through this executor. Real process executors support concurrent reads;
+    /// deterministic FIFO test fakes override this to `false`.
+    fn supports_concurrent_reads(&self) -> bool {
+        true
+    }
 }
 
 /// Runs commands as real child processes.

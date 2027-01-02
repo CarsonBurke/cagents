@@ -20,6 +20,7 @@
 //!
 //! A close that the registry won't take, as when another window changed the
 //! pane meanwhile, closes the pane here only, the same way.
+use super::held_press::CloseWait;
 use super::*;
 use crate::device::DeviceKey;
 use crate::model::{DeferredPaneRemoval, ReleasingTerminal};
@@ -30,15 +31,6 @@ use crate::workspace_model::removal::{TerminalCleanupAuthority, TerminalRemovalR
 const FIRST_WAIT: Duration = Duration::from_secs(60);
 /// The longest wait between two asks for the same release.
 const LONGEST_WAIT: Duration = Duration::from_secs(15 * 60);
-
-/// Why Close kept a terminal that hasn't ended while the views this window
-/// shows were still loading.
-fn running_kept_until_views(pane: Option<&str>) -> String {
-    let subject = pane.unwrap_or("This terminal");
-    format!(
-        "{subject} may still be running, and Cagents is still finding out whether other windows show it, so it was kept open. Close it again once Cagents has finished connecting."
-    )
-}
 
 /// The device whose daemon alone is asked for `release`.
 pub(super) fn release_device(release: &ReleasingTerminal) -> DeviceKey {
@@ -165,6 +157,7 @@ impl Cagents {
             probe_only: false,
             allow_active,
             leave,
+            abandon: false,
             device: match crate::device::registry().canonical(self.card_device(card)) {
                 DeviceKey::Primary => None,
                 DeviceKey::Device(device) => Some(device),
@@ -299,7 +292,8 @@ impl Cagents {
     /// something else closes here only, staying where it shows. Before they
     /// have, a pane closes at once, and its removal, and an ended terminal's
     /// release, wait for them. A running terminal, which Close would have to
-    /// stop, stays, as does a pane whose removal is held up only for now, as
+    /// stop, closes once they have, as [`Self::hold_close`] says, `unasked` or
+    /// not. A pane stays whose removal is held up only for now, as
     /// while its terminal's start is still on its way to the registry. An
     /// ended terminal's release may end what still runs for it, as a paired
     /// conversation's work, only if `allow_active`, as Close itself may.
@@ -307,6 +301,7 @@ impl Cagents {
         &mut self,
         card: CardId,
         allow_active: bool,
+        unasked: bool,
     ) -> bool {
         let Some(state) = self.card_state(card) else {
             return false;
@@ -324,14 +319,9 @@ impl Cagents {
         };
         // A restored pane the registry hasn't answered for yet is held as
         // possibly shared until it has.
-        if self.shared_views_unanswered() || self.shared_views.held_ended.contains(&card) {
+        if self.terminal_views_unanswered(card) {
             if running {
-                let message = running_kept_until_views(self.notice_pane_name(card).as_deref());
-                self.report_close_kept_while(
-                    card,
-                    CloseKeptCondition::ViewsConnecting,
-                    TransientNotice::warning(Raised::Asked, message),
-                );
+                self.hold_close(card, CloseWait::Views, unasked);
                 return false;
             }
             if let Some(session) = ended {
@@ -372,6 +362,11 @@ impl Cagents {
         self.shared_registry_connecting()
             || (!self.shared_views.registry_unavailable
                 && self.shared_views_startup_hold().is_some())
+    }
+
+    /// Whether this window can't tell yet which windows show `card`.
+    pub(super) fn terminal_views_unanswered(&self, card: CardId) -> bool {
+        self.shared_views_unanswered() || self.shared_views.held_ended.contains(&card)
     }
 
     /// The views have answered: each pane closed before they had is removed
@@ -646,6 +641,7 @@ impl Cagents {
                         if release.card == card && release.source.id == terminal {
                             release.authority = None;
                             release.probe_only = true;
+                            release.abandon = false;
                         }
                     }
                     self.persist();
@@ -743,12 +739,13 @@ impl Cagents {
             )
         } else if let Some(&card) = self.terminal_recovery.releases.reported.iter().next() {
             // Only a release that may stop its terminal is said to: not one
-            // that only checks whether it has ended, nor one beside
-            // processes the person chose to leave running.
+            // that only checks whether it has ended, nor one that leaves
+            // processes running as the person chose.
             let stops = self.durable.releasing_terminals.iter().any(|release| {
                 release.card == card
                     && release.proof.is_some()
                     && !release.probe_only
+                    && !release.abandon
                     && release.leave.is_empty()
             });
             let subject = self.released_terminal_subject(card);
@@ -1499,7 +1496,7 @@ mod tests {
         let (mut app, card) = restored_ended_terminal();
         drop(app.release_held_terminals());
         assert!(!app.listed_in_registry(card));
-        assert!(app.close_despite_refused_capture(card, true));
+        assert!(app.close_despite_refused_capture(card, true, false));
         assert!(!app.closes_here_only(card));
         assert!(matches!(app.shared_views.removals.get(&card), Some(None)));
         assert_eq!(
@@ -1516,7 +1513,7 @@ mod tests {
     fn a_refused_capture_before_the_views_answer_closes_only_an_ended_terminal() {
         let (mut app, card) = restored_ended_terminal();
         assert!(app.shared_views.held_ended.contains(&card));
-        assert!(app.close_despite_refused_capture(card, true));
+        assert!(app.close_despite_refused_capture(card, true, false));
         assert!(app.closes_here_only(card));
         let staged = app
             .terminal_recovery
@@ -1532,7 +1529,7 @@ mod tests {
         // terminals on, the release asks the daemon to end nothing that
         // still runs for the terminal.
         let (mut app, card) = restored_ended_terminal();
-        assert!(app.close_despite_refused_capture(card, false));
+        assert!(app.close_despite_refused_capture(card, false, false));
         let staged = app
             .terminal_recovery
             .releases
@@ -1547,8 +1544,13 @@ mod tests {
         app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
         app.shared_views = super::super::shared_views::State::for_workspace(&app.durable);
         assert!(app.shared_views_startup_hold().is_some());
-        assert!(!app.close_despite_refused_capture(card, true));
+        assert!(!app.close_despite_refused_capture(card, true, false));
         assert!(!app.closes_here_only(card));
         assert!(app.terminal_recovery.releases.staged.is_empty());
+        assert!(app.close_held(card), "it closes once they have answered");
+        assert!(
+            !app.presses_held(),
+            "an update doesn't wait for views that may never answer"
+        );
     }
 }

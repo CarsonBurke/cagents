@@ -42,6 +42,33 @@ const RECENT_MS: i64 = 2 * 60 * 1000;
 /// since appears without waiting on the next opening.
 const LISTING_FRESH: std::time::Duration = std::time::Duration::from_secs(10);
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `resume_rows_changed_sorted` ran a full sort over `rows`.
+    static RESUME_FULL_SORTS: Cell<usize> = const { Cell::new(0) };
+    /// How many individual `Query::fit_with` calls ran inside `resume_matches_cached`.
+    static RESUME_FIT_EVALS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EmptyVisibleSnapshot {
+    rows_revision: u64,
+    rows_len: usize,
+    rows_ptr: usize,
+    scope_id: Option<u64>,
+    reach: Reach,
+}
+
+struct ResumeSearchCache {
+    rows_revision: u64,
+    rows_len: usize,
+    rows_ptr: usize,
+    heard_revision: u64,
+    whole: String,
+    /// Pre-`keep_written`, pre-`scope` matches in `rows` index order.
+    matched: Vec<(Fit, usize)>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
@@ -56,6 +83,23 @@ pub(super) struct State {
     /// What was said of it, beyond what the rows keep.
     listening: heard::Listening,
     rows: Vec<Row>,
+    /// Incremental index of `Source::Listed` rows in `rows`, avoiding O(N)
+    /// scans per `Progress::Found` batch when no ACP agent listed rows exist.
+    listed_rows: HashMap<(usize, String), usize>,
+    listed_rows_dirty: bool,
+    /// Snapshot `(rows_revision, len, ptr)` matching `listed_rows` when
+    /// non-empty, guarding against direct `rows` mutation (such as test resets).
+    listed_rows_snapshot: Option<(u64, usize, usize)>,
+    /// Monotonic revision bumped whenever `rows` contents or order change.
+    rows_revision: u64,
+    /// Snapshot `(rows_revision, len, ptr)` while `rows` is known to be sorted
+    /// descending by `updated_at_unix_ms`.
+    rows_sorted_snapshot: Option<(u64, usize, usize)>,
+    /// Snapshot while `visible` and `counts` reflect an empty query over `rows`
+    /// so pure-append `Progress::Found` batches update in O(B).
+    empty_visible_snapshot: Option<EmptyVisibleSnapshot>,
+    /// Cached query matches for prefix-extension narrowing on keystrokes.
+    search_cache: Option<ResumeSearchCache>,
     /// Whether the search was emptied by a key this has yet to be told of.
     emptied: bool,
     /// Unsent work thrown away since the picker opened, the latest last.
@@ -213,6 +257,74 @@ impl State {
         (self.visible_fits.len() == self.visible.len())
             .then(|| self.visible_fits.get(index).copied())
             .flatten()
+    }
+
+    pub(super) fn invalidate_row_caches(&mut self) {
+        self.rows_revision = self.rows_revision.wrapping_add(1);
+        self.rows_sorted_snapshot = None;
+        self.empty_visible_snapshot = None;
+        self.search_cache = None;
+    }
+
+    fn reset_row_indices(&mut self) {
+        self.listed_rows.clear();
+        self.listed_rows_dirty = false;
+        self.listed_rows_snapshot = None;
+        self.invalidate_row_caches();
+    }
+
+    fn mark_rows_sorted(&mut self) {
+        self.rows_sorted_snapshot = Some((
+            self.rows_revision,
+            self.rows.len(),
+            self.rows.as_ptr() as usize,
+        ));
+    }
+
+    fn rows_are_sorted(&self) -> bool {
+        self.rows_sorted_snapshot
+            == Some((
+                self.rows_revision,
+                self.rows.len(),
+                self.rows.as_ptr() as usize,
+            ))
+    }
+
+    fn current_empty_visible_snapshot(&self) -> EmptyVisibleSnapshot {
+        EmptyVisibleSnapshot {
+            rows_revision: self.rows_revision,
+            rows_len: self.rows.len(),
+            rows_ptr: self.rows.as_ptr() as usize,
+            scope_id: self.scope.as_ref().map(|scope| scope.places_table().id),
+            reach: self
+                .scope
+                .as_ref()
+                .map_or(Reach::Everywhere, |scope| scope.reach),
+        }
+    }
+
+    fn visible_matches_empty_query(&self) -> bool {
+        self.empty_visible_snapshot == Some(self.current_empty_visible_snapshot())
+    }
+
+    fn ensure_listed_rows_index(&mut self) {
+        let current = (
+            self.rows_revision,
+            self.rows.len(),
+            self.rows.as_ptr() as usize,
+        );
+        let stale = !self.listed_rows.is_empty() && self.listed_rows_snapshot != Some(current);
+        if !self.listed_rows_dirty && !stale {
+            return;
+        }
+        self.listed_rows.clear();
+        for (index, row) in self.rows.iter().enumerate() {
+            if let Source::Listed { seed, id } = &row.source {
+                self.listed_rows.insert((*seed, id.clone()), index);
+            }
+        }
+        self.listed_rows_dirty = false;
+        self.listed_rows_snapshot = (!self.listed_rows.is_empty()).then_some(current);
     }
 
     /// Takes back what the picker said about a chat that was opening.
@@ -1865,6 +1977,7 @@ impl Cagents {
         state.emptied = false;
         state.listening.clear();
         state.rows.clear();
+        state.reset_row_indices();
         state.discarded.clear();
         state.visible.clear();
         state.visible_fits.clear();
@@ -2300,6 +2413,10 @@ impl Cagents {
         let state = &mut self.resume_ui;
         let selected = state.selection_to_keep();
         state.rows.retain(|row| row.card != check.card);
+        if !state.listed_rows.is_empty() {
+            state.listed_rows_dirty = true;
+        }
+        state.invalidate_row_caches();
         state.withdrawn = Some(check.path);
         state.preview = None;
         self.resume_rows_changed(selected);
@@ -2393,6 +2510,21 @@ impl Cagents {
             .or_else(|| shared.and_then(|(user, _)| user))
             .or_else(|| self.chrome_ui.agent_names.get(&card).map(String::as_str))
             .or_else(|| shared.and_then(|(_, agent)| agent))
+    }
+
+    /// What `row` is called where its title is none: as its bot, for a chat
+    /// begun in a bot's own folder.
+    fn unnamed_row_name(&self, row: &Row) -> Option<String> {
+        if !crate::workspace_model::is_unnamed_chat(&row.title, row.provider) {
+            return None;
+        }
+        let bot = (!row.never_started())
+            .then(|| self.folder_bot_name(&row.directory))
+            .flatten();
+        Some(bot.map_or_else(
+            || crate::workspace_model::NEW_CHAT.into(),
+            |name| crate::hidden_text::shown_line(name).into_owned(),
+        ))
     }
 
     /// What the row of `card` says once its conversation is titled `own`.
@@ -2646,6 +2778,9 @@ impl Cagents {
                         }
                         row.unsent = Some(Box::new(unsent));
                     }
+                    if let Some(name) = self.unnamed_row_name(&row) {
+                        row.title = name;
+                    }
                     row.index();
                     // Each chat never started is its own.
                     row.identity = (!row.never_started()).then_some(identity);
@@ -2661,6 +2796,7 @@ impl Cagents {
                 state.seed_homes = homes;
                 state.error = error;
                 state.rows.extend(rows);
+                state.invalidate_row_caches();
                 // Asking starts each agent, which only the picker is for.
                 let asking = if self.resume_ui.open {
                     self.ask_agents()
@@ -2758,8 +2894,10 @@ impl Cagents {
                         (card, (found, place))
                     })
                     .collect::<HashMap<_, _>>();
+                let mut matched_changed_sort = false;
                 if !matched.is_empty() {
-                    for row in &mut self.resume_ui.rows {
+                    for index in 0..self.resume_ui.rows.len() {
+                        let row = &mut self.resume_ui.rows[index];
                         let Some((found, place)) = matched.get(&row.card) else {
                             continue;
                         };
@@ -2768,27 +2906,26 @@ impl Cagents {
                                 entry.title.clone_from(title);
                             }
                             row.title.clone_from(shown);
+                            if let Some(name) = self.unnamed_row_name(&self.resume_ui.rows[index]) {
+                                self.resume_ui.rows[index].title = name;
+                            }
                         }
+                        let row = &mut self.resume_ui.rows[index];
                         // It may have gone on in a terminal since it was saved.
+                        let old_updated = row.updated_at_unix_ms;
                         row.written_at_unix_ms = Some(found.updated_at_unix_ms);
                         row.updated_at_unix_ms =
                             row.updated_at_unix_ms.max(found.updated_at_unix_ms);
+                        if row.updated_at_unix_ms != old_updated {
+                            matched_changed_sort = true;
+                        }
                         row.summary = Some(found.summary.clone());
                         row.bytes = Some(found.bytes);
                         row.place.clone_from(place);
                         row.index();
                     }
                 }
-                let mut listed_rows: HashMap<(usize, String), usize> = self
-                    .resume_ui
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, row)| match &row.source {
-                        Source::Listed { seed, id } => Some(((*seed, id.clone()), index)),
-                        _ => None,
-                    })
-                    .collect();
+                self.resume_ui.ensure_listed_rows_index();
                 let mut replaced_listed = HashSet::new();
                 let mut rows = Vec::with_capacity(conversations.len());
                 let mut prebuilt = keys.into_iter();
@@ -2822,7 +2959,14 @@ impl Cagents {
                     };
                     row.identity = Some(identity);
                     row.open = open;
-                    if let Some(index) = listed_rows.remove(&(found_seed, found_id)) {
+                    if let Some(name) = self.unnamed_row_name(&row) {
+                        row.title = name;
+                        row.index();
+                    }
+                    if !self.resume_ui.listed_rows.is_empty()
+                        && let Some(index) =
+                            self.resume_ui.listed_rows.remove(&(found_seed, found_id))
+                    {
                         let existing = &self.resume_ui.rows[index];
                         row.card = existing.card;
                         row.held = existing.held;
@@ -2834,6 +2978,11 @@ impl Cagents {
                 }
                 let state = &mut self.resume_ui;
                 state.place_cache = place_cache;
+                let existing_sorted = !matched_changed_sort && state.rows_are_sorted();
+                let can_append_visible = matched.is_empty()
+                    && replaced_listed.is_empty()
+                    && state.query.trim().is_empty()
+                    && state.visible_matches_empty_query();
                 if !replaced_listed.is_empty() {
                     let mut index = 0;
                     state.rows.retain(|_| {
@@ -2841,16 +2990,59 @@ impl Cagents {
                         index += 1;
                         keep
                     });
+                    if !state.listed_rows.is_empty() {
+                        state.listed_rows_dirty = true;
+                    }
                 }
-                state.rows.extend(rows);
+                // Sort only the incoming batch of B rows stably descending.
+                rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at_unix_ms));
+                let pure_append = existing_sorted
+                    && (state.rows.is_empty()
+                        || rows.is_empty()
+                        || state.rows.last().expect("non-empty").updated_at_unix_ms
+                            >= rows.first().expect("non-empty").updated_at_unix_ms);
                 state.indexing = state
                     .indexing
                     .map(|(_, total)| (read, total))
                     .filter(|(read, total)| read < total);
-                if self.resume_rows_changed_sorted(selected, true) {
-                    self.reveal_resume_selection()
+                if pure_append {
+                    let old_len = state.rows.len();
+                    state.rows.extend(rows);
+                    state.invalidate_row_caches();
+                    state.mark_rows_sorted();
+                    if can_append_visible {
+                        let revealed = state.append_empty_query_visible(old_len, selected);
+                        if revealed {
+                            return self.reveal_resume_selection();
+                        }
+                        return Task::none();
+                    }
+                    if self.resume_rows_changed_sorted(selected, false) {
+                        self.reveal_resume_selection()
+                    } else {
+                        Task::none()
+                    }
+                } else if existing_sorted {
+                    let existing = std::mem::take(&mut state.rows);
+                    state.rows = merge_sorted_rows(existing, rows);
+                    if !state.listed_rows.is_empty() {
+                        state.listed_rows_dirty = true;
+                    }
+                    state.invalidate_row_caches();
+                    state.mark_rows_sorted();
+                    if self.resume_rows_changed_sorted(selected, false) {
+                        self.reveal_resume_selection()
+                    } else {
+                        Task::none()
+                    }
                 } else {
-                    Task::none()
+                    state.rows.extend(rows);
+                    state.invalidate_row_caches();
+                    if self.resume_rows_changed_sorted(selected, true) {
+                        self.reveal_resume_selection()
+                    } else {
+                        Task::none()
+                    }
                 }
             }
         }
@@ -3102,6 +3294,10 @@ impl Cagents {
                     }
                     row.title = shown;
                 }
+                if let Some(name) = self.unnamed_row_name(&self.resume_ui.rows[index]) {
+                    self.resume_ui.rows[index].title = name;
+                }
+                let row = &mut self.resume_ui.rows[index];
                 row.updated_at_unix_ms = row
                     .updated_at_unix_ms
                     .max(listed.updated_at_unix_ms.unwrap_or(0));
@@ -3115,13 +3311,24 @@ impl Cagents {
             let card = cards.get(&listed.id).copied().unwrap_or_else(CardId::new);
             let place = self.resume_place(&listed.directory, None);
             let mut row = Row::listed(card, seed, listed, provider, account.clone(), place);
+            if let Some(name) = self.unnamed_row_name(&row)
+                && name != row.title
+            {
+                row.title = name;
+                row.index();
+            }
             row.held = held;
             row.open = self.open_in_terminal(&key, &row.directory);
             rows.push(row);
         }
         let state = &mut self.resume_ui;
         state.missing.extend(listing.missing.iter().cloned());
+        let has_listed = !cards.is_empty() || !rows.is_empty() || !state.listed_rows.is_empty();
         state.rows.extend(rows);
+        if has_listed {
+            state.listed_rows_dirty = true;
+        }
+        state.invalidate_row_caches();
     }
 
     /// Orders and filters the rows again, restoring a choice made before the
@@ -3137,10 +3344,17 @@ impl Cagents {
         let was_returning = state.returning.is_some();
         let selected = selected.or_else(|| state.returned_choice());
         if sort_rows {
+            #[cfg(test)]
+            RESUME_FULL_SORTS.with(|count| count.set(count.get() + 1));
             // Stable, so rows already listed keep their order among equals.
             state
                 .rows
                 .sort_by_key(|row| std::cmp::Reverse(row.updated_at_unix_ms));
+            if !state.listed_rows.is_empty() {
+                state.listed_rows_dirty = true;
+            }
+            state.invalidate_row_caches();
+            state.mark_rows_sorted();
         }
         let chosen = selected
             .as_ref()
@@ -3148,6 +3362,7 @@ impl Cagents {
         let compiled = state.sync_compiled_query().is_some();
         let (visible, visible_fits, counts) = resume_matches_cached(
             &state.rows,
+            state.rows_revision,
             &state.query,
             compiled
                 .then(|| state.compiled_query.as_ref().map(|(_, query)| query))
@@ -3155,11 +3370,17 @@ impl Cagents {
             &state.listening,
             state.scope.as_ref(),
             &mut state.within_cache,
+            &mut state.search_cache,
             chosen,
         );
         state.visible = visible;
         state.visible_fits = visible_fits;
         state.counts = counts;
+        state.empty_visible_snapshot = state
+            .query
+            .trim()
+            .is_empty()
+            .then(|| state.current_empty_visible_snapshot());
         state.selected = selected.and_then(|selection| {
             selection.position(state.visible.iter().map(|&index| &state.rows[index]))
         });
@@ -3254,6 +3475,7 @@ impl Cagents {
         let compiled = state.sync_compiled_query().is_some();
         let (visible, visible_fits, counts) = resume_matches_cached(
             &state.rows,
+            state.rows_revision,
             &state.query,
             compiled
                 .then(|| state.compiled_query.as_ref().map(|(_, query)| query))
@@ -3261,11 +3483,17 @@ impl Cagents {
             &state.listening,
             state.scope.as_ref(),
             &mut state.within_cache,
+            &mut state.search_cache,
             None,
         );
         state.visible = visible;
         state.visible_fits = visible_fits;
         state.counts = counts;
+        state.empty_visible_snapshot = state
+            .query
+            .trim()
+            .is_empty()
+            .then(|| state.current_empty_visible_snapshot());
         state.note_top();
     }
 
@@ -5227,6 +5455,7 @@ impl Cagents {
         // Rows hold sessions, which are not small; the cache keeps what
         // reopening needs.
         state.rows = Vec::new();
+        state.reset_row_indices();
         state.visible = Vec::new();
         state.visible_fits = Vec::new();
         state.compiled_query = None;
@@ -5314,6 +5543,150 @@ impl CachedPlace {
     }
 }
 
+/// Stably merges two slices sorted descending by `updated_at_unix_ms`,
+/// placing elements from `existing` before equal-timestamp elements from
+/// `incoming`.
+fn merge_sorted_rows(existing: Vec<Row>, incoming: Vec<Row>) -> Vec<Row> {
+    let mut merged = Vec::with_capacity(existing.len() + incoming.len());
+    let mut left = existing.into_iter().peekable();
+    let mut right = incoming.into_iter().peekable();
+    loop {
+        match (left.peek(), right.peek()) {
+            (Some(l), Some(r)) => {
+                if l.updated_at_unix_ms >= r.updated_at_unix_ms {
+                    merged.push(left.next().expect("peeked existing row"));
+                } else {
+                    merged.push(right.next().expect("peeked incoming row"));
+                }
+            }
+            (Some(_), None) => {
+                merged.extend(left);
+                break;
+            }
+            (None, Some(_)) => {
+                merged.extend(right);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    merged
+}
+
+impl State {
+    /// Incrementally updates `visible`, `counts`, and carried `returning`
+    /// selection for newly appended rows `old_len..self.rows.len()` while the
+    /// query is empty and existing rows were untouched.
+    fn append_empty_query_visible(&mut self, old_len: usize, selected: Option<Selection>) -> bool {
+        let was_returning = self.returning.is_some();
+        let kept_selection = selected.is_some();
+        let selected = selected.or_else(|| self.returned_choice());
+        let reach = self
+            .scope
+            .as_ref()
+            .map_or(Reach::Everywhere, |scope| scope.reach);
+        let table = self.scope.as_ref().map(Scope::places_table);
+        if let Some(table) = table
+            && self.within_cache.0 != table.id
+        {
+            self.within_cache.0 = table.id;
+            self.within_cache.1.clear();
+        }
+        let folders = &mut self.within_cache.1;
+        let old_visible_len = self.visible.len();
+        for (offset, row) in self.rows[old_len..].iter().enumerate() {
+            if row.gone {
+                continue;
+            }
+            let listed = match table {
+                Some(table) => table.row_within(row, folders).reaches(row.unsent.is_some()),
+                None => Reach::ALL.map(|candidate| candidate == Reach::Everywhere),
+            };
+            for (count, admitted) in self.counts.iter_mut().zip(listed) {
+                *count += usize::from(admitted);
+            }
+            if listed[reach.index()] {
+                self.visible.push(old_len + offset);
+            }
+        }
+        self.visible_fits.clear();
+        if !kept_selection {
+            self.selected = selected.and_then(|selection| {
+                selection
+                    .position(
+                        self.visible[old_visible_len..]
+                            .iter()
+                            .map(|&index| &self.rows[index]),
+                    )
+                    .map(|rel| old_visible_len + rel)
+                    .or_else(|| {
+                        selection.position(
+                            self.visible[..old_visible_len]
+                                .iter()
+                                .map(|&index| &self.rows[index]),
+                        )
+                    })
+            });
+        }
+        let returned = was_returning && self.selected.is_some();
+        if self.selected.is_some() || !self.still_listing() {
+            self.returning = None;
+        }
+        self.empty_visible_snapshot = Some(self.current_empty_visible_snapshot());
+        self.note_top();
+        returned
+    }
+}
+
+/// Whether `new_whole` (normalized `Query::text()`) strictly extends
+/// `prev_whole` such that every row matching `new_whole` under `Query::fit_with`
+/// (before `keep_written`) is guaranteed to have matched `prev_whole`.
+fn resume_query_narrows(prev_whole: &str, new_whole: &str) -> bool {
+    if prev_whole.is_empty() || new_whole.is_empty() {
+        return false;
+    }
+    if prev_whole == new_whole {
+        return true;
+    }
+    let mut prev_words = prev_whole.split(' ').peekable();
+    let mut new_words = new_whole.split(' ');
+    let mut prev_count = 0usize;
+    while let Some(prev_word) = prev_words.next() {
+        prev_count += 1;
+        // `Told::has` tracks up to 64 words; fall back to full scan beyond that.
+        if prev_count > 64 {
+            return false;
+        }
+        let Some(new_word) = new_words.next() else {
+            return false;
+        };
+        if prev_words.peek().is_some() {
+            if new_word != prev_word {
+                return false;
+            }
+        } else if !new_word.starts_with(prev_word) {
+            return false;
+        }
+    }
+    true
+}
+
+const FIT_BUCKETS: usize = 9;
+
+fn fit_bucket(fit: Fit) -> usize {
+    match fit {
+        Fit::Title => 0,
+        Fit::TitleWord => 1,
+        Fit::InTitle => 2,
+        Fit::Named => 3,
+        Fit::Said => 4,
+        Fit::Together => 5,
+        Fit::Words => 6,
+        Fit::Facts => 7,
+        Fit::Loose => 8,
+    }
+}
+
 /// The rows `query` matches by what they keep or what was `heard`, best first,
 /// among those `scope` admits, and how many it matches at each reach. The row
 /// `chosen` stays listed though chats that have the word were found since.
@@ -5326,18 +5699,31 @@ fn resume_matches(
     chosen: Option<usize>,
 ) -> (Vec<usize>, [usize; Reach::ALL.len()]) {
     let mut within_cache = (0, HashMap::new());
-    let (visible, _, counts) =
-        resume_matches_cached(rows, query, None, heard, scope, &mut within_cache, chosen);
+    let mut search_cache = None;
+    let (visible, _, counts) = resume_matches_cached(
+        rows,
+        0,
+        query,
+        None,
+        heard,
+        scope,
+        &mut within_cache,
+        &mut search_cache,
+        chosen,
+    );
     (visible, counts)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resume_matches_cached(
     rows: &[Row],
+    rows_revision: u64,
     query: &str,
     compiled_query: Option<&Query>,
     heard: &heard::Listening,
     scope: Option<&Scope>,
     within_cache: &mut (u64, HashMap<PathBuf, Within>),
+    search_cache: &mut Option<ResumeSearchCache>,
     chosen: Option<usize>,
 ) -> (Vec<usize>, Vec<Fit>, [usize; Reach::ALL.len()]) {
     let mut counts = [0; Reach::ALL.len()];
@@ -5356,6 +5742,7 @@ fn resume_matches_cached(
     };
 
     if query.trim().is_empty() {
+        *search_cache = None;
         let mut visible = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
             if row.gone {
@@ -5380,15 +5767,77 @@ fn resume_matches_cached(
             &owned_query
         }
     };
-    let mut ranked = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| !row.gone)
-        .filter_map(|(index, row)| {
-            let fit = query.fit_with(&row.keys, || heard.told(row, query))?;
-            Some((fit, index))
-        })
-        .collect::<Vec<_>>();
+    let rows_len = rows.len();
+    let rows_ptr = rows.as_ptr() as usize;
+    let heard_revision = heard.cache_revision();
+    let query_text = query.text();
+
+    let mut ranked = match search_cache.as_ref() {
+        Some(cached)
+            if cached.rows_revision == rows_revision
+                && cached.rows_len == rows_len
+                && cached.rows_ptr == rows_ptr
+                && cached.heard_revision == heard_revision
+                && cached.whole == query_text =>
+        {
+            cached.matched.clone()
+        }
+        Some(cached)
+            if cached.rows_revision == rows_revision
+                && cached.rows_len == rows_len
+                && cached.rows_ptr == rows_ptr
+                && cached.heard_revision == heard_revision
+                && heard.can_narrow_query(&cached.whole, query_text)
+                && resume_query_narrows(&cached.whole, query_text) =>
+        {
+            let matched = cached
+                .matched
+                .iter()
+                .filter_map(|&(_, index)| {
+                    let row = rows.get(index)?;
+                    if row.gone {
+                        return None;
+                    }
+                    #[cfg(test)]
+                    RESUME_FIT_EVALS.with(|count| count.set(count.get() + 1));
+                    let fit = query.fit_with(&row.keys, || heard.told(row, query))?;
+                    Some((fit, index))
+                })
+                .collect::<Vec<_>>();
+            *search_cache = Some(ResumeSearchCache {
+                rows_revision,
+                rows_len,
+                rows_ptr,
+                heard_revision,
+                whole: query_text.to_owned(),
+                matched: matched.clone(),
+            });
+            matched
+        }
+        _ => {
+            let matched = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| !row.gone)
+                .filter_map(|(index, row)| {
+                    #[cfg(test)]
+                    RESUME_FIT_EVALS.with(|count| count.set(count.get() + 1));
+                    let fit = query.fit_with(&row.keys, || heard.told(row, query))?;
+                    Some((fit, index))
+                })
+                .collect::<Vec<_>>();
+            *search_cache = Some(ResumeSearchCache {
+                rows_revision,
+                rows_len,
+                rows_ptr,
+                heard_revision,
+                whole: query_text.to_owned(),
+                matched: matched.clone(),
+            });
+            matched
+        }
+    };
+
     let chosen = ranked
         .iter()
         .copied()
@@ -5409,13 +5858,26 @@ fn resume_matches_cached(
         counts[reach.index()] += 1;
         ranked.push(kept);
     }
-    // Stable, so equally good matches stay newest first.
-    ranked.sort_by_key(|(fit, _)| *fit);
-    let mut visible = Vec::with_capacity(ranked.len());
-    let mut fits = Vec::with_capacity(ranked.len());
+    // Stable O(N) counting/bucket sort over the 9 Fit variants, keeping
+    // equally good matches newest first.
+    let mut bucket_counts = [0usize; FIT_BUCKETS];
+    for &(fit, _) in &ranked {
+        bucket_counts[fit_bucket(fit)] += 1;
+    }
+    let mut offsets = [0usize; FIT_BUCKETS];
+    let mut sum = 0usize;
+    for bucket in 0..FIT_BUCKETS {
+        offsets[bucket] = sum;
+        sum += bucket_counts[bucket];
+    }
+    let mut visible = vec![0usize; sum];
+    let mut fits = vec![Fit::Title; sum];
     for (fit, index) in ranked {
-        visible.push(index);
-        fits.push(fit);
+        let bucket = fit_bucket(fit);
+        let at = offsets[bucket];
+        offsets[bucket] = at + 1;
+        visible[at] = index;
+        fits[at] = fit;
     }
     (visible, fits, counts)
 }

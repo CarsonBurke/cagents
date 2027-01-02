@@ -353,7 +353,7 @@ impl LocalTime {
 pub fn local_time(unix_seconds: i64) -> Option<LocalTime> {
     let at = jiff::Timestamp::from_second(unix_seconds)
         .ok()?
-        .to_zoned(jiff::tz::TimeZone::system());
+        .to_zoned(crate::moment::system_time_zone());
     Some(LocalTime {
         day_of_year: i32::from(at.day_of_year()) - 1,
         year: i32::from(at.year()) - 1900,
@@ -802,8 +802,7 @@ pub const ACP_MAX_IMAGE_BYTES: u64 = 16 * MIB;
 
 /// A provider's [`Event::Status`] detail while its turn waits only on
 /// commands the agent left running in the background, having said all it
-/// will until they finish. The turn is still open, and a message sent now
-/// waits for it.
+/// will until they finish. The turn is still open.
 pub const WAITING_ON_BACKGROUND_WORK: &str = "Waiting on background work";
 
 /// Inline tool images are spooled to private files before entering a snapshot.
