@@ -2183,8 +2183,10 @@ fn dirty_repository_app() -> (Cagents, CardId) {
 /// Turns on the experiment that lists checkouts in the sidebar, leaving the
 /// modes the test gave the sidebar as they are.
 pub(super) fn offer_sidebar_checkouts(app: &mut Cagents) {
+    let mode = app.settings.sidebar_worktrees;
     app.settings
         .set_experiment(settings::Experiment::SidebarCheckouts, true);
+    app.settings.sidebar_worktrees = mode;
     app.sidebar_state.withhold_checkouts(false);
 }
 
@@ -20069,6 +20071,40 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     );
     drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
     assert_eq!(app.settings.sidebar_worktrees, Hidden);
+}
+
+/// Turning worktrees on in Settings shows them, with nothing else to choose:
+/// where no one has shown them yet, and where the sidebar's own button hid
+/// them while the experiment stayed on.
+#[test]
+fn turning_sidebar_worktrees_on_in_settings_shows_them() {
+    use settings::SidebarWorktrees::*;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let experiment = SettingsField::Experiment(settings::Experiment::SidebarCheckouts);
+    let project = ProjectId::new();
+    assert_eq!(app.settings.sidebar_worktrees, Hidden);
+
+    drop(app.apply_setting_input(experiment, "true".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Grouped);
+    assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Grouped);
+
+    drop(app.apply_setting_input(SettingsField::SidebarWorktrees, "expanded".into()));
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
+    assert_eq!(app.sidebar_state.worktree_display(project), Hidden);
+    drop(app.apply_setting_input(experiment, "true".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Expanded);
+    assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Expanded);
+
+    drop(app.apply_setting_input(experiment, "false".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Hidden);
+    app.save_settings_now().unwrap();
+    assert_eq!(
+        settings::load(&path).unwrap().sidebar_worktrees,
+        Expanded,
+        "off keeps how they show for the next time"
+    );
 }
 
 /// Both shortcuts, the palette and the title bar's button lead

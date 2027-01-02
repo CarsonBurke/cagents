@@ -879,11 +879,24 @@ fn experiment_toggles_apply_to_settings_and_draft() {
         assert!(updated.experiment(experiment));
         let mut draft = SettingsDraft::from_settings(&settings);
         draft.set(field, "true".into());
+        // Turning this one on also shows the worktrees, which the window
+        // brings to the draft, and which stays chosen while it is off.
+        draft.set(
+            SettingsField::SidebarWorktrees,
+            updated.sidebar_worktrees.key().into(),
+        );
         assert_eq!(draft, SettingsDraft::from_settings(&updated));
         let SettingsDecision::Persist(reverted) = settings_update(&updated, field, "false") else {
             panic!("turning an experiment off must request persistence");
         };
-        assert_eq!(reverted, settings);
+        let sidebar_worktrees = updated.sidebar_worktrees;
+        assert_eq!(
+            reverted,
+            AppSettings {
+                sidebar_worktrees,
+                ..settings.clone()
+            }
+        );
         assert!(matches!(
             settings_update(&settings, field, "maybe"),
             SettingsDecision::Invalid(_)

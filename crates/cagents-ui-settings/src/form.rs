@@ -404,7 +404,7 @@ impl SettingsField {
             Self::TerminalScrollbackMib => "Output to keep",
             Self::ManagedWorktreeDirectory => "Put worktrees in",
             Self::WorktreeSort => "Order worktrees by",
-            Self::SidebarWorktrees => "Worktrees in the sidebar",
+            Self::SidebarWorktrees => "Show worktrees",
             Self::DefaultWorktreePane => "A new worktree opens with",
             Self::DefaultChannelPane => "A new channel opens with",
             Self::DefaultColumnFraction => "New panes take",
@@ -554,7 +554,6 @@ impl SettingsField {
             | Self::InterfaceFontFamily
             | Self::InterfaceFontSize
             | Self::ShowStatusBar
-            | Self::ShowWorktreeChangesIcons
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
             | Self::PaneGap
@@ -582,6 +581,7 @@ impl SettingsField {
             | Self::DeleteFinishedWorktreesAfterHours
             | Self::WorktreeSort
             | Self::SidebarWorktrees
+            | Self::ShowWorktreeChangesIcons
             | Self::DefaultWorktreePane
             | Self::DefaultChannelPane
             | Self::CreditCagentsInCommits
@@ -992,21 +992,41 @@ impl SettingsDraft {
         self.keyboard_shortcuts.shortcut_values()
     }
 
-    /// Whether the pane lists the shortcut `field`: not one the window does
-    /// not offer either, as `settings::offers_shortcut_action` decides from
-    /// the draft's experiments.
-    pub(crate) fn offers_shortcut(&self, field: SettingsField) -> bool {
-        SettingsField::SHORTCUTS
-            .iter()
-            .position(|shortcut| *shortcut == field)
-            .is_none_or(|index| {
-                settings::offers_shortcut_action(index, |experiment| self.experiment(experiment))
-            })
+    /// Whether `field` can change anything on this computer, with what else is
+    /// chosen. The pages and the search leave out a setting that isn't
+    /// offered, so a page needs no check of its own. Two kinds are decided
+    /// elsewhere: a group missing as a whole, as dictation is without its
+    /// helper, and the editor's own, which `ceditor` shares.
+    pub(crate) fn offers(&self, field: SettingsField) -> bool {
+        match field {
+            SettingsField::SidebarWorktrees | SettingsField::ShowWorktreeChangesIcons => {
+                self.shows_experiment(settings::Experiment::SidebarCheckouts)
+            }
+            SettingsField::PaneHighlightActive => self.pane_outline_width.trim() != "0",
+            SettingsField::DeleteFinishedWorktreesAfterHours => self.delete_finished_worktrees,
+            // A shortcut the window does not offer either.
+            field => SettingsField::SHORTCUTS
+                .iter()
+                .position(|shortcut| *shortcut == field)
+                .is_none_or(|index| {
+                    settings::offers_shortcut_action(index, |experiment| {
+                        self.experiment(experiment)
+                    })
+                }),
+        }
     }
 
     /// Whether `experiment` is on in the draft.
     pub(crate) fn experiment(&self, experiment: settings::Experiment) -> bool {
         self.experiments.get(&experiment).copied().unwrap_or(false)
+    }
+
+    /// Whether what `experiment` adds shows, which is what its switch says.
+    /// The sidebar's worktrees can also be hidden from the sidebar itself.
+    pub(crate) fn shows_experiment(&self, experiment: settings::Experiment) -> bool {
+        self.experiment(experiment)
+            && (experiment != settings::Experiment::SidebarCheckouts
+                || self.sidebar_worktrees.shows_checkouts())
     }
 
     pub fn shortcut_value(&self, action: Command) -> Option<&str> {

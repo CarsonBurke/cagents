@@ -2733,9 +2733,15 @@ impl AppSettings {
     ///
     /// Turning it on gives each of its shortcuts left unbound, as one is
     /// after yielding its chord while the experiment was off, its default
-    /// chords that no other action holds.
+    /// chords that no other action holds. Worktrees then show in the sidebar,
+    /// in the visible mode they last had, whatever hid them.
     pub fn set_experiment(&mut self, experiment: Experiment, enabled: bool) {
         if enabled {
+            if experiment == Experiment::SidebarCheckouts
+                && !self.sidebar_worktrees.shows_checkouts()
+            {
+                self.sidebar_worktrees = self.toggled_sidebar_worktrees();
+            }
             if !self.experiment(experiment) {
                 self.restore_unbound_shortcuts_of(experiment);
             }
