@@ -290,6 +290,28 @@ fn the_page_shows_all_a_hostile_bot_would_run_and_may_do() {
 }
 
 #[test]
+fn a_long_trigger_command_shows_whole_once_asked_for() {
+    let script = "one\ntwo\nthree\nfour";
+    let command = json!({"shell_command": {
+        "command": script,
+        "interval_seconds": 60,
+        "timeout_seconds": 9,
+    }});
+    let bots = file(&[json!({"triggers": [command, command]})]);
+    let mut review = ImportReview::new(bots, web(), &[]);
+    let whole = |review: &ImportReview| {
+        let texts = texts(review, 900.0);
+        texts.iter().filter(|text| *text == script).count()
+    };
+    assert_eq!(whole(&review), 0);
+    assert!(texts(&review, 900.0).contains(&"1 more line".to_owned()));
+    review.update(Message::Command(0, 1));
+    assert_eq!(whole(&review), 1, "the other stays as it was");
+    review.update(Message::Command(0, 1));
+    assert_eq!(whole(&review), 0);
+}
+
+#[test]
 fn opened_instructions_take_the_room_they_need() {
     let bots = file(&[
         json!({"instructions": "Look.\n".repeat(20)}),

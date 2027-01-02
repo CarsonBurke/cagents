@@ -11,7 +11,7 @@ use super::{
         rows_card,
     },
     formatting::{Meanwhile, folder_name, permission_effect},
-    triggers::{TriggerRow, allows, kind, starts, trigger_rows},
+    triggers::{Fold, TriggerRow, allows, kind, starts, trigger_rows},
     *,
 };
 use crate::{
@@ -129,10 +129,18 @@ impl RequestReview {
         }
     }
 
-    /// All of it on a card, what starts it first.
-    pub fn view<'a, Message: Clone + 'static>(self) -> Element<'a, Message> {
-        let triggers = self.triggers.into_iter();
-        let triggers = triggers.map(|trigger| trigger.with(Vec::new()));
+    /// All of it on a card, what starts it first. `fold` is asked of each
+    /// [long command](super::long_commands) by its place among those.
+    pub fn view<'a, Message: Clone + 'static>(
+        self,
+        fold: impl Fn(usize) -> Fold<Message>,
+    ) -> Element<'a, Message> {
+        let mut long = 0;
+        let triggers = self.triggers.into_iter().map(|trigger| {
+            let fold = fold(long);
+            long += usize::from(trigger.is_long());
+            trigger.with(Vec::new(), fold)
+        });
         rows_card(
             triggers
                 .chain(self.facts.into_iter().map(fact_row))

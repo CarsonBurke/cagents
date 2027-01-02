@@ -1,10 +1,13 @@
 //! A bot's triggers as the rows its page, its form and an import list them in:
 //! what each is, and at the end only what sets it apart. The inspector has them
 //! at a glance.
+//!
+//! A command can be a script of any length, so its row has the start of a long
+//! one, and the rest when it is asked for.
 
 use super::*;
 use crate::settings_widgets::{Setting, field, group};
-use crate::ui_controls::{Icon, labeled_controls, leading, on_label_column, passive_icon};
+use crate::ui_controls::{Icon, button, labeled_controls, leading, on_label_column, passive_icon};
 use cosmic::iced::widget::text::Wrapping;
 
 /// What can start a bot's runs, as the editor offers it.
@@ -27,6 +30,34 @@ pub(super) fn kind(when: &When) -> usize {
         When::ShellCommand { .. } => SHELL_COMMAND_TRIGGER,
         When::StewardQueue { .. } => STEWARD_QUEUE,
     }
+}
+
+/// The most lines of a command a row has before the rest is asked for.
+const COMMAND_LINES: usize = 3;
+
+/// How many lines of `command` its row leaves out at first, if any.
+fn more_lines(command: &str) -> Option<usize> {
+    let more = command.lines().count().checked_sub(COMMAND_LINES)?;
+    (more > 0).then_some(more)
+}
+
+/// How many of `definition`'s triggers run a command too long for its row.
+pub fn long_commands(definition: &Definition) -> usize {
+    definition
+        .all_triggers()
+        .filter(|when| {
+            matches!(when, When::ShellCommand { command, .. } if more_lines(command).is_some())
+        })
+        .count()
+}
+
+/// Whether all of a long command shows, and what the press that changes it
+/// sends. A row without one has no such control.
+pub struct Fold<Message> {
+    pub open: bool,
+    pub toggle: Message,
+    /// For a control that is given the keyboard by name.
+    pub id: Option<widget::Id>,
 }
 
 /// One trigger, as its row has it.
@@ -95,12 +126,21 @@ impl TriggerRow {
         self.notes.push_str(said);
     }
 
+    /// Whether its command is too long to show whole at first.
+    pub(super) fn is_long(&self) -> bool {
+        self.command.as_deref().and_then(more_lines).is_some()
+    }
+
     /// Its row, for a page that keeps what it says.
-    pub(super) fn kept<Message: Clone + 'static>(&self) -> Setting<'_, Message> {
+    pub(super) fn kept<Message: Clone + 'static>(
+        &self,
+        fold: Fold<Message>,
+    ) -> Setting<'_, Message> {
         row(
             self.kind,
             self.apart.as_str().into(),
             self.command.as_deref().map(Cow::Borrowed),
+            fold,
             self.notes.as_str().into(),
             Vec::new(),
         )
@@ -110,11 +150,13 @@ impl TriggerRow {
     pub(super) fn with<'a, Message: Clone + 'static>(
         self,
         controls: Vec<Element<'a, Message>>,
+        fold: Fold<Message>,
     ) -> Setting<'a, Message> {
         row(
             self.kind,
             self.apart.into(),
             self.command.map(Cow::Owned),
+            fold,
             self.notes.into(),
             controls,
         )
@@ -130,17 +172,18 @@ pub(super) fn trigger_rows(definition: &Definition, calendar: &Calendar) -> Vec<
 }
 
 /// `triggers` on a card under `title`, each ending in what `controls` gives for
-/// its place, over a row of `last`.
+/// its place and with its command as `fold` has it, over a row of `last`.
 pub(super) fn triggers_card<'a, Message: Clone + 'static>(
     title: &'static str,
     triggers: Vec<TriggerRow>,
     mut controls: impl FnMut(usize) -> Vec<Element<'a, Message>>,
+    fold: impl Fn(usize) -> Fold<Message>,
     last: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let rows = triggers
         .into_iter()
         .enumerate()
-        .map(|(index, trigger)| trigger.with(controls(index)))
+        .map(|(index, trigger)| trigger.with(controls(index), fold(index)))
         .chain(last.map(|last| field("Add trigger", "", last).label_in_control().stacked()))
         .collect();
     group(title, "", rows)
@@ -152,6 +195,7 @@ fn row<'a, Message: Clone + 'static>(
     kind: usize,
     apart: Cow<'a, str>,
     command: Option<Cow<'a, str>>,
+    fold: Fold<Message>,
     notes: Cow<'a, str>,
     controls: Vec<Element<'a, Message>>,
 ) -> Setting<'a, Message> {
@@ -175,13 +219,76 @@ fn row<'a, Message: Clone + 'static>(
                 .spacing(space::XS),
         );
     if let Some(command) = command {
-        lines = lines.push(on_label_column(super::bot_page::command_text(command)));
+        lines = lines.push(on_label_column(command_lines(command, fold)));
     }
     if !notes.is_empty() {
         lines = lines.push(on_label_column(crate::design::description(notes)));
     }
     // As tall as its lines, which a narrow pane has more of.
     field(name, "", lines.into()).label_in_control().stacked()
+}
+
+/// The most columns a line of a command cut short is set in.
+const INDENT: usize = 8;
+
+/// `line` as it stands in the start of a long command. Blanks in a row count as
+/// one: they fade into nothing at the edge, so what stands after many of them
+/// would be out of sight without a sign that the line goes on.
+fn line_start(line: &str) -> String {
+    let text = line.trim_start();
+    let indent = line[..line.len() - text.len()].replace('\t', "    ");
+    let mut start: String = indent.chars().take(INDENT).collect();
+    start.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    // An empty line is as tall as another.
+    if start.is_empty() {
+        start.push(' ');
+    }
+    start
+}
+
+/// `command`, or the start of a long one over what shows the rest. Each line of
+/// that start is one line here too, which ends at the edge.
+fn command_lines<'a, Message: Clone + 'static>(
+    command: Cow<'a, str>,
+    fold: Fold<Message>,
+) -> Element<'a, Message> {
+    let Some(more) = more_lines(&command) else {
+        return super::bot_page::command_text(command);
+    };
+    let rest = if more == 1 {
+        "1 more line".to_owned()
+    } else {
+        format!("{more} more lines")
+    };
+    let mut toggle = button::disclosure(rest.clone(), "Show less", fold.open)
+        .name(if fold.open {
+            "Show less of the command".to_owned()
+        } else {
+            format!("{rest} of the command")
+        })
+        .outdent()
+        .on_press(fold.toggle);
+    if let Some(id) = fold.id {
+        toggle = toggle.id(id);
+    }
+    let shown: Element<'a, Message> = if fold.open {
+        super::bot_page::command_text(command)
+    } else {
+        let start = command.lines().take(COMMAND_LINES).map(|line| {
+            crate::ui_controls::fade_text(line_start(line))
+                .font(cosmic::iced::Font::MONOSPACE)
+                .line_height(cosmic::iced::widget::text::LineHeight::default())
+                .width(Length::Fill)
+                .into()
+        });
+        widget::column::with_children(start.collect::<Vec<Element<'a, Message>>>())
+            .width(Length::Fill)
+            .into()
+    };
+    widget::column::with_children(vec![shown, toggle.into()])
+        .spacing(space::XS)
+        .width(Length::Fill)
+        .into()
 }
 
 /// The narrowest a trigger's name becomes beside what sets it apart.

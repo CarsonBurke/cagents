@@ -326,7 +326,13 @@ impl Draft {
             .iter()
             .map(|when| TriggerRow::new(when, calendar))
             .collect();
-        (!others.is_empty()).then(|| triggers_card("Other triggers", others, |_| Vec::new(), None))
+        let fold = |index: usize| Fold {
+            open: self.commands_open.contains(&index),
+            toggle: Action::ToggleOtherCommand(index),
+            id: None,
+        };
+        (!others.is_empty())
+            .then(|| triggers_card("Other triggers", others, |_| Vec::new(), fold, None))
     }
 
     /// When a schedule starts it.

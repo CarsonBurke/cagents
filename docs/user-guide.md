@@ -1855,7 +1855,8 @@ Git remotes, and has the instructions and commands as you wrote them, so read it
 before you share it.
 
 **Import** beside it reads such a file and shows, for each bot in it, what starts it,
-every command it would run, what its agent may do, and the project it goes in. Clear
+every command it would run, what its agent may do, and the project it goes in. Of a
+trigger's command that is longer than three lines, press **more lines** for the rest. Clear
 the ones you don't want, and choose a project where none of yours matches. They are
 added turned off; read what each would run before you turn it on, above all if someone
 else wrote the file. [Share automations as a
@@ -2223,7 +2224,8 @@ chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** shows the bot much as its
 page will: what starts it, its project, where its runs open, agent, account, model
 and permissions, any command it runs first, and its instructions. Hidden characters
-are written out, such as `\u{200b}`. **Turn on** adds the bot,
+are written out, such as `\u{200b}`. Of a trigger's command that is longer than three
+lines the first three show; press **more lines** beneath them to read all of it. **Turn on** adds the bot,
 which then runs whenever one of its triggers starts it; **Decline** adds nothing. The agent is told which you chose.
 
 You can also answer from a terminal:
