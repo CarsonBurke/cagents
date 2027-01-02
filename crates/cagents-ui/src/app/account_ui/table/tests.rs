@@ -1621,6 +1621,58 @@ fn an_antigravity_row_shows_each_model_pool_or_why_it_has_none() {
     );
 }
 
+/// Codex reports each limit as it changes, so a week read long ago stands
+/// beside a session read just now. The session still says that it is out.
+#[test]
+fn a_used_up_session_says_so_beside_a_week_read_long_ago() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 11557);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let limit = |key: &str, kind, used, reset_in: i64, span_secs| UsageWindow {
+        key: key.into(),
+        kind,
+        label: key.into(),
+        used,
+        resets_at: Some(unix_seconds(now) + reset_in),
+        span_secs: Some(span_secs),
+        binding: false,
+    };
+    let session = limit(
+        "session",
+        account::WindowKind::Session,
+        1.0,
+        2 * 3_600,
+        5 * 3_600,
+    );
+    let week = limit(
+        "weekly",
+        account::WindowKind::Weekly,
+        0.4,
+        3 * 86_400,
+        7 * 86_400,
+    );
+    let out = format!("out · {}", reset_countdown(&session, now).unwrap());
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", now);
+    snapshot.detail = None;
+    snapshot.windows = vec![session, week];
+    let old = now - schedule::DISPLAY_STALE_AFTER - 1;
+    for (read_at, says_out) in [(("weekly", old), true), (("session", old), false)] {
+        let mut snapshot = snapshot.clone();
+        snapshot
+            .codex_partial_observations
+            .windows
+            .insert(read_at.0.into(), read_at.1);
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot);
+        let texts = row_texts(&app, &id, 1_400.0);
+        assert_eq!(texts.contains(&out), says_out, "{read_at:?}: {texts:?}");
+    }
+}
+
 #[test]
 fn a_missing_cli_is_explained_once_for_the_group_with_its_remedy() {
     use iced::advanced::{
