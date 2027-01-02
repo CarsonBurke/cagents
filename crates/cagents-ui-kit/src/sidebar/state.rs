@@ -3295,7 +3295,20 @@ impl SidebarState {
             }
             SidebarAction::PublishRemoteChanged { remote, .. } => {
                 if let Some(publish) = self.publish.as_mut() {
-                    publish.remote.clone_from(remote);
+                    publish.choose(remote);
+                }
+            }
+            SidebarAction::PushRemoteRead {
+                key,
+                branch,
+                remote,
+            } => {
+                if let Some(remote) = remote
+                    && let Some(publish) = self.publish.as_mut()
+                    && publish.key == *key
+                    && publish.branch == *branch
+                {
+                    publish.pushed_to(remote);
                 }
             }
             SidebarAction::PublishBranchChanged { remote_branch, .. } => {

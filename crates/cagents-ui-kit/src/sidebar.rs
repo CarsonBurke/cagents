@@ -5536,6 +5536,13 @@ pub enum SidebarAction {
         branch: ValidatedBranchName,
         remotes: Vec<String>,
     },
+    /// What a read of the configuration found `branch` is pushed to whatever
+    /// it follows, for the form open to publish it: a remote or an address.
+    PushRemoteRead {
+        key: ActiveWorktreeKey,
+        branch: ValidatedBranchName,
+        remote: Option<String>,
+    },
     PublishRemoteChanged {
         key: ActiveWorktreeKey,
         remote: String,
@@ -5572,6 +5579,7 @@ impl SidebarAction {
             self,
             Self::ListHover(_)
                 | Self::AmendedMessageRead { .. }
+                | Self::PushRemoteRead { .. }
                 | Self::StashesRead { .. }
                 | Self::StashFilesRead { .. }
         )

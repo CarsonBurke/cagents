@@ -160,6 +160,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CopyGitOutput { .. }
         | SidebarAction::CopyCommand { .. }
         | SidebarAction::OpenPublish { .. }
+        | SidebarAction::PushRemoteRead { .. }
         | SidebarAction::PublishRemoteChanged { .. }
         | SidebarAction::PublishBranchChanged { .. }
         | SidebarAction::LoadMoreHistory { .. }

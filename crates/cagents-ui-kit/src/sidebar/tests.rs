@@ -15838,6 +15838,59 @@ fn remotes_to_publish_to_are_radio_buttons() {
     assert_eq!(chosen(&state), [off, on]);
 }
 
+/// A branch goes where its configuration has it pushed before `origin`. One
+/// pushed to an address, as `gh pr checkout` has a fork's, goes to a remote
+/// only once the person chooses it.
+#[test]
+fn a_branch_to_publish_keeps_to_where_it_is_pushed() {
+    let mut state = panel_state(&panel_model());
+    let branch = || ValidatedBranchName::parse("topic").unwrap();
+    let open = |state: &mut SidebarState| {
+        state.apply(&SidebarAction::OpenPublish {
+            key: main_key(),
+            branch: branch(),
+            remotes: vec!["origin".into(), "fork".into()],
+        });
+    };
+    let read = |state: &mut SidebarState, branch, remote: Option<&str>| {
+        state.apply(&SidebarAction::PushRemoteRead {
+            key: main_key(),
+            branch,
+            remote: remote.map(Into::into),
+        });
+    };
+    let to = |state: &SidebarState| state.publish_draft().unwrap().remote.clone();
+    let address = "https://github.com/author/cagents.git";
+
+    open(&mut state);
+    read(&mut state, branch(), None);
+    assert_eq!(to(&state), "origin");
+    read(
+        &mut state,
+        ValidatedBranchName::parse("other").unwrap(),
+        Some(address),
+    );
+    assert_eq!(to(&state), "origin", "another branch's");
+    read(&mut state, branch(), Some("fork"));
+    assert_eq!(to(&state), "fork");
+
+    open(&mut state);
+    read(&mut state, branch(), Some(address));
+    let draft = state.publish_draft().unwrap();
+    assert!(draft.push_action().is_none());
+    let reason = draft.blocked_reason(false).unwrap();
+    assert!(reason.contains("git push"), "{reason}");
+
+    state.apply(&SidebarAction::PublishRemoteChanged {
+        key: main_key(),
+        remote: "origin".into(),
+    });
+    read(&mut state, branch(), Some(address));
+    let draft = state.publish_draft().unwrap();
+    assert_eq!(draft.remote, "origin", "the person's choice stands");
+    assert!(draft.push_action().is_some() && draft.blocked_reason(false).is_none());
+}
+
 /// The accessible names an element publishes, in tree order.
 fn accessible_names(
     renderer: &cosmic::Renderer,
