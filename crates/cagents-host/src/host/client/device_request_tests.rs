@@ -269,9 +269,13 @@ done
     host.lock().unwrap().install_model(store);
     let (_, agent_authority) = crate::host::candidates::tests::shell_in(&host, &root);
 
+    // `USER` opened the shell, so it is told of the shell's output. Under that
+    // ID this connection could be told of some before its first answer, which a
+    // real one, whose ID is always new, never is.
+    let asker = USER + 1;
     let (stream, peer) = UnixStream::pair().unwrap();
     let daemon_host = Arc::clone(&host);
-    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon_host));
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, asker, daemon_host));
     let mut client = ControlClient::from_stream(stream).unwrap();
 
     // Refresh populates the cache via a hosted-agent authority without
