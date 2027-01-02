@@ -7,16 +7,24 @@ struct SavedHistory {
     messages: Omp,
     file: Earlier,
     session: String,
+    /// A page was read.
+    begun: bool,
 }
 
 impl SavedHistory {
     fn page(&mut self) -> Result<Event, String> {
         loop {
             let has_earlier = loop {
-                if let Some(has_earlier) = self.file.read(&MessageKeys::default())? {
-                    break has_earlier;
+                match self.file.read(&MessageKeys::default()) {
+                    Ok(Some(has_earlier)) => break has_earlier,
+                    Ok(None) => {}
+                    // What can be read still is, and begins with why there is
+                    // no more.
+                    Err(reason) if self.begun => return Ok(begins_with(reason)),
+                    Err(reason) => return Err(reason),
                 }
             };
+            self.begun = true;
             let page = self.file.take_page();
             // The file doesn't say whether a call without a result still
             // runs, was stopped or was cut off.
@@ -30,6 +38,24 @@ impl SavedHistory {
                 unfetched: None,
             });
         }
+    }
+}
+
+fn begins_with(reason: String) -> Event {
+    Event::History {
+        items: vec![Item {
+            id: "omp-history-broken".into(),
+            role: Role::System,
+            content: ItemContent::Text {
+                text: reason,
+                thinking: false,
+                phase: Phase::Final,
+            },
+            started_at: None,
+            at: None,
+        }],
+        has_earlier: false,
+        unfetched: None,
     }
 }
 
@@ -88,6 +114,7 @@ pub(in crate::chat::protocol) fn create_history_pages(
             messages: Omp::default(),
             file,
             session,
+            begun: false,
         }),
     ))
 }

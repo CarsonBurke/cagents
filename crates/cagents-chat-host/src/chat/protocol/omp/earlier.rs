@@ -37,6 +37,14 @@ enum Next {
     Entry(String),
 }
 
+/// A message of a page.
+pub(super) struct PageMessage {
+    pub message: Value,
+    pub key: String,
+    /// It is the last reply to what the person asked.
+    pub ended: bool,
+}
+
 /// What places an entry in the conversation.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +91,9 @@ pub(super) struct Earlier {
     /// it: one is shown by the other.
     awaits_call: bool,
     seen: MessageOccurrences,
+    /// A reply comes next after what was read, as far as is known, so a
+    /// failure before it was got over.
+    replied: bool,
     /// When to read on, while someone waits for a page.
     pub(super) wanted: Option<Instant>,
 }
@@ -102,7 +113,11 @@ impl Earlier {
 
     /// Opens the file at `path`, when it is `session`'s, to read all of it.
     pub(super) fn open_whole(path: &Path, session: &str, data: Option<&Path>) -> Option<Self> {
-        Self::open_at(path, session, Next::Newest, data)
+        let whole = Self::open_at(path, session, Next::Newest, data)?;
+        Some(Self {
+            replied: false,
+            ..whole
+        })
     }
 
     fn open_at(path: &Path, session: &str, next: Next, data: Option<&Path>) -> Option<Self> {
@@ -138,6 +153,7 @@ impl Earlier {
             bytes: 0,
             awaits_call: false,
             seen: MessageOccurrences::default(),
+            replied: true,
             wanted: None,
         })
     }
@@ -191,18 +207,30 @@ impl Earlier {
         Ok(None)
     }
 
-    /// The page that is ready, oldest first, each message with its key.
-    pub(super) fn take_page(&mut self) -> Vec<(Value, String)> {
+    /// The page that is ready, oldest first.
+    pub(super) fn take_page(&mut self) -> Vec<PageMessage> {
         self.bytes = 0;
         self.awaits_call = false;
-        std::mem::take(&mut self.page)
+        let mut page: Vec<_> = std::mem::take(&mut self.page)
             .into_iter()
-            .rev()
             .map(|message| {
-                let key = self.seen.next_key(&message);
-                (message, key)
+                let mut ended = false;
+                if is_exchange_message(&message) {
+                    let reply = text(&message, "role") == "assistant";
+                    ended = reply && !std::mem::replace(&mut self.replied, reply);
+                }
+                PageMessage {
+                    message,
+                    key: String::new(),
+                    ended,
+                }
             })
-            .collect()
+            .collect();
+        page.reverse();
+        for saved in &mut page {
+            saved.key = self.seen.next_key(&saved.message);
+        }
+        page
     }
 
     /// The file can't be followed further. What was read of it is shown

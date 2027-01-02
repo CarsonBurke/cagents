@@ -9202,31 +9202,9 @@ fn earlier_pictures_come_from_where_the_launch_keeps_its_data() {
     );
 }
 
-/// Without Oh My Pi, all of a conversation is read from its file: what the
-/// model no longer sees too, and nothing of the branches it left.
-#[test]
-fn a_saved_conversation_is_read_whole_without_its_agent() {
-    let called = |at: i64, id: &str| {
-        json!({"role":"assistant","timestamp":at,"content":[
-            {"type":"thinking","thinking":"Made up"},
-            {"type":"toolCall","id":id,"name":"bash","arguments":{"command":"make"}}]})
-    };
-    let mut session = SavedSession::new();
-    for number in 1..=120 {
-        session.message(&numbered(number));
-    }
-    session.compaction_with(1000, json!({"firstKeptEntryId":"entry-120"}));
-    let fork = session.leaf.clone();
-    session.message(&numbered(1001));
-    session.leaf = fork;
-    session.message(&called(1002, "answered"));
-    session.message(
-        &json!({"role":"toolResult","timestamp":1003,"toolCallId":"answered",
-        "toolName":"bash","isError":true,"content":[{"type":"text","text":"No rule"}]}),
-    );
-    session.message(&called(1004, "unanswered"));
-    session.entry(1005, json!({"type":"custom","customType":"mine","data":{}}));
-
+/// The pages of `session`'s file, oldest first, read without an agent while Oh
+/// My Pi writes another line.
+fn read_saved(session: &SavedSession) -> (Launch, Vec<Vec<Item>>) {
     let home = session.directory.path().join("home");
     let folder = home.join(".omp/agent/sessions/project");
     std::fs::create_dir_all(&folder).unwrap();
@@ -9273,6 +9251,84 @@ fn a_saved_conversation_is_read_whole_without_its_agent() {
         }
         step = reader.command(Command::LoadEarlier).unwrap();
     }
+    (launch, pages)
+}
+
+#[test]
+fn a_saved_conversation_says_which_replies_failed_for_good() {
+    let failed = |at: i64, why: &str| {
+        json!({"role":"assistant","timestamp":at,"content":[],
+            "stopReason":"error","errorMessage":why})
+    };
+    let reply = |at: i64| {
+        json!({"role":"assistant","timestamp":at,
+            "content":[{"type":"text","text":format!("Reply {at}")}]})
+    };
+    let asked = |at: i64| json!({"role":"user","timestamp":at,"content":format!("Ask {at}")});
+    let mut session = SavedSession::new();
+    session.message(&asked(1));
+    session.message(&failed(2, "Made-up failure"));
+    session.message(&asked(3));
+    session.message(&failed(4, "Got over"));
+    session.message(&reply(5));
+    // A page ends between a failure and what came after it.
+    for at in 6..=103 {
+        session.message(&asked(at));
+    }
+    session.message(&failed(105, "The last failure"));
+    let (_, pages) = read_saved(&session);
+    assert_eq!(pages.len(), 2);
+    let items = pages.concat();
+    let said: Vec<_> = items.iter().map(said).collect();
+    let mut expected: Vec<String> = ["Ask 1", "Made-up failure", "Ask 3", "Reply 5"]
+        .map(str::to_owned)
+        .to_vec();
+    expected.extend((6..=103).map(|at| format!("Ask {at}")));
+    expected.push("The last failure".into());
+    assert_eq!(said, expected);
+    assert_eq!((items[1].role, items[1].at), (Role::System, Some(2)));
+}
+
+/// What can still be read is, with why there is no more before it.
+#[test]
+fn a_saved_conversation_cut_off_from_its_start_says_so() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.leaf = Some("lost".into());
+    session.message(&numbered(2));
+    let (_, pages) = read_saved(&session);
+    let said: Vec<_> = pages.iter().flatten().map(said).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("doesn't lead back"), "{said:?}");
+    assert_eq!(said[1..], words(2..=2));
+}
+
+/// Without Oh My Pi, all of a conversation is read from its file: what the
+/// model no longer sees too, and nothing of the branches it left.
+#[test]
+fn a_saved_conversation_is_read_whole_without_its_agent() {
+    let called = |at: i64, id: &str| {
+        json!({"role":"assistant","timestamp":at,"content":[
+            {"type":"thinking","thinking":"Made up"},
+            {"type":"toolCall","id":id,"name":"bash","arguments":{"command":"make"}}]})
+    };
+    let mut session = SavedSession::new();
+    for number in 1..=120 {
+        session.message(&numbered(number));
+    }
+    session.compaction_with(1000, json!({"firstKeptEntryId":"entry-120"}));
+    let fork = session.leaf.clone();
+    session.message(&numbered(1001));
+    session.leaf = fork;
+    session.message(&called(1002, "answered"));
+    session.message(
+        &json!({"role":"toolResult","timestamp":1003,"toolCallId":"answered",
+        "toolName":"bash","isError":true,"content":[{"type":"text","text":"No rule"}]}),
+    );
+    session.message(&called(1004, "unanswered"));
+    session.entry(1005, json!({"type":"custom","customType":"mine","data":{}}));
+
+    let (mut launch, pages) = read_saved(&session);
     assert_eq!(pages.len(), 2);
     let items = pages.concat();
     let (talk, calls) = items.split_at(121);

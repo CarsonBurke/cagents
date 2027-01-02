@@ -3056,13 +3056,27 @@ impl Omp {
 
     /// The items of a page of the session file. A call it has no result for
     /// is `unanswered`.
-    fn page_items(&mut self, messages: &[(Value, String)], unanswered: ToolStatus) -> Vec<Item> {
+    fn page_items(
+        &mut self,
+        messages: &[earlier::PageMessage],
+        unanswered: ToolStatus,
+    ) -> Vec<Item> {
         // An old page's calls must not push out those still running.
         let calls = std::mem::take(&mut self.calls);
         let call_order = std::mem::take(&mut self.call_order);
         let mut items: Vec<Item> = Vec::new();
         let mut rows = HashMap::new();
-        for (message, key) in messages {
+        // A reply that failed says why after all that came of it, unless
+        // another followed.
+        let mut error = None;
+        for saved in messages {
+            let (message, key) = (&saved.message, &saved.key);
+            if text(message, "role") == "user" {
+                items.extend(error.take().map(AssistantError::into_item));
+            }
+            if saved.ended {
+                error = AssistantError::saved(message, key);
+            }
             for item in self.saved_items(message, key) {
                 // A call's result takes the place of the call.
                 let row = *rows.entry(item.id.clone()).or_insert(items.len());
@@ -3073,6 +3087,7 @@ impl Omp {
                 }
             }
         }
+        items.extend(error.map(AssistantError::into_item));
         self.calls = calls;
         self.call_order = call_order;
         items
