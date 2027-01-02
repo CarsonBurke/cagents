@@ -113,6 +113,10 @@ private fun firstLine(blocks: List<MarkdownBlock>): String? = blocks.withIndex()
     line?.let(::onOneLine)?.takeIf { it.isNotEmpty() }
 }
 
+/** The line a folded thought is named by: the first it says, its title where it has one, as plain words. */
+internal fun thoughtLine(markdown: String): String =
+    firstLine(markdownBlocks(markdown.take(4 * LINE_CHARS), finished = true)) ?: "Thinking"
+
 /**
  * How [markdown] starts, as plain words on one line, as far as a line could
  * show. Where it opens with the summary it stands [after], as a failed

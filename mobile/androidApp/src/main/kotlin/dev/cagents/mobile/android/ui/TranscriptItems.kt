@@ -110,7 +110,7 @@ internal fun TranscriptItem(item: Item, context: TimelineContext) {
     when (val body = item.body) {
         is ItemBody.Text -> when {
             item.role == Role.User -> UserMessage(item.id, body.text)
-            body.thinking -> Thinking(item.id, body.text)
+            body.thinking -> Thinking(item.id, body.text, finished = item.id != context.streaming)
             item.role == Role.System -> SystemLine(body.text)
             else -> AssistantText(item, body, context)
         }
@@ -653,7 +653,7 @@ private val MarkdownBlock.inList: Boolean
     }
 
 @Composable
-private fun Thinking(id: String, text: String) {
+private fun Thinking(id: String, text: String, finished: Boolean) {
     var open by rememberSaveable(id) { mutableStateOf(false) }
     Column(
         Modifier
@@ -662,17 +662,27 @@ private fun Thinking(id: String, text: String) {
             .padding(horizontal = 16.dp, vertical = 6.dp)
             .animateContentSize(),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = if (open) Alignment.Top else Alignment.CenterVertically) {
             Icon(Icons.Outlined.Psychology, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(8.dp))
-            Text(
-                if (open) text else text.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty().ifEmpty { "Thinking" },
-                style = MaterialTheme.typography.bodySmall,
-                fontStyle = FontStyle.Italic,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = if (open) Int.MAX_VALUE else 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (open) {
+                MarkdownText(
+                    text,
+                    modifier = Modifier.weight(1f),
+                    finished = finished,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Text(
+                    remember(text) { thoughtLine(text) },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontStyle = FontStyle.Italic,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

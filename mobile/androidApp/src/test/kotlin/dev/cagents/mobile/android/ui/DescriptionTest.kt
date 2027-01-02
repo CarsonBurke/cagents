@@ -111,6 +111,13 @@ class InlineRunsTest {
     }
 
     @Test
+    fun aThoughtIsNamedByItsFirstLine() {
+        assertEquals("Checking the cache", thoughtLine("**Checking the cache**\n\nThe key changed with the `toolchain`."))
+        assertEquals("The key changed with the toolchain.", thoughtLine("\nThe key changed with the `toolchain`. So did the cache.\n"))
+        assertEquals("Thinking", thoughtLine("---"))
+    }
+
+    @Test
     fun aMessageDoesNotRepeatItsSummary() {
         val summary = "Agent \"Check `links`\" failed"
         assertEquals("the glossary is missing", openingWords("Agent \"Check `links`\" failed: the glossary is missing", after = summary))
