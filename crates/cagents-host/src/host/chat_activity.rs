@@ -122,7 +122,7 @@ pub(super) fn automations(
     } else {
         let source = reader
             .source
-            .ok_or_else(|| denied("A live hosted conversation is required"))?;
+            .ok_or_else(|| denied(super::automations::service::no_session(host, authority)))?;
         let (_, repository) =
             super::automations::service::hosted_project(host, &reader.registry, source)
                 .map_err(super::automations::service::Error::into_protocol)?;
