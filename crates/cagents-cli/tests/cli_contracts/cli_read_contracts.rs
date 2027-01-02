@@ -466,10 +466,12 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
                         operation: Operation::Resume(handle),
                         ..
                     } => {
-                        assert_eq!(handle, "abcd");
+                        assert!(matches!(handle.as_str(), "abcd" | "reviewer"), "{handle}");
                         ServerMessage::Error(ProtocolError::new(
                             ProtocolErrorCode::InvalidRequest,
-                            "No session or agent matches abcd; `cagents resume` lists the stopped sessions you can resume",
+                            format!(
+                                "No session or agent matches {handle}; `cagents resume` lists the stopped sessions you can resume"
+                            ),
                             false,
                         ))
                     }
@@ -527,6 +529,22 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
             value["data"]["sessions"][0]["note"],
             format!(
                 "The provider is still starting. Run `{target} resume {PAIRED}` again to restore the paired terminal"
+            )
+        );
+        // A name this computer has nothing by may be on a linked one; one
+        // missing there was looked for where the person said.
+        let missing = fixture.run(command.clone().args(["resume", "reviewer"]));
+        assert_eq!(missing.exit_code, Some(4), "{missing:?}");
+        let value: Value = serde_json::from_slice(&missing.stdout).unwrap();
+        let elsewhere = if device == Some("fixture") {
+            ""
+        } else {
+            ". If it is on fixture, write `fixture:reviewer` instead; `cagents --device fixture ls --all` lists what runs there"
+        };
+        assert_eq!(
+            value["data"]["sessions"][0]["error"],
+            format!(
+                "No session or agent matches reviewer; `{target} resume` lists the stopped sessions you can resume{elsewhere}"
             )
         );
         // Pasted as printed, it raises the limit of the computer that is full.
