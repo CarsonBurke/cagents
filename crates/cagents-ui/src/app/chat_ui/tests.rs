@@ -22008,6 +22008,21 @@ pub(in crate::app) fn working_chat(app: &mut Cagents, session_id: &str) -> CardI
     card
 }
 
+/// Has the person answer the request `id` of the chat in `card`, which has yet
+/// to hear of it.
+pub(in crate::app) fn answer_on_its_way(app: &mut Cagents, card: CardId, id: &str) {
+    let command = Command::Answer {
+        request_id: id.into(),
+        action: "allow".into(),
+        answers: Vec::new(),
+    };
+    let runtime = chat_runtime_mut(app, card);
+    runtime.next_command += 1;
+    let pending = commands::PendingCommand::new(runtime.next_command, &command);
+    let _ = runtime.commands.push(pending, command, &runtime.snapshot);
+    assert!(runtime.commands.answering(id));
+}
+
 /// A new chat's inspector asks the daemon for its work only once the daemon
 /// hosts the chat. Asked sooner, the daemon refuses a conversation it does
 /// not know, and the Work section read "Couldn't load this chat's work" for
