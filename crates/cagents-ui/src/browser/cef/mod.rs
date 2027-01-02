@@ -1453,13 +1453,16 @@ impl Client {
                 accept,
                 text,
                 silence,
-            } => self.send(index, |pane| Request::AnswerDialog {
-                pane,
-                id,
-                accept,
-                text,
-                silence,
-            }),
+            } => {
+                self.cards[index].used |= accept;
+                self.send(index, |pane| Request::AnswerDialog {
+                    pane,
+                    id,
+                    accept,
+                    text,
+                    silence,
+                });
+            }
             Command::Hibernate => self.hibernate(index),
             Command::Restore => self.restore(index),
             Command::Import(request) => self.import(index, request),
@@ -2534,8 +2537,8 @@ impl Client {
                 };
                 card.typed = None;
                 // What a form was answered with is what they did in the page
-                // before.
-                card.used = posted;
+                // before, and a page gone back to has its fields filled again.
+                card.used = posted || arrival == DocumentArrival::History;
                 card.with_history(|history, restore| history.document_started(restore));
                 card.events.semantic(BrowserEvent::DocumentStarted {
                     arrival,
@@ -4575,10 +4578,18 @@ mod tests {
         });
         // What opening a window's menu, settings or another pane sends the page.
         let left = Command::Input(BrowserInput::Ime(ImeInput::Closed));
+        let answer = |accept| Command::AnswerDialog {
+            id: 1,
+            accept,
+            text: accept.then(|| "what they typed".to_owned()),
+            silence: false,
+        };
         for (input, expected) in [
             (key("a"), true),
             (key("Enter"), true),
             (press, true),
+            (answer(true), true),
+            (answer(false), false),
             (key("Control"), false),
             (left, false),
         ] {
@@ -4589,13 +4600,21 @@ mod tests {
             assert_eq!(left.iter().count(), usize::from(expected));
             assert_eq!(client.cards[0].pane.is_some(), expected);
 
-            // What answers a form they sent is theirs too. Any other document
+            // What answers a form they sent is theirs too, as is a page they
+            // went back to, whose fields are filled again. Any other document
             // has nothing of theirs in it.
-            for posted in [true, false].into_iter().filter(|_| expected) {
+            for (arrival, posted, theirs) in [
+                (wire::Arrival::Other, true, true),
+                (wire::Arrival::History, false, true),
+                (wire::Arrival::Other, false, false),
+            ]
+            .into_iter()
+            .filter(|_| expected)
+            {
                 client.host_event(
                     Event::Document {
                         pane: PaneId(1),
-                        arrival: wire::Arrival::Other,
+                        arrival,
                         unverified: false,
                         posted,
                     },
@@ -4603,8 +4622,8 @@ mod tests {
                 );
                 let (kept, left) = crossbeam_channel::unbounded();
                 client.command(0, Command::OpenAnew { kept });
-                assert_eq!(left.iter().count(), usize::from(posted));
-                assert_eq!(client.cards[0].pane.is_some(), posted);
+                assert_eq!(left.iter().count(), usize::from(theirs));
+                assert_eq!(client.cards[0].pane.is_some(), theirs);
             }
         }
     }
