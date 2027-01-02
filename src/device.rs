@@ -829,7 +829,7 @@ impl DeviceRegistry {
                 .devices
                 .into_iter()
                 .find(|saved| saved.device.name == name)
-                .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
+                .ok_or_else(|| io::Error::other(not_saved(name)))?;
             // One connected before its IDs came to differ is refused too.
             saved.refuse_problem()?;
             if let Some((context, id)) = connected
@@ -1943,6 +1943,38 @@ fn validate(device: &Device) -> io::Result<()> {
     }
     Ok(())
 }
+/// Refuses `name`, which no saved device has, with those that are saved and
+/// how to add one.
+pub fn not_saved(name: &str) -> String {
+    let saved = list().unwrap_or_default();
+    let configuration = configuration_path().map_or_else(
+        |_| "devices.json".to_owned(),
+        |path| path.display().to_string(),
+    );
+    not_saved_among(name, &saved, &configuration)
+}
+
+fn not_saved_among(name: &str, saved: &[Device], configuration: &str) -> String {
+    /// The most names it gives.
+    const NAMED: usize = 10;
+    let mut names: Vec<&str> = saved.iter().map(|device| device.name.as_str()).collect();
+    names.sort_unstable();
+    let more = names.len().saturating_sub(NAMED);
+    names.truncate(NAMED);
+    let mut listed = names.join(", ");
+    if more > 0 {
+        listed.push_str(&format!(" and {more} more"));
+    }
+    let saved = if listed.is_empty() {
+        String::new()
+    } else {
+        format!(" Saved: {listed}.")
+    };
+    format!(
+        "No saved device is named {name:?}.{saved} Add one with “Connect to a device” in the app, or to {configuration}."
+    )
+}
+
 pub fn select(name: Option<&str>) -> io::Result<()> {
     if name == Some("local") {
         LOCAL_CHOSEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1957,12 +1989,7 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
         .devices
         .into_iter()
         .find(|saved| saved.device.name == name)
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "unknown device {name:?}; configure {}",
-                configuration.display()
-            ))
-        })?;
+        .ok_or_else(|| io::Error::other(not_saved(name)))?;
     let mirrored = saved.device_id.is_some()
         && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
     let binding = identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);

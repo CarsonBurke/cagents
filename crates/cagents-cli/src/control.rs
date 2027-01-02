@@ -1338,7 +1338,7 @@ where
             code
         }
         Err(mut error) => {
-            device_handles::elsewhere(&mut error.message, &handles);
+            device_handles::locate(&mut error.message, &handles);
             emit_error(cli.global.json, &error);
             error_exit_code(&error)
         }

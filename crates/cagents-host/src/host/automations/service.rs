@@ -366,6 +366,19 @@ pub(in crate::host) fn hosted_project(
     Ok((model, repository))
 }
 
+/// Why an agent with no live session here is refused this computer's bots: it
+/// runs on a linked computer, or has none that it can prove.
+pub(in crate::host) fn no_session(
+    host: &SharedHost,
+    authority: &crate::agent_execution::Authority,
+) -> &'static str {
+    if crate::host::device_trust::peer_origin(host, authority).is_some() {
+        "An agent can't use another computer's bots. Ask the person to run `cagents bot list`."
+    } else {
+        "An agent can use bots only from a chat or terminal that is open in cagents"
+    }
+}
+
 /// Inspection and proposal ownership follow authenticated session lineage.
 /// A plain token, stale session or delegated child never gains scheduler
 /// mutation authority through this path.
@@ -376,8 +389,8 @@ fn process_hosted(
 ) -> Result<crate::automations::Response, Error> {
     use crate::automations::{Request, Response};
     let (owner, source) = agent_execution::checked_caller(host, authority)?;
-    let source = source
-        .ok_or_else(|| Error::PermissionDenied("A live hosted conversation is required".into()))?;
+    let source =
+        source.ok_or_else(|| Error::PermissionDenied(no_session(host, authority).into()))?;
     let registry = agent_execution::registry(host)?;
     // Waiters need only their lineage's immutable receipt. Avoid loading the
     // project model on every poll, and let a retry recover its saved decision
