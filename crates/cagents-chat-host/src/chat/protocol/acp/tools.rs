@@ -978,7 +978,8 @@ pub(super) fn block_image(block: &Value) -> Option<String> {
 }
 
 /// The images among what `update` says its call produced, as items named after
-/// the call's own, which shows only text.
+/// the call's own, which shows only text. One of a kind the transcript can't
+/// keep is left out: it would only be reported as an error of the chat.
 pub(super) fn images(update: &Value) -> Vec<(String, ItemContent)> {
     let id = update["toolCallId"].as_str().unwrap_or_default();
     update["content"]
@@ -986,7 +987,14 @@ pub(super) fn images(update: &Value) -> Vec<(String, ItemContent)> {
         .into_iter()
         .flatten()
         .filter(|block| block["type"] == "content")
-        .filter_map(|block| block_image(&block["content"]))
+        .map(|block| &block["content"])
+        .filter(|image| {
+            matches!(
+                image["mimeType"].as_str(),
+                Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
+            )
+        })
+        .filter_map(block_image)
         .enumerate()
         .map(|(index, path)| {
             (

@@ -5913,12 +5913,14 @@ fn an_image_is_sent_inline_only_to_an_agent_that_reads_them() {
 }
 
 /// A screenshot a tool took is an image beneath its step, as it is for the
-/// other providers, whoever ran the tool and when the chat is read again.
+/// other providers, also when the chat is read again. One that the transcript
+/// can't keep is left out, as is a subagent's, whose transcript is only so long.
 #[test]
 fn an_image_a_tool_returns_is_shown_beneath_its_step() {
     let content = json!([
         {"type": "content", "content": {"type": "text", "text": "Took a screenshot"}},
         {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}},
+        {"type": "content", "content": {"type": "image", "mimeType": "image/x-icon", "data": "AAABAA=="}},
         {"type": "content", "content": {"type": "image", "mimeType": "text/html", "data": "PGI+"}},
     ]);
     let call = |id: &str| {
@@ -5955,7 +5957,10 @@ fn an_image_a_tool_returns_is_shown_beneath_its_step() {
             _ => None,
         })
         .collect();
-    shows(&own, child);
+    assert!(
+        matches!(&own[..], [step] if step.id == format!("tool:{child}")),
+        "{own:?}"
+    );
 
     let mut reopened = adapter(&[], Some("s"));
     reopened.session = Some("s".into());
