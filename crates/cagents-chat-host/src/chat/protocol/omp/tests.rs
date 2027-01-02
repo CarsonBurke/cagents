@@ -8791,6 +8791,41 @@ fn earlier_pages_pass_older_compactions_and_repeat_nothing_kept() {
 }
 
 #[test]
+fn an_earlier_step_keeps_what_it_was_called_with() {
+    let mut session = SavedSession::new();
+    let calls = ["oranges", "lemons"].map(|query| {
+        json!({"type":"toolCall","id":query,"name":"web_search","arguments":{"query":query}})
+    });
+    session.message(&json!({"role":"assistant","timestamp":1,"content":calls}));
+    // Results come in the order the calls finished.
+    for (at, id, failed) in [(2, "lemons", true), (3, "oranges", false)] {
+        session.message(&json!({"role":"toolResult","timestamp":at,"toolCallId":id,
+            "toolName":"web_search","isError":failed,
+            "content":[{"type":"text","text":format!("About {id}")}]}));
+    }
+    let summary = session.compaction(1000);
+
+    let mut reopened = session.reopen(&[summary]);
+    reopened.earlier();
+    let mut stored = reopened.stored.items();
+    stored.pop();
+    let shown: Vec<_> = stored.into_iter().map(|item| item.content).collect();
+    let step = |query: &str, status| ItemContent::Tool {
+        name: "web_search".into(),
+        input: json!({"query":query}).to_string(),
+        output: format!("About {query}"),
+        status,
+    };
+    assert_eq!(
+        shown,
+        [
+            step("oranges", ToolStatus::Succeeded),
+            step("lemons", ToolStatus::Failed)
+        ]
+    );
+}
+
+#[test]
 fn an_earlier_page_leaves_running_calls_alone() {
     let mut session = SavedSession::new();
     let called = |at: i64, id: &str, command: &str| {
