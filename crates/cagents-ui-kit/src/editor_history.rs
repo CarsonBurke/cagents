@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::iced::widget::text_editor::{Cursor, Position};
 
+pub mod bookmark;
 pub mod native;
 
 /// A pause longer than this ends the typing or deleting run in progress.

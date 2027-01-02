@@ -1783,6 +1783,7 @@ impl Cagents {
             }
         });
         let mut subscriptions = vec![wakes, self.dictation_subscription()];
+        subscriptions.extend(self.chat_ui.shelf.subscriptions());
         if let Some(deadline) = self.chat_ui.reopening_deadline {
             subscriptions.push(Subscription::run_with(
                 deadline,

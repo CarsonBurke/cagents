@@ -459,14 +459,18 @@ fn an_answer_carries_the_revision_that_was_read() {
             2,
             accept,
             &mut stub(|request| {
-                assert_eq!(
-                    request,
-                    Request::ResolveProposal {
-                        id,
-                        revision: 2,
-                        approved: accept,
-                    }
-                );
+                // What is approved is read first, for its images.
+                if !(accept && request == Request::Proposal { id }) {
+                    assert_eq!(
+                        request,
+                        Request::ResolveProposal {
+                            id,
+                            revision: 2,
+                            approved: accept,
+                            shown_images: accept,
+                        }
+                    );
+                }
                 Ok(Response::Proposal(Box::new(proposal.clone())))
             }),
         )
@@ -503,6 +507,43 @@ fn a_stale_revision_says_to_look_again_and_other_refusals_are_kept() {
     assert!(stale.message.contains(&format!("bot proposals {id}`")));
     assert_eq!(stale.details.unwrap()["current_revision"], 2);
     assert_eq!(answer(2).message, "Fixture refusal");
+}
+
+#[test]
+fn a_request_is_approved_only_while_its_images_can_be_looked_at() {
+    cagents::chat::attachment_assets::with_test_image(|page| {
+        let mut asked = proposal(ProposalState::Pending);
+        let answer = |asked: &Proposal| {
+            let mut approvals = 0;
+            let result = resolve_with(
+                asked.id,
+                2,
+                true,
+                &mut stub(|request| {
+                    let mut answered = asked.clone();
+                    if let Request::ResolveProposal { shown_images, .. } = request {
+                        assert!(shown_images);
+                        approvals += 1;
+                        answered.state = approved();
+                    }
+                    Ok(Response::Proposal(Box::new(answered)))
+                }),
+            );
+            (result.err().map(|error| error.message), approvals)
+        };
+        let image = page.reference.clone().unwrap();
+        asked.definition.bot.images = Some(vec![image.clone()]);
+        assert_eq!(answer(&asked), (None, 1));
+
+        let gone = cagents::chat::ImageReference {
+            id: Uuid::new_v4(),
+            ..image
+        };
+        asked.definition.bot.images.as_mut().unwrap().push(gone);
+        let (refusal, approvals) = answer(&asked);
+        assert!(refusal.unwrap().contains("no longer kept"));
+        assert_eq!(approvals, 0);
+    });
 }
 
 #[test]

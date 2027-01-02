@@ -9,7 +9,7 @@ const CHIP: (u32, u32) = (128, 128);
 /// How many pictures shown above their message are kept, and the most pixels
 /// each has: its room there at twice the size.
 const RECENT_PICTURES: usize = 32;
-const PICTURE: (u32, u32) = (
+pub(super) const PICTURE: (u32, u32) = (
     2 * view::PICTURE_WIDTH as u32,
     2 * view::PICTURE_HEIGHT as u32,
 );
@@ -96,6 +96,17 @@ impl Cache {
         match self.entries.get(path)?.loaded.as_ref()? {
             images::Loaded::Ready(handle) => Some(handle),
             _ => None,
+        }
+    }
+    /// The picture of `path` once it was read; the inner `None` where it
+    /// couldn't be, and isn't read again.
+    pub(super) fn picture(&self, path: &Path) -> Option<Option<iced::widget::image::Handle>> {
+        let entry = self.entries.get(path)?;
+        match entry.loaded.as_ref()? {
+            images::Loaded::Ready(handle) => Some(Some(handle.clone())),
+            images::Loaded::Deferred(_) => None,
+            _ if entry.retries() => None,
+            _ => Some(None),
         }
     }
     pub(super) fn complete(&mut self, path: &Arc<PathBuf>, loaded: impl Into<images::Viewed>) {

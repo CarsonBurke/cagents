@@ -254,6 +254,8 @@ impl Peer {
                     id: proposal.id,
                     revision: proposal.revision,
                     approved,
+                    // The form every version reads doesn't carry it.
+                    shown_images: false,
                 },
             };
             assert_eq!(operation(&request, &authority), expected);
@@ -362,6 +364,7 @@ impl Peer {
                     id,
                     revision,
                     approved: true,
+                    shown_images: true,
                 },
                 Response::Proposal(Box::new(receipt)),
             );

@@ -33,6 +33,7 @@ impl Draft {
             builtin: self.builtin.clone(),
             name: self.name.clone(),
             prompt: self.prompt.text(),
+            images: Some(self.images()),
             command: self.command.map(|id| CommandChoice {
                 id,
                 name: self.command_name.clone(),
@@ -120,6 +121,10 @@ impl Draft {
         self.builtin = unsent.builtin;
         self.name = unsent.name;
         self.prompt = text_editor::Content::with_text(&unsent.prompt);
+        // Written by a version without them, it has those of the saved bot.
+        if let Some(images) = &unsent.images {
+            self.attached = images::DraftImages::new(images);
+        }
         self.command = unsent.command.as_ref().map(|command| command.id);
         (self.command_name, self.command_input, self.command_question) = unsent
             .command

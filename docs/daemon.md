@@ -950,6 +950,14 @@ knows what 0.2.23 added to bots and pull requests:
 - Both forget comments on a pull request that weren't sent. Copy those you want
   to keep.
 
+Releases that don't offer `automation.images.v1`, 0.2.27 among them, don't know that a
+bot's instructions can have images. Its runs there get the text alone, which still says
+`[Image 1]`. The images stay with the bot through what those releases save of it, edits
+included, and later releases give them to its runs again. Their window and `cagents`
+can't approve a request with images in its instructions, and refuse an exported file
+that has them. Their background service can: a request made by a later release and
+approved there becomes a bot without its images.
+
 Releases before this one start a bot by its first trigger, and from 0.2.23 on also by
 its other schedules, commands and outside triggers. If its first trigger is one of
 those, its other triggers for permission requests, merges and the steward queue start

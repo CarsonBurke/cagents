@@ -3,6 +3,7 @@ use super::*;
 use crate::automation_ui::{Action, BotAction, Effect, TargetChoice, openable_run_agent};
 use cosmic::iced::futures::SinkExt;
 
+pub(in crate::app) mod images;
 mod kept;
 pub(super) mod transport;
 
@@ -1069,6 +1070,10 @@ impl Cagents {
         if matches!(action, Action::ShowCommands) {
             return self.show_commands();
         }
+        let action = match self.bot_images(action) {
+            Ok(task) => return task,
+            Err(action) => action,
+        };
         if let Action::OpenChat(id) = action {
             // The page stays where no chat can be opened.
             let close = self.apply_automation_ui(Action::Menu(false), None, None);
@@ -1351,6 +1356,7 @@ impl Cagents {
                 .insert(selected.id, selected.clone());
         }
         self.resolve_draft_notice();
+        self.show_bot_images();
         let bot_channels = self.sync_bot_channels();
         self.sync_sidebar_bots();
         let refresh_inspector = if received_automation {

@@ -267,6 +267,7 @@ mod scroll;
 mod selectable_prose;
 mod selection;
 mod sending_now;
+pub(in crate::app) mod shelf;
 mod side_question;
 mod start_line;
 mod status;
@@ -1396,6 +1397,8 @@ pub(super) struct State {
     /// Answers a window saved, for chats that haven't opened yet.
     pub(super) unsent_answers: Vec<crate::model::UnsentAnswer>,
     parked: HashMap<CardId, Box<Runtime>>,
+    /// The images shown outside any chat.
+    pub(in crate::app) shelf: shelf::Shelf,
     /// The cards whose saved conversation cannot be resumed by trying again.
     ///
     /// A card in this set has no chat runtime to hold the offer, because its
@@ -1543,6 +1546,7 @@ impl Default for State {
             default_chats: HashSet::new(),
             unsent_answers: Vec::new(),
             parked: HashMap::new(),
+            shelf: Default::default(),
             fresh_offers: HashSet::new(),
             ending_codex: HashMap::new(),
             capacity_offers: HashSet::new(),
@@ -1732,6 +1736,8 @@ impl State {
             rejected_draft_models: _,
             awaiting_folder: _,
             copied_images: _,
+            // Images that no card shows.
+            shelf: _,
             dictation: _,
             unsent_answers: _,
             // One wish for the window, which lapses by itself.

@@ -20474,6 +20474,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         automation_accounts: None,
         form_models: 0,
         automation_reads_ahead: Default::default(),
+        choosing_bot_images: false,
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),

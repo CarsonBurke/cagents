@@ -2534,12 +2534,19 @@ mod tests {
         let told = Told::fixture(RULES, &[("Only report", Holds::Others)]);
         let short = run_again::of(uuid::Uuid::nil(), None);
         let again = chat::ask_again(RULES, chat::CONTINUE_AFTER_CUT);
+        // As instructions with an image are saved.
+        let pictured = serde_json::json!({"type":"user","message":{"role":"user","content":[
+            {"type":"text","text":RULES},
+            {"type":"text","text":"[Image 1]"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+        ]}});
         let others = run_again::replacing("Forgotten since");
         let replaced = run_again::replacing(RULES);
         for (messages, has) in [
             (vec![], Instructions::Missing),
             (vec![user("Hello")], Instructions::Missing),
             (vec![user(RULES), said.clone()], Instructions::Same),
+            (vec![pictured, said.clone()], Instructions::Same),
             // One that it was stopped on before it did anything may be taken back.
             (vec![user(RULES)], Instructions::Unclear),
             (vec![user(&again), said.clone()], Instructions::Same),

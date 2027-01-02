@@ -529,6 +529,16 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
         )
     })
 }
+/// The image in `bytes`, at most `bound`.
+pub(super) fn preview(bytes: &[u8], bound: (u32, u32)) -> Loaded {
+    decode_handle(
+        bytes,
+        budget(),
+        Some(bound),
+        chat::MAX_INLINE_IMAGE_BYTES,
+        DecodeAdmission::Wait,
+    )
+}
 pub(super) fn managed_thumbnail(reference: &chat::ImageReference, bound: (u32, u32)) -> Viewed {
     managed_read(
         reference,
@@ -1309,12 +1319,14 @@ fn tiled_if_large(
     cagents_ui_kit::image_surface::TiledImage::from_handle(handle).filter(|tiled| tiled.is_tiled())
 }
 #[derive(Clone)]
-enum ViewerSource {
+pub(super) enum ViewerSource {
     Transcript(Arc<chat::Item>, Origin),
     Attachment(chat::Attachment),
     File(PathBuf, Origin),
     /// A picture at a commit, in the repository its conversation is in.
     Committed(crate::chat_pictures::CommittedPicture, Origin),
+    /// What an image holds that is kept nowhere yet.
+    Bytes(Arc<[u8]>),
 }
 
 impl ViewerSource {
@@ -1353,6 +1365,14 @@ impl ViewerSource {
                 };
                 loaded.into()
             }
+            Self::Bytes(bytes) => decode_handle(
+                bytes,
+                budget(),
+                Fit::Full.bound(),
+                chat::MAX_INLINE_IMAGE_BYTES,
+                DecodeAdmission::Wait,
+            )
+            .into(),
         }
     }
 }
@@ -1496,6 +1516,53 @@ impl Gallery {
             keyboard: None,
             opener: None,
         }
+    }
+    /// Images that stand by themselves, each with what it is called, opened at
+    /// the one at `selected`.
+    pub(super) fn standing(sources: Vec<(String, ViewerSource)>, selected: usize) -> Option<Self> {
+        let entries: Vec<_> = sources
+            .into_iter()
+            .map(|(label, source)| Entry {
+                id: label.clone(),
+                row: None,
+                stored: match &source {
+                    ViewerSource::Attachment(attachment) => attachment.reference.clone(),
+                    _ => None,
+                },
+                path: String::new(),
+                label,
+                preview: None,
+                full: None,
+                full_tiled: None,
+                error: None,
+                unreadable: None,
+                source: None,
+                reload: Some(source),
+            })
+            .collect();
+        (selected < entries.len()).then(|| Self {
+            entries,
+            selected,
+            remote: crate::device::is_remote(),
+            reset: 0,
+            geometry: Default::default(),
+            transcript: None,
+            from_transcript: false,
+            origin: None,
+            serial: 0,
+            reading: None,
+            answer: None,
+            suspended: false,
+            keyboard: None,
+            opener: None,
+        })
+    }
+    /// Remembers the control a key opened it from.
+    pub(super) fn opened_from(&mut self, opener: Option<iced::widget::Id>) {
+        self.opener = opener;
+    }
+    pub(super) fn opener(self) -> Option<iced::widget::Id> {
+        self.opener
     }
     /// The gallery the picture `id` names is drawn in, opened at it. Its
     /// pictures are the ones beside it in the transcript, which is what the
@@ -2386,6 +2453,7 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) if runtime.target == target => {
                 runtime.image_viewer.as_ref()
             }
+            _ if self.chat_ui.shelf.is(target) => self.chat_ui.shelf.viewer.as_ref(),
             _ => None,
         }
     }
@@ -2406,7 +2474,8 @@ impl Cagents {
             .parked
             .values_mut()
             .filter_map(|runtime| runtime.image_viewer.as_mut());
-        for gallery in panes.chain(parked) {
+        let shelf = self.chat_ui.shelf.viewer.as_mut();
+        for gallery in panes.chain(parked).chain(shelf) {
             gallery.readable(reference, unreadable);
         }
         // A preview that couldn't be drawn no longer offers another app a
@@ -2452,6 +2521,9 @@ impl Cagents {
         }
     }
     fn image_viewer_mut(&mut self, target: Target) -> Option<&mut Gallery> {
+        if self.chat_ui.shelf.is(target) {
+            return self.chat_ui.shelf.viewer.as_mut();
+        }
         self.chat_runtime_mut(target)?.image_viewer.as_mut()
     }
     /// Makes room for the picture the viewer over `target` shows, if its read lacks
@@ -2515,6 +2587,9 @@ impl Cagents {
             Action::ImageKeyboard(target, keyboard) => {
                 self.image_viewer_mut(target)?.keyboard = keyboard;
                 Some(Task::none())
+            }
+            Action::CloseImage(target) if self.chat_ui.shelf.is(target) => {
+                Some(self.close_shelf_image())
             }
             Action::CloseImage(target) => {
                 let runtime = self.chat_runtime_mut(target)?;

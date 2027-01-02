@@ -160,6 +160,9 @@ pub enum Capability {
     DaemonSettings,
     RenameProject,
     TerminalsRunning,
+    /// Keeps the images in a bot's instructions, over `AutomationJson`, and
+    /// shows them to the person. No request of its own.
+    BotImages,
 }
 
 impl Capability {
@@ -285,6 +288,7 @@ impl Capability {
         Self::DaemonSettings,
         Self::RenameProject,
         Self::TerminalsRunning,
+        Self::BotImages,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -414,6 +418,7 @@ impl Capability {
             Self::DaemonSettings => "settings.daemon.v1",
             Self::RenameProject => "workspace.project.rename.v1",
             Self::TerminalsRunning => "terminal.running.v1",
+            Self::BotImages => "automation.images.v1",
         }
     }
 

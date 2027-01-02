@@ -36,6 +36,7 @@ mod devices_row;
 mod draft_view;
 mod duplicate;
 mod formatting;
+pub mod images;
 pub mod import_review;
 mod more_menu;
 mod page;
@@ -322,6 +323,29 @@ pub enum Action {
     CommandInput(String),
     Prompt(text_editor::Action),
     PromptCursor(text_editor::Cursor),
+    /// Puts what was copied in the instructions: an image as one of theirs, or
+    /// its text. The application handles it, as it does the four after it.
+    PasteInstructions,
+    /// Something in the instructions is being copied, with its images.
+    CopyInstructions,
+    /// Chooses files to attach to the instructions.
+    AttachImages,
+    /// Attaches what was dropped on them.
+    DropInstructions(crate::file_drop::Payload),
+    /// Shows one of these images on its own, with the way to the others.
+    OpenImage {
+        images: Vec<crate::chat::ImageReference>,
+        at: usize,
+    },
+    /// What came of the images the form waits for as `input`: those now kept,
+    /// and why others are not.
+    ImagesStaged {
+        input: Uuid,
+        images: Vec<crate::chat::ImageReference>,
+        refused: Option<String>,
+    },
+    /// Takes an image out of the instructions.
+    RemoveImage(Uuid),
     Shell(text_editor::Action),
     ShellCursor(text_editor::Cursor),
     /// Turns it on, as it read when the button was drawn.
@@ -430,6 +454,7 @@ impl Action {
                 | Self::Place(_)
                 | Self::AtOnce(_)
                 | Self::Trigger(_)
+                | Self::RemoveImage(_)
         )
     }
     pub fn background(&self) -> bool {
@@ -440,6 +465,8 @@ impl Action {
                 | Self::DevicesRead { .. }
                 | Self::AnswersRead { .. }
                 | Self::DevicesChosen { .. }
+                | Self::ImagesStaged { .. }
+                | Self::CopyInstructions
                 | Self::Tick
                 | Self::More
                 | Self::ReadList
@@ -1034,6 +1061,7 @@ pub struct Draft {
     /// The built-in it began as, which saving keeps.
     builtin: Option<builtin::Reference>,
     prompt: text_editor::Content<cosmic::Renderer>,
+    attached: images::DraftImages,
     /// The saved command its runs follow instead of `prompt`, while what
     /// starts it lets one; see [`Draft::runs_command`].
     command: Option<Uuid>,
@@ -1119,6 +1147,7 @@ impl Draft {
             reuse_minutes: None,
             precheck: false,
             prompt: text_editor::Content::new(),
+            attached: Default::default(),
             command: None,
             command_name: String::new(),
             command_input: String::new(),
@@ -1246,6 +1275,7 @@ impl Draft {
         self.reuse = definition.session_mode == SessionMode::Reuse;
         self.reuse_minutes = definition.reuse_minutes;
         self.prompt = text_editor::Content::with_text(&definition.prompt);
+        self.attached = images::DraftImages::new(definition.images());
         self.command = definition.command.as_ref().map(|command| command.id);
         self.command_name = definition
             .command
@@ -1908,7 +1938,7 @@ impl Draft {
         }
         self.prompt
             .lines()
-            .map(|line| name_from(&line.text))
+            .map(|line| name_from(&self.words(&line.text)))
             .find(|name| !name.is_empty())
             .unwrap_or_default()
     }
@@ -2301,16 +2331,24 @@ impl Draft {
             .runs_command()
             .map(|id| self.command_choice(id, commands))
             .transpose()?;
-        if command.is_none() && self.prompt.text().trim().is_empty() {
-            return Err("Say what the agent should do".into());
+        // The daemon fills in the command's own.
+        let prompt = match &command {
+            Some(_) => String::new(),
+            None => self.prompt.text(),
+        };
+        if command.is_none() {
+            if self.attaches() {
+                return Err("Wait for the image to be attached".into());
+            }
+            // An image shows what is meant, and not what to do with it.
+            if self.words(&prompt).trim().is_empty() {
+                return Err("Say what the agent should do".into());
+            }
         }
+        let images = self.saved_images(&prompt);
         let value = Definition {
             name: self.effective_name(),
-            // The daemon fills in the command's own.
-            prompt: match &command {
-                Some(_) => String::new(),
-                None => self.prompt.text(),
-            },
+            prompt,
             agent: Spec {
                 provider: provider(self.provider),
                 account: account.cloned(),
@@ -2370,6 +2408,7 @@ impl Draft {
                 extra_triggers: self.extra_triggers.clone(),
                 trigger_ids: self.trigger_ids.clone(),
                 last_trigger_id: self.last_trigger_id,
+                images,
             },
         };
         value.validate()?;
@@ -2466,6 +2505,8 @@ pub struct State {
     /// The automation whose instructions are all shown. Any other opens with
     /// long ones cut short.
     instructions_open: Option<Uuid>,
+    /// The pictures of the instructions' images; see [`State::shown_images`].
+    pictures: images::Pictures,
     /// The trigger being written on an automation's page.
     trigger_form: Option<TriggerForm>,
     /// The computers whose prompts each paused bot answers, if not only its
@@ -6174,37 +6215,27 @@ impl State {
                     // A saved prompt opens with the cursor before its first
                     // word, where nobody has put it.
                     if !draft.cursor_placed {
-                        draft
-                            .prompt
-                            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                        draft.write(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                         if text
                             .trim_end_matches('\n')
                             .ends_with(|last: char| !last.is_whitespace())
                         {
-                            draft
-                                .prompt
-                                .perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
+                            draft.write(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
                         }
                     }
                     // What is selected stays, and the placeholder follows it.
                     if draft.prompt.selection().is_some() {
-                        draft
-                            .prompt
-                            .perform(text_editor::Action::Move(text_editor::Motion::Right));
+                        draft.write(text_editor::Action::Move(text_editor::Motion::Right));
                     }
                     // Pressed at the end of a word or a sentence, it is a word
                     // of its own; after "#" or a slash it belongs to that.
                     if draft.cursor_placed && ends_a_word(&draft.prompt) {
-                        draft
-                            .prompt
-                            .perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
+                        draft.write(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
                     }
                     draft.cursor_placed = true;
-                    draft
-                        .prompt
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                            Arc::new((*name).to_owned()),
-                        )));
+                    draft.write(text_editor::Action::Edit(text_editor::Edit::Paste(
+                        Arc::new((*name).to_owned()),
+                    )));
                 }
             }
             Action::Schedule(index) if index < SCHEDULES.len() => {
@@ -6254,7 +6285,7 @@ impl State {
             Action::PromptCursor(cursor) => {
                 if let Some(draft) = &mut self.draft {
                     draft.cursor_placed = true;
-                    draft.prompt.move_to(cursor);
+                    draft.put_cursor(cursor);
                 }
             }
             Action::ShellCursor(cursor) => {
@@ -6291,9 +6322,15 @@ impl State {
                 if let Some(draft) = &mut self.draft {
                     // Scrolling a prompt places no cursor in it.
                     draft.cursor_placed |= !matches!(action, text_editor::Action::Scroll { .. });
-                    draft.prompt.perform(action);
+                    draft.write(action);
                 }
             }
+            Action::ImagesStaged {
+                input,
+                images,
+                refused,
+            } => self.images_staged(input, images, refused),
+            Action::RemoveImage(id) => self.remove_image(id),
             Action::Shell(action) => {
                 if let Some(draft) = &mut self.draft {
                     draft.shell.perform(action);
@@ -6624,6 +6661,7 @@ impl State {
                     &self.turned_off,
                     self.steward_queue,
                     calendar,
+                    &self.pictures,
                 )),
             ];
             return self.page(

@@ -1259,6 +1259,98 @@ async fn run_staging<T: Send + 'static>(
     }
 }
 
+/// Images someone attaches to something other than a chat's message.
+#[derive(Debug)]
+pub(in crate::app) enum Images {
+    Copied(clipboard_image::Image),
+    Files(Vec<PathBuf>),
+}
+
+/// Keeps `images` where a chat's are kept, as its composer does and with the
+/// same workers. Answers those that were kept, and why the first of the others
+/// wasn't.
+pub(in crate::app) fn keep_images(
+    images: Images,
+    provider: Provider,
+) -> Result<
+    impl Future<Output = (Vec<chat::ImageReference>, Option<String>)> + Send + 'static,
+    String,
+> {
+    let (worker, lease) = attachment_draft::admit().ok_or(ATTACHMENT_WORKERS_BUSY)?;
+    let permit = match &images {
+        Images::Copied(_) => StagingLane::Clipboard.try_acquire(CLIPBOARD_WORKERS_BUSY),
+        Images::Files(_) => StagingLane::Paths.try_acquire(CHOOSER_WORKERS_BUSY),
+    }
+    .map_err(|busy| busy.to_string())?;
+    Ok(async move {
+        let _lease = lease;
+        run_staging(
+            permit,
+            &worker,
+            staging_idle_timeout(),
+            "Timed out while attaching the images. Try again.",
+            move |worker, activity| Ok(keep_each(images, provider, worker, &activity)),
+        )
+        .await
+        .unwrap_or_else(|error| (Vec::new(), Some(error.to_string())))
+    })
+}
+
+fn keep_each(
+    images: Images,
+    provider: Provider,
+    worker: &attachment_draft::Ticket,
+    activity: &StagingActivity,
+) -> (Vec<chat::ImageReference>, Option<String>) {
+    let mut moved = |received, total| {
+        if crate::device::is_remote() {
+            activity.progress(received, total);
+        } else {
+            activity.moved();
+        }
+    };
+    let limit = chat::attachment_assets::MAX_IMAGE_BYTES;
+    let unkept = |what: &str| {
+        format!(
+            "{what} wasn't attached. Instructions take PNG, JPEG, GIF and WebP images of up to {} MiB.",
+            limit / 1024 / 1024
+        )
+    };
+    let mut kept = Vec::new();
+    let mut refused = None;
+    let mut take =
+        |what: &str, staged: Result<Option<Attachment>, clipboard_image::StagingError>| match staged
+        {
+            Ok(image) => match image.and_then(|image| image.reference) {
+                Some(reference) => kept.push(reference),
+                None => drop(refused.get_or_insert_with(|| unkept(what))),
+            },
+            Err(error) => drop(refused.get_or_insert_with(|| error.to_string())),
+        };
+    match images {
+        Images::Copied(image) => {
+            let staged = if image.bytes().len() as u64 > limit {
+                Ok(None)
+            } else {
+                clipboard_image::save_active(image, provider, &mut moved, worker).map(Some)
+            };
+            take("The copied image", staged);
+        }
+        Images::Files(files) => {
+            for path in files {
+                activity.file(&path);
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                let name = crate::hidden_text::shown_line(&name.to_string_lossy()).into_owned();
+                take(
+                    &name,
+                    clipboard_image::stage_image_active(&path, provider, &mut moved, worker),
+                );
+            }
+        }
+    }
+    (kept, refused)
+}
+
 impl Runtime {
     fn acquire_attachment_worker(
         &mut self,

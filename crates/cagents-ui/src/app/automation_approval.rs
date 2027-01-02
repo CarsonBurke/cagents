@@ -3,9 +3,13 @@
 use super::automation_ui::transport;
 use super::request_failure::{self, Activity};
 use super::*;
+use crate::automation_ui::images::{Pictures, numbered, picture_id, picture_row};
 use crate::automations::{Request, Response};
 use crate::control::ControlError;
 use crate::proposals::{Proposal, ProposalState};
+
+/// Where the pictures of a request's images are; see [`picture_id`].
+const REVIEWED: &str = "request";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -143,6 +147,8 @@ pub enum Action {
         generation: u64,
         approved: bool,
     },
+    /// Opens one of the images under review over the request.
+    OpenImage(usize),
     Finished {
         generation: u64,
         result: Arc<Result<Proposal, String>>,
@@ -498,6 +504,9 @@ struct PromptReview {
     changes: Option<Vec<(crate::diff_view::DiffRowKind, String)>>,
     /// Something was written out, here or in the instructions they replace.
     revealed: bool,
+    /// The images they name, by the numbers they are shown with.
+    images: Vec<crate::chat::ImageReference>,
+    pictures: Pictures,
 }
 
 impl PromptReview {
@@ -509,12 +518,92 @@ impl PromptReview {
                 || former.is_some_and(|former| crate::hidden_text::reveal(former).is_some()),
             written_out,
             changes: former.map(|former| prompt_changes(former, prompt)),
+            images: Vec::new(),
+            pictures: Default::default(),
         }
+    }
+
+    /// The instructions of a bot, with its images.
+    fn of(definition: &crate::automations::Definition) -> Self {
+        let images = definition.images();
+        if images.is_empty() {
+            return Self::new(&definition.prompt, None);
+        }
+        let (prompt, images) = numbered(&definition.prompt, images);
+        let review = Self::new(&prompt, None);
+        Self {
+            written_out: Some(review.written_out.unwrap_or(prompt)),
+            images,
+            ..review
+        }
+    }
+
+    /// What keeps the person from agreeing to what they say, an image of theirs
+    /// not having been seen.
+    fn unseen(&self) -> Option<Unseen> {
+        let of = |image: &crate::chat::ImageReference| match self.pictures.get(&image.id) {
+            Some(Some(_)) => None,
+            Some(None) => Some(Unseen::Failed),
+            None => Some(Unseen::Loading),
+        };
+        self.images.iter().filter_map(of).max()
     }
 
     /// The instructions this was made of, as the review shows them.
     fn shown<'a>(&'a self, prompt: &'a str) -> &'a str {
         self.written_out.as_deref().unwrap_or(prompt)
+    }
+}
+
+/// Why an image under review hasn't been seen.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Unseen {
+    Loading,
+    Failed,
+}
+
+impl Unseen {
+    const FAILED: &str = "An image in its instructions can't be shown here, so it can't be turned on. Decline this, and ask the agent for another image.";
+
+    fn says(self) -> &'static str {
+        match self {
+            Self::Loading => "The images in its instructions are still loading",
+            Self::Failed => "An image in its instructions can't be shown",
+        }
+    }
+}
+
+impl PromptReview {
+    fn picture_row(&self) -> Option<Element<'_, Message>> {
+        picture_row(
+            REVIEWED,
+            &self.images,
+            &self.pictures,
+            0,
+            |at| Message::AutomationApproval(Action::OpenImage(at)),
+            None,
+        )
+    }
+}
+
+impl State {
+    /// The images of the request under review.
+    pub(super) fn images(&self) -> &[crate::chat::ImageReference] {
+        &self.prompt.images
+    }
+
+    pub(super) fn set_pictures(&mut self, pictures: Pictures) {
+        self.prompt.pictures = pictures;
+    }
+
+    /// The control that has the keyboard: one of the answers, or an image
+    /// past them.
+    fn focused(&self) -> widget::Id {
+        let image = (self.focus.checked_sub(3)).and_then(|at| self.prompt.images.get(at));
+        match image {
+            Some(image) => picture_id(REVIEWED, image.id),
+            None => approval_control_at(self.generation, self.focus),
+        }
     }
 }
 
@@ -1324,10 +1413,7 @@ impl Cagents {
     /// The control the open approval last gave the keyboard.
     pub(super) fn automation_approval_focus(&self) -> Option<widget::Id> {
         let state = &self.automation_approval;
-        state
-            .proposal
-            .is_some()
-            .then(|| approval_control_at(state.generation, state.focus))
+        state.proposal.is_some().then(|| state.focused())
     }
 
     pub(super) fn automation_approval_open(&self) -> bool {
@@ -1354,7 +1440,10 @@ impl Cagents {
     fn close_automation_approval(&mut self) -> Task<Message> {
         let state = &mut self.automation_approval;
         state.proposal = None;
+        state.prompt = PromptReview::default();
         state.generation = state.generation.wrapping_add(1);
+        self.show_bot_images();
+        let state = &mut self.automation_approval;
         if let Some(restore) = state.restore_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
@@ -1521,9 +1610,7 @@ impl Cagents {
                             .get(&command.id)
                             .map(|former| former.prompt.as_str()),
                     ),
-                    Proposal::Automation(automation) => {
-                        PromptReview::new(&automation.definition.prompt, None)
-                    }
+                    Proposal::Automation(automation) => PromptReview::of(&automation.definition),
                 };
                 let changes_command = matches!(
                     &proposal,
@@ -1531,6 +1618,7 @@ impl Cagents {
                         if matches!(command.change, crate::commands::Change::Edit { .. })
                 );
                 self.automation_approval.proposal = Some(proposal);
+                self.show_bot_images();
                 self.automation_approval.focus = 0;
                 self.automation_approval.error = None;
                 self.automation_approval.restore_keyboard_nav = Some(self.core.keyboard_nav());
@@ -1544,6 +1632,10 @@ impl Cagents {
                         Task::none()
                     },
                 ])
+            }
+            Action::OpenImage(at) => {
+                let images = self.automation_approval.prompt.images.clone();
+                self.open_shelf_images(&images, at)
             }
             Action::Dismiss {
                 id,
@@ -1579,6 +1671,9 @@ impl Cagents {
                     return Task::none();
                 }
                 let state = &mut self.automation_approval;
+                if approved && state.prompt.unseen().is_some() {
+                    return Task::none();
+                }
                 let is_command = state.proposal.as_ref().is_some_and(Proposal::is_command);
                 state.deciding = true;
                 state.error = None;
@@ -1603,6 +1698,7 @@ impl Cagents {
                                 id,
                                 revision,
                                 approved,
+                                shown_images: true,
                             })? {
                                 Response::Proposal(proposal) => Ok(Proposal::Automation(proposal)),
                                 _ => Err("Unexpected automation approval result".into()),
@@ -1725,13 +1821,15 @@ impl Cagents {
         };
         use keyboard::key::Named;
         if matches!(key, Named::Tab | Named::ArrowLeft | Named::ArrowRight) {
+            // The two answers and "Not now", and the images after them.
+            let stops = 3 + self.automation_approval.prompt.images.len();
             let backwards = *key == Named::ArrowLeft || (*key == Named::Tab && modifiers.shift());
             self.automation_approval.focus =
-                (self.automation_approval.focus + if backwards { 2 } else { 1 }) % 3;
-            return Some(approval_focus(
-                self.automation_approval.generation,
-                self.automation_approval.focus,
-            ));
+                (self.automation_approval.focus + if backwards { stops - 1 } else { 1 }) % stops;
+            return Some(
+                iced::widget::operation::focus(self.automation_approval.focused())
+                    .map(cosmic::Action::App),
+            );
         }
         if *key == Named::Enter
             && !captured
@@ -1745,6 +1843,9 @@ impl Cagents {
                 held_key::Surface::AutomationApproval(self.automation_approval.generation),
             )
         {
+            if let Some(at) = self.automation_approval.focus.checked_sub(3) {
+                return Some(self.update_automation_approval(Action::OpenImage(at)));
+            }
             let action = if self.automation_approval.focus == 0 {
                 Action::Dismiss {
                     id: proposal.id(),
@@ -1788,11 +1889,19 @@ impl Cagents {
                     format!("Turn on “{}”?", definition.name),
                     asker,
                     review.allows.clone(),
-                    Vec::new(),
+                    (state.prompt.unseen() == Some(Unseen::Failed))
+                        .then(|| Unseen::FAILED.to_owned())
+                        .into_iter()
+                        .collect(),
                     vec![review.view()],
                     (
                         "Instructions",
-                        notice_body(state.prompt.shown(&definition.prompt)),
+                        widget::column::with_capacity(2)
+                            .spacing(space::M)
+                            .width(Length::Fill)
+                            .push(notice_body(state.prompt.shown(&definition.prompt)))
+                            .push_maybe(state.prompt.picture_row())
+                            .into(),
                     ),
                     "Turn on",
                 )
@@ -1911,6 +2020,13 @@ impl Cagents {
         let not_now = crate::ui_controls::button::secondary("Not now")
             .id(approval_control_id(state.generation, "dismiss"))
             .on_press_maybe((!state.deciding).then(|| dismiss.clone()));
+        let unseen = state.prompt.unseen();
+        let mut approve = crate::ui_controls::button::primary(approve_label)
+            .id(approval_control_id(state.generation, "approve"))
+            .on_press_maybe((!state.deciding && unseen.is_none()).then(|| decision(true)));
+        if let Some(unseen) = unseen {
+            approve = approve.disabled_reason(unseen.says());
+        }
         let controls = dialog_ui::closing_actions(
             Some(not_now.into()),
             [
@@ -1918,10 +2034,7 @@ impl Cagents {
                     .id(approval_control_id(state.generation, "decline"))
                     .on_press_maybe((!state.deciding).then(|| decision(false)))
                     .into(),
-                crate::ui_controls::button::primary(approve_label)
-                    .id(approval_control_id(state.generation, "approve"))
-                    .on_press_maybe((!state.deciding).then(|| decision(true)))
-                    .into(),
+                approve.into(),
             ],
         );
         // Why the answer failed stays beside the way to give it again, however
@@ -3542,6 +3655,69 @@ pub(super) mod tests {
                 (Addition, "+ Tag\\u{d}".to_owned()),
             ]
         );
+    }
+
+    /// Nobody agrees to an image they haven't seen.
+    #[test]
+    fn a_request_with_images_can_be_turned_on_once_they_show() {
+        let (mut app, mut request) = reviewing();
+        drop(app.cancel_automation_approval());
+        let image = |number: u64| crate::chat::ImageReference {
+            id: uuid::Uuid::from_u128(number.into()),
+            number,
+            device: uuid::Uuid::from_u128(1000),
+            name: "page.png".into(),
+            sha256: "0".repeat(64),
+            extension: "png".into(),
+        };
+        request.definition.prompt = "Like [Image 8], not [Image 3].".into();
+        request.definition.bot.images = Some(vec![image(3), image(8)]);
+        app.automation_approval.available = vec![Proposal::from(request.clone())];
+        drop(app.update_automation_approval(Action::Open {
+            id: request.id,
+            revision: request.revision,
+        }));
+        let prompt = &app.automation_approval.prompt;
+        assert_eq!(
+            prompt.shown(&request.definition.prompt),
+            "Like [Image 1], not [Image 2]."
+        );
+        assert_eq!(prompt.images, [image(8), image(3)]);
+        assert!(!prompt.revealed);
+        let answer = |app: &mut Cagents| {
+            let generation = app.automation_approval.generation;
+            drop(app.update_automation_approval(Action::Decide {
+                id: request.id,
+                revision: request.revision,
+                generation,
+                approved: true,
+            }));
+            app.automation_approval.deciding
+        };
+        assert!(prompt.unseen() == Some(Unseen::Loading));
+        assert!(!answer(&mut app));
+        let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]);
+        let read = |other| [(image(8).id, Some(handle.clone())), (image(3).id, other)];
+        app.automation_approval.set_pictures(read(None).into());
+        assert!(app.automation_approval.prompt.unseen() == Some(Unseen::Failed));
+        assert!(!answer(&mut app));
+        app.automation_approval
+            .set_pictures(read(Some(handle.clone())).into());
+        assert!(app.automation_approval.prompt.unseen().is_none());
+        // One opens over the request, and closing it returns there.
+        drop(app.update(Message::AutomationApproval(Action::OpenImage(1))));
+        assert!(app.shelf_image_open());
+        let close = app.shelf_image_close().unwrap();
+        drop(app.update(close));
+        assert!(!app.shelf_image_open());
+        assert!(app.automation_approval_open());
+        // The keyboard goes on from the answers to the images.
+        app.automation_approval.focus = 4;
+        assert_eq!(
+            app.automation_approval.focused(),
+            picture_id(REVIEWED, image(3).id)
+        );
+        assert!(answer(&mut app));
     }
 
     /// The instructions are written out once, as the review opens, which says

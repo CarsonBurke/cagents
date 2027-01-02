@@ -152,6 +152,7 @@ fn process_user(
             id,
             revision,
             approved,
+            shown_images,
         } => {
             let proposal = registry
                 .lock()
@@ -165,6 +166,9 @@ fn process_user(
             }
             if proposal.state != crate::automations::ProposalState::Pending {
                 return Ok(Response::Proposal(Box::new(proposal)));
+            }
+            if approved && !shown_images && !proposal.definition.images().is_empty() {
+                return Err(crate::automations::images::UNSEEN_IMAGES.into());
             }
             let verified = if approved {
                 Some(
@@ -607,6 +611,7 @@ fn save_edit(
             "This automation changed while you were editing it; reload and try again".into(),
         );
     }
+    definition.settle_images(Some(&previous.definition));
     if definition.only_looks_unlike(&previous.definition) {
         // It runs nothing, so its folder and account may be out of reach.
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1100,10 +1105,14 @@ const COMMAND_IS_PERSONS: &str = "Only the person can have an automation run a s
 
 fn prepare(
     host: &SharedHost,
-    definition: Definition,
+    mut definition: Definition,
     saved: Option<&crate::agent_execution::Target>,
 ) -> Result<(Definition, target::Identity), String> {
+    definition.settle_images(None);
     let prepared = prepare_builtin(host, definition, saved)?;
+    for image in prepared.0.images() {
+        crate::chat::attachment_assets::keep(image)?;
+    }
     // Names none where each of its runs is to be routed as it starts.
     agent_execution::selected_account(&prepared.0.agent)?;
     Ok(prepared)
@@ -1404,6 +1413,7 @@ mod tests {
                 id,
                 revision: 1,
                 approved: true,
+                shown_images: false,
             },
             // Those that look at the folder now at an automation's path and
             // confirm it.
@@ -1609,6 +1619,77 @@ mod tests {
         assert_eq!(create(Some(id)), id);
         // An older app names none.
         assert_ne!(create(None), id);
+    }
+
+    /// A definition names images by what the store here gave them. One from
+    /// elsewhere, or made up, reads nothing of this computer, and no bot is
+    /// saved that couldn't run.
+    #[test]
+    fn a_bot_is_saved_only_with_images_this_computer_keeps() {
+        use crate::automations::Response;
+        let name = "host::automations::service::tests::a_bot_is_saved_only_with_images_this_computer_keeps";
+        if crate::host::agent_execution::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, request, _) = crate::host::agent_execution::tests::fixture();
+        let crate::agent_execution::Destination::New(agent) = request.destination else {
+            unreachable!()
+        };
+        crate::chat::attachment_assets::with_test_image(|page| {
+            let create = |change: &dyn Fn(&mut crate::chat::ImageReference)| {
+                let mut image = page.reference.clone().unwrap();
+                change(&mut image);
+                let definition: Definition = serde_json::from_value(serde_json::json!({
+                    "name": "Daily check", "prompt": "Like this", "agent": agent,
+                    "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+                    "session_mode": "fresh", "precheck": null, "images": [image]
+                }))
+                .unwrap();
+                let id = Some(Uuid::new_v4());
+                let request = Request::Create { id, definition };
+                process_under_control(&host, Authority::default(), request)
+            };
+            let automation = |response| match response {
+                Response::Automation(saved) => saved,
+                other => panic!("expected the automation, got {other:?}"),
+            };
+            let saved = automation(create(&|_| {}).unwrap());
+            let token = page.reference.as_ref().unwrap().token();
+            assert_eq!(saved.definition.prompt, format!("Like this {token}"));
+            assert_eq!(saved.definition.images().len(), 1);
+
+            // Saved again without a word of its images, it keeps them, and
+            // with none, it has none.
+            let edit = |revision, images| {
+                let mut definition = saved.definition.clone();
+                definition.prompt = "Like that".into();
+                definition.bot.images = images;
+                let request = Request::Edit {
+                    id: saved.id,
+                    revision,
+                    definition,
+                };
+                automation(process_under_control(&host, Authority::default(), request).unwrap())
+            };
+            let kept = edit(saved.revision, None);
+            assert_eq!(kept.definition.prompt, format!("Like that {token}"));
+            assert_eq!(kept.definition.images(), saved.definition.images());
+            let removed = edit(kept.revision, Some(Vec::new()));
+            assert_eq!(removed.definition.prompt, "Like that");
+            assert_eq!(removed.definition.bot.images, None);
+            let show = Request::Show { id: saved.id };
+            let shown = process_under_control(&host, Authority::default(), show).unwrap();
+            assert_eq!(automation(shown).definition.bot.images, None);
+            let forgeries: [&dyn Fn(&mut crate::chat::ImageReference); 4] = [
+                &|image| image.id = Uuid::new_v4(),
+                &|image| image.device = Uuid::new_v4(),
+                &|image| image.sha256 = "0".repeat(64),
+                &|image| image.extension = "../../etc/passwd".into(),
+            ];
+            for forgery in forgeries {
+                assert!(create(forgery).is_err());
+            }
+        });
     }
 
     #[test]

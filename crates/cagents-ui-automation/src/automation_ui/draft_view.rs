@@ -166,6 +166,7 @@ impl Draft {
         turned_off: &BTreeSet<Provider>,
         steward_queue: bool,
         calendar: &Calendar,
+        pictures: &images::Pictures,
     ) -> Element<'a, Action> {
         let mut rows = vec![typed_row(
             "Name",
@@ -183,7 +184,7 @@ impl Draft {
                     .map(|allows| crate::design::body(allows).into()),
                 group("", "", rows).view("", ""),
                 self.other_triggers(calendar),
-                Some(self.instructions(commands)),
+                Some(self.instructions(commands, pictures)),
                 group(
                     "How it runs",
                     "",
@@ -409,15 +410,28 @@ impl Draft {
 impl Draft {
     /// What its agent is told: written here, or a saved command's own
     /// instructions.
-    fn instructions<'a>(&'a self, commands: &'a [commands::Summary]) -> Element<'a, Action> {
+    fn instructions<'a>(
+        &'a self,
+        commands: &'a [commands::Summary],
+        pictures: &images::Pictures,
+    ) -> Element<'a, Action> {
         let title = crate::design::title("Instructions");
-        let heading: Element<'a, Action> = match self.command_picker(commands) {
-            Some(picker) => crate::ui_controls::labeled_controls(title, [picker])
+        let attach = self.takes_images().then(|| {
+            crate::ui_controls::icon_button(crate::ui_controls::Icon::Attachment, "Attach images")
+                .on_press(Action::AttachImages)
+                .into()
+        });
+        let controls: Vec<_> = (self.command_picker(commands).into_iter())
+            .chain(attach)
+            .collect();
+        let heading: Element<'a, Action> = if controls.is_empty() {
+            title.width(Length::Fill).into()
+        } else {
+            crate::ui_controls::labeled_controls(title, controls)
                 .label_gap(space::S)
-                .into(),
-            None => title.width(Length::Fill).into(),
+                .into()
         };
-        let mut section = widget::column::with_capacity(4)
+        let mut section = widget::column::with_capacity(5)
             .spacing(space::S)
             .width(Length::Fill)
             .push(heading);
@@ -431,9 +445,22 @@ impl Draft {
                         .id(draft_editor_focus_id())
                         .on_action(Action::Prompt)
                         .on_cursor(Action::PromptCursor)
+                        .key_binding(|press| {
+                            use text_editor::Binding;
+                            Some(match Binding::from_key_press(press)? {
+                                Binding::Paste => Binding::Custom(Action::PasteInstructions),
+                                copy @ (Binding::Copy | Binding::Cut) => Binding::Sequence(vec![
+                                    Binding::Custom(Action::CopyInstructions),
+                                    copy,
+                                ]),
+                                binding => binding,
+                            })
+                        })
+                        .inline_chips(self.image_chips(pictures))
                         .min_height(INSTRUCTIONS_HEIGHT)
                         .max_height(INSTRUCTIONS_MAX_HEIGHT),
                 )
+                .push_maybe(self.image_rows(pictures))
                 .push_maybe(
                     group(
                         "",
@@ -448,7 +475,12 @@ impl Draft {
         if self.takes_items() {
             section = section.push(self.placeholders());
         }
-        section.into()
+        crate::file_drop::target(
+            section,
+            ("bot-instructions", self.new_id),
+            self.takes_images(),
+            Action::DropInstructions,
+        )
     }
 
     /// What a saved command asks for, and what it says.

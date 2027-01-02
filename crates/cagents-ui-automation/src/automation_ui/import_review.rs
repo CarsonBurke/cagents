@@ -9,15 +9,17 @@ use super::{
     AUTOMATION_PROVIDERS,
     bot_page::{Fact, first_runs_fact, hides_text, kept_fact_row, permissions_fact},
     formatting::provider_index,
+    images::{Pictures, numbered, picture_row},
     page,
     triggers::{TriggerRow, trigger_rows},
 };
 use crate::{
     agent_execution::{Surface, Target},
     automations::{
-        CommandChoice, Definition, REMOVED_SINCE, Request, SAVED_OTHERWISE,
+        CommandChoice, Definition, REMOVED_SINCE, SAVED_OTHERWISE,
         share::{OpenProject, Project, Shared},
     },
+    chat::ImageReference,
     design::{self, space},
     hidden_text::{self, reveal, reveal_line, shown_line},
     moment::Calendar,
@@ -28,6 +30,7 @@ use cosmic::{Element, iced::Length, widget};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -50,6 +53,8 @@ pub struct Place {
 pub struct Found {
     pub shared: Shared,
     pub command: SavedCommand,
+    /// Those of its images that could be read, by [`Shared::unkept_images`].
+    pub pictures: Pictures,
 }
 
 /// What there is here of the saved command a bot of the file ran, if it did.
@@ -70,6 +75,8 @@ pub enum Message {
     /// The place of a bot, both by their order.
     Place(usize, usize),
     Instructions(usize),
+    /// Shows an image of a bot's, both by their order, on its own.
+    OpenImage(usize, usize),
     Import,
     /// How the request last asked for went.
     Saved(Uuid, Result<(), Unsaved>),
@@ -87,8 +94,15 @@ pub struct Unsaved {
 /// What the page asks of the application.
 #[derive(Debug)]
 pub enum Step {
-    /// Send this, and answer with [`Message::Saved`] and the same ID.
-    Save { id: Uuid, request: Box<Request> },
+    /// Save this under the ID, with the images of `shared` once they are
+    /// kept, and answer with [`Message::Saved`] and the same ID.
+    Save {
+        id: Uuid,
+        definition: Box<Definition>,
+        shared: Box<Shared>,
+    },
+    /// Show what these hold on their own, beginning at the one `at`.
+    OpenImages { images: Vec<Arc<[u8]>>, at: usize },
     /// Everything chosen was added, the `first` of the `count` the page added
     /// being the one to go on with.
     Done { first: Uuid, count: usize },
@@ -103,13 +117,17 @@ struct Said {
     facts: Vec<Fact>,
     /// Beneath the choice of its project, until one is chosen.
     asks_project: String,
-    /// Its instructions, if anything hidden in them is written out.
+    /// Its instructions, if anything hidden in them is written out or they
+    /// have images, which are numbered as a person counts.
     instructions: Option<String>,
+    /// Those images, in that order.
+    images: Vec<ImageReference>,
 }
 
 struct Bot {
     shared: Shared,
     command: SavedCommand,
+    pictures: Pictures,
     /// It is made under this, so that asking again adds nothing twice.
     id: Uuid,
     chosen: bool,
@@ -148,33 +166,40 @@ impl ImportReview {
         let open: Vec<_> = places.iter().map(|place| place.open.clone()).collect();
         let bots = found
             .into_iter()
-            .map(|Found { shared, command }| Bot {
-                id: Uuid::new_v4(),
-                place: shared
-                    .project
-                    .as_ref()
-                    .and_then(|project| project.find(&open)),
-                said: Said::new(
-                    &shared,
-                    &command,
-                    if taken.contains(shared.name.as_str()) {
-                        "You already have a bot of this name"
-                    } else if named[&shared.name] > 1 {
-                        "Another bot in this file has this name"
-                    } else {
-                        ""
-                    },
-                    places.is_empty(),
-                    &calendar,
-                ),
-                chosen: shared.project.is_none() || !places.is_empty(),
-                shared,
-                command,
-                instructions_open: false,
-                failure: None,
-                saved: false,
-                changed_since: false,
-            })
+            .map(
+                |Found {
+                     shared,
+                     command,
+                     pictures,
+                 }| Bot {
+                    id: Uuid::new_v4(),
+                    place: shared
+                        .project
+                        .as_ref()
+                        .and_then(|project| project.find(&open)),
+                    said: Said::new(
+                        &shared,
+                        &command,
+                        if taken.contains(shared.name.as_str()) {
+                            "You already have a bot of this name"
+                        } else if named[&shared.name] > 1 {
+                            "Another bot in this file has this name"
+                        } else {
+                            ""
+                        },
+                        places.is_empty(),
+                        &calendar,
+                    ),
+                    chosen: shared.project.is_none() || !places.is_empty(),
+                    shared,
+                    command,
+                    pictures,
+                    instructions_open: false,
+                    failure: None,
+                    saved: false,
+                    changed_since: false,
+                },
+            )
             .collect();
         Self {
             bots,
@@ -227,6 +252,18 @@ impl ImportReview {
                 }
             }
             Message::Place(index, place) => self.put(index, place),
+            Message::OpenImage(index, at) => {
+                let bot = self.bots.get(index)?;
+                // In the order they are shown, which the text gives them.
+                let images = bot.said.images.iter().filter_map(|shown| {
+                    let mut images = bot.shared.images.iter();
+                    images.find(|image| image.number == shown.number)
+                });
+                return Some(Step::OpenImages {
+                    images: images.map(|image| image.data.clone()).collect(),
+                    at,
+                });
+            }
             Message::Instructions(index) => {
                 if let Some(bot) = self.bots.get_mut(index) {
                     bot.instructions_open ^= true;
@@ -317,10 +354,8 @@ impl ImportReview {
         let bot = &self.bots[*self.queue.first()?];
         Some(Step::Save {
             id: bot.id,
-            request: Box::new(Request::Create {
-                id: Some(bot.id),
-                definition: self.definition(bot),
-            }),
+            definition: Box::new(self.definition(bot)),
+            shared: Box::new(bot.shared.clone()),
         })
     }
 
@@ -514,13 +549,26 @@ impl ImportReview {
                     .unwrap_or(&bot.shared.instructions);
                 // A row of its own, as tall as they are: the button's is one
                 // line, whatever is in it.
+                let text = design::body(instructions.as_str())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill);
+                let pictures = picture_row(
+                    &format!("import-{index}"),
+                    &bot.said.images,
+                    &bot.pictures,
+                    0,
+                    |at| Message::OpenImage(index, at),
+                    None,
+                );
                 rows.push(
                     field(
                         "",
                         "",
-                        design::body(instructions.as_str())
-                            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                        widget::column::with_capacity(2)
+                            .spacing(space::M)
                             .width(Length::Fill)
+                            .push(text)
+                            .push_maybe(pictures)
                             .into(),
                     )
                     .label_in_control()
@@ -579,13 +627,15 @@ impl Said {
                 asks_project = format!("It was in {}", project_in_full(project));
             }
         }
+        let (text, images) = numbered(&shared.instructions, &shared.unkept_images());
         Self {
             name: revealed_line(&shared.name).into_owned(),
             named,
             triggers: trigger_rows(&definition, calendar),
             facts,
             asks_project,
-            instructions: reveal(&shared.instructions),
+            instructions: reveal(&text).or_else(|| (!images.is_empty()).then_some(text)),
+            images,
         }
     }
 }
@@ -621,6 +671,13 @@ fn facts(shared: &Shared, saved: &SavedCommand, definition: &Definition) -> Vec<
     }));
     facts.push(permissions_fact(definition));
     facts.push(Fact::new("Each run", definition.each_run(), ""));
+    if !shared.images.is_empty() {
+        let images = match shared.images.len() {
+            1 => "1 image".to_owned(),
+            count => format!("{count} images"),
+        };
+        facts.push(Fact::new("Instructions", format!("With {images}"), ""));
+    }
     if let Some(command) = &shared.command {
         let name = revealed_line(&command.name);
         facts.push(Fact::new(

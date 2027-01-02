@@ -1052,6 +1052,8 @@ pub enum Message {
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
+    /// What the person attaches to a bot's instructions came.
+    BotImages(automation_ui::images::Brought),
     /// Bots were written to a file, or the person picked none.
     BotsExported(Result<Option<bot_file::Exported>, String>),
     /// A file of bots was read, or the person picked none.

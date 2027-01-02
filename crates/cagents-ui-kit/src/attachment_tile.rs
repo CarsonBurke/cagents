@@ -1,5 +1,5 @@
-//! One attachment in the composer's tray: an image's chip or a file's, that
-//! the keyboard reaches with Tab.
+//! One attachment in the composer's tray or a bot's instructions: an image's
+//! chip or a file's, that the keyboard reaches with Tab.
 //!
 //! At rest it shows only its face, which names the attachment itself. While
 //! the pointer is over it, while it holds keyboard focus, or while the
@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn assistive_tools_find_every_tile_in_the_tray() {
         let ids = [widget::Id::unique(), widget::Id::unique()];
-        let mut renderer = crate::tests::headless_renderer();
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let ui = UserInterface::build(
             tray(&ids),
             Size::new(400.0, 100.0),
@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn clicking_a_tile_takes_focus_from_the_one_that_had_it() {
         let ids = [widget::Id::unique(), widget::Id::unique()];
-        let mut renderer = crate::tests::headless_renderer();
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut ui = UserInterface::build(
             tray(&ids),
             Size::new(400.0, 100.0),
@@ -613,7 +613,7 @@ mod tests {
     fn a_focused_tile_passes_the_messages_undo_on_and_leaves_a_missing_redo() {
         use keyboard::key::{Code, Physical};
         let ids = [widget::Id::unique(), widget::Id::unique()];
-        let mut renderer = crate::tests::headless_renderer();
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut ui = UserInterface::build(
             tray(&ids),
             Size::new(400.0, 100.0),
@@ -662,7 +662,7 @@ mod tests {
         use keyboard::key::{Code, Named, Physical};
         let openable_id = widget::Id::unique();
         let inert_id = widget::Id::unique();
-        let mut renderer = crate::tests::headless_renderer();
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let make = |id: widget::Id, on_open: Option<usize>| -> Element<'static, usize> {
             tile(
                 id,

@@ -3,7 +3,7 @@
 
 pub mod artifacts;
 pub mod attachment_draft;
-pub mod attachment_tile;
+pub use cagents_ui_kit::{attachment_face, attachment_tile};
 pub mod clipboard_image;
 pub mod configured_model;
 pub mod continue_on_kept;

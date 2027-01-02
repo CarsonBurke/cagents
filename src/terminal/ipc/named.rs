@@ -717,7 +717,7 @@ mod automation_reply_json {
 
 /// [`automation_reply_json`] for a request, carrying fields the positional
 /// layout has no place for: the ID to create an automation under, and the
-/// command revision the person was shown.
+/// command revision and images the person was shown.
 mod automation_request_json {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
     use serde_json::Value;
@@ -726,6 +726,7 @@ mod automation_request_json {
     use crate::automations::{Definition, Request};
 
     const SHOWN_COMMAND: &str = "shown_command";
+    const SHOWN_IMAGES: &str = "shown_images";
     const EXTERNAL_TRIGGER: &str = "external";
 
     #[derive(Serialize)]
@@ -768,13 +769,17 @@ mod automation_request_json {
         }
         let shown = request.shown_command();
         let external = request.external_trigger();
-        if shown.is_none() && external.is_none() {
+        let images = request.shown_images();
+        if shown.is_none() && external.is_none() && !images {
             return super::automation_reply_json::serialize(request, serializer);
         }
         let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
         if let Some(fields) = fields(&mut json) {
             if let Some(shown) = shown {
                 fields.insert(SHOWN_COMMAND.into(), shown.into());
+            }
+            if images {
+                fields.insert(SHOWN_IMAGES.into(), images.into());
             }
             if let Some(external) = external {
                 fields.insert(
@@ -796,14 +801,21 @@ mod automation_request_json {
                 serde_json::from_str(&json).map_err(de::Error::custom)?;
             *id = sent;
         }
-        let needs_extra =
-            request.shown_command_mut().is_some() || request.external_trigger_mut().is_some();
+        let needs_extra = request.shown_command_mut().is_some()
+            || request.external_trigger_mut().is_some()
+            || request.shown_images_mut().is_some();
         if needs_extra {
             let mut value: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
             if let Some(shown) = request.shown_command_mut() {
                 *shown = fields(&mut value)
                     .and_then(|fields| fields.get(SHOWN_COMMAND))
                     .and_then(Value::as_u64);
+            }
+            if let Some(shown) = request.shown_images_mut() {
+                *shown = fields(&mut value)
+                    .and_then(|fields| fields.get(SHOWN_IMAGES))
+                    .and_then(Value::as_bool)
+                    .unwrap_or_default();
             }
             if let Some(external) = request.external_trigger_mut() {
                 *external = fields(&mut value)

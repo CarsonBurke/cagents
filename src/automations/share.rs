@@ -19,11 +19,13 @@ use super::{BotOptions, CommandChoice, Definition, PromptScope, SessionMode, Whe
 use crate::{
     agent::Provider,
     agent_execution::{Spec, Surface, Target},
+    chat::{ImageReference, attachment_assets},
     hidden_text::{is_hidden, shown_line},
 };
 
-/// The most a file may hold, which bounds what reading one takes.
-pub const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// The most a file may hold, which bounds what reading one takes: two of the
+/// largest images there are, or many of an ordinary size.
+pub const MAX_FILE_BYTES: usize = 96 * 1024 * 1024;
 pub const MAX_AUTOMATIONS: usize = 100;
 
 const FORMAT: &str = "cagents-automations";
@@ -38,8 +40,8 @@ const MAX_REFUSAL_CHARS: usize = 300;
 
 /// Said once to whoever exports: all of it that may be private.
 pub const HOLDS_AS_WRITTEN: &str = "The file names their projects and Git remotes, with the path of one on \
-     a server of your own, and has their instructions and commands as written. Read it before you \
-     share it.";
+     a server of your own, and has their instructions, with the images in them, and commands as written. Read it before \
+     you share it.";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +62,9 @@ pub struct Shared {
     /// What starts it, the first being its primary trigger.
     triggers: Vec<Trigger>,
     pub instructions: String,
+    /// The images its instructions name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
     /// The saved command its instructions were taken from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Command>,
@@ -87,6 +92,68 @@ pub struct Project {
     /// Which repository it is, as [`remote_identity`] says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+}
+
+/// An image in instructions, whole: what a file names elsewhere would be read
+/// on the computer that imports it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Image {
+    /// The instructions call it `[Image N]`.
+    pub number: u64,
+    pub name: String,
+    #[serde(with = "base64_data")]
+    pub data: std::sync::Arc<[u8]>,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            to,
+            "Image {} {:?}, {} bytes",
+            self.number,
+            self.name,
+            self.data.len()
+        )
+    }
+}
+
+impl Image {
+    fn check(&self) -> Result<(), String> {
+        let number = self.number;
+        if number == 0 || self.name.len() > 256 || self.name.chars().any(char::is_control) {
+            return Err("an image in its instructions has no proper number or name".into());
+        }
+        if self.data.len() as u64 > attachment_assets::MAX_IMAGE_BYTES {
+            return Err(format!(
+                "Image {number} in its instructions is larger than {} MiB",
+                attachment_assets::MAX_IMAGE_BYTES / 1024 / 1024
+            ));
+        }
+        attachment_assets::image_extension(&self.data)
+            .map(drop)
+            .ok_or_else(|| {
+                format!("Image {number} in its instructions isn't a PNG, JPEG, GIF or WebP image")
+            })
+    }
+}
+
+mod base64_data {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize as _, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub(super) fn serialize<S: Serializer>(value: &Arc<[u8]>, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&STANDARD.encode(value))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Arc<[u8]>, D::Error> {
+        let encoded = std::borrow::Cow::<str>::deserialize(from)?;
+        STANDARD
+            .decode(encoded.as_bytes())
+            .map(Into::into)
+            .map_err(|_| serde::de::Error::custom("an image's data isn't Base64"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,10 +345,11 @@ pub struct Gathered {
 }
 
 /// What a file can hold of `automations`, `project` being which open one a
-/// repository is.
+/// repository is, and `image` what an image in instructions holds.
 pub fn gather<'a>(
     automations: impl IntoIterator<Item = (Uuid, &'a Definition)>,
     mut project: impl FnMut(&Path) -> Option<Project>,
+    mut image: impl FnMut(&ImageReference) -> Result<Vec<u8>, String>,
 ) -> Gathered {
     // Git is asked once for a project, however many work in it.
     let mut known = std::collections::HashMap::new();
@@ -300,9 +368,19 @@ pub fn gather<'a>(
                     .clone()
             })
             .flatten();
-        let one = Shared::new(definition, project);
+        let mut one = Shared::new(definition, project);
+        let images = definition.images().iter().map(|reference| {
+            Ok(Image {
+                number: reference.number,
+                name: reference.name.clone(),
+                data: image(reference)?.into(),
+            })
+        });
+        let with_images = images.collect::<Result<_, String>>().map(|images| {
+            one.images = images;
+        });
         // Such as one saved before what it asks for was checked.
-        match one.check() {
+        match with_images.and_then(|()| one.check()) {
             Ok(()) => {
                 gathered.shared.push(one);
                 gathered.ids.push(id);
@@ -330,6 +408,10 @@ pub fn remotes_of(repository: &Path) -> Vec<String> {
 }
 
 impl Shared {
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
+
     /// `definition`, whose project is open as `project`, or for one that isn't
     /// is called by its folder. None is said for one that works without any.
     pub fn new(definition: &Definition, project: Option<Project>) -> Self {
@@ -352,6 +434,7 @@ impl Shared {
                 Some(_) => without_folder(&definition.prompt, &spec.target.directory),
                 None => definition.prompt.clone(),
             },
+            images: Vec::new(),
             command: definition.command.as_ref().map(|command| Command {
                 name: command.name.clone(),
                 input: command.input.clone(),
@@ -375,7 +458,7 @@ impl Shared {
     /// The automation to save, off as every new one is, whose agent works in
     /// `target`. One without a project has no use for it: the daemon makes
     /// that a folder. Its instructions are the file's own; see
-    /// [`Self::follows`].
+    /// [`Self::follows`]. Its images are left to [`Self::with_images`].
     pub fn definition(&self, target: Target) -> Definition {
         let project_agnostic = self.project.is_none();
         let mut triggers = self.triggers.iter().map(When::from);
@@ -424,6 +507,54 @@ impl Shared {
                 ..Default::default()
             },
         }
+    }
+
+    /// Its images as if they were kept, for what only tells them apart: no
+    /// image store has any of these.
+    pub fn unkept_images(&self) -> Vec<ImageReference> {
+        self.images
+            .iter()
+            .map(|image| ImageReference {
+                id: Uuid::from_u128(image.number.into()),
+                number: image.number,
+                device: Uuid::max(),
+                name: image.name.clone(),
+                sha256: "0".repeat(64),
+                extension: "png".into(),
+            })
+            .collect()
+    }
+
+    /// `definition` with the images of its instructions, which are `kept` in
+    /// their order here in an image store, each called what it is called there.
+    /// The store keeps one picture once, however often the file has it.
+    pub fn with_images(&self, mut definition: Definition, kept: Vec<ImageReference>) -> Definition {
+        if kept.is_empty() || definition.command.is_some() {
+            return definition;
+        }
+        let mut text = String::with_capacity(definition.prompt.len());
+        let mut rest = definition.prompt.as_str();
+        // In one pass: a new number may be the old one of another.
+        while let Some((at, of, end)) = self
+            .images
+            .iter()
+            .zip(&kept)
+            .filter_map(|(image, kept)| {
+                let label = format!("[Image {}]", image.number);
+                rest.find(&label).map(|at| (at, kept, at + label.len()))
+            })
+            .min_by_key(|(at, ..)| *at)
+        {
+            text.push_str(&rest[..at]);
+            text.push_str(&of.token());
+            rest = &rest[end..];
+        }
+        text.push_str(rest);
+        definition.prompt = text;
+        let mut seen = std::collections::HashSet::new();
+        let images = kept.into_iter().filter(|image| seen.insert(image.id));
+        definition.bot.images = Some(images.collect());
+        definition
     }
 
     /// The choice of the saved `command` for it to follow, as it did where it
@@ -489,6 +620,18 @@ impl Shared {
                 question: command.question.clone(),
             });
         }
+        let mut numbers = std::collections::HashSet::new();
+        for image in &self.images {
+            image.check()?;
+            if !numbers.insert(image.number) {
+                return Err(format!("it has two images called Image {}", image.number));
+            }
+        }
+        if self.command.is_some() && !self.images.is_empty() {
+            return Err("a saved command's instructions have no images".into());
+        }
+        // How many images there are, and who may have them.
+        definition = self.with_images(definition, self.unkept_images());
         definition.validate()?;
         let now = crate::chat::now_ms().unwrap_or_default();
         for schedule in definition.all_triggers().filter_map(When::schedule) {
