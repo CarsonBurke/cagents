@@ -24,6 +24,15 @@ pub(super) fn guidance(availability: &GitHubAvailability) -> String {
     }
 }
 
+/// As [`guidance`], for a place without a control that puts it right.
+pub(super) fn guidance_elsewhere(availability: &GitHubAvailability) -> String {
+    let mut said = guidance(availability);
+    if availability.needs_setup() {
+        said.push_str(" Its project’s menu can set it up.");
+    }
+    said
+}
+
 /// The device this window works on, if it isn't this computer.
 fn device() -> Option<String> {
     crate::device::is_remote()
@@ -161,12 +170,14 @@ impl Cagents {
             .collect();
         // One that worked and is still being looked at closes by itself. For a
         // reader who has gone elsewhere, its tab says that it worked.
-        tasks.extend(ended.into_iter().filter_map(|card| {
-            (self.ended_terminal(card).is_some_and(signed_in)
+        for card in ended {
+            if self.ended_terminal(card).is_some_and(signed_in)
                 && self.remembered_focus() == Some(card)
-                && !self.workspace_inputs_blocked())
-            .then(|| self.tidy_ended_terminal(card))
-        }));
+                && !self.workspace_inputs_blocked()
+            {
+                tasks.push(self.tidy_ended_terminal(card));
+            }
+        }
         Task::batch(tasks)
     }
 

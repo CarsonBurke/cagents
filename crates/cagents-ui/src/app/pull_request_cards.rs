@@ -84,7 +84,7 @@ impl Cagents {
             self.repository_load
                 .github_availability
                 .get(&id)
-                .map(github_sign_in::guidance)
+                .map(github_sign_in::guidance_elsewhere)
                 .or_else(|| self.device_outdated_reason(id))
         });
         // Until gh answers, a fork's checkout reads the fork its remote names,

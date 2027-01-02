@@ -703,7 +703,7 @@ impl Cagents {
                 if self.repository_load.read_repository(project).is_none() =>
             {
                 let why = (self.repository_load.github_availability.get(&project))
-                    .map(github_sign_in::guidance)
+                    .map(github_sign_in::guidance_elsewhere)
                     .unwrap_or_else(|| "Its project is still loading.".into());
                 format!("Pull request #{number} can’t be opened yet. {why}")
             }

@@ -466,9 +466,12 @@ pub(super) fn context_controls_with_display<'a>(
             } else {
                 Item::Button
             };
-            // Entries that are refused for one reason say it once.
+            // One right below another that is refused for the same reason
+            // doesn't repeat it.
             if let Some(refusal) = refusal
-                && !refused.iter().any(|(.., said, _)| *said == refusal)
+                && !refused
+                    .last()
+                    .is_some_and(|(at, _, said, _)| at + 1 == entries.len() && *said == refusal)
             {
                 refused.push((entries.len(), label.clone(), refusal, icon.clone()));
             }
