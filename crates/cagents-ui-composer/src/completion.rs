@@ -136,11 +136,15 @@ impl Token {
     /// `$commits`, and `/review` to OMP as its `/skill:review`. A command in
     /// another case is left to choosing, which spells it as the provider
     /// lists it, and the bare name two skills share is neither of their
-    /// links.
+    /// links. A file's whole path names it as well with its `@` as without.
     pub fn spells(&self, row: &Candidate, skills: &[Skill]) -> bool {
         self.tail.is_empty()
-            && invocations(&format!("{}{}", self.sigil, self.query), skills)
-                == invocations(&row.insertion, skills)
+            && if row.kind == Kind::File {
+                self.query == row.name
+            } else {
+                invocations(&format!("{}{}", self.sigil, self.query), skills)
+                    == invocations(&row.insertion, skills)
+            }
     }
 
     /// The selection covering the word, from its sigil to its end, which is
@@ -649,6 +653,18 @@ mod tests {
             assert_eq!(
                 chosen_file(draft, &paths, chosen).as_deref(),
                 Some(reads),
+                "{draft:?}"
+            );
+        }
+        // Enter sends a path typed in full, and completes one that isn't.
+        let paths = paths.map(str::to_owned);
+        for (draft, chooses) in [("see @src/main.rs|", false), ("see @src/main.r|", true)] {
+            let (draft, at) = marked(draft);
+            let token = token_in(&draft, at, &['/', '@']).expect("a file");
+            let rows = files(&paths, &token.query);
+            assert_eq!(
+                State::default().enter_chooses(&token, &rows[0], &[]),
+                chooses,
                 "{draft:?}"
             );
         }
