@@ -155,14 +155,21 @@ impl State {
             let cut_off = firing.state == FiringState::Interrupted
                 && !run.chat_detached
                 && !firing.trigger.outlives_interruption();
-            let note = stuck.or(if cut_off {
-                Some("Its bot was turned off because this run was cut off. Check what its chat got done, end that chat, then turn the bot on again.")
-            } else if firing.awaits_subagents() {
+            let note = if cut_off {
+                Some("Its bot was turned off because this run was cut off.")
+            } else if stuck.is_some() || firing.awaits_subagents() {
                 // Its own note says what keeps it open.
-                None
+                stuck
+            } else if firing.state == FiringState::Interrupted && run.chat_detached {
+                // It stays so for as long as the agent waits for an answer.
+                Some(
+                    "Its agent may still be at work. End the chat to let the bot go on without it.",
+                )
             } else {
-                Some("Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.")
-            });
+                Some(
+                    "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.",
+                )
+            };
             if let Some(note) = note {
                 reasons.push(crate::design::body(note).into());
             }

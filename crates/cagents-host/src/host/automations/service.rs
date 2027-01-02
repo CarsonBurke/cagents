@@ -658,11 +658,17 @@ pub(super) fn remove(host: &SharedHost, id: Uuid, revision: u64) -> Result<(), S
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .automation(id)?;
-    retire_reuse_under_control(host, &automation, revision)?;
+    // What one is blocked over doesn't keep it: see `remove_automation`.
+    if automation.blocked.is_none() {
+        retire_reuse_under_control(host, &automation, revision)?;
+    }
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove_automation(id, revision, now()?)?;
+    if automation.blocked.is_some() {
+        end_unopened(host, &registry, &automation);
+    }
     if automation.definition.is_project_agnostic()
         && let Some(dirs) = crate::instance::project_dirs()
     {
@@ -905,7 +911,7 @@ pub(super) fn enabled(
     } else {
         None
     };
-    if automation.definition.has_permission_prompt() {
+    let turned = if automation.definition.has_permission_prompt() {
         let waiting = super::prompts::waiting_prompts(host);
         let waiting = if waiting.is_empty() {
             Vec::new()
@@ -944,6 +950,41 @@ pub(super) fn enabled(
             registry.require_shown_command(id, shown_command)?;
         }
         registry.set_automation_enabled(id, revision, next, confirmed, now)
+    }?;
+    if enabled && automation.blocked.is_some() {
+        end_unopened(host, &registry, &automation);
+    }
+    Ok(turned)
+}
+
+/// Closes the agents `automation` was blocked over that never had a chat, so
+/// there was nothing to leave to the person. One that can't be closed keeps
+/// nothing from running.
+fn end_unopened(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    automation: &Automation,
+) {
+    let unopened = |held| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let firing = registry.automation_firing(held)?;
+        let Some(agent) = firing.agent.filter(|_| !firing.state.is_active()) else {
+            return Ok(None);
+        };
+        let agent = registry.agent(agent)?;
+        Ok((!agent.closed && agent.session.is_none()).then_some(agent))
+    };
+    for held in automation.held() {
+        let ended = unopened(held).and_then(|agent| {
+            let Some(agent) = agent else {
+                return Ok(());
+            };
+            let by = crate::chat::StopCause::Cagents;
+            agent_execution::close_owned(host, &agent.origin, agent.id, None, by).map(drop)
+        });
+        if let Err(error) = ended {
+            tracing::warn!(firing = %held, %error, "cannot end the agent of a run that was cut off before it had a chat");
+        }
     }
 }
 

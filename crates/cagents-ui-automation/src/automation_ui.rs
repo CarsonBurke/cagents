@@ -56,7 +56,7 @@ pub use bot_action::{
 use bot_action::{Agreement, Asked, OnPage, ReadFirst};
 pub(crate) use bot_page::{Fact, agent_line, facts_card};
 pub use cagents_ui_kit::bot::BotAction;
-use cagents_ui_kit::bot::{held_reason, interrupted};
+use cagents_ui_kit::bot::{held_reason, remove_refused};
 pub use devices_row::DevicesRead;
 use draft_view::*;
 use formatting::*;
@@ -2624,10 +2624,9 @@ fn removed(automation: &Automation) -> String {
 /// Why `automation`, which the system last paused with `pause`, is paused or
 /// blocked, and what to do.
 fn paused_reason(automation: &Automation, pause: Option<SystemPause>) -> Option<&str> {
-    use crate::automations::LifecycleCause;
     let blocked = automation.blocked.as_deref();
     let why = automation.paused_because.as_deref();
-    if why.is_some() && why == LifecycleCause::ReleaseBlocked.why_paused(None) {
+    if why.is_some_and(crate::automations::LifecycleCause::is_release_blocked) {
         // The block has the particulars, such as what keeps the chat open.
         return blocked.or(why);
     }
@@ -3541,11 +3540,11 @@ impl State {
         let automation = self.selected.as_ref().filter(|open| open.id == id)?;
         if automation.blocked.is_some() {
             Some(
-                "It’s stopped at a run. Until that is settled, only its name and when its chat starts over can be changed.",
+                "Turn it on first. Until then, only its name and when its chat starts over can be changed.",
             )
         } else if automation.active_firing.is_some() {
             Some(
-                "It has a run under way. Until that ends or is cancelled, only its name and when its chat starts over can be changed.",
+                "It has a run under way. Until that ends, only its name and when its chat starts over can be changed.",
             )
         } else {
             None

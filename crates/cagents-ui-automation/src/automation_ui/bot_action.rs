@@ -23,16 +23,14 @@ impl OnPage for BotAction {
         let blocked = automation.blocked.is_some();
         let active = automation.active_firing.is_some();
         match self {
-            Self::Run => matches!(run_by_hand(automation, None), Some(Ok(())))
+            Self::Run => matches!(run_by_hand(automation), Some(Ok(())))
                 .then(|| Action::RunNow(Seen::of(automation))),
-            Self::Enable => {
-                (!blocked && !automation.enabled).then(|| Action::Enable(Seen::of(automation)))
-            }
+            Self::Enable => (!automation.enabled).then(|| Action::Enable(Seen::of(automation))),
             Self::Pause => automation.enabled.then_some(Action::Pause(automation.id)),
             Self::Edit => Some(Action::Edit),
             Self::Duplicate => Some(Action::Duplicate),
             Self::Export => Some(Action::Export(automation.id)),
-            Self::Remove => held_reason(blocked, active, None)
+            Self::Remove => remove_refused(blocked, active)
                 .is_none()
                 .then_some(Action::Remove),
         }
@@ -90,15 +88,11 @@ impl Asked {
 /// Whether a run of `automation` makes sense when a person asks for one:
 /// `None` where only an event says what a run is about, else whether it can
 /// now, or why not.
-pub fn run_by_hand(
-    automation: &Automation,
-    paused_by: Option<crate::automations::LifecycleCause>,
-) -> Option<Result<(), &'static str>> {
+pub fn run_by_hand(automation: &Automation) -> Option<Result<(), &'static str>> {
     automation.definition.starts_without_app_event().then(|| {
         held_reason(
             automation.blocked.is_some(),
             automation.active_firing.is_some(),
-            paused_by.or_else(|| interrupted(automation.paused_because.as_deref())),
         )
         .map_or(Ok(()), Err)
     })
@@ -107,16 +101,10 @@ pub fn run_by_hand(
 /// The menu can ask a reviewer to take another look at prompts that already
 /// wait. This starts no separate run, even if the reviewer is at work.
 pub(super) fn answer_waiting(automation: &Automation) -> Option<Result<(), &'static str>> {
-    automation.definition.answers_when_run().then(|| {
-        let blocked = held_reason(
-            automation.blocked.is_some(),
-            false,
-            interrupted(automation.paused_because.as_deref()),
-        );
-        blocked
-            .or((!automation.enabled).then_some("Turn it on first"))
-            .map_or(Ok(()), Err)
-    })
+    automation
+        .definition
+        .answers_when_run()
+        .then(|| automation.enabled.then_some(()).ok_or("Turn it on first"))
 }
 
 /// Why a bot's page opened where a press away from it was to start the bot: the

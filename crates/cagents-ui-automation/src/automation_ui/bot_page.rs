@@ -429,12 +429,10 @@ impl State {
         // Its runs may still be read beneath what it is.
         let busy = (busy && !self.fills_page()) || self.selected_unconfirmed();
         let shown = Seen::of(selected);
-        let held = self.held(selected);
-        let blocked = held.filter(|_| selected.blocked.is_some());
+        let refused = remove_refused(selected.blocked.is_some(), selected.active_firing.is_some());
         let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(5);
         controls.extend(self.header_progress(busy).map(progress_indicator));
-        let paused_by = self.system_pause().map(|pause| pause.cause);
-        if let Some(runs) = run_by_hand(selected, paused_by) {
+        if let Some(runs) = run_by_hand(selected) {
             let again = self
                 .manual_requests
                 .get(&selected.id)
@@ -457,7 +455,7 @@ impl State {
                 .on_press_maybe((!busy).then_some(Action::Edit))
                 .into(),
         );
-        controls.push(self.more_control(selected, held, busy));
+        controls.push(self.more_control(selected, refused, busy));
         let on = match self.pending {
             Some((_, Pending::Turn { on })) => on,
             _ => self.stays_on(selected),
@@ -468,7 +466,6 @@ impl State {
         controls.push(cagents_ui_kit::bot::switch(
             &crate::hidden_text::shown_line(&selected.definition.name),
             on,
-            blocked.filter(|_| !selected.enabled),
             enable_button_id(),
             (!self.selected_unconfirmed()).then_some(move |on| {
                 if on {
@@ -494,13 +491,9 @@ impl State {
             )
     }
 
-    /// Why `selected` can't be run by hand or removed yet.
+    /// Why `selected` can't be run by hand yet.
     fn held(&self, selected: &Automation) -> Option<&'static str> {
-        held_reason(
-            selected.blocked.is_some(),
-            selected.active_firing.is_some(),
-            self.system_pause().map(|pause| pause.cause),
-        )
+        held_reason(selected.blocked.is_some(), selected.active_firing.is_some())
     }
 
     /// `selected`'s page, beneath its name.

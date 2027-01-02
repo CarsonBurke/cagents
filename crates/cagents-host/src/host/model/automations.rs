@@ -2547,7 +2547,9 @@ impl Registry {
         let interrupted_owned =
             state == FiringState::Interrupted && interruption_pauses(&tx, &firing)?;
         if interrupted_owned {
-            automation.blocked = Some("Its last run was cut off. Check what its chat got done, end that chat, then turn the automation on again.".into());
+            automation.blocked = LifecycleCause::RunInterrupted
+                .why_paused(None)
+                .map(str::to_owned);
             automation.enabled = false;
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its
@@ -3243,8 +3245,11 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let automation = read_automation(&tx, id)?;
+        let mut automation = read_automation(&tx, id)?;
         require_revision(&automation, expected_revision)?;
+        if automation.blocked.is_some() {
+            let_go_of_ended_runs(&tx, &mut automation)?;
+        }
         remove_in(&tx, &self.validated_schema_cookie, automation, now_ms)?;
         tx.commit().map_err(|error| error.to_string())
     }
@@ -3552,6 +3557,59 @@ pub(super) fn create_requested_automation_in(
         requested_by,
     )
 }
+
+/// Makes the chats that `automation` was blocked over the person's own, as
+/// their opening one does: nothing in them ends, and no later run goes on
+/// there. The scheduler lets go of their runs once no agent is at that work.
+fn let_go_of_chats(tx: &Transaction<'_>, automation: &mut Automation) -> Result<(), String> {
+    let held: Vec<_> = automation.held().collect();
+    for held in held {
+        let firing = read_firing(tx, held)?;
+        let Some(agent) = firing.agent.filter(|_| firing.release_pending) else {
+            continue;
+        };
+        let agent = super::execution::read_agent(tx, agent).map_err(|error| error.to_string())?;
+        if agent.closed || !kept_chat::give_away(tx, &agent)? {
+            continue;
+        }
+        if automation.reuse_agent == Some(agent.id) {
+            automation.reuse_agent = None;
+        }
+        tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Lets go of every run of `automation` that is over and of the chat it keeps,
+/// which are the person's from then on. For one that is removed: nothing can start beside an
+/// agent that is still at work.
+fn let_go_of_ended_runs(tx: &Transaction<'_>, automation: &mut Automation) -> Result<(), String> {
+    let_go_of_chats(tx, automation)?;
+    automation.blocked = None;
+    let held: Vec<_> = automation.held().collect();
+    for held in held {
+        let mut firing = read_firing(tx, held)?;
+        if firing.state.is_active() {
+            continue;
+        }
+        firing.release_pending = false;
+        subagents_done(&mut firing);
+        write_firing(tx, &firing)?;
+        automation.release(held);
+    }
+    if automation.active_firing.is_none()
+        && let Some(kept) = automation.reuse_agent.take()
+    {
+        let agent = super::execution::read_agent(tx, kept).map_err(|error| error.to_string())?;
+        if !agent.closed && kept_chat::give_away(tx, &agent)? {
+            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// Turns `id` on or off inside `tx`, as [`Registry::set_event_automation_enabled`]
 /// and the scheduled variant do once the person has confirmed.
 pub(super) fn set_enabled_in(
@@ -3570,8 +3628,8 @@ pub(super) fn set_enabled_in(
             return Err("Only a scheduled automation has a next occurrence".into());
         }
         require_open_project(tx, &automation.definition)?;
-        if automation.blocked.is_some() {
-            return Err("Resolve the interrupted run before enabling this automation".into());
+        if automation.blocked.take().is_some() {
+            let_go_of_chats(tx, &mut automation)?;
         }
         // Kept with it for what can't follow a command, such as an older
         // version. `require_shown_command` held it to what the person read.
@@ -4431,6 +4489,22 @@ impl Registry {
         self.finish_automation_precheck_routed(firing, outcome, &AccountRoute::Saved, now_ms)
     }
 
+    /// Lets go of a run whose first command was cut off, once that can no
+    /// longer go on. What it did is unknown, and it isn't repeated.
+    pub(crate) fn give_up_automation_precheck(
+        &mut self,
+        firing: Uuid,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let outcome = super::super::automations::precheck::Outcome::Stopped {
+            state: FiringState::Interrupted,
+            skip: None,
+            diagnostic: String::new(),
+        };
+        self.finish_automation_precheck_routed(firing, outcome, &AccountRoute::Saved, now_ms)
+            .map(drop)
+    }
+
     /// Settles a firing's precheck. One that passed has its agent, if it
     /// starts one, start on `route`.
     pub(crate) fn finish_automation_precheck_routed(
@@ -4459,8 +4533,9 @@ impl Registry {
             return Err("Precheck no longer owns this automation's active slot".into());
         }
         if firing.state == FiringState::Interrupted {
-            // The caller has now read the exact durable cleanup receipt. It
-            // releases ownership, but cannot resurrect a previously uncertain
+            // The caller has now read the exact durable cleanup receipt, or the
+            // command had more time than one may take. It releases ownership,
+            // but cannot resurrect a previously uncertain
             // firing into a new provider prompt, even if its shell succeeded.
             automation.release(firing.id);
             automation.blocked = None;

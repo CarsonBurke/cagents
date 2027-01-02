@@ -55,7 +55,7 @@ pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
-pub(super) use kept_chat::{is_at_work, note_answer};
+pub(super) use kept_chat::{is_at_work, may_be_at_work, note_answer};
 #[cfg(target_os = "linux")]
 pub(super) use kept_chat::{note_use, runs_with_now};
 pub(super) use observations::{flush_observations, note_provider_ended, observed};

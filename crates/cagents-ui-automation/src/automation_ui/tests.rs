@@ -2509,7 +2509,7 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
 #[test]
 fn a_run_that_holds_its_automation_says_why() {
     let closing = "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.";
-    let paused = "Its bot was turned off because this run was cut off. Check what its chat got done, end that chat, then turn the bot on again.";
+    let paused = "Its bot was turned off because this run was cut off.";
     let mut detail = diagnostic_run(None, None);
     detail.firing.state = crate::automations::FiringState::Interrupted;
     detail.firing.release_pending = true;
@@ -2526,7 +2526,8 @@ fn a_run_that_holds_its_automation_says_why() {
     assert!(says(&detail, paused) && !says(&detail, closing));
     // The person's own chat now, it doesn't stop the automation.
     detail.chat_detached = true;
-    assert!(!says(&detail, paused) && says(&detail, closing));
+    let at_work = "Its agent may still be at work. End the chat to let the bot go on without it.";
+    assert!(!says(&detail, paused) && says(&detail, at_work));
 
     // What its subagents keep it from is said once, and only while they do.
     let at_work = crate::automations::SUBAGENTS_AT_WORK;
@@ -2577,7 +2578,7 @@ fn a_paused_page_prefers_what_says_more_and_speaks_for_an_older_daemon() {
     let fixed = LifecycleCause::ReleaseBlocked.why_paused(None);
     automation.paused_because = fixed.map(str::to_owned);
     assert_eq!(paused_reason(&automation, None), fixed);
-    let particular = "You took over this chat. End it, then turn the automation on again.";
+    let particular = "You took over its last chat.";
     automation.blocked = Some(particular.into());
     assert_eq!(paused_reason(&automation, None), Some(particular));
     // Any other pause says the same everywhere.
@@ -7170,51 +7171,41 @@ fn an_automation_stopped_at_a_run_leads_to_that_run() {
 }
 
 #[test]
-fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup() {
-    use crate::automations::LifecycleCause;
-    let mut held = automation();
-    assert_eq!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some(), None),
-        None
-    );
-    held.active_firing = Some(Uuid::new_v4());
-    assert!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some(), None)
-            .unwrap()
-            .contains("cancel it")
-    );
-    held.blocked = Some("Its session could not be closed".into());
-    assert!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some(), None)
-            .unwrap()
-            .contains("needs your attention")
-    );
-    let cleaning = held_reason(
-        held.blocked.is_some(),
-        held.active_firing.is_some(),
-        Some(LifecycleCause::PrecheckInterrupted),
-    );
-    assert!(
-        cleaning
-            .unwrap()
-            .contains("Restarting the computer it runs on")
-    );
+fn a_bot_says_why_it_cannot_be_run_or_removed_yet() {
+    let under_way = Some("Wait for its run to end, or open the run");
+    assert_eq!(held_reason(false, false), None);
+    assert_eq!(remove_refused(false, false), None);
+    assert_eq!(held_reason(false, true), under_way);
+    assert_eq!(remove_refused(false, true), under_way);
+    // One that was stopped at a run can be removed as it is.
+    assert_eq!(held_reason(true, true), Some("Turn it on first"));
+    assert_eq!(remove_refused(true, true), None);
+}
 
-    // What was said of the block is over once the daemon says so.
-    held.enabled = false;
-    held.paused_because = Some(crate::automations::NOTHING_HOLDS_IT.into());
-    let state = State {
-        selected: Some(held),
-        ..Default::default()
+/// What a bot was stopped over ends with a press of its switch, which its
+/// menus offer as well.
+#[test]
+fn a_bot_stopped_at_a_run_is_turned_on_with_its_switch() {
+    let mut bot = paused_bot();
+    bot.active_firing = Some(Uuid::new_v4());
+    bot.blocked = Some("Its last run was cut off.".into());
+    let offers = cagents_ui_kit::bot::Offers::of(&bot.summary(None));
+    assert!(offers.listed().any(|it| it == (BotAction::Enable, true)));
+    let mut state = State {
+        rows: vec![bot.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        history_status: HistoryStatus::Loaded,
+        ..State::default()
     };
-    let outline = Outline::of(&state, 900.0, 700.0);
-    outline.text(crate::automations::NOTHING_HOLDS_IT);
-    assert!(
-        !outline
-            .texts
-            .iter()
-            .any(|(text, _)| text == "Its session could not be closed")
-    );
+    let on = Action::Enable(Seen::of(&bot));
+    state.selected = Some(bot);
+    assert!(matches!(
+        state.update(on),
+        Some(Effect::Request {
+            request: Request::SetEnabled { enabled: true, .. },
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -11631,7 +11622,7 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
     assert!(enables_as_agreed(&bot, agreed));
     assert!(!enables_as_agreed(&bot, None));
     bot.blocked = Some("Its last run may still be going".into());
-    assert!(!enables_as_agreed(&bot, state.agreed_to(bot.id)));
+    assert!(enables_as_agreed(&bot, state.agreed_to(bot.id)));
     state.forget_unsent(|_| true);
     assert!(state.agreed_bots().is_empty());
 }
@@ -11646,14 +11637,16 @@ fn one_that_is_on_runs_from_its_row() {
     // Turned on meanwhile, there is nothing to turn on.
     let (_, next) = pressed_elsewhere(&bot, BotAction::Enable);
     assert!(matches!(next, Some(Request::History { .. })));
-    // Nor can one that is held up be.
+    // One that stopped at a run is turned on before it runs again.
     bot.enabled = false;
     bot.blocked = Some("Its last run may still be going".into());
-    for action in [BotAction::Enable, BotAction::Run, BotAction::Remove] {
-        let (state, next) = pressed_elsewhere(&bot, action);
-        assert!(matches!(next, Some(Request::History { .. })), "{action:?}");
-        assert!(state.question().is_none());
-    }
+    let (state, next) = pressed_elsewhere(&bot, BotAction::Run);
+    assert!(matches!(next, Some(Request::History { .. })));
+    assert!(state.question().is_none());
+    let (_, next) = pressed_elsewhere(&bot, BotAction::Enable);
+    assert!(matches!(next, Some(Request::Audit { .. })));
+    let (state, _) = pressed_elsewhere(&bot, BotAction::Remove);
+    assert!(state.question().is_some());
 }
 
 /// Another automation chosen meanwhile only opens.

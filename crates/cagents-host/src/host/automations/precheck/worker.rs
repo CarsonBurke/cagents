@@ -32,6 +32,9 @@ use crate::{
 
 const SUPERVISOR: &str = "--automation-precheck-supervisor";
 const EXECUTOR: &str = "--automation-precheck-executor";
+/// Names the run to every process of its first command, so that they are found
+/// once the supervisor is gone.
+const FIRST_COMMAND_ENV: &str = "CAGENTS_FIRST_COMMAND_OF";
 const MAX_RECORD: u64 = 128 * 1024;
 const CLEANUP_WINDOW: Duration = Duration::from_secs(2);
 const RETIREMENT_VERSION: u32 = 1;
@@ -856,6 +859,28 @@ impl Worker {
     }
 }
 
+/// Whether a process of the first command of `firing` is seen on this computer,
+/// by [what its executor was given](FIRST_COMMAND_ENV). A release that didn't
+/// give it that, or one that runs as somebody else, leaves none to see.
+pub(in crate::host::automations) fn still_runs(firing: Uuid) -> bool {
+    let named = format!("{FIRST_COMMAND_ENV}={firing}");
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return false;
+    };
+    processes
+        .flatten()
+        .filter(|process| {
+            let name = process.file_name();
+            name.as_encoded_bytes().iter().all(u8::is_ascii_digit)
+        })
+        .filter_map(|process| fs::read(process.path().join("environ")).ok())
+        .any(|environment| {
+            environment
+                .split(|byte| *byte == 0)
+                .any(|entry| entry == named.as_bytes())
+        })
+}
+
 /// Called by cagentsd before logging, runtimes or any background thread exists.
 pub(crate) fn entry() -> Option<Result<(), String>> {
     let mut args = std::env::args_os().skip(1);
@@ -997,6 +1022,7 @@ fn supervisor(directory: &Path, request: &Request, _lease: File) -> io::Result<(
     command
         .arg(EXECUTOR)
         .arg(directory)
+        .env(FIRST_COMMAND_ENV, request.firing.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

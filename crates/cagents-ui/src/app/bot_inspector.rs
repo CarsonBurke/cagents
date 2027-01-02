@@ -770,7 +770,7 @@ impl Cagents {
         let press = |action| (!self.modal_is_open()).then_some(Message::BotInspector(action));
 
         // One that only the app's own events start isn't run by hand.
-        let runs = cached.and_then(|bot| crate::automation_ui::run_by_hand(bot, None));
+        let runs = cached.and_then(crate::automation_ui::run_by_hand);
         let mut controls: Vec<Element<'_, Message>> = Vec::with_capacity(3);
         if let Some(runs) = runs {
             let run =
@@ -880,16 +880,9 @@ impl Cagents {
                     (starts.into(), Some(glance.about))
                 };
             let on = self.bot_inspector.turning.get(&bot_id).copied();
-            let refused = cagents_ui_kit::bot::held_reason(
-                automation.blocked.is_some(),
-                false,
-                cagents_ui_kit::bot::interrupted(automation.paused_because.as_deref()),
-            )
-            .filter(|_| !automation.enabled);
             let switch = cagents_ui_kit::bot::switch(
                 &crate::hidden_text::shown_line(&automation.definition.name),
                 on.unwrap_or(automation.enabled),
-                refused,
                 switch_id(card),
                 (!self.modal_is_open())
                     .then_some(move |on| Message::BotInspector(Action::Turn { id: bot_id, on })),

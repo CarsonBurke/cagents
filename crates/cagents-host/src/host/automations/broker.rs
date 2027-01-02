@@ -18,7 +18,7 @@ use super::{
     notification_event, notifications,
     precheck::worker::{
         LaunchError, Request, Status, Worker, is_retirement_staging_name, open_precheck_census,
-        reclaim_retirement_staging,
+        reclaim_retirement_staging, still_runs,
     },
     schedule::Compiled,
     service, sign_in_notices,
@@ -50,7 +50,13 @@ struct WakeState {
 
 /// Why an automation that goes on in the same chat stops after its provider
 /// exited in the middle of two runs of it in a row, and what to do.
-const EXITED_AGAIN: &str = "Its provider ended in the middle of two runs in a row, so its chat may be what stops it. End the chat, then turn the automation on again. Its next run starts a new chat.";
+const EXITED_AGAIN: &str = "Its agent crashed in the middle of two runs in a row.";
+
+/// How long a run waits for its first command once the command's owner is lost.
+/// One that is allowed to take as long as any may can be over by then, if none of
+/// its processes is [seen](still_runs). The run is then as one
+/// that a restart of the computer ended: it isn't repeated, and holds nothing.
+const FIRST_COMMAND_MS: u64 = (crate::automations::MAX_PRECHECK_SECONDS as u64 + 60) * 1_000;
 
 #[derive(Default)]
 struct Wake {
@@ -3244,6 +3250,19 @@ impl Handle {
         let agent = detail
             .agent
             .ok_or("The automation lost its agent identity")?;
+        // The person has the chat of a run that was cut off once they opened it
+        // or turned the bot on. Its agent may still be at that work, and a run
+        // beside it would do the work a second time, also if the bot is only
+        // turned on later.
+        if firing.state == FiringState::Interrupted && agent_execution::may_be_at_work(host, &agent)
+        {
+            let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+            if registry.automation_chat_detached(agent.id)?
+                && !registry.agent_is_interactive(agent.id)?
+            {
+                return Ok(false);
+            }
+        }
         if !agent.closed
             && let Err(error) = agent_execution::registry(host).and_then(|store| {
                 agent_execution::publish_automation_pane(host, &store, agent.id, run.id)
@@ -3415,7 +3434,7 @@ impl Handle {
             Ok(agent_execution::Reconciliation::UserOwned) => {
                 registry.block_automation_release(
                     firing.id,
-                    "You took over this chat. End it, then turn the automation on again.".into(),
+                    "You took over its last chat.".into(),
                     now,
                 )?;
                 return Ok(false);
@@ -3458,7 +3477,7 @@ impl Handle {
             Err(error) => {
                 let news = registry.block_automation_release(
                     firing.id,
-                    "The run ended, but its chat can't be used again as it is. End the chat, then turn the automation on again.".into(),
+                    "Its last chat can't be used again.".into(),
                     now,
                 )?;
                 if news {
@@ -3467,6 +3486,22 @@ impl Handle {
                 Ok(false)
             }
         }
+    }
+
+    /// Lets go of `firing`, whose first command's owner was lost, once that
+    /// command is over as far as can be told.
+    fn give_up_first_command(&self, firing: &Firing, now: u64) -> Result<(), String> {
+        let over = firing
+            .finished_ms
+            .is_some_and(|lost| now.saturating_sub(lost) > FIRST_COMMAND_MS);
+        if over && !still_runs(firing.id) {
+            self.0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .give_up_automation_precheck(firing.id, now)?;
+        }
+        Ok(())
     }
 
     fn observe_precheck(
@@ -3511,6 +3546,8 @@ impl Handle {
                                 format!("Cannot verify precheck cleanup: {error}"),
                                 now,
                             )?;
+                    } else {
+                        self.give_up_first_command(firing, now)?;
                     }
                     return Ok(false);
                 }
@@ -3522,28 +3559,66 @@ impl Handle {
                     .recover_unlaunched_automation_precheck(firing.id, now)?;
                 return match recovered {
                     UnlaunchedPrecheck::Settled => Ok(false),
-                    UnlaunchedPrecheck::Launch(claim) => {
-                        self.launch_claim(host, *claim, Some(now))
-                    }
+                    UnlaunchedPrecheck::Launch(claim) => self.launch_claim(host, *claim, Some(now)),
                 };
             }
             Ok(Status::Running) => {
-                let automation = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).automation(firing.automation)?;
-                if (firing.cancel_requested || automation.execution_revision != firing.revision || (!automation.enabled && firing.trigger.follows_enabled()))
-                    && let Some(worker) = self.0.workers.lock().unwrap_or_else(|p| p.into_inner()).get(&firing.id) { worker.cancel().map_err(|e| e.to_string())?; }
+                let automation = self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .automation(firing.automation)?;
+                if (firing.cancel_requested
+                    || automation.execution_revision != firing.revision
+                    || (!automation.enabled && firing.trigger.follows_enabled()))
+                    && let Some(worker) = self
+                        .0
+                        .workers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&firing.id)
+                {
+                    worker.cancel().map_err(|e| e.to_string())?;
+                }
                 return Ok(true);
             }
             Ok(Status::Complete(outcome)) => {
                 let routed = self.route_firing(host, firing);
-                let accepted = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).finish_automation_precheck_routed(firing.id, outcome, &routed.route, now)?;
+                let accepted = self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finish_automation_precheck_routed(firing.id, outcome, &routed.route, now)?;
                 routed.accepted(accepted.as_ref());
                 if let Some(accepted) = accepted {
                     self.dispatch(host, firing, accepted, now)?;
                 }
             }
-            Ok(Status::CleanupUnconfirmed) | Err(_) if firing.state == FiringState::Interrupted => {}
-            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this".into(), now)?,
-            Err(error) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, format!("Cannot verify precheck cleanup: {error}"), now)?,
+            Ok(Status::CleanupUnconfirmed) | Err(_) if firing.state == FiringState::Interrupted => {
+                self.give_up_first_command(firing, now)?;
+            }
+            Ok(Status::CleanupUnconfirmed) => self
+                .0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .interrupt_automation_precheck(
+                    firing.id,
+                    "Its first command was cut off.".into(),
+                    now,
+                )?,
+            Err(error) => self
+                .0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .interrupt_automation_precheck(
+                    firing.id,
+                    format!("Cannot verify precheck cleanup: {error}"),
+                    now,
+                )?,
         }
         Ok(false)
     }

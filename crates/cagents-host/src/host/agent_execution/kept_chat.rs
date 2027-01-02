@@ -204,6 +204,37 @@ pub(in crate::host) fn is_at_work(host: &SharedHost, agent: &Agent) -> bool {
         .is_some_and(|handle| !handle.is_idle())
 }
 
+/// Whether `agent` or one of its subagents may have something under way. So may
+/// one that can't be told of now, as while its chat is opened after a restart,
+/// moves or can't be reached.
+pub(in crate::host) fn may_be_at_work(host: &SharedHost, agent: &Agent) -> bool {
+    let Some(session) = hosted_chat(agent).filter(|_| !agent.closed) else {
+        return false;
+    };
+    let rests = live_chat(host, session).is_some_and(|handle| {
+        handle.is_ready()
+            && handle.is_idle()
+            && handle.continuity_loss().is_none()
+            && handle.background_subagents().is_empty()
+    });
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let known = state.chat_availability(session.id) != super::super::chat::Availability::Retiring
+        && !state.chat_spawning.contains_key(&session.id);
+    let held = state.held_agent(session.id).is_some()
+        || state
+            .chats
+            .get(&session.id)
+            .is_some_and(|record| record.handle().lost_helper());
+    if held || !(rests && known) && state.is_live(&session.id) {
+        return true;
+    }
+    let hosted = state.hosts_chat(session.id);
+    drop(state);
+    // Its helper can have outlived a restart that couldn't reach it, which
+    // leaves nothing of it here.
+    !hosted && super::super::chat::has_native_owner(session).unwrap_or(true)
+}
+
 /// What in the chat of `agent` a run waits for that has to have its process
 /// started again. The caller holds neither the host nor the registry.
 pub(super) fn waits_for(host: &SharedHost, agent: &Agent) -> &'static str {
