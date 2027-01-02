@@ -12,10 +12,10 @@ fn registry_report() -> Option<crate::damaged_database::Report> {
 
 impl Cagents {
     pub(super) fn forget_agent_presentation(&mut self, id: crate::model::AgentId) {
+        let card = CardId::from_uuid(id.as_uuid());
         self.chrome_ui.agent_labels.remove(&id);
-        self.chrome_ui
-            .agent_title_sources
-            .remove(&CardId::from_uuid(id.as_uuid()));
+        self.chrome_ui.agent_title_sources.remove(&card);
+        self.chrome_ui.agent_chat_titles.remove(&card);
     }
 
     pub(in crate::app) fn reorder_sidebar_member(
@@ -3214,7 +3214,10 @@ impl Cagents {
                     .map(|name| crate::hidden_text::shown_line(name).into_owned()),
                 _ => None,
             })
-            .unwrap_or_else(|| if automation { "Automation" } else { "Agent" }.into());
+            .unwrap_or_else(|| {
+                let [agent, bot] = crate::app::card_chrome::UNLABELLED_AGENTS;
+                if automation { bot } else { agent }.into()
+            });
         let card = CardState {
             id: card_id,
             generation: self.durable.generation,

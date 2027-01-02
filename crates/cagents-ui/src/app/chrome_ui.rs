@@ -77,6 +77,15 @@ pub(super) fn measure_tab_title(title: &str) -> f32 {
     paragraph.min_bounds().width
 }
 
+/// What an agent's chat is called, and what that was made of.
+#[derive(Debug)]
+pub(super) struct AgentChatTitle {
+    pub(super) label: String,
+    /// The title its pane keeps, which is its conversation's.
+    pub(super) own: String,
+    pub(super) title: String,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) hovered_tab: Option<CardId>,
@@ -101,8 +110,11 @@ pub(super) struct State {
     pub(super) agent_names: crate::revision::Revisioned<HashMap<CardId, String>>,
     /// Accepted spawn labels, read without loading a provider conversation.
     pub(super) agent_labels: HashMap<crate::model::AgentId, String>,
-    /// Only the exact managed process keeps its spawn label over provider titles.
+    /// Only the exact managed process is called by its spawn label.
     pub(super) agent_title_sources: HashMap<CardId, crate::agent_execution::HostedSession>,
+    /// What each agent's chat is called with its conversation's own title, by
+    /// [`crate::agent_execution::agent_title`].
+    pub(super) agent_chat_titles: HashMap<CardId, AgentChatTitle>,
     pub(super) terminal_ordinals: HashMap<CardId, u32>,
     pub(super) terminal_next_ordinals: HashMap<PathBuf, u32>,
     /// Structural revision for which terminal numbers are assigned and pruned.
