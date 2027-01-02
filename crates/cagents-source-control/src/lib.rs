@@ -343,13 +343,16 @@ fn read_statuses<E: ProcessExecutor>(
         statuses
     };
     std::thread::scope(|scope| {
-        let readers = (0..STATUS_READERS.min(checkouts.len()))
-            .map(|_| scope.spawn(read))
+        // This thread is one of them, and the only one if the system allows
+        // no more.
+        let readers = (1..STATUS_READERS.min(checkouts.len()))
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, read).ok())
             .collect::<Vec<_>>();
-        readers
-            .into_iter()
-            .flat_map(|reader| reader.join().unwrap_or_default())
-            .collect()
+        let mut statuses = read();
+        for reader in readers {
+            statuses.extend(reader.join().unwrap_or_default());
+        }
+        statuses
     })
 }
 

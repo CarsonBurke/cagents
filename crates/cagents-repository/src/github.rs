@@ -143,6 +143,16 @@ impl CheckPermits {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// A permit if one is free and nobody waits for it.
+    pub fn try_acquire(&self) -> Option<CheckPermit<'_>> {
+        let mut state = self.lock();
+        if state.available == 0 || !state.waiters.is_empty() {
+            return None;
+        }
+        state.available -= 1;
+        Some(CheckPermit(self))
+    }
+
     pub fn acquire(&self, cancellation: &CancellationToken) -> Option<CheckPermit<'_>> {
         if cancellation.is_cancelled() {
             return None;
