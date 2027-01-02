@@ -135,6 +135,10 @@ questions! {
     SubmitReview,
     /// Spending one of an account's usage resets, asked beside its usage.
     UseUsageReset,
+    /// Trusting the setup commands a new worktree held back and running them,
+    /// asked with every one of them in view: the trust also lets the
+    /// project's later worktrees run them.
+    RunWorktreeSetup,
     /// Installing an application update, which reopens every window, may
     /// stop live work, and can't be taken back to the version before.
     InstallUpdate,
@@ -192,6 +196,7 @@ impl Question {
             | Self::EndCloseHolders
             | Self::InstallUpdate
             | Self::DeleteOwnSettings
+            | Self::RunWorktreeSetup
             | Self::UseExistingCheckout => Consequence::Unexpected,
         }
     }
@@ -228,6 +233,7 @@ impl Question {
             | Self::CloseWithUnsavedWork
             | Self::DiscardAutomationDraft
             | Self::PasteMultipleLines
+            | Self::RunWorktreeSetup
             | Self::InstallUpdate => Placement::Dialog,
         }
     }

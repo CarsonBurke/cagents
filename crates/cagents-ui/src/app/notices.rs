@@ -125,6 +125,12 @@ pub(super) enum NoticeKey {
     /// Creating a worktree, which ended without one. Dismissing its row, and
     /// creating it again from what was typed, withdraw this.
     WorktreeCreate(crate::model::OperationId),
+    /// The setup commands of the worktree here, held back for nobody had
+    /// trusted them. Running them, and deleting it, withdraw this.
+    WorktreeSetup(PathBuf),
+    /// The setup commands this was to run, whose terminal didn't open. Trying
+    /// again withdraws it.
+    WorktreeSetupTerminal(Box<LaunchRecipe>),
     /// Deleting this worktree, which is still there. Deleting it again, and
     /// keeping it, withdraw this.
     WorktreeDelete(crate::model::WorktreeId),

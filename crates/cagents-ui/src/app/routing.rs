@@ -278,6 +278,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::MergePullRequest(_)
         | Message::Steward(_)
         | Message::BotChatFound(_) => false,
+        Message::WorktreeSetupReview(action) => action.blocked_while_modal(),
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::Start(action) => action.is_from_reader(),
         Message::QuickChat(action) => action.is_from_reader(),
@@ -516,6 +517,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::CandidatesSelection(_)
         )
         || matches!(message, Message::MergePullRequest(action) if !action.is_answer())
+        || matches!(message, Message::WorktreeSetupReview(action) if !action.is_answer())
         // The strip reports its width on every frame until it is kept.
         || matches!(message, Message::Viewport { event, .. }
             if !matches!(event, WorkspaceViewportEvent::Resized(_)))

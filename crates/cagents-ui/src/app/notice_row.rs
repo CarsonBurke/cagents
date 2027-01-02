@@ -592,6 +592,18 @@ impl Cagents {
                 .worktree_creation_action(*creation, chrome_ui::notice_edit_creation_id(entry.id))
                 .into_iter()
                 .collect(),
+            Some(NoticeKey::WorktreeSetup(worktree)) => {
+                vec![worktree_setup_review::review_action(
+                    worktree,
+                    chrome_ui::notice_setup_id(entry.id),
+                )]
+            }
+            Some(NoticeKey::WorktreeSetupTerminal(recipe)) => {
+                vec![worktree_setup_review::retry_action(
+                    recipe,
+                    chrome_ui::notice_setup_id(entry.id),
+                )]
+            }
             Some(key @ (NoticeKey::SignIn(_) | NoticeKey::AccountSignIn(_))) => self
                 .sign_in_notice_action(key, chrome_ui::notice_sign_in_id(entry.id))
                 .into_iter()
