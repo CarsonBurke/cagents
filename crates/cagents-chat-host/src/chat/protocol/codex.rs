@@ -2899,15 +2899,14 @@ fn unknown_kinds(value: &Value) -> Vec<(usize, String)> {
                 _ => &["type"],
             };
             let mut beyond = details_beyond(&["path", "kind", "diff"], change);
-            beyond.extend(details_beyond(moves, kind));
-            for (holder, uri, path) in [
-                (change, "pathUri", "path"),
-                (kind, "movePathUri", "move_path"),
-            ] {
-                if is_local_file(&holder[uri], &holder[path]) {
-                    beyond.remove(uri);
-                }
+            if is_local_file(&change["pathUri"], &change["path"]) {
+                beyond.remove("pathUri");
             }
+            let mut beyond_kind = details_beyond(moves, kind);
+            if is_local_file(&kind["movePathUri"], &kind["move_path"]) {
+                beyond_kind.remove("movePathUri");
+            }
+            beyond.extend(beyond_kind);
             match kind["type"].as_str() {
                 Some("add" | "delete" | "update") if beyond.is_empty() => None,
                 Some(known @ ("add" | "delete" | "update")) => {

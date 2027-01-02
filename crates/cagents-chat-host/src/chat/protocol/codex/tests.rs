@@ -15796,6 +15796,9 @@ fn a_file_named_by_its_environment_too_is_drawn_only_where_codex_runs() {
         edit("env://local/etc/passwd"),
         edit("env://localhost/work/a%20b.rs"),
         moved("env://devbox/work/%C3%A9.rs"),
+        // Known beside the file, and not in what is done to it.
+        json!({"path":"/work/a.rs","pathUri":"env://local/work/a.rs",
+            "kind":{"type":"delete","pathUri":"env://devbox/work/a.rs"},"diff":"old\n"}),
     ] {
         let request = asks_to_change(json!([change]), json!({}));
         let subject = request.subject.as_ref().unwrap();
