@@ -1225,7 +1225,7 @@ mod tests {
                     worktree_id: None,
                     command: ProjectCommand::Remove,
                 }),
-                "from the device menu",
+                "from the sidebar",
             ),
         ] {
             quiet(&mut app);
