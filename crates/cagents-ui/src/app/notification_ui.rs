@@ -69,7 +69,11 @@ pub enum Action {
     DeviceNoticesAppear(device_desktop::Place),
     Test,
     Tested(Result<TestOutcome, String>),
+    /// The window's presence, preferences or acknowledgements didn't reach
+    /// the daemon, which are sent again until they do.
     Failed(String),
+    /// What [`Self::Failed`] spoke of has reached it.
+    Delivered,
 }
 
 fn lifecycle_backend() -> Option<(String, String, String)> {
@@ -639,6 +643,9 @@ fn deliver_control(
             let undelivered = match result {
                 Ok(client) => {
                     kept = Some(client);
+                    if last_error.is_some() {
+                        let _ = sender.send_blocking(Action::Delivered);
+                    }
                     break;
                 }
                 Err((undelivered, client)) => {
@@ -1800,8 +1807,13 @@ impl Cagents {
                         Raised::Background,
                         "Couldn't update desktop alerts for this window, so some may be missed or out of date.",
                     )
-                    .with_cause(error),
+                    .with_cause(error)
+                    .with_key(NoticeKey::DesktopAlerts),
                 );
+                Task::none()
+            }
+            Action::Delivered => {
+                self.resolve_notice(NoticeKey::DesktopAlerts);
                 Task::none()
             }
         }

@@ -511,6 +511,7 @@ impl Cagents {
                     self.status = Some(notice);
                     Task::none()
                 } else {
+                    self.resolve_notice(NoticeKey::TerminalHandoff);
                     self.commit_terminal_handoffs()
                 }
             }
@@ -2262,8 +2263,11 @@ impl Cagents {
                             Raised::Background,
                             "Couldn't save the window's layout, so it may not reopen as it is now.",
                         )
-                        .with_cause(error),
+                        .with_cause(error)
+                        .with_key(NoticeKey::WindowLayout),
                     );
+                } else {
+                    self.resolve_notice(NoticeKey::WindowLayout);
                 }
                 Task::none()
             }

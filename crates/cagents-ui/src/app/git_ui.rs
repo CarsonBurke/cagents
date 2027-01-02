@@ -612,6 +612,22 @@ impl State {
             .get(&project)
             .map(|entry| entry.snapshot.worktrees.as_slice())
     }
+
+    /// Whether `project`'s Git state is read on a timer, as it can't be
+    /// followed as it changes.
+    pub(super) fn follow_fails(&self, project: ProjectId) -> bool {
+        self.entries
+            .get(&project)
+            .is_some_and(|entry| entry.fallback.is_some())
+    }
+
+    /// Whether the last reads of `project`'s Git status failed.
+    pub(super) fn read_fails(&self, project: ProjectId) -> bool {
+        self.entries
+            .get(&project)
+            .is_some_and(|entry| entry.read_failure.is_some())
+    }
+
     pub fn forget(&mut self, project: ProjectId) {
         if let Some(entry) = self.entries.remove(&project)
             && let Some(cancel) = entry.cancellation

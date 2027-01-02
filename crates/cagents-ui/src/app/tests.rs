@@ -721,6 +721,8 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .all(|notice| !notice.contains("obsolete failure"))
     );
 
+    assert!(app.notices.has(NoticeKey::TerminalHandoff));
+
     // A successful retry removes only the previously failed receipt;
     // newer ones that arrived during the batch still need a save.
     let _ = app.update(Message::TerminalHandoffsCommitted {
@@ -732,6 +734,10 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .contains_key(&refused.id)
     );
     assert_eq!(app.terminal_recovery.pending_handoffs.len(), 2);
+    assert!(
+        !app.notices.has(NoticeKey::TerminalHandoff),
+        "trying again worked"
+    );
 
     // The next acknowledgement covers those, and settles them.
     let _ = app.update(Message::TerminalHandoffsCommitted {
@@ -836,6 +842,7 @@ fn terminal_handoff_flush_failure_keeps_all_receipts_pending() {
             .pending_handoffs
             .contains_key(&terminal.id)
     );
+    assert!(app.notices.has(NoticeKey::TerminalHandoff));
 
     // The next flush covers what was recorded during the failed one.
     assert!(app.terminal_recovery.handoffs_since_commit.is_empty());
@@ -843,6 +850,7 @@ fn terminal_handoff_flush_failure_keeps_all_receipts_pending() {
         result: Ok(vec![(terminal.id, Ok(()))]),
     });
     assert!(app.terminal_recovery.pending_handoffs.is_empty());
+    assert!(!app.notices.has(NoticeKey::TerminalHandoff));
 }
 
 // The flush behind an acknowledgement may predate a return to terminal made
