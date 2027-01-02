@@ -1484,6 +1484,99 @@ fn a_cagents_terminal_starts_no_window_but_a_window_there_still_opens_others() {
     assert_eq!(raised.join().unwrap(), "activate\n");
 }
 
+/// A window switched to a device reopens there, unless this computer or a new
+/// window was asked for, or the device is no longer saved.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_reopens_on_the_device_it_switched_to() {
+    use cagents::device::{placement, scoped_window_slot};
+    use std::os::unix::fs::PermissionsExt as _;
+    const CHILD: &str = "CAGENTS_TEST_WINDOW_FOLLOWS_DEVICE";
+    if std::env::var_os(CHILD).is_none() {
+        let name = thread::current().name().unwrap().to_owned();
+        let directory = tempfile::Builder::new()
+            .prefix("wd-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .env_clear()
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .current_dir(directory.path())
+            .env(CHILD, "1")
+            .env("PATH", "/usr/bin:/bin")
+            // A new window is refused from inside cagents, so a launch that
+            // finds nothing to bring forward ends before it starts a program.
+            .env(
+                cagents::agent_execution::AUTHORITY_ENV,
+                "inert-fixture-role",
+            )
+            .stdin(Stdio::null());
+        for (variable, leaf) in [
+            ("HOME", "home"),
+            ("XDG_RUNTIME_DIR", "runtime"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+        ] {
+            let path = directory.path().join(leaf);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            command.env(variable, path);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed; 0 failed; 0 ignored;"));
+        return;
+    }
+
+    let devices = cagents::device::configuration_path().unwrap();
+    std::fs::create_dir_all(devices.parent().unwrap()).unwrap();
+    std::fs::write(
+        devices,
+        br#"{"devices":[{"name":"fixture-remote","host":"window-fixture.invalid","executable":"cagents"}]}"#,
+    )
+    .unwrap();
+    // The device windows' reconnect screens are up, so a launch that follows
+    // the record finds one, and any other finds nothing.
+    let _screens = [instance::PRIMARY_WINDOW, "work"].map(|slot| {
+        instance::hold_device_reconnect(&scoped_window_slot("fixture-remote", slot))
+            .unwrap()
+            .unwrap()
+    });
+    let refusal = |new_window, slot| {
+        launch_ui(new_window, slot, None, false)
+            .err()
+            .map(|error| error.kind)
+    };
+    let here = Some("permission_denied");
+    assert_eq!(refusal(false, None), here, "nothing was recorded");
+
+    placement::record(instance::PRIMARY_WINDOW, Some("fixture-remote")).unwrap();
+    assert_eq!(refusal(false, None), None);
+    assert_eq!(refusal(false, Some(instance::PRIMARY_WINDOW)), None);
+    assert_eq!(refusal(false, Some("work")), here, "it never switched");
+    placement::record("work", Some("fixture-remote")).unwrap();
+    assert_eq!(refusal(false, Some("work")), None);
+    assert_eq!(refusal(true, None), here, "a new window was asked for");
+
+    placement::record("work", Some("removed-remote")).unwrap();
+    assert_eq!(refusal(false, Some("work")), here, "its device was removed");
+
+    // `--device local`, which this process can't take back.
+    cagents::device::select(Some("local")).unwrap();
+    assert_eq!(refusal(false, None), here, "this computer was asked for");
+    assert_eq!(
+        placement::device(instance::PRIMARY_WINDOW)
+            .unwrap()
+            .as_deref(),
+        Some("fixture-remote"),
+        "the record stays as it was"
+    );
+}
+
 #[test]
 fn readable_channel_list_has_headers_and_a_plain_empty_state() {
     assert_eq!(channel_list_human(&[], 120), "No channels");
