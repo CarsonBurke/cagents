@@ -592,6 +592,18 @@ impl Cagents {
                 .sign_in_notice_action(key, chrome_ui::notice_sign_in_id(entry.id))
                 .into_iter()
                 .collect(),
+            Some(NoticeKey::GitHubMissing(project)) => self
+                .github_remedy(*project)
+                .map(|remedy| {
+                    NoticeAction::new(
+                        remedy,
+                        remedy,
+                        chrome_ui::notice_sign_in_id(entry.id),
+                        Message::SetUpGitHub(*project),
+                    )
+                })
+                .into_iter()
+                .collect(),
             Some(NoticeKey::DiskNearlyFull) if self.offers_finished_worktrees() => {
                 vec![NoticeAction::new(
                     "Open settings",

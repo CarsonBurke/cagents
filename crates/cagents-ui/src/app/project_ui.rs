@@ -2018,6 +2018,7 @@ impl Cagents {
                             | ProjectCommand::Delete
                             | ProjectCommand::PullRequests
                             | ProjectCommand::RepositoryUrl
+                            | ProjectCommand::SetUpGitHub
                     )
                 {
                     return Task::none();
@@ -2034,6 +2035,7 @@ impl Cagents {
                     return Task::none();
                 }
                 match command {
+                    ProjectCommand::SetUpGitHub => return self.set_up_github(project_id),
                     ProjectCommand::PullRequests => {
                         return self.dispatch(Message::Sidebar(
                             SidebarAction::BrowsePullRequests { project_id },
@@ -2219,10 +2221,7 @@ impl Cagents {
                         if let Some(url) = url {
                             return self.open_clicked_link(url);
                         }
-                        self.status = Some(TransientNotice::warning(
-                            Raised::Asked,
-                            "No GitHub repository URL is available yet. Sign in with gh auth login, or wait for the repository to finish loading.",
-                        ));
+                        self.status = Some(self.github_missing_notice(project_id));
                     }
                 }
             }

@@ -22,6 +22,9 @@ pub enum ProjectCommand {
     /// A bot that works in the project.
     NewBot,
     RepositoryUrl,
+    /// Put right what keeps the project from GitHub: sign its CLI in, or get
+    /// one.
+    SetUpGitHub,
     OpenEditor(String),
     /// Queue the worktree's work for the automations that steward it.
     Steward(crate::candidates::steward::Mode),
@@ -101,6 +104,7 @@ fn project_menu_group(command: &ProjectCommand) -> u8 {
         ProjectCommand::Reveal
         | ProjectCommand::OpenEditor(_)
         | ProjectCommand::RepositoryUrl
+        | ProjectCommand::SetUpGitHub
         | ProjectCommand::PullRequest
         | ProjectCommand::PullRequests => 2,
         ProjectCommand::Rename
@@ -123,6 +127,7 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
         ProjectCommand::CopyPath => Icon::CopyPath,
         ProjectCommand::Reveal | ProjectCommand::OpenEditor(_) => Icon::OpenFolder,
         ProjectCommand::RepositoryUrl => Icon::Browser,
+        ProjectCommand::SetUpGitHub => Icon::Terminal,
         ProjectCommand::PullRequest => Icon::Changes,
         ProjectCommand::PullRequests => Icon::PullRequest,
         ProjectCommand::Rename => Icon::Rename,
@@ -257,25 +262,30 @@ pub(super) fn project_menu_commands(
             ProjectCommand::OpenEditor(editor.id.clone()),
         )
     }));
-    if worktree_id.is_none()
-        && let Some(reviews) = menus.pull_requests
-    {
+    // Without GitHub they stay, and say what keeps them from it.
+    let refused = git && matches!(github, GitHubOffer::Refused(_));
+    if worktree_id.is_none() && (menus.pull_requests.is_some() || refused) {
         commands.push((
-            if reviews == 0 {
-                "Pull requests".to_owned()
-            } else {
-                format!("Pull requests, {reviews} to review")
+            match menus.pull_requests {
+                None | Some(0) => "Pull requests".to_owned(),
+                Some(reviews) => format!("Pull requests, {reviews} to review"),
             },
             None,
             ProjectCommand::PullRequests,
         ));
     }
-    if github == GitHubOffer::Ready {
+    if github == GitHubOffer::Ready || refused {
         commands.push((
             "Open repository on GitHub".to_owned(),
             None,
             ProjectCommand::RepositoryUrl,
         ));
+    }
+    if let Some(remedy) = github.remedy(menus.device).filter(|_| git) {
+        // Without a CLI to run, it opens the page to get one from.
+        let icon = (github != GitHubOffer::Refused(GitHubRefusal::SignedOut))
+            .then(|| Icon::Browser.handle());
+        commands.push((remedy, icon, ProjectCommand::SetUpGitHub));
     }
     if menus.unreadable {
         // What the row itself says is all there is left to act on.
@@ -392,7 +402,7 @@ pub(super) fn context_controls_with_display<'a>(
         commands.sort_by_key(|(_, _, command)| project_menu_group(command));
         let mut previous_group = None;
         let mut entries = Vec::new();
-        let mut refused = Vec::new();
+        let mut refused: Vec<(usize, String, String, icon::Handle)> = Vec::new();
         if offers != RowOffers::default() && selection_count == Some(1) {
             // A header without a worktree speaks for its Folder's root.
             let worktree = worktree_id.unwrap_or_else(|| folder_root_of(project_id));
@@ -445,8 +455,10 @@ pub(super) fn context_controls_with_display<'a>(
                 if has_branch && unborn && *command == ProjectCommand::NewWorktreeFromBranch {
                     Some("Commit something first".to_owned())
                 } else {
-                    github.refusal(device.as_deref()).filter(|_| {
-                        has_branch && !known_pull_request && *command == ProjectCommand::PullRequest
+                    github.refusal(device.as_deref()).filter(|_| match command {
+                        ProjectCommand::PullRequest => has_branch && !known_pull_request,
+                        ProjectCommand::PullRequests | ProjectCommand::RepositoryUrl => true,
+                        _ => false,
                     })
                 };
             let item = if detached || refusal.is_some() {
@@ -454,7 +466,13 @@ pub(super) fn context_controls_with_display<'a>(
             } else {
                 Item::Button
             };
-            if let Some(refusal) = refusal {
+            // One right below another that is refused for the same reason
+            // doesn't repeat it.
+            if let Some(refusal) = refusal
+                && !refused
+                    .last()
+                    .is_some_and(|(at, _, said, _)| at + 1 == entries.len() && *said == refusal)
+            {
                 refused.push((entries.len(), label.clone(), refusal, icon.clone()));
             }
             entries.push(item(

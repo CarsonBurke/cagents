@@ -3005,6 +3005,7 @@ impl Cagents {
                 self.pull_request_dictation_dismiss();
                 Task::none()
             }
+            Message::SetUpGitHub(project) => self.set_up_github(project),
             Message::PullRequestReadAgain => self.read_pull_request_project(),
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),
             Message::PullRequestBranchRead { read_id, result } => {
@@ -3053,6 +3054,12 @@ impl Cagents {
                         _ => {
                             let missing = crate::github::CreationRefusal::of(&failure)
                                 == Some(crate::github::CreationRefusal::HeadMissing);
+                            // The form then offers to sign in.
+                            let signed_out = if super::pull_request_cards::signed_out(&failure) {
+                                self.ask_github_again(dialog.project_id)
+                            } else {
+                                Task::none()
+                            };
                             let notice = if published {
                                 super::pull_request_cards::published_not_created_notice(
                                     &dialog.branch,
@@ -3071,7 +3078,10 @@ impl Cagents {
                                 super::pull_request_cards::not_created_notice(&failure)
                             };
                             self.status = Some(notice);
-                            self.restore_pull_request_dialog(dialog, generation)
+                            Task::batch([
+                                signed_out,
+                                self.restore_pull_request_dialog(dialog, generation),
+                            ])
                         }
                     };
                     Task::batch([promoted, shown])
@@ -4480,6 +4490,7 @@ impl Cagents {
         projection_stage!("automation_accounts", self.sync_automation_accounts());
         let form_models = projection_stage!("form_models", self.sync_form_models());
         let installs = projection_stage!("installs", self.sync_installs());
+        let github_sign_in = projection_stage!("github_sign_in", self.sync_github_sign_in());
         let bot_place = projection_stage!("bot_place", self.sync_bot_place());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         let project_page = projection_stage!("project_page", self.sync_project_page());
@@ -4519,6 +4530,7 @@ impl Cagents {
             arrived,
             form_models,
             installs,
+            github_sign_in,
             bot_place,
             project_page,
             start_page,

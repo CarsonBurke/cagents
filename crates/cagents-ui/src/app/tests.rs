@@ -6304,11 +6304,13 @@ fn a_pull_request_form_that_cannot_create_says_why_and_reads_github_again() {
         let retry = |words: &[String]| words.iter().any(|text| text == "Try again");
         assert!(!retry(&words(&app)));
 
-        let signed_out = GitHubAvailability::Unauthenticated;
-        let why = signed_out.label();
+        let failed = GitHubAvailability::Failed {
+            detail: "offline".into(),
+        };
+        let why = failed.label();
         app.repository_load
             .github_availability
-            .insert(project, signed_out);
+            .insert(project, failed);
         assert!(!app.pull_request_submission_allowed());
         let shown = words(&app);
         assert!(shown.iter().any(|text| text == why), "{shown:?}");
@@ -20393,6 +20395,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_ui: device_ui::State::default(),
         device_update_ui: device_update_ui::State::default(),
         device_github: device_github::State::default(),
+        github_sign_in: github_sign_in::State::default(),
         phone_ui: phone_ui::State::default(),
         start_ui: start_ui::State::seen(),
         account_ui: account_ui::Accounts::default(),

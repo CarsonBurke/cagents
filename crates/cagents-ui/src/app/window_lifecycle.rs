@@ -2182,6 +2182,9 @@ impl Cagents {
                 "This project is now {} on GitHub. Cancel, then open Create pull request again. What you wrote is kept.",
                 repository_key.gh_selector()
             ),
+            Some(availability) if availability.needs_setup() => {
+                github_sign_in::guidance(availability)
+            }
             Some(availability) => availability.label().to_owned(),
             None if self.sidebar_model.project(project).is_none() => {
                 device_github::PROJECT_CLOSED.to_owned()

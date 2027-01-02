@@ -205,6 +205,7 @@ fn open_cards<'a>(
                     (
                         Conversation::Session(session.id.as_uuid()),
                         if crate::account::login::is_sign_in(&session.launch)
+                            || crate::github_sign_in::signs_in(&session.launch)
                             || crate::account::install::installs(&session.launch).is_some()
                         {
                             Pane::Errand(provider)

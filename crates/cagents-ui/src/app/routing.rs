@@ -469,6 +469,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::PullRequestDraftChanged(_)
                 | Message::PullRequestRetryConfirmed(_)
                 | Message::PullRequestReadAgain
+                | Message::SetUpGitHub(_)
                 | Message::PullRequestDictate
                 | Message::PullRequestDictationStop
                 | Message::PullRequestDictationDiscard

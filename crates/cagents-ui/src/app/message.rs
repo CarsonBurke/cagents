@@ -856,6 +856,9 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    /// Puts right what keeps this project from GitHub: signs its CLI in, or
+    /// opens the page to get one.
+    SetUpGitHub(ProjectId),
     /// Reads GitHub again for the open dialog, which can't create without it.
     PullRequestReadAgain,
     PullRequestDictate,
