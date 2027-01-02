@@ -3620,6 +3620,7 @@ async fn collected_quota_interleaving(provider: Provider, case: CollectedProbeCa
         }],
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     let known_catalog = catalog(
         if matches!(case, CollectedProbeCase::DelayedPastSlackWithNewerCatalog) {
@@ -4003,7 +4004,8 @@ async fn seed_ticket_account(app: &mut Cagents, id: &AccountId, now: Millis) {
     state.schedule_for_test().succeed(snapshot.observed_at);
     state.usage_for_test().snapshot = Some(*snapshot);
     let provider = state.account.provider;
-    app.account_ui.take_catalog(provider, catalog.unwrap(), now);
+    app.account_ui
+        .take_catalog(provider, *catalog.unwrap(), now);
 }
 
 fn admit_actual_ticket(app: &mut Cagents, id: &AccountId, now: Millis) -> (u64, Request) {
@@ -4176,7 +4178,10 @@ async fn expired_probe_replies_cannot_consume_a_successor_slot() {
             assert!(state.usage().failure.is_none());
             assert!(!state.schedule().in_flight(now));
             assert!(app.account_ui.pending_probe_for_test(&id).is_none());
-            assert_eq!(app.account_ui.catalog(provider), catalog.as_deref());
+            assert_eq!(
+                app.account_ui.catalog(provider),
+                catalog.as_ref().map(|catalog| &catalog.catalog)
+            );
             assert_eq!(app.automatic_account(&current).unwrap().id(), id);
             let queued_ticket = app.account_ui.pending_probe_for_test(&queued).unwrap();
             let settled = probe_reply_effects(&app);
@@ -4546,7 +4551,10 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                     assert_eq!(state.usage().identity, identity);
                     assert!(state.usage().present && state.usage().failure.is_none());
                     assert_eq!(state.schedule().failures(), 0);
-                    assert_eq!(app.account_ui.catalog(provider), catalog.as_deref());
+                    assert_eq!(
+                        app.account_ui.catalog(provider),
+                        catalog.as_ref().map(|catalog| &catalog.catalog)
+                    );
                     assert!(app.account_ui.shown_in_switcher(state));
                     assert!(app.popup_accounts().any(|account| account.id == id));
                     assert_eq!(app.automatic_account(&current).unwrap().id(), id);
@@ -4772,6 +4780,7 @@ fn model_catalog_clock_rollback_preserves_newer_current_observations() {
         }],
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
         let mut state = State::default();
@@ -4816,6 +4825,7 @@ fn model_catalog_clock_rollback_recovers_through_each_admitted_source() {
         models: vec![model(id)],
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     for provider in [Provider::Claude, Provider::Codex] {
         for source in ["loaded", "probe", "live"] {
@@ -4856,7 +4866,7 @@ fn model_catalog_clock_rollback_recovers_through_each_admitted_source() {
                                 "probe after clock rollback",
                                 now,
                             )),
-                            catalog: Some(catalog(now, "current").into()),
+                            catalog: Some(Box::new(catalog(now, "current").into())),
                         },
                         false,
                     ))))
@@ -4935,6 +4945,7 @@ fn listed_models_are_kept_newest_first_and_shared() {
         observed_at,
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     let now = now_ms();
     let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {
@@ -4964,7 +4975,7 @@ fn listed_models_are_kept_newest_first_and_shared() {
         Outcome::Answered {
             identity: None,
             snapshot: Box::new(snapshot.clone()),
-            catalog: Some(catalog(now - 5_000, "probed").into()),
+            catalog: Some(Box::new(catalog(now - 5_000, "probed").into())),
         },
         false,
     ))));
