@@ -826,6 +826,77 @@ fn reset_all_settings_asks_for_confirmation_in_place() {
     );
 }
 
+/// Reset all settings stays neutral until its first press asks, and turns red
+/// only for the press that resets.
+#[test]
+fn reset_all_settings_turns_red_only_when_confirming() {
+    use iced::advanced::{
+        Layout, Renderer as _, layout, mouse, renderer, renderer::Headless, widget::Tree,
+    };
+
+    let size = iced::Size::new(1000u32, 800u32);
+    let limits = iced::Size::new(size.width as f32, size.height as f32);
+    let window = iced::Rectangle::with_size(limits);
+    let sample = |app: &Editor, button_name: &str| -> [u8; 3] {
+        let mut renderer = cagents_ui_kit::ui_controls::accessibility_probe::headless_renderer();
+        let mut view = app.dialog().expect("a dialog is open");
+        let mut tree = Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, limits),
+        );
+        let layout = Layout::new(&node);
+        let nodes = view
+            .as_widget()
+            .a11y_nodes(layout, &tree, mouse::Cursor::Unavailable);
+        let bounds = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .find(|node| {
+                node.label() == Some(button_name) && format!("{:?}", node.role()) == "Button"
+            })
+            .and_then(|node| node.bounds())
+            .unwrap_or_else(|| panic!("missing button {button_name}"));
+        renderer.reset(window);
+        view.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &cosmic::Theme::dark(),
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Unavailable,
+            &window,
+        );
+        let pixels = renderer.screenshot(size, 1.0, iced::Color::BLACK);
+        let x = (bounds.x0 + 4.0) as usize;
+        let y = (bounds.y0 + 4.0) as usize;
+        let index = 4 * (y * size.width as usize + x);
+        pixels[index..index + 3].try_into().unwrap()
+    };
+
+    let mut app = editor();
+    app.settings_open = true;
+    app.settings_category = SettingsCategory::General;
+    app.settings_writable = true;
+
+    let initial = sample(&app, "Reset all settings");
+    assert!(
+        initial[0].abs_diff(initial[1]) < 15 && initial[0].abs_diff(initial[2]) < 15,
+        "initial Reset all settings button should use neutral fill, got {initial:?}"
+    );
+
+    drop(app.update(Message::ResetSettings));
+    assert!(app.settings_reset_confirm);
+    let confirming = sample(&app, "Confirm reset all settings");
+    assert!(
+        confirming[0] > confirming[1] + 40 && confirming[0] > confirming[2] + 40,
+        "confirming button should use destructive red fill, got {confirming:?}"
+    );
+}
+
 /// Execute actual application tasks, including mutation completion and
 /// subsequent snapshot/file refreshes, without a window or network remote.
 fn run_tasks(app: &mut Editor, task: Task<Message>) {

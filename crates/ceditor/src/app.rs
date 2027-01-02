@@ -1886,13 +1886,19 @@ impl Editor {
                         settings_field(
                             "Reset all settings",
                             "Shortcuts too. Open files and tabs stay.",
-                            ui_controls::button::destructive("Reset all settings")
-                                .instead("Confirm reset all settings", self.settings_reset_confirm)
-                                .on_press_maybe(
-                                    self.settings_writable.then_some(Message::ResetSettings),
-                                )
-                                .disabled_reason(SETTINGS_UNWRITABLE)
-                                .into(),
+                            // The first press only asks, so red waits for the
+                            // one that resets.
+                            if self.settings_reset_confirm {
+                                ui_controls::button::destructive("Reset all settings")
+                            } else {
+                                ui_controls::button::secondary("Reset all settings")
+                            }
+                            .instead("Confirm reset all settings", self.settings_reset_confirm)
+                            .on_press_maybe(
+                                self.settings_writable.then_some(Message::ResetSettings),
+                            )
+                            .disabled_reason(SETTINGS_UNWRITABLE)
+                            .into(),
                         ),
                     ],
                 )],

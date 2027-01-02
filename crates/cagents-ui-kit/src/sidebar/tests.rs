@@ -29134,3 +29134,97 @@ fn channel_context_menu_gates_mark_as_read_on_unread_and_offers_new_chat_and_ter
         Some(&SidebarAction::NewChannelTerminal(unread_channel))
     );
 }
+
+#[test]
+fn decision_strip_tooltips_open_beside_the_sidebar() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Vector,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use iced_accessibility::accesskit::Role;
+    use std::time::{Duration, Instant};
+
+    let model = panel_model();
+    let mut state = SidebarState::default();
+    assert!(state.set_decisions(DecisionSummary {
+        pending: 2,
+        needs_refresh: 0,
+        failed: 1,
+    }));
+    let renderer = headless_renderer();
+    let viewport = Rectangle::with_size(Size::new(1000.0, 800.0));
+
+    for (mode, width) in [
+        (SidebarMode::Expanded, DEFAULT_EXPANDED_WIDTH),
+        (SidebarMode::Compact, COMPACT_WIDTH),
+    ] {
+        for button_name in [
+            "Next decision, 2 waiting for you",
+            "Next failed chat, 1 failed",
+        ] {
+            let mut element = view(&model, &state, mode, width, false);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let a11y = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let bounds = a11y
+                .root()
+                .iter()
+                .chain(a11y.children())
+                .find_map(|node| {
+                    let node = node.node();
+                    (node.role() == Role::Button && node.label() == Some(button_name))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("missing button {button_name:?} in {mode:?}"));
+            let point = Point::new(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            let now = Instant::now() + Duration::from_secs(2);
+            for event in [
+                Event::Window(window::Event::Focused),
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                Event::Window(window::Event::RedrawRequested(now)),
+            ] {
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Available(point),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut Vec::new()),
+                    &viewport,
+                );
+            }
+            let mut overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .unwrap_or_else(|| panic!("hovering {button_name:?} in {mode:?} opens its tip"));
+            let tip = overlay
+                .as_overlay_mut()
+                .layout(&renderer, viewport.size())
+                .bounds();
+            assert!(
+                tip.x >= bounds.x1 as f32,
+                "tooltip {tip:?} for {button_name:?} ({mode:?}) should open beside {bounds:?}, not over the row beneath"
+            );
+        }
+    }
+}
