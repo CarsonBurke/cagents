@@ -636,6 +636,11 @@ mod tests {
         ));
         let generation = app.browser_import.generation;
         drop(app.update_browser_import(Action::Finished(generation, Err("Gone".into()))));
+        // It stays to be tried again, and goes with the dialog.
+        drop(app.update_browser_import(Action::LetGo));
+        assert!(app.browser_import.browser.is_some());
+        drop(app.update_browser_import(Action::Cancel));
+        drop(app.update_browser_import(Action::LetGo));
         assert!(app.browser_import.browser.is_none());
     }
 
@@ -1071,6 +1076,16 @@ impl State {
     fn chosen(&self) -> bool {
         matches!(&self.phase, Phase::Finished(outcome) if outcome.chosen)
     }
+    /// Whether nothing is left to do here: the dialog is closed, or says what
+    /// was imported.
+    fn over(&self) -> bool {
+        match &self.phase {
+            Phase::Closed => true,
+            Phase::Finished(outcome) => outcome.imported,
+            _ => false,
+        }
+    }
+
     fn busy(&self) -> bool {
         matches!(
             self.phase,
@@ -1181,8 +1196,16 @@ const ENGINE_WAIT: Duration = Duration::from_millis(200);
 /// How long an import's engine stays once it ended. An import that started the
 /// browser can be over before the browser has found out, within eight seconds,
 /// whether this desktop takes the frames the GPU draws. With no engine left to
-/// ask, it would draw every later page in software.
+/// ask, it would draw every later page in software. One that failed waits with
+/// the dialog, for the browser may start only as what it failed for passes.
 const ENGINE_HELD: Duration = Duration::from_secs(10);
+
+fn let_engine_go_later() -> Task<Message> {
+    cosmic::task::future(async {
+        tokio::time::sleep(ENGINE_HELD).await;
+        message(Action::LetGo)
+    })
+}
 
 /// The sites of every browser profile on this computer, telling `reading` of
 /// each profile, from 1, and how many there are, before it is read.
@@ -1606,10 +1629,6 @@ impl Cagents {
                     }
                     _ => self.acknowledge_browser_import_offer(),
                 }
-                let engine = result
-                    .is_ok()
-                    .then(|| self.browser_import.browser.take())
-                    .flatten();
                 let outcome = match result {
                     Ok(report) => summary(Summary {
                         cancelled: report.cancelled,
@@ -1628,22 +1647,13 @@ impl Cagents {
                 };
                 let imported = outcome.imported;
                 self.end_browser_import(outcome.of_choice());
-                let held = engine.is_some();
-                self.browser_import.browser = engine;
                 return Task::batch([
                     if imported {
                         self.open_imported_tabs_anew(generation)
                     } else {
                         Task::none()
                     },
-                    if held {
-                        cosmic::task::future(async {
-                            tokio::time::sleep(ENGINE_HELD).await;
-                            message(Action::LetGo)
-                        })
-                    } else {
-                        Task::none()
-                    },
+                    let_engine_go_later(),
                 ]);
             }
             Action::Reopened(generation, kept)
@@ -1653,8 +1663,11 @@ impl Cagents {
                     outcome.details.push(kept_tabs(kept));
                 }
             }
-            // An import running now lets it go itself.
-            Action::LetGo if !self.browser_import.busy() => {
+            Action::LetGo if self.browser_import.browser.is_some() => {
+                // The open dialog may import with it yet.
+                if !self.browser_import.over() {
+                    return let_engine_go_later();
+                }
                 if let Some(browser) = self.browser_import.browser.take() {
                     self.begin_browser_teardown(browser);
                 }
@@ -1671,8 +1684,7 @@ impl Cagents {
                 } else {
                     // Opened again before anything was imported, it offers
                     // the same choice.
-                    if matches!(&self.browser_import.phase, Phase::Finished(outcome) if outcome.imported)
-                    {
+                    if self.browser_import.over() {
                         self.browser_import.found.clear();
                     }
                     self.browser_import.phase = Phase::Closed;
@@ -1691,11 +1703,8 @@ impl Cagents {
         Task::none()
     }
 
-    /// Shows how the import ended and lets its engine go.
+    /// Shows how the import ended. Its engine goes later, see [`ENGINE_HELD`].
     fn end_browser_import(&mut self, outcome: Outcome) {
-        if let Some(browser) = self.browser_import.browser.take() {
-            self.begin_browser_teardown(browser);
-        }
         self.browser_import.phase = Phase::Finished(outcome);
     }
 
