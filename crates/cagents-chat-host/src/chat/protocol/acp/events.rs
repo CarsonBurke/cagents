@@ -1066,6 +1066,16 @@ impl Acp {
         events: &mut Vec<Event>,
     ) {
         let content = &update["content"];
+        // What an agent added to the reader's message for its model alone isn't
+        // theirs. OpenCode puts the text of an attached file there, after the
+        // call that would have read it.
+        if role == Role::User
+            && let Some(audience) = content["annotations"]["audience"].as_array()
+            && !audience.is_empty()
+            && !audience.iter().any(|reader| reader == "user")
+        {
+            return;
+        }
         // A file the reader sent reads as that file, as an image does, also
         // when the agent was given what it says.
         let file = match content["type"].as_str() {
