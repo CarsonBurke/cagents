@@ -752,6 +752,8 @@ impl SidebarModel {
             steward: self.steward_queue,
             pull_requests: None,
             fold: None,
+            between: (false, false),
+            arranged: false,
         }
     }
 

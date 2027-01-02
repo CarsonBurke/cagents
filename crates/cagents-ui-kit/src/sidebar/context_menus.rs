@@ -168,6 +168,10 @@ pub(super) struct ProjectMenus<'a> {
     /// Whether the project is unfolded, where its row has no chevron to fold
     /// it with.
     pub(super) fold: Option<bool>,
+    /// Whether another project is listed above this one, and below it.
+    pub(super) between: (bool, bool),
+    /// The person arranged the project's channels and worktrees themselves.
+    pub(super) arranged: bool,
 }
 
 /// How many rows Delete in a row's menu deletes, or `None` where it has
@@ -247,13 +251,20 @@ pub(super) fn project_menu_commands(
         }
     } else {
         commands.push(("Rename project".into(), None, ProjectCommand::Rename));
-        commands.push(("Move project up".into(), None, ProjectCommand::MoveUp));
-        commands.push(("Move project down".into(), None, ProjectCommand::MoveDown));
-        commands.push((
-            "Reset sidebar order".into(),
-            None,
-            ProjectCommand::ResetSidebarOrder,
-        ));
+        let (above, below) = menus.between;
+        if above {
+            commands.push(("Move project up".into(), None, ProjectCommand::MoveUp));
+        }
+        if below {
+            commands.push(("Move project down".into(), None, ProjectCommand::MoveDown));
+        }
+        if menus.arranged {
+            commands.push((
+                "Reset this project's order".into(),
+                None,
+                ProjectCommand::ResetSidebarOrder,
+            ));
+        }
     }
     commands.extend(menus.editors.iter().map(|editor| {
         (
@@ -371,6 +382,7 @@ pub(super) fn context_controls_with_display<'a>(
     let known_pull_request = menus.known_pull_request;
     let selected_undeletable = menus.selected_undeletable;
     let unborn = menus.unborn;
+    let (between, arranged) = (menus.between, menus.arranged);
     // A selection's menu only deletes, so one with nothing to delete has none.
     let offers_nothing = selection_count
         .is_none_or(|count| count > 1 && deletion_count(worktree_id, &menus, count).is_none());
@@ -396,6 +408,8 @@ pub(super) fn context_controls_with_display<'a>(
                 steward,
                 pull_requests,
                 fold,
+                between,
+                arranged,
             },
             selection_count,
         );

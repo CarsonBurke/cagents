@@ -10199,6 +10199,56 @@ fn the_main_checkout_offers_no_deletion() {
     assert!(deletes(true, 2));
 }
 
+/// A project moves only past another, and only an order the person made can
+/// be reset.
+#[test]
+fn a_projects_menu_offers_only_the_moves_that_move_it() {
+    let projects: Vec<_> = (1..=3)
+        .map(|id| {
+            let mut entry = project();
+            entry.id = project_id(id);
+            entry
+        })
+        .collect();
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, projects);
+    let state = SidebarState::default();
+    let offered = |model: &SidebarModel| {
+        filtered_projects(model, &state, false)
+            .iter()
+            .map(|listed| {
+                project_menu_commands(
+                    listed.project.id,
+                    None,
+                    true,
+                    GitHubOffer::Absent,
+                    listed.menus,
+                    Some(1),
+                )
+                .into_iter()
+                .map(|(_, _, command)| command)
+                .filter(|command| {
+                    matches!(
+                        command,
+                        ProjectCommand::MoveUp
+                            | ProjectCommand::MoveDown
+                            | ProjectCommand::ResetSidebarOrder
+                    )
+                })
+                .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    use ProjectCommand::{MoveDown, MoveUp, ResetSidebarOrder};
+    assert_eq!(
+        offered(&model),
+        [vec![MoveDown], vec![MoveUp, MoveDown], vec![MoveUp]]
+    );
+    let worktree = crate::workspace_model::NavigationItem::Worktree("/repo/feature".into());
+    model.projects.truncate(1);
+    model.projects[0].navigation_order = vec![worktree];
+    assert_eq!(offered(&model), [vec![ResetSidebarOrder]]);
+}
+
 /// A checkout of a project that could not be read offers only what needs
 /// neither the checkout nor its repository.
 #[test]
@@ -10225,6 +10275,8 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
                 steward: true,
                 pull_requests: None,
                 fold: None,
+                between: (false, false),
+                arranged: false,
             },
             Some(selected),
         )
@@ -10623,6 +10675,8 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 steward: false,
                 pull_requests: None,
                 fold: None,
+                between: (false, false),
+                arranged: false,
             },
             Some(1),
         )
