@@ -9524,6 +9524,25 @@ fn permissions_codex_does_not_name_are_said_to_be_its_own() {
     assert_eq!(says(&runtime), (false, true));
 }
 
+/// A new Mistral Vibe chat is started so that the person's setting to skip
+/// every approval doesn't count, so its permissions aren't said to be Vibe's own.
+#[test]
+fn a_new_vibe_chat_does_not_claim_the_persons_own_vibe_settings() {
+    let (mut runtime, _handle) = furnished_codex(None);
+    runtime.connection = Connection::Draft;
+    runtime.session.launch.provider = Provider::Vibe;
+    let says = |runtime: &Runtime, label: &str| {
+        let laid = lay_out(runtime, 900.0, None, &[]);
+        laid.footer_text.iter().any(|text| text == label)
+    };
+    assert!(says(&runtime, "Mistral Vibe’s default permissions"));
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("bypassPermissions".into());
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .permission_modes = draft_permission_modes(Provider::Vibe);
+    assert!(says(&runtime, "Auto-approve"));
+}
+
 /// One press asks for edits in this chat only, whether or not a turn runs.
 #[test]
 fn allow_edits_takes_one_press_at_any_time() {

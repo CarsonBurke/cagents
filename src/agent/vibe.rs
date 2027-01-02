@@ -3,7 +3,10 @@
 //! `chat::protocol::acp::vibe`).
 use super::{Provider, ProviderAdapter};
 use crate::model::LaunchRecipe;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 /// The environment variable that selects Mistral Vibe's home directory
 /// (configuration, tokens, skills, logs and sessions).
@@ -45,6 +48,17 @@ pub fn vibe_home(launch: &LaunchRecipe, home: &Path) -> PathBuf {
 /// policy of `auto-approve` holds all the same.
 pub const BYPASS_ENV: &str = "VIBE_BYPASS_TOOL_PERMISSIONS";
 const BYPASS_SETTING: &str = "bypass_tool_permissions";
+
+/// Has a Vibe process with this environment go by the approval policy it is
+/// given. Settings that skip every approval would do so in the ones that ask
+/// too. `auto-approve` still asks nothing.
+pub fn hold_approval_policy(
+    environment: &mut BTreeMap<String, String>,
+    unset: &mut BTreeSet<String>,
+) {
+    environment.insert(BYPASS_ENV.into(), "false".into());
+    unset.remove(BYPASS_ENV);
+}
 
 /// Whether the person's own settings in `home` may have Mistral Vibe ask
 /// nothing, whatever approval policy it is started with. A project's and an

@@ -201,7 +201,7 @@ impl Cagents {
             format!(
                 "Default for new {label} chats\n{}",
                 default.map_or_else(
-                    || permission_mode::own(provider),
+                    || permission_mode::unchosen(provider),
                     |mode| permission_mode::label(provider, mode).to_owned()
                 )
             )

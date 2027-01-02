@@ -199,6 +199,16 @@ impl Launch {
                     })
             });
         }
+        if self.provider == Provider::Vibe {
+            // Older daemons left the person's settings to skip approvals.
+            return confirmed.ok().zip(self.terminal_recipe()).is_some_and(
+                |(mut legacy, resume)| {
+                    legacy.environment = resume.environment;
+                    legacy.unset_environment = resume.unset_environment;
+                    legacy == *recipe
+                },
+            );
+        }
         if self.provider != Provider::Muse {
             return false;
         }
@@ -368,6 +378,13 @@ pub fn apply_terminal_permission_mode(
     } else if provider == Provider::Antigravity {
         apply_antigravity_terminal_permission_mode(recipe, mode)?;
     } else if let Some(acp) = provider.acp() {
+        if provider == Provider::Vibe {
+            // As in the chat, whether or not it has said its mode yet.
+            crate::agent::vibe::hold_approval_policy(
+                &mut recipe.environment,
+                &mut recipe.unset_environment,
+            );
+        }
         let confirmed = mode.is_some();
         let Some(mode) = mode.or_else(|| named_acp_permission_mode(recipe, provider, acp)) else {
             return Ok(());
