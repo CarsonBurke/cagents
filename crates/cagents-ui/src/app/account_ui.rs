@@ -932,19 +932,23 @@ impl State {
     }
 
     /// Whether a report that `id` is signed in to another login than it was
-    /// added with still holds. What was last seen stands until the account
-    /// says again who it is.
+    /// added with still holds. It stands until the account says again who it
+    /// is, which a Codex account on an API key doesn't.
     fn login_change_stands(&self, id: &AccountId) -> bool {
-        self.account(id)
-            .filter(|account| self.listed(account))
-            .is_some_and(|account| {
-                account.usage().identity.as_ref().is_none_or(|identity| {
-                    account
-                        .account
-                        .registry_key()
-                        .and_then(|key| self.registry.find(key))
-                        .is_some_and(|registered| registered.conflicts_with(identity))
-                })
+        let Some(account) = self.account(id).filter(|account| self.listed(account)) else {
+            return false;
+        };
+        let named = account
+            .usage()
+            .identity
+            .as_ref()
+            .filter(|identity| identity.email.is_some());
+        account
+            .account
+            .registry_key()
+            .and_then(|key| self.registry.find(key))
+            .is_some_and(|registered| {
+                named.is_none_or(|identity| registered.conflicts_with(identity))
             })
     }
 

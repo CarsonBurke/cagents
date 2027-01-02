@@ -3337,16 +3337,23 @@ impl Cagents {
             .entries
             .iter()
             .filter_map(|entry| match &entry.notice.key {
-                Some(key @ NoticeKey::AccountLogin(id))
-                    if !self.account_ui.login_change_stands(id) =>
-                {
-                    Some(key.clone())
+                Some(NoticeKey::AccountLogin(id)) if !self.account_ui.login_change_stands(id) => {
+                    Some(id.clone())
                 }
                 _ => None,
             })
             .collect();
-        for key in over {
-            self.notices.resolve(key);
+        for id in over {
+            // What another window read can have said so, before this one
+            // read anything. The same login found later is a new change.
+            if self
+                .account_ui
+                .account(&id)
+                .is_some_and(|account| self.account_ui.listed(account))
+            {
+                self.account_ui.login_changes_reported.remove(&id);
+            }
+            self.notices.resolve(NoticeKey::AccountLogin(id));
         }
     }
 

@@ -1516,7 +1516,11 @@ fn linked_logins(
 }
 
 fn signed_in_as(app: &mut Cagents, id: &AccountId, email: &str) -> Message {
-    let ticket = app.account_ui.begin_probe_for_test(id, Trigger::Focus, NOW);
+    signed_in_at(app, id, email, NOW)
+}
+
+fn signed_in_at(app: &mut Cagents, id: &AccountId, email: &str, at: Millis) -> Message {
+    let ticket = app.account_ui.begin_probe_for_test(id, Trigger::Focus, at);
     let refreshed = ticket.refresh_profile();
     Message::AccountUi(Action::ProbeFinished(ticket.answered(
         Outcome::Answered {
@@ -1525,7 +1529,7 @@ fn signed_in_as(app: &mut Cagents, id: &AccountId, email: &str) -> Message {
                 email: Some(email.into()),
                 ..Identity::default()
             }),
-            snapshot: Box::new(UsageSnapshot::state(UsageStatus::Ok, "", NOW)),
+            snapshot: Box::new(UsageSnapshot::state(UsageStatus::Ok, "", at)),
         },
         refreshed,
     )))
@@ -2281,6 +2285,20 @@ fn a_login_change_is_no_longer_reported_once_it_is_dealt_with() {
     };
     assert_eq!(signs_in(&mut app, "work@example.com"), 0);
     assert_eq!(signs_in(&mut app, "personal@example.com"), 1);
+    // An API key in its place names no login, and isn't the account's own.
+    let ticket = app
+        .account_ui
+        .begin_probe_for_test(&id, Trigger::Focus, NOW);
+    let refreshed = ticket.refresh_profile();
+    let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+        Outcome::Answered {
+            catalog: None,
+            identity: Some(Identity::default()),
+            snapshot: Box::new(UsageSnapshot::state(UsageStatus::Unavailable, "", NOW)),
+        },
+        refreshed,
+    ))));
+    assert_eq!(login_changes_noticed(&app), 1);
     // Signed in to its own login again.
     assert_eq!(signs_in(&mut app, "work@example.com"), 0);
 
@@ -2301,6 +2319,39 @@ fn a_login_change_is_no_longer_reported_once_it_is_dealt_with() {
         removed,
     )))));
     assert_eq!(login_changes_noticed(&app), 0);
+}
+
+/// What another window read can be all that says an account has its own login
+/// again. The login it had before is then reported anew once it comes back.
+#[test]
+fn a_login_change_that_comes_back_is_reported_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let (_, id) = linked_logins(&mut app, directory.path(), &["work@example.com"])
+        .pop()
+        .unwrap();
+    let reply = signed_in_as(&mut app, &id, "personal@example.com");
+    let _ = app.update(reply);
+    assert_eq!(login_changes_noticed(&app), 1);
+
+    app.account_ui.restore(vec![Restored {
+        id: id.clone(),
+        present: true,
+        entry: Some(Entry {
+            identity: Some(Identity {
+                email: Some("work@example.com".into()),
+                ..Identity::default()
+            }),
+            snapshot: UsageSnapshot::state(UsageStatus::Ok, "", NOW + 1_000),
+            inventory_observed_at: Some(NOW + 1_000),
+        }),
+    }]);
+    app.resolve_card_notices();
+    assert_eq!(login_changes_noticed(&app), 0);
+
+    let reply = signed_in_at(&mut app, &id, "personal@example.com", NOW + 2_000);
+    let _ = app.update(reply);
+    assert_eq!(login_changes_noticed(&app), 1);
 }
 
 fn login_changes_noticed(app: &Cagents) -> usize {
