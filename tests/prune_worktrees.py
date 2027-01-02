@@ -764,7 +764,8 @@ class PruneWorktreesTest(unittest.TestCase):
         if not Path("/proc").is_dir():
             self.skipTest("/proc is required for live process detection")
         made = {name: self.merged_worktree(name) for name in (
-            "edited", "linked", "reading", "running", "run", "gone")}
+            "edited", "linked", "reading", "running", "run", "gone", "relative", "through", "encodé", "told")}
+        (self.tmp / "link").symlink_to(made["through"].parent)
         (made["running"] / "target").mkdir()
         program = made["running"] / "target/program"
         shutil.copy2(shutil.which("sleep"), program)
@@ -778,10 +779,15 @@ class PruneWorktreesTest(unittest.TestCase):
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE),
             subprocess.Popen([sys.executable, "-c", wait, f"--folder-uri=file://{made['linked']}/src"], cwd="/",
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE),
+            # One that was given other spellings of a path, and one told of it in words.
+            subprocess.Popen([sys.executable, "-c", wait, os.path.relpath(made["relative"] / "README.md", self.tmp),
+                              f"--add-dir={self.tmp / 'link' / 'through'}",
+                              f"--folder-uri={made['encodé'].as_uri()}", f"Look in {made['told']}."], cwd=self.tmp,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE),
             subprocess.Popen([str(program), "600"], cwd="/"),
         ]
         try:
-            for holder in holders[:2]:
+            for holder in holders[:3]:
                 holder.stdout.readline()
             result = run_prune(self.repo, "--apply", "--json", "--min-age-seconds", "0")
         finally:

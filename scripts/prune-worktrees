@@ -15,9 +15,9 @@ A linked worktree is eligible for removal only when ALL of the following hold:
   --keep;
 - no live process of yours has its working directory or a file open inside the
   worktree, runs a program from it or names it among its arguments, as an editor
-  started on it does. A worktree that only a window of cagents shows, with no
-  process at work there, is not seen, and neither is anything on a Mac, which
-  has no /proc;
+  started on it does, also by a relative path, through a link or as a file://
+  URL. A worktree that only a window of cagents shows, with no process at work
+  there, is not seen, and neither is anything on a Mac, which has no /proc;
 - nothing was committed, checked out or created at its root for
   --min-age-seconds (default: 3 hours), so freshly created worktrees are never
   raced;
@@ -73,6 +73,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TextIO
+from urllib.parse import unquote
 
 DEFAULT_MIN_AGE_SECONDS = 3 * 3600
 
@@ -715,11 +716,27 @@ def branch_last_activity(common_dir: Path, branch: str) -> float | None:
 class ProcessUse:
     """What the other live processes use, as far as this user may see."""
 
-    # Their working directories, programs and open files, and every directory
-    # those are in.
+    # Their working directories, programs, open files and the paths they were
+    # given, and every directory those are in.
     paths: frozenset[Path] = frozenset()
     # Their arguments, each ended by a NUL.
     arguments: str = ""
+
+
+# No path is longer, but a prompt given as an argument may be.
+PATH_LIMIT = 4096
+
+
+def argument_paths(arguments: list[str], directory: str) -> Iterator[Path]:
+    """What `arguments`, or the values in them, as of --folder-uri=file:///PATH,
+    name as paths to a process that works in `directory`. Most are no paths, and
+    name nothing that is there."""
+    for argument in arguments:
+        for path in {argument, argument.partition("=")[2]}:
+            if path.startswith("file://"):
+                path = unquote(path.removeprefix("file://"), errors="surrogateescape")
+            if 0 < len(path) < PATH_LIMIT and "\0" not in path:
+                yield Path(os.path.realpath(os.path.join(directory, path)))
 
 
 def process_use(proc_root: Path = Path("/proc"), self_pid: int | None = None) -> ProcessUse:
@@ -733,8 +750,10 @@ def process_use(proc_root: Path = Path("/proc"), self_pid: int | None = None) ->
         return ProcessUse()
     for entry in entries:
         # Any of these may end, or be another user's.
+        directory = "/"
         with suppress(OSError):
-            paths.add(Path(os.path.realpath(os.readlink(entry / "cwd"))))
+            directory = os.path.realpath(os.readlink(entry / "cwd"))
+            paths.add(Path(directory))
         with suppress(OSError):
             paths.add(Path(os.readlink(entry / "exe")))
         with suppress(OSError):
@@ -744,16 +763,18 @@ def process_use(proc_root: Path = Path("/proc"), self_pid: int | None = None) ->
                     if target.startswith("/"):  # not a pipe or socket
                         paths.add(Path(target))
         with suppress(OSError):
-            arguments.append(os.fsdecode((entry / "cmdline").read_bytes()) + "\0")
+            command = os.fsdecode((entry / "cmdline").read_bytes()) + "\0"
+            arguments.append(command)
+            paths.update(argument_paths(command.split("\0"), directory))
     return ProcessUse(frozenset(paths.union(*(path.parents for path in paths))), "".join(arguments))
 
 
 def path_is_in_use(worktree: Path, use: ProcessUse) -> bool:
     if worktree in use.paths:
         return True
-    # As an argument, or within one like --folder-uri=file:///PATH, but not as
-    # the beginning of another worktree's name.
-    return re.search(re.escape(str(worktree)) + r"(?![\w.-])", use.arguments) is not None
+    # Within an argument, such as the prompt an agent was started with, but not
+    # as the beginning of another worktree's name. A full stop may end a sentence.
+    return re.search(re.escape(str(worktree)) + r"(?!\.*[\w-])", use.arguments) is not None
 
 
 def worktree_last_activity(
