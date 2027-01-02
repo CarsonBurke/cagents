@@ -669,6 +669,29 @@ impl ScrollSync {
     }
 }
 
+/// Where a strip rests. Kept by its panes, the place still holds once the
+/// viewport or a pane has another width, or panes before it opened or closed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StripPlace {
+    /// The offset at the widths of that moment.
+    pub offset: f32,
+    /// `None` in an empty strip, or where a version that kept only the offset
+    /// saved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<LeadingPane>,
+}
+
+/// The pane at the leading edge of a strip at rest.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LeadingPane {
+    pub card: CardId,
+    /// How much of its width is scrolled past.
+    pub fraction: f32,
+    /// The focused pane, if all of it is in view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<CardId>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
     offset: f32,
@@ -1056,9 +1079,9 @@ impl Workspace {
         self.camera
     }
 
-    /// Where the strip is once nothing moves any more: what to keep of its
-    /// position for [`Self::rest_at`]. [`Camera::offset`] is where this frame
-    /// draws it, which during a slide is a place it only passes.
+    /// Where the strip is once nothing moves any more. [`Camera::offset`] is
+    /// where this frame draws it, which during a slide is a place it only
+    /// passes.
     pub fn resting_offset(&self) -> f32 {
         // While panes close, the strip is longer than it is going to be.
         self.camera
@@ -1076,6 +1099,51 @@ impl Workspace {
         self.camera
             .jump_to(offset.min(self.geometry.max_offset(self.viewport_width)));
         self.refresh_visibility((self.camera.offset() - before).abs() > f32::EPSILON)
+    }
+
+    /// What to keep of [`Self::resting_offset`] for [`Self::rest_at_place`],
+    /// which a strip of other widths can rest at as well.
+    pub fn resting_place(&self) -> StripPlace {
+        let offset = self.resting_offset();
+        // A pane that only rounding leaves at the edge isn't the leading one.
+        let edge = offset + WIDTH_TOLERANCE;
+        let leading = self.geometry.intersecting_range(edge, edge + 1.0).start;
+        StripPlace {
+            offset,
+            pane: self.geometry.card_at(leading).map(|card| LeadingPane {
+                card: card.id,
+                fraction: (offset - card.start) / card.width(),
+                whole: self.focused.filter(|id| self.is_whole_at(*id, offset)),
+            }),
+        }
+    }
+
+    /// Puts the strip to rest at `place`, as [`Self::rest_at`] does: with the
+    /// same pane at its leading edge, and the pane that had the focus whole if
+    /// it was. Returns `false`, having moved nothing, when the leading pane
+    /// has closed.
+    pub fn rest_at_place(&mut self, place: StripPlace) -> bool {
+        let Some(pane) = place.pane else {
+            self.rest_at(place.offset);
+            return true;
+        };
+        let Some(leading) = self.geometry.card(pane.card) else {
+            return false;
+        };
+        let scaled = leading.start + pane.fraction * leading.width();
+        // Where nothing changed, the strip is exactly where it was.
+        let offset = if (scaled - place.offset).abs() < WIDTH_TOLERANCE {
+            place.offset
+        } else {
+            scaled
+        };
+        let offset = offset.min(self.geometry.max_offset(self.viewport_width));
+        let revealed = pane
+            .whole
+            .filter(|id| !self.is_hidden(*id) && !self.is_whole_at(*id, offset))
+            .and_then(|id| self.geometry.rest_offset(id, self.viewport_width, offset));
+        self.rest_at(revealed.unwrap_or(offset));
+        true
     }
 
     pub fn is_animating(&self) -> bool {
@@ -1279,7 +1347,11 @@ impl Workspace {
     /// Whether all of the card is in view once the camera is where it is
     /// heading.
     pub fn rests_in_view(&self, id: CardId) -> bool {
-        let start = self.camera.target();
+        self.is_whole_at(id, self.camera.target())
+    }
+
+    /// Whether all of the card is in view with the camera at `start`.
+    fn is_whole_at(&self, id: CardId, start: f32) -> bool {
         !self.is_hidden(id)
             && self.card_geometry(id).is_some_and(|card| {
                 card.start >= start - WIDTH_TOLERANCE

@@ -503,9 +503,10 @@ determine which models and permissions are available.
   editor they go through your jumps first, and in a browser page through the
   pages. While the window shows workspace slots, they go through an editor's
   jumps only. To send them to a program in a terminal, hold Shift.
-- Each worktree keeps its scroll position, focused pane and open files while you
-  are elsewhere, and its terminals keep running. Each window remembers its own
-  after a restart.
+- Each channel and worktree keeps its scroll position, focused pane and open
+  files while you are elsewhere, and its terminals keep running. It comes back
+  to the same pane if the window or the sidebar has another width by then. Each
+  window remembers its own after a restart.
 - Closing the application checks unsaved editors in every worktree, not only
   the visible one.
 

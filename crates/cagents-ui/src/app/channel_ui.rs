@@ -4242,7 +4242,7 @@ impl Cagents {
             }
             // After the reselection: leaving a scope records its camera
             // against the channel it is leaving, including this one.
-            self.channel_offsets.remove(&id);
+            self.channel_places.remove(&id);
         }
         if !retired {
             return Task::none();

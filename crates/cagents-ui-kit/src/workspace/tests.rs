@@ -3815,3 +3815,91 @@ fn a_sliding_strip_knows_where_it_will_rest() {
         assert_eq!(returned.camera().offset(), resting, "{name}");
     }
 }
+
+/// A strip of `cards` `width` wide, as another visit to it makes it.
+fn returned(cards: Vec<WorkspaceCard>, width: f32) -> Workspace {
+    let mut workspace = Workspace::with_cards(WorkspaceConfig::default(), cards).unwrap();
+    workspace.resize_viewport(width);
+    workspace
+}
+
+/// A strip left resting on a pane rests on it again, whole, whatever became
+/// of the widths and of the panes before it.
+#[test]
+fn a_kept_place_follows_its_pane() {
+    let mut workspace = workspace_with_widths(&[CardWidth::Fraction(0.5); 6], 1_000.0);
+    let ids: Vec<_> = workspace.order().collect();
+    workspace.focus(ids[3]).unwrap();
+    workspace.tick(Duration::from_secs(2));
+    assert_eq!(workspace.camera().offset(), 1_000.0);
+    let place = workspace.resting_place();
+    let cards = workspace.cards().to_vec();
+
+    type Change = fn(&mut Vec<WorkspaceCard>);
+    let changes: [(&str, Change); 4] = [
+        ("unchanged", |_| {}),
+        ("a pane opened before", |cards| {
+            cards.insert(1, card(CardWidth::Fraction(0.5)));
+        }),
+        ("a pane closed before", |cards| {
+            cards.remove(0);
+        }),
+        ("a pane opened between", |cards| {
+            cards.insert(3, card(CardWidth::Fraction(0.5)));
+        }),
+    ];
+    for (name, change) in changes {
+        for width in [1_000.0, 700.0, 1_333.0] {
+            let mut cards = cards.clone();
+            change(&mut cards);
+            let mut strip = returned(cards, width);
+            assert!(strip.rest_at_place(place), "{name}, {width}");
+            assert!(!strip.is_animating(), "{name}, {width}");
+            assert!(strip.rests_in_view(ids[3]), "{name}, {width}");
+            if name != "a pane opened between" {
+                let start = strip.card_geometry(ids[2]).unwrap().start;
+                assert!(
+                    (strip.camera().offset() - start).abs() < 0.5,
+                    "{name}, {width}"
+                );
+            }
+        }
+    }
+
+    // The pane it rested on closed: the caller goes to the focused one.
+    let mut strip = returned(
+        cards.into_iter().filter(|card| card.id != ids[2]).collect(),
+        1_000.0,
+    );
+    assert!(!strip.rest_at_place(place));
+}
+
+/// A strip scrolled to somewhere within a pane, away from the focused one,
+/// stays there: exactly where nothing changed, and as far into the pane where
+/// it has another width.
+#[test]
+fn a_kept_place_within_a_pane_stays_within_it() {
+    let mut workspace = workspace_with_widths(&[CardWidth::Fraction(0.7); 5], 1_000.0);
+    let ids: Vec<_> = workspace.order().collect();
+    workspace.focus(ids[0]).unwrap();
+    workspace.tick(Duration::from_secs(2));
+    workspace.native_scroll(1_737.5, 1_000.0);
+    let place = workspace.resting_place();
+    assert_eq!(place.pane.unwrap().whole, None);
+
+    let mut strip = returned(workspace.cards().to_vec(), 1_000.0);
+    assert!(strip.rest_at_place(place));
+    assert_eq!(strip.camera().offset(), 1_737.5);
+
+    let mut strip = returned(workspace.cards().to_vec(), 2_000.0);
+    assert!(strip.rest_at_place(place));
+    let within = strip.card_geometry(ids[2]).unwrap();
+    let fraction = (strip.camera().offset() - within.start) / within.width();
+    assert!((fraction - 337.5 / 700.0).abs() < 0.001, "{fraction}");
+
+    // All an earlier version saved is the offset.
+    let saved: StripPlace = serde_json::from_str(r#"{"offset":1200.0}"#).unwrap();
+    let mut strip = returned(workspace.cards().to_vec(), 1_000.0);
+    assert!(strip.rest_at_place(saved));
+    assert_eq!(strip.camera().offset(), 1_200.0);
+}

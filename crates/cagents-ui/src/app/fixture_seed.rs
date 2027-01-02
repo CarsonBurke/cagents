@@ -279,6 +279,10 @@ pub(crate) fn seed_store(
         put_away: Vec::new(),
         frame: Default::default(),
         slots_offset: None,
+        // The fixture's places are in pixels.
+        worktree_places: HashMap::new(),
+        channel_places: HashMap::new(),
+        slots_place: None,
         unknown: None,
     };
     store

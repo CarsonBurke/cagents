@@ -980,7 +980,7 @@ fn a_channel_with_one_tab_is_at_rest_on_every_visit() {
             assert_eq!(app.workspace.focused(), Some(beside));
             assert!(!app.workspace.is_animating(), "{visit}");
             if visit == "first" {
-                app.channel_offsets.clear();
+                app.channel_places.clear();
             }
             press_row(&mut app, tokens);
             assert_eq!(app.workspace.focused(), Some(kept));

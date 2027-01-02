@@ -1540,11 +1540,11 @@ impl Cagents {
         if !own_strip {
             // Nothing of the strip's camera belongs to the scope.
         } else if let Some(id) = self.durable.active_channel {
-            self.channel_offsets
-                .insert(id, self.workspace.resting_offset());
+            self.channel_places
+                .insert(id, self.workspace.resting_place());
         } else if let Some(path) = &self.active_workspace {
-            self.worktree_offsets
-                .insert(path.clone(), self.workspace.resting_offset());
+            self.worktree_places
+                .insert(path.clone(), self.workspace.resting_place());
             if let Some(focused) = focused {
                 self.worktree_focus.insert(path.clone(), focused);
             } else {
@@ -1867,9 +1867,9 @@ impl Cagents {
             .find(|channel| channel.id == id)
             .and_then(|channel| channel.focused);
         let scoped = scope_descriptor(&self.durable, &path, &[], &self.worktree_owners, focused);
-        let offset = self.channel_offsets.get(&id).copied();
+        let place = self.channel_places.get(&id).copied();
         self.read_only_history_workspace = None;
-        let scope = self.install_workspace_scope(scoped, path, offset, change);
+        let scope = self.install_workspace_scope(scoped, path, place, change);
         if promoted {
             self.persist();
         }
@@ -3276,8 +3276,8 @@ impl Cagents {
             // Repository discovery can promote an unregistered launch directory
             // into its parent root. Carry its camera/focus into that same scope.
             let key = if promoted { &path } else { previous };
-            self.worktree_offsets
-                .insert(key.clone(), self.workspace.resting_offset());
+            self.worktree_places
+                .insert(key.clone(), self.workspace.resting_place());
             if let Some(focused) = self.remembered_focus() {
                 self.worktree_focus.insert(key.clone(), focused);
             } else {
@@ -3319,8 +3319,8 @@ impl Cagents {
             .cards
             .iter()
             .any(|card| matches!(card.kind, CardKind::Terminal(_) | CardKind::Chat(_)));
-        let offset = self.worktree_offsets.get(&path).copied();
-        let scope = self.install_workspace_scope(scoped, path.clone(), offset, change);
+        let place = self.worktree_places.get(&path).copied();
+        let scope = self.install_workspace_scope(scoped, path.clone(), place, change);
         let terminal = if create_if_empty && !has_terminal {
             self.ensure_default_pane()
         } else {
@@ -3336,7 +3336,7 @@ impl Cagents {
         &mut self,
         scoped: WorkspaceState,
         path: PathBuf,
-        offset: Option<f32>,
+        place: Option<StripPlace>,
         change: DurableChange,
     ) -> Task<Message> {
         self.active_workspace = Some(path);
@@ -3359,15 +3359,15 @@ impl Cagents {
         let strip = Self::rebuild_workspace(&scoped);
         self.input_focus.awaiting_pane =
             (strip.focused().is_none() && self.shows_unasked().is_none()).then(Instant::now);
-        self.install_strip(strip, offset, change)
+        self.install_strip(strip, place, change)
     }
 
-    /// Replaces the strip with `strip`, scrolled to `offset` or else to its
+    /// Replaces the strip with `strip`, resting at `place` or else at its
     /// focused pane, and tells every pane whether it is now on screen.
     pub(super) fn install_strip(
         &mut self,
         strip: Workspace,
-        offset: Option<f32>,
+        place: Option<StripPlace>,
         change: DurableChange,
     ) -> Task<Message> {
         let width = self.workspace.viewport_width();
@@ -3387,12 +3387,13 @@ impl Cagents {
         self.workspace.resize_viewport(width);
         self.rehide_closing_panes();
         // Focus selects the initial position only on the first visit. Returning
-        // to a strip restores where it rested, unless this window explicitly
-        // switched here and the saved offset leaves the focused pane unmounted
-        // (offscreen), where it cannot take keyboard focus.
+        // to a strip restores where it rested, unless the pane there has closed,
+        // or this window explicitly switched here and the focused pane would be
+        // unmounted (offscreen), where it cannot take keyboard focus.
         let revealed = self.workspace.camera().target();
-        let offset = offset.unwrap_or(revealed);
-        self.workspace.rest_at(offset);
+        if !place.is_some_and(|place| self.workspace.rest_at_place(place)) {
+            self.workspace.rest_at(revealed);
+        }
         if self.shows_unasked().is_none()
             && let Some(focused) = self.workspace.focused()
             && !self
@@ -3449,13 +3450,17 @@ impl Cagents {
         Task::batch([viewport, residency, source_control, returns_to_remove])
     }
 
-    /// Shows the strip this update installed at rest. Nothing of it was drawn
+    /// Whether the strip goes straight to where it is heading rather than
+    /// slide there. Nothing of a strip `installed` by this update was drawn
     /// before, so what else the update did there, such as going to a pane
-    /// chosen in the sidebar, has nowhere to slide from.
-    pub(super) fn rest_new_strip(&mut self) -> Task<Message> {
-        if !self.workspace.is_animating() {
-            return Task::none();
-        }
+    /// chosen in the sidebar, has nowhere to slide from. With `reduced_motion`
+    /// nothing slides.
+    pub(super) fn strip_rests_at_once(&self, installed: bool, reduced_motion: bool) -> bool {
+        (installed || reduced_motion) && self.workspace.is_animating()
+    }
+
+    /// Ends whatever slides in the strip, with its panes where they belong.
+    pub(super) fn rest_strip(&mut self) -> Task<Message> {
         let resting = self.workspace.resting_offset();
         let update = self.workspace.rest_at(resting);
         self.apply_viewport(update, true, DurableChange::None)

@@ -600,7 +600,7 @@ fn sidebar_disclosures_restore_after_initial_source_control_binding() {
         serde_json::to_value(restored.sidebar_state.saved_view()).unwrap(),
         sidebar
     );
-    assert_eq!(restored.worktree_offsets[&root], 137.0);
+    assert_eq!(restored.worktree_places[&root].offset, 137.0);
     assert_eq!(restored.workspace.camera().offset(), 137.0);
     assert_eq!(restored.workspace.focused(), Some(card.id));
 }
