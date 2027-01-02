@@ -15753,7 +15753,7 @@ fn the_bots_heading_marks_a_place_that_has_no_row() {
     // So it does for one that a filter leaves out.
     let asks = SidebarBot {
         id: uuid::Uuid::from_u128(21),
-        end: Some(crate::bot::End::WaitsForInput),
+        end: Some(crate::bot::End::Asks(AttentionState::Waiting)),
         ..bot(false)
     };
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
@@ -26964,6 +26964,41 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
     }
 }
 
+/// The folder cagents makes for a bot is called by its ID, which tells no one
+/// whose it is.
+#[test]
+fn a_pane_in_a_bots_own_folder_names_the_bot() {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let id = uuid::Uuid::from_u128(0x7065_726d);
+    let [chat, plain] = [211, 212].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let folder = cagents::automations::bot_workspace_dir(Path::new("/data"), id);
+    let durable = pane_workspace(&[(chat, folder.as_path()), (plain, Path::new("/srv/notes"))]);
+    let mut state = expanded_worktree_state();
+    refresh_attention(&mut state, &mut model, &durable);
+    let places = |model: &SidebarModel| {
+        let rows = model.other_folders.iter();
+        rows.map(|row| row.place(None).map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(places(&model)[0], Some(id.to_string()));
+
+    // The list of bots may come later, and a bot may get another name.
+    for name in ["Reviewer", "Permission reviewer"] {
+        model.set_bots(vec![SidebarBot {
+            id,
+            name: name.into(),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            places(&model),
+            [Some(name.to_owned()), Some("notes".into())]
+        );
+    }
+    // A chat that goes by its bot doesn't say it twice.
+    model.set_panes(&state, &[None], |_| Some("Permission reviewer".into()));
+    assert_eq!(places(&model), [None, Some("notes".into())]);
+}
+
 #[test]
 fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
@@ -26976,7 +27011,6 @@ fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
             name: "WhatsApp Bot".into(),
             pinned: true,
             enabled: true,
-            working: false,
             warning: None,
             trigger_summary: "Trigger: wacli-ai".into(),
             ..Default::default()
@@ -26987,8 +27021,7 @@ fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
             name: "Nightly Triage".into(),
             pinned: false,
             enabled: true,
-            working: false,
-            end: Some(crate::bot::End::WaitsForInput),
+            end: Some(crate::bot::End::Asks(AttentionState::Waiting)),
             warning: None,
             trigger_summary: "Daily at 09:00".into(),
             ..Default::default()
@@ -27096,7 +27129,6 @@ fn a_bot_whose_last_run_failed_is_marked_as_a_failed_agent_is() {
         name: "Nightly Triage".into(),
         pinned: true,
         enabled: true,
-        working: false,
         warning: None,
         trigger_summary: "Daily at 09:00".into(),
         ..Default::default()
@@ -27125,9 +27157,9 @@ fn a_paused_bot_is_marked_only_for_what_there_is_to_see() {
     bot.notice = Some("Scheduled run skipped".into());
     assert_eq!(news(&bot), Some(News::Unread));
     // Not over the work it is at, which its row opens.
-    bot.working = true;
+    bot.doing = Some(crate::bot::Doing::Working);
     assert_eq!(news(&bot), None);
-    bot.working = false;
+    bot.doing = None;
 
     bot.warning = Some(BotWarning {
         reason: "Its project was closed.".into(),
@@ -27138,15 +27170,15 @@ fn a_paused_bot_is_marked_only_for_what_there_is_to_see() {
         assert_eq!(news(&bot), Some(News::Warning), "{:?}", bot.notice);
     }
     // A run started by hand since then asks something.
-    bot.end = Some(End::WaitsForInput);
+    bot.end = Some(End::Asks(AttentionState::Waiting));
     assert_eq!(news(&bot), Some(News::Agent(AttentionState::Waiting)));
 }
 
 /// A chat in a bot's place marks its row as a chat's own is marked: work under
-/// way comes before what is new, and its name says either.
+/// way comes before what is new, and that before what was left running.
 #[test]
 fn a_bots_row_marks_a_chat_nobody_has_read() {
-    use crate::bot::End;
+    use crate::bot::{Doing, End};
     use rail::News;
     let mut bot = SidebarBot {
         id: uuid::Uuid::from_u128(32),
@@ -27176,17 +27208,69 @@ fn a_bots_row_marks_a_chat_nobody_has_read() {
     let named = |rest: &str| format!("Triage · ~/project · Finished{rest}");
     assert_eq!(row(&bot), (Some(News::Unread), named(" · Unread")));
     assert!(!bot.needs_attention());
-    bot.working = true;
-    assert_eq!(row(&bot), (None, named(" · Running")));
-    bot.end = Some(End::WaitsForInput);
-    bot.working = false;
+    bot.doing = Some(Doing::Background);
+    assert_eq!(row(&bot).0, Some(News::Unread));
+    bot.doing = Some(Doing::Working);
+    assert_eq!(row(&bot), (None, named("")));
+    bot.doing = None;
+    bot.end = Some(End::Asks(AttentionState::Question));
     assert_eq!(
         row(&bot),
-        (
-            Some(News::Agent(AttentionState::Waiting)),
-            named(" · Waiting for input")
-        )
+        (Some(News::Agent(AttentionState::Question)), named(""))
     );
+}
+
+/// What goes on by itself is marked as a chat that does the same is, in the
+/// row and the rail, and is nothing to look at.
+#[test]
+fn what_a_bot_does_by_itself_is_marked_and_not_counted() {
+    use crate::bot::{Doing, End};
+    use rail::{Activity, Badges, News};
+    for (doing, badges, glance) in [
+        (
+            Doing::Working,
+            Badges::state(Some(AttentionState::Working)),
+            true,
+        ),
+        (
+            Doing::Background,
+            Badges::state(Some(AttentionState::Background)),
+            true,
+        ),
+        (
+            Doing::AwaitingUsage,
+            Badges::state(Some(AttentionState::UsageWait)),
+            false,
+        ),
+        (
+            Doing::Held,
+            Badges {
+                news: None,
+                activity: Some(Activity::Held),
+            },
+            false,
+        ),
+    ] {
+        for end in [None, Some(End::Off)] {
+            let mut bot = SidebarBot {
+                end,
+                doing: Some(doing),
+                ..SidebarBot::default()
+            };
+            assert_eq!(bots::bot_rail_badges(&bot), badges, "{doing:?} {end:?}");
+            assert_eq!(bots::worth_a_glance(&bot), glance, "{doing:?} {end:?}");
+            assert!(!bot.needs_attention());
+            assert_eq!(bots::folded_need(&[&bot]), None, "{doing:?} {end:?}");
+            assert_eq!(bots::folded_news(&[&bot], Badges::default()), None);
+            // A problem is marked before what goes on.
+            bot.warning = Some(BotWarning {
+                reason: "Last run failed".into(),
+                failed: true,
+            });
+            let failed = bots::bot_rail_badges(&bot).news;
+            assert_eq!(failed, Some(News::Agent(AttentionState::Failed)));
+        }
+    }
 }
 
 /// Each row says what its bot needs, so the heading does only while they are
@@ -27197,20 +27281,20 @@ fn the_bots_heading_marks_only_what_no_row_beneath_it_says() {
     use crate::bot::End;
     use rail::News;
     let bot = |end, failed: Option<bool>| SidebarBot {
-        end: Some(end),
+        end,
         warning: failed.map(|failed| BotWarning {
             reason: "Last run failed".into(),
             failed,
         }),
         ..SidebarBot::default()
     };
-    let failed = bot(End::Failed, Some(true));
-    let waits = bot(End::WaitsForInput, None);
+    let failed = bot(None, Some(true));
+    let waits = bot(Some(End::Asks(AttentionState::Waiting)), None);
     let paused_by_cagents = SidebarBot {
         notice: Some("Automation paused".into()),
-        ..bot(End::Paused, Some(false))
+        ..bot(Some(End::Paused), Some(false))
     };
-    let paused_by_the_person = bot(End::Off, None);
+    let paused_by_the_person = bot(Some(End::Off), None);
 
     let all = [waits, paused_by_cagents, failed];
     let listed: Vec<_> = all.iter().collect();
@@ -27303,8 +27387,14 @@ fn what_leads_to_the_other_bots_says_how_many_need_a_look() {
     };
     let state = SidebarState::default();
     let quiet = [bot(1, true, None), bot(2, false, None)];
-    let pinned_asks = [bot(1, true, Some(End::WaitsForInput)), bot(2, false, None)];
-    let other_asks = [bot(1, true, None), bot(2, false, Some(End::WaitsForInput))];
+    let pinned_asks = [
+        bot(1, true, Some(End::Asks(AttentionState::Waiting))),
+        bot(2, false, None),
+    ];
+    let other_asks = [
+        bot(1, true, None),
+        bot(2, false, Some(End::Asks(AttentionState::Waiting))),
+    ];
     for (mode, says) in [
         (
             SidebarMode::Expanded,
@@ -27345,7 +27435,6 @@ fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
             name: "WhatsApp Bot".into(),
             pinned: true,
             enabled: true,
-            working: false,
             warning: None,
             trigger_summary: "Trigger: wacli-ai".into(),
             ..Default::default()
@@ -27356,7 +27445,6 @@ fn normal_sidebar_search_filters_bots_and_hides_section_when_zero_match() {
             name: "Nightly Triage".into(),
             pinned: false,
             enabled: true,
-            working: false,
             warning: None,
             trigger_summary: "Daily at 09:00".into(),
             ..Default::default()
@@ -27467,15 +27555,20 @@ fn a_bots_row_says_how_it_stands_and_the_filter_finds_that() {
         id: uuid::Uuid::from_u128(id),
         name: name.into(),
         enabled: true,
-        end: Some(end),
+        end,
         states: vec![state.into()],
         ..SidebarBot::default()
     };
     let (model, mut state) = bot_mode(
         vec![
-            bot(41, "Issue triage", End::Failed, "Failed"),
-            bot(42, "Test runner", End::WaitsForInput, "Waiting for input"),
-            bot(44, "Release notes", End::Off, "Off"),
+            bot(41, "Issue triage", None, "Failed"),
+            bot(
+                42,
+                "Test runner",
+                Some(End::Asks(AttentionState::Waiting)),
+                "Waiting for your input",
+            ),
+            bot(44, "Release notes", Some(End::Off), "Off"),
             paused_bot(),
         ],
         BotList {
@@ -27489,8 +27582,12 @@ fn a_bots_row_says_how_it_stands_and_the_filter_finds_that() {
         },
     );
     let texts = bot_mode_texts(&model, &state);
-    for text in ["Failed", "Waiting", "Off", "Paused", "Waiting for approval"] {
+    for text in ["Off", "Paused", "Waiting for approval"] {
         assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+    // A mark says the rest, in the same way as in a chat's row.
+    for text in ["Failed", "Waiting"] {
+        assert!(!texts.iter().any(|t| t == text), "{text}: {texts:?}");
     }
 
     state.apply(&SidebarAction::Bots(BotsAction::ToggleSearch));
@@ -28046,28 +28143,32 @@ fn bot_row_layout(
 /// it. What the row says at its end stays in sight beside it.
 #[test]
 fn a_bots_pin_stands_before_what_its_row_says() {
-    use crate::bot::End;
+    use crate::bot::{Doing, End};
     let name = "Investigate why switching channels stalls with many agents open";
     let ends = [
         (None, None),
-        (Some(End::Failed), Some("Failed")),
-        (Some(End::WaitsForInput), Some("Waiting")),
-        (Some(End::WaitsItsTurn), Some("Waiting")),
+        (Some(End::Asks(AttentionState::Waiting)), None),
         (Some(End::Paused), Some("Paused")),
         (Some(End::Off), Some("Off")),
     ];
     for (end, says) in ends {
-        for (working, unread) in [(false, false), (true, false), (false, true)] {
+        for (doing, unread) in [
+            (None, false),
+            (Some(Doing::Working), false),
+            (Some(Doing::Background), false),
+            (Some(Doing::Held), false),
+            (None, true),
+        ] {
             let bot = SidebarBot {
                 id: uuid::Uuid::from_u128(41),
                 name: name.into(),
                 end,
-                working,
+                doing,
                 unread,
                 ..SidebarBot::default()
             };
             for width in [200.0, 260.0, 360.0] {
-                let case = format!("{end:?} {working} {unread} at {width}");
+                let case = format!("{end:?} {doing:?} {unread} at {width}");
                 let (texts, controls) = bot_row_layout(&bot, width, true);
                 assert_eq!(texts, bot_row_layout(&bot, width, false).0, "{case}");
                 let pin = bots::pin_focus_id(bot.id);
@@ -28085,7 +28186,7 @@ fn a_bots_pin_stands_before_what_its_row_says() {
                     assert_eq!((first.as_str(), second.as_str()), (says, says), "{case}");
                     assert!((words.x - room.x).abs() < 0.5, "{case}: {words:?} {room:?}");
                     assert!(pin.x + pin.width <= words.x, "{case}: {pin:?} {words:?}");
-                } else if end.is_none() && !working && !unread {
+                } else if end.is_none() && doing.is_none() && !unread {
                     assert!((pin.x + pin.width - width).abs() < 0.5, "{case}: {pin:?}");
                 } else {
                     let mark = width - ROW_GUTTER - f32::from(crate::design::ROW_ICON_SIZE);

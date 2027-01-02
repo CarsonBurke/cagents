@@ -217,7 +217,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
         | Message::ToggleAllInspectors
-        | Message::ToggleInspectorsFrom(_)
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::LeavePaneInspector(_)
@@ -237,6 +236,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::TrustProject { .. }
         | Message::ProjectPage(project_page::Action::Asked(_))
         | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
+        | Message::DeviceDaemonSettings(device_daemon_settings::Action::Retry)
         | Message::DeviceWorktreeCleanup(
             device_worktree_cleanup::Action::Retry
                 | device_worktree_cleanup::Action::CheckOtherComputers
@@ -484,6 +484,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::TrustProject { .. }
                 | Message::ProjectPage(project_page::Action::Asked(_))
                 | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
+                | Message::DeviceDaemonSettings(device_daemon_settings::Action::Retry)
                 | Message::DeviceWorktreeCleanup(
                     device_worktree_cleanup::Action::Retry
                         | device_worktree_cleanup::Action::CheckOtherComputers
@@ -588,7 +589,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             }
             | Message::ToggleContextInspector
             | Message::ToggleAllInspectors
-            | Message::ToggleInspectorsFrom(_)
             | Message::TogglePaneInspector(_)
             | Message::ClosePaneInspector(_)
             | Message::LeavePaneInspector(_)

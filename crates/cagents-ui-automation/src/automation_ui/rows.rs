@@ -32,6 +32,10 @@ impl<T> Tracked<T> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         NEXT.fetch_add(1, Ordering::Relaxed)
     }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.version
+    }
 }
 
 impl<T> From<T> for Tracked<T> {

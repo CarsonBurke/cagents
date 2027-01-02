@@ -1,5 +1,6 @@
 //! Close retains its original shared source through asynchronous cleanup.
 use super::*;
+use crate::chat;
 use crate::workspace_model::{
     removal::{TerminalCleanupAuthority, TerminalRemovalReceipt},
     views::{CapturedTerminalSource, TerminalRemovalBasis},
@@ -9,6 +10,19 @@ use crate::workspace_model::{
 pub(in crate::app) struct RemovalSource {
     scope: Scope,
     change: Change,
+}
+
+impl RemovalSource {
+    /// The conversation it takes out of its view, for a chat's pane.
+    pub(in crate::app) fn chat(&self) -> Option<&chat::Session> {
+        match &self.change {
+            Change::RemoveSource { before, .. } => match &before.kind {
+                CardKind::Chat(session) => Some(session),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 impl Cagents {
@@ -94,7 +108,7 @@ impl Cagents {
             let Some((scope, before)) = expected.as_ref().map(|(scope, pane)| (scope, pane)) else {
                 // An unadmitted saved draft is local text, despite cached
                 // shared membership. Closing it grants no shared authority.
-                return if self.chat_awaiting_admission(card) {
+                return if self.chat_awaiting_admission(card) || self.chat_in_no_view(card) {
                     Ok(None)
                 } else if self.shared_views.attached.contains(&card)
                     || self
@@ -140,6 +154,21 @@ impl Cagents {
                 false
             }
         }
+    }
+
+    /// Whether `card`, which the registry lists nowhere, is a chat of this
+    /// window alone, so closing it takes it out of no view. A window started
+    /// again counts every chat as shared until the registry says otherwise,
+    /// and it never says so of one kept here alone, as those in a bot's place
+    /// are, or of one a bot took out of its channel while the person was in it.
+    /// One that left a view may be on its way to another, which then lists it.
+    fn chat_in_no_view(&self, card: CardId) -> bool {
+        self.card_state(card)
+            .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
+            && !self.registry_may_list(card)
+            && !self.pane_transfer_pending(card)
+            && (self.durable.local_only_cards.contains(&card)
+                || (!self.awaits_new_placement(card) && !self.shared_views_unanswered()))
     }
 
     /// The removal of `before`, which the registry holds in `scope`, as

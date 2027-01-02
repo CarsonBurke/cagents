@@ -1,8 +1,8 @@
 //! Each pane's own inspector, docked on the pane's trailing edge.
 //!
 //! Each pane keeps its own inspector open or closed. The toggle in a pane's
-//! corner answers for all of them unless the setting makes it that pane's
-//! alone; the shortcut has a chord for each.
+//! corner answers for that pane alone; the window header's answers for all of
+//! them, and for the panes opened later. Each has its own chord.
 //! Only how a pane starts looks at the others: one opened beside a pane that
 //! already has its inspector open on the same worktree starts closed, so the
 //! two don't squeeze both panes' content to say one thing.
@@ -576,12 +576,15 @@ impl PaneInspectors {
             let from = self.progress(card, frame);
             let restored = self.restored.remove(&card);
             let pane = self.panes.entry(card).or_default();
-            if pane.chosen && pane.open == open && restored.is_none() {
+            // A deferred inspector docks when asked to as soon as it fits,
+            // without the room to spare it waits for by itself.
+            let same = pane.open == open && !(open && !narrow && pane.narrowed);
+            if pane.chosen && same && restored.is_none() {
                 continue;
             }
             changed = true;
             pane.chosen = true;
-            if pane.open == open {
+            if same {
                 continue;
             }
             pane.open = open;
@@ -1076,30 +1079,6 @@ pub(super) struct ClosedInspectorProps {
     id: widget::Id,
 }
 
-/// What pressing a pane's inspector toggle does, for every pane's alike.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ToggleReach {
-    /// Whether it opens or closes every pane's inspector, not its own alone.
-    every_pane: bool,
-    /// The chord that does the same.
-    shortcut: Option<String>,
-}
-
-impl ToggleReach {
-    pub(super) fn of(settings: &AppSettings) -> Self {
-        let every_pane = settings.inspector_toggle_every_pane;
-        let action = if every_pane {
-            workspace_widget::GlobalShortcut::ToggleAllInspectors
-        } else {
-            workspace_widget::GlobalShortcut::ToggleInspector
-        };
-        Self {
-            every_pane,
-            shortcut: workspace_widget::primary_shortcut(action, &settings.keyboard_shortcuts),
-        }
-    }
-}
-
 /// What pressing the control for every pane's inspector does now.
 pub(super) fn all_inspectors_label(open: bool) -> &'static str {
     if open {
@@ -1131,27 +1110,20 @@ pub(super) fn pane_inspector_toggle_view(
     card: CardId,
     id: widget::Id,
     open: bool,
-    reach: &ToggleReach,
+    shortcut: Option<&str>,
     plan: Option<PlanSign>,
     modal_open: bool,
 ) -> Element<'static, Message> {
     // The tooltip says what a press does; the name stays put while the
     // pressed state says whether the inspector is shown.
-    let (label, name, press) = if reach.every_pane {
-        (
-            all_inspectors_label(open),
-            "Inspectors",
-            Message::ToggleInspectorsFrom(card),
-        )
+    let label = if open {
+        "Hide this pane’s inspector"
     } else {
-        let label = workspace_widget::shortcut_descriptor(
-            workspace_widget::GlobalShortcut::ToggleInspector,
-        )
-        .label;
-        (label, label, Message::TogglePaneInspector(card))
+        "Show this pane’s inspector"
     };
     let progress = plan.as_ref().map(PlanSign::progress);
-    let mut tip = crate::interaction::RichTip::new(label).shortcut_maybe(reach.shortcut.clone());
+    let mut tip =
+        crate::interaction::RichTip::new(label).shortcut_maybe(shortcut.map(str::to_owned));
     if let Some(PlanSign { done, of, step }) = plan {
         tip = tip
             .row(crate::interaction::TipRow::new(
@@ -1164,10 +1136,15 @@ pub(super) fn pane_inspector_toggle_view(
     // selected fill with its glyph in the ink, keeps it while a dialog
     // disables it, and is announced as pressed.
     crate::ui_controls::icon_button(Icon::SplitPanel, tip)
-        .name(name)
+        .name(
+            workspace_widget::shortcut_descriptor(
+                workspace_widget::GlobalShortcut::ToggleInspector,
+            )
+            .label,
+        )
         .pressed(open)
         .progress(progress)
-        .on_press_maybe((!modal_open).then_some(press))
+        .on_press_maybe((!modal_open).then_some(Message::TogglePaneInspector(card)))
         .id(id)
         .into()
 }
@@ -1223,12 +1200,13 @@ pub(super) fn with_closed_pane_inspector_view(
     content: Element<'static, Message>,
     props: &ClosedInspectorProps,
     slot: Option<&slots::SlotCornerProps>,
-    reach: &ToggleReach,
+    shortcut: Option<&str>,
     modal_open: bool,
 ) -> Element<'static, Message> {
     let fade = crate::ui_controls::Fade::new();
     let inset = Padding::ZERO.top(TOGGLE_INSET).right(CORNER_INSET);
-    let toggle = pane_inspector_toggle_view(card, props.id.clone(), false, reach, None, modal_open);
+    let toggle =
+        pane_inspector_toggle_view(card, props.id.clone(), false, shortcut, None, modal_open);
     let content = pane_corner_actions(
         card,
         content,
@@ -1553,12 +1531,13 @@ impl Cagents {
             .filter(|card| self.pane_has_inspector(*card))
     }
 
-    /// Whether any pane in the strip keeps its inspector open, or `None`
-    /// when no pane there has one.
+    /// Whether any pane in the strip shows its inspector, or `None` when no
+    /// pane there has one. One deferred for want of room isn't shown, so the
+    /// control over all of them never offers to hide what nobody sees.
     pub(super) fn strip_inspectors_state(&self) -> Option<bool> {
         let mut panes = self.strip_inspector_panes().peekable();
         panes.peek()?;
-        Some(panes.any(|card| self.pane_inspectors.keeps_open(card)))
+        Some(panes.any(|card| self.pane_inspectors.is_open(card)))
     }
 
     /// Moves keyboard focus out of any closing inspector in `closing` that
@@ -1613,32 +1592,37 @@ impl Cagents {
             .map(cosmic::Action::App)
     }
 
-    /// Closes every pane's inspector if any pane in the strip keeps one open,
-    /// and opens every one otherwise; see [`Self::set_every_inspector`].
+    /// Closes every pane's inspector if any pane in the strip shows one, and
+    /// opens every one otherwise; see [`Self::set_every_inspector`]. Where
+    /// every pane there is too narrow to dock its inspector, the focused one,
+    /// or the first in view beside a focused page, shows its over the content, so the
+    /// press is seen to do something.
     pub(super) fn toggle_all_pane_inspectors(&mut self) -> Task<Message> {
         match self.strip_inspectors_state() {
-            Some(any_open) => self.set_every_inspector(!any_open),
+            Some(true) => self.set_every_inspector(false),
+            Some(false) => {
+                let none_docks = self
+                    .strip_inspector_panes()
+                    .all(|card| self.pane_too_narrow(card));
+                let every = self.set_every_inspector(true);
+                if !none_docks {
+                    return every;
+                }
+                let first = self
+                    .strip_inspector_panes()
+                    .find(|card| self.workspace.rests_in_view(*card))
+                    .or_else(|| self.strip_inspector_panes().next());
+                let over = match self.focused_inspector_pane() {
+                    Some(card) => self.set_pane_inspector_open(card, true),
+                    // The page keeps the keyboard, as nothing covers it.
+                    None => first
+                        .and_then(|card| self.uncover_inspector(card))
+                        .unwrap_or_else(Task::none),
+                };
+                Task::batch([every, over])
+            }
             None => Task::none(),
         }
-    }
-
-    /// Answers the toggle in `card`'s corner where it is every pane's: all of
-    /// them end up as a press leaves this one, whatever each was before. A
-    /// pane too narrow to dock its inspector shows it over its content, as
-    /// it was asked for there.
-    pub(super) fn toggle_inspectors_from(&mut self, card: CardId) -> Task<Message> {
-        let open = !self.pane_inspectors.is_open(card);
-        if !open {
-            return self.set_every_inspector(false);
-        }
-        let narrow = self.pane_too_narrow(card);
-        let every = self.set_every_inspector(true);
-        let own = if narrow {
-            self.set_pane_inspector_open(card, true)
-        } else {
-            Task::none()
-        };
-        Task::batch([every, own, self.lead_with_plan(card, true)])
     }
 
     /// Opens or closes every pane's inspector: those in the strip, those of
@@ -1694,19 +1678,10 @@ impl Cagents {
         }
     }
 
-    /// Whether any pane in the strip keeps its inspector open, for the window
-    /// header's control over all of them. None where no pane there has one,
-    /// or where each pane's own toggle is that control.
-    pub(super) fn header_inspectors_state(&self) -> Option<bool> {
-        (!self.settings.inspector_toggle_every_pane)
-            .then(|| self.strip_inspectors_state())
-            .flatten()
-    }
-
     /// The header's control showing or hiding every pane's inspector, which
-    /// shows whether any is open; see [`Self::header_inspectors_state`].
+    /// shows whether any is open. None while no pane in the strip has one.
     pub(super) fn all_inspectors_control(&self) -> Option<Element<'_, Message>> {
-        let open = self.header_inspectors_state()?;
+        let open = self.strip_inspectors_state()?;
         let label = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::ToggleAllInspectors,
             &self.settings.keyboard_shortcuts,
@@ -1998,6 +1973,14 @@ impl Cagents {
         )
     }
 
+    /// The chord that does as a pane's own inspector toggle does.
+    pub(super) fn pane_inspector_toggle_shortcut(&self) -> Option<String> {
+        workspace_widget::primary_shortcut(
+            workspace_widget::GlobalShortcut::ToggleInspector,
+            &self.settings.keyboard_shortcuts,
+        )
+    }
+
     /// The toggle of the pane's inspector. It is mounted once per pane, so
     /// it keeps its identity, its focus and its tooltip whether it floats
     /// over the pane's content or ends the open inspector's toolbar.
@@ -2010,7 +1993,7 @@ impl Cagents {
             card,
             self.pane_inspector_toggle_id(card),
             open,
-            &ToggleReach::of(&self.settings),
+            self.pane_inspector_toggle_shortcut().as_deref(),
             // Open, it lists the plan itself.
             (!open).then(|| self.plan_sign(card)).flatten(),
             self.modal_is_open(),

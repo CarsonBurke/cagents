@@ -442,7 +442,7 @@ impl Closing {
         output.data["left_running"] = json!(left);
         output.human.push_str(&self.stopped_lines());
         if !left.is_empty() {
-            output.human.push_str("\nleft to their automations:\n");
+            output.human.push_str("\nleft to their bots:\n");
             output.human.push_str(&lines(left));
         }
     }

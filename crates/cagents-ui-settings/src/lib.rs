@@ -15,12 +15,13 @@ pub use form::{
     settings_update,
 };
 pub use pane::{
-    Action, DefaultChoice, DeviceAnswers, DeviceWorktreeCleanup, DictationSettings, FontFocus,
-    FontPicker, FontPickerAction, FontPickerEffect, KeyListener, Listening, OtherComputerCleanup,
-    OtherComputerStatus, OtherComputers, PressedKey, ProjectAnswer, Recording, SettingsContext,
-    Trust, UpdateFace, UpdateSummary, WorktreeCleanup, add_shortcut_button, category_icon,
-    format_wait_hours, key_filter_button, key_listener, project_page, reassign_button,
-    reset_trust_detail, settings_pane, shortcut_button,
+    Action, DaemonSettings, DefaultChoice, DeviceAnswers, DeviceDaemonSettings,
+    DeviceWorktreeCleanup, DictationSettings, FontFocus, FontPicker, FontPickerAction,
+    FontPickerEffect, KeyListener, Listening, OtherComputerCleanup, OtherComputerStatus,
+    OtherComputers, PressedKey, ProjectAnswer, Recording, SettingsContext, Trust, UpdateFace,
+    UpdateSummary, WorktreeCleanup, add_shortcut_button, category_icon, format_wait_hours,
+    key_filter_button, key_listener, project_page, reassign_button, reset_trust_detail,
+    settings_pane, shortcut_button,
 };
 
 cagents::test_binary_setup!();

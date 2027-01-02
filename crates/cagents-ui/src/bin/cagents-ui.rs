@@ -2096,15 +2096,19 @@ impl cosmic::Application for StartupError {
                 .into_iter()
                 .map(|line| cagents_ui_kit::design::body(line).into()),
         );
+        // The text's scrollbar lies at the window's edge, so each part keeps
+        // the side margin itself.
+        let margin = iced::Padding::from([0.0, space::XL]);
         let rows = vec![
-            cagents_ui_kit::design::title(title).into(),
+            cosmic::widget::container(cagents_ui_kit::design::title(title))
+                .padding(margin)
+                .class(cagents_ui_kit::design::transparent())
+                .into(),
             cosmic::widget::scrollable(
                 cosmic::widget::container(
                     cosmic::widget::column::with_children(text).spacing(space::L),
                 )
-                .padding(cagents_ui_kit::design::with_vertical_rail(
-                    iced::Padding::ZERO,
-                )),
+                .padding(margin),
             )
             .id(startup_error_text())
             .width(iced::Length::Fill)
@@ -2121,10 +2125,11 @@ impl cosmic::Application for StartupError {
                     .into(),
             ])
             .spacing(space::S)
+            .padding(margin)
             .into(),
         ];
         cosmic::widget::container(cosmic::widget::column::with_children(rows).spacing(space::L))
-            .padding(space::XL)
+            .padding([space::XL, 0.0])
             .width(iced::Length::Fill)
             .height(iced::Length::Fill)
             .into()

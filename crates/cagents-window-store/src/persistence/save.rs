@@ -103,6 +103,7 @@ impl WindowViewMark {
 /// `isolate_refused_cards` lets the window commit around an open card whose
 /// content storage refuses, as [`save_open_card`] describes; without it, such
 /// a card refuses the whole snapshot.
+#[cfg(test)]
 pub(super) fn save_workspace_transaction(
     transaction: &Transaction<'_>,
     state: &WorkspaceState,
@@ -112,7 +113,33 @@ pub(super) fn save_workspace_transaction(
     prior_changes: bool,
     handoffs: &HashMap<CardId, TerminalId>,
 ) -> Result<WorkspaceCommit> {
+    save_workspace_transaction_cached(
+        transaction,
+        state,
+        base,
+        offered_cards,
+        None,
+        isolate_refused_cards,
+        prior_changes,
+        handoffs,
+    )
+    .map(|(commit, _)| commit)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_workspace_transaction_cached(
+    transaction: &Transaction<'_>,
+    state: &WorkspaceState,
+    base: SnapshotBase<'_>,
+    offered_cards: &mut OfferedCards,
+    settled_metadata: Option<&SettledWorkspaceMetadata>,
+    isolate_refused_cards: bool,
+    prior_changes: bool,
+    handoffs: &HashMap<CardId, TerminalId>,
+) -> Result<(WorkspaceCommit, Option<SettledWorkspaceMetadata>)> {
     validate_workspace(state)?;
+    let data_version = sqlite_data_version(transaction)?;
+    let initial_changes = transaction.total_changes();
     let workspace_id = state.id.to_string();
     let stored = transaction
         .prepare_cached(
@@ -133,6 +160,11 @@ pub(super) fn save_workspace_transaction(
         .map(|(generation, ..)| i64_to_u64(*generation, "stored generation"))
         .transpose()?;
     check_generation("workspace", state.id, base.workspace, actual)?;
+    let prev = settled_metadata.filter(|prev| {
+        prev.data_version == data_version
+            && prev.total_changes == initial_changes
+            && actual == Some(prev.workspace_generation)
+    });
     let stored_existence = stored
         .as_ref()
         .map(|(_, _, existence, _)| from_json("entity existence", existence))
@@ -166,62 +198,96 @@ pub(super) fn save_workspace_transaction(
         None
     };
     let before_navigation = transaction.total_changes();
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:active_worktree"),
-        &to_json(&state.active_worktree)?,
-    )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:worktree_focus"),
-        &ordered_map_json(&state.worktree_focus)?,
-    )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:project_order"),
-        &to_json(&state.project_order)?,
-    )?;
-    set_json_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:{CHANNELS_FIELD}"),
-        &state.channels,
-    )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:{ACTIVE_CHANNEL_FIELD}"),
-        &to_json(&state.active_channel)?,
-    )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:card_scopes"),
-        &ordered_map_json(&state.card_scopes)?,
-    )?;
-    set_json_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:workspace_history"),
-        &state.workspace_history,
-    )?;
-    set_json_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:bot_pages"),
-        &state.bot_pages,
-    )?;
-    set_json_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:bot_runs"),
-        &state.bot_runs,
-    )?;
-    // Written by one release only; nothing reads it any more.
-    transaction
-        .prepare_cached("DELETE FROM metadata WHERE key = ?1")?
-        .execute([format!(
-            "workspace:{workspace_id}:navigation:workspace_visits"
-        )])?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:agent_updates"),
-        &to_json(&state.agent_updates)?,
-    )?;
+    let mut metadata_dirty = prev.is_none();
+    if prev.is_none_or(|prev| prev.active_worktree != state.active_worktree) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:active_worktree"),
+            &to_json(&state.active_worktree)?,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.worktree_focus != state.worktree_focus) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:worktree_focus"),
+            &ordered_map_json(&state.worktree_focus)?,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.project_order != state.project_order) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:project_order"),
+            &to_json(&state.project_order)?,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.channels != state.channels) {
+        metadata_dirty = true;
+        set_json_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:{CHANNELS_FIELD}"),
+            &state.channels,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.active_channel != state.active_channel) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:{ACTIVE_CHANNEL_FIELD}"),
+            &to_json(&state.active_channel)?,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.card_scopes != *state.card_scopes) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:card_scopes"),
+            &ordered_map_json(&state.card_scopes)?,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.workspace_history != state.workspace_history) {
+        metadata_dirty = true;
+        set_json_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:workspace_history"),
+            &state.workspace_history,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.bot_pages != state.bot_pages) {
+        metadata_dirty = true;
+        set_json_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:bot_pages"),
+            &state.bot_pages,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.bot_runs != state.bot_runs) {
+        metadata_dirty = true;
+        set_json_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:bot_runs"),
+            &state.bot_runs,
+        )?;
+    }
+    // Written by one release only; nothing reads it any more. Once cleared on
+    // the first save of a settled connection, it never needs to run again.
+    if prev.is_none() {
+        transaction
+            .prepare_cached("DELETE FROM metadata WHERE key = ?1")?
+            .execute([format!(
+                "workspace:{workspace_id}:navigation:workspace_visits"
+            )])?;
+    }
+    if prev.is_none_or(|prev| prev.agent_updates != state.agent_updates) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:agent_updates"),
+            &to_json(&state.agent_updates)?,
+        )?;
+    }
     let existing = existing_cards(transaction, &workspace_id)?;
     let incoming_ids = state
         .cards
@@ -241,34 +307,53 @@ pub(super) fn save_workspace_transaction(
         })
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>();
+    let same_unrestored = prev.is_some_and(|prev| prev.unrestored == unrestored);
+    if !same_unrestored {
+        metadata_dirty = true;
+    }
     // Only an open chat can come back to show what its provider held.
     let open_chats = state.cards.open_chats();
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
     let before_user_authored = transaction.total_changes();
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_drafts"),
-        folded.drafts.as_ref(),
-        &unrestored,
-    )?;
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_draft_attachments"),
-        folded.attachments.as_ref(),
-        &unrestored,
-    )?;
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
-        folded.deliveries.as_ref(),
-        &unrestored,
-    )?;
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_drafts_sending"),
-        folded.sending.as_ref(),
-        &unrestored,
-    )?;
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_drafts != *folded.drafts) {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_drafts"),
+            folded.drafts.as_ref(),
+            &unrestored,
+        )?;
+    }
+    if !same_unrestored
+        || prev.is_none_or(|prev| prev.chat_draft_attachments != *folded.attachments)
+    {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_draft_attachments"),
+            folded.attachments.as_ref(),
+            &unrestored,
+        )?;
+    }
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_draft_deliveries != *folded.deliveries)
+    {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
+            folded.deliveries.as_ref(),
+            &unrestored,
+        )?;
+    }
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_drafts_sending != *folded.sending) {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_drafts_sending"),
+            folded.sending.as_ref(),
+            &unrestored,
+        )?;
+    }
     let models = state
         .chat_draft_models
         .iter()
@@ -279,12 +364,15 @@ pub(super) fn save_workspace_transaction(
         })
         .map(|(id, model)| (*id, model.clone()))
         .collect::<HashMap<_, _>>();
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_draft_models"),
-        &models,
-        &unrestored,
-    )?;
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_draft_models != models) {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_draft_models"),
+            &models,
+            &unrestored,
+        )?;
+    }
     let waiting = state
         .chat_waiting_messages
         .iter()
@@ -296,153 +384,236 @@ pub(super) fn save_workspace_transaction(
             (!queue.is_empty()).then(|| (*id, StoredWaitingQueue::for_save(queue)))
         })
         .collect::<HashMap<_, _>>();
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_waiting_messages"),
-        &waiting,
-        &unrestored,
-    )?;
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_update_held"),
-        &folded.held,
-        &unrestored,
-    )?;
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_reader_held"),
-        &folded.reader_held,
-        &unrestored,
-    )?;
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_waiting_messages != waiting) {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_waiting_messages"),
+            &waiting,
+            &unrestored,
+        )?;
+    }
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_update_held != folded.held) {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_update_held"),
+            &folded.held,
+            &unrestored,
+        )?;
+    }
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_reader_held != folded.reader_held) {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_reader_held"),
+            &folded.reader_held,
+            &unrestored,
+        )?;
+    }
     let unconfirmed = state
         .chat_unconfirmed
         .iter()
         .filter(|(id, messages)| open_chats.contains_key(*id) && !messages.is_empty())
         .map(|(id, messages)| (*id, messages.clone()))
         .collect::<HashMap<_, _>>();
-    set_chat_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:chat_unconfirmed"),
-        &unconfirmed,
-        &unrestored,
-    )?;
-    set_json_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:recovered_chat_prompts"),
-        &state.recovered_chat_prompts,
-    )?;
-    let mut kept_drafts = state
-        .kept_chat_drafts
-        .iter()
-        .filter(|(id, draft)| !open_chats.contains_key(id) || draft.keeps_queue_at_origin())
-        .map(|(id, draft)| (*id, draft.clone()))
-        .collect::<HashMap<_, _>>();
-    crate::model::KeptChatDraft::retain_recent(&mut kept_drafts, timestamp);
-    let kept_unconfirmed = StoredKeptUnconfirmed::for_save(&kept_drafts);
-    set_map_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:kept_chat_unconfirmed"),
-        &kept_unconfirmed,
-    )?;
-    let kept_drafts: HashMap<_, _> = kept_drafts
-        .into_iter()
-        .map(|(card, draft)| (card, StoredKeptChatDraft::for_save(draft)))
-        .collect();
-    set_map_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:kept_chat_drafts"),
-        &kept_drafts,
-    )?;
-    let unsent_text = unsent_text_key(&workspace_id);
-    // What a newer build wrote stays for it until there is other text to keep.
-    let unread = state.unsent_text.is_empty()
-        && metadata(transaction, &unsent_text)?.is_some_and(|value| {
-            from_json::<crate::model::UnsentText>("workspace unsent text", &value).is_err()
-        });
-    if !unread {
-        set_json_metadata(transaction, &unsent_text, &state.unsent_text)?;
+    if !same_unrestored || prev.is_none_or(|prev| prev.chat_unconfirmed != unconfirmed) {
+        metadata_dirty = true;
+        set_chat_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:chat_unconfirmed"),
+            &unconfirmed,
+            &unrestored,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.recovered_chat_prompts != state.recovered_chat_prompts) {
+        metadata_dirty = true;
+        set_json_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:recovered_chat_prompts"),
+            &state.recovered_chat_prompts,
+        )?;
+    }
+    let (kept_unconfirmed, kept_drafts) = if state.kept_chat_drafts.is_empty()
+        && prev.is_some_and(|prev| {
+            prev.kept_chat_unconfirmed.is_empty() && prev.kept_chat_drafts.is_empty()
+        }) {
+        (HashMap::new(), HashMap::new())
+    } else {
+        let mut kept_drafts = state
+            .kept_chat_drafts
+            .iter()
+            .filter(|(id, draft)| !open_chats.contains_key(id) || draft.keeps_queue_at_origin())
+            .map(|(id, draft)| (*id, draft.clone()))
+            .collect::<HashMap<_, _>>();
+        crate::model::KeptChatDraft::retain_recent(&mut kept_drafts, timestamp);
+        let kept_unconfirmed = StoredKeptUnconfirmed::for_save(&kept_drafts);
+        if prev.is_none_or(|prev| prev.kept_chat_unconfirmed != kept_unconfirmed) {
+            metadata_dirty = true;
+            set_map_metadata(
+                transaction,
+                &format!("workspace:{workspace_id}:navigation:kept_chat_unconfirmed"),
+                &kept_unconfirmed,
+            )?;
+        }
+        let kept_drafts: HashMap<_, _> = kept_drafts
+            .into_iter()
+            .map(|(card, draft)| (card, StoredKeptChatDraft::for_save(draft)))
+            .collect();
+        if prev.is_none_or(|prev| prev.kept_chat_drafts != kept_drafts) {
+            metadata_dirty = true;
+            set_map_metadata(
+                transaction,
+                &format!("workspace:{workspace_id}:navigation:kept_chat_drafts"),
+                &kept_drafts,
+            )?;
+        }
+        (kept_unconfirmed, kept_drafts)
+    };
+    if prev.is_none_or(|prev| prev.unsent_text != state.unsent_text) {
+        metadata_dirty = true;
+        let unsent_text = unsent_text_key(&workspace_id);
+        // What a newer build wrote stays for it until there is other text to keep.
+        let unread = state.unsent_text.is_empty()
+            && metadata(transaction, &unsent_text)?.is_some_and(|value| {
+                from_json::<crate::model::UnsentText>("workspace unsent text", &value).is_err()
+            });
+        if !unread {
+            set_json_metadata(transaction, &unsent_text, &state.unsent_text)?;
+        }
     }
     let mut user_authored_changed = transaction.total_changes() != before_user_authored;
-    set_json_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:stopping_chats"),
-        &state.stopping_chats,
-    )?;
+    if prev.is_none_or(|prev| prev.stopping_chats != state.stopping_chats) {
+        metadata_dirty = true;
+        set_json_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:stopping_chats"),
+            &state.stopping_chats,
+        )?;
+    }
     // Under a key of its own, outside the navigation fields, so nothing that
     // reads or copies those, and no older build, sees another device's
     // channels. A window that shows one device writes nothing.
-    save_device_layouts(transaction, &device_layouts_key(&workspace_id), state)?;
-    set_json_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:pending_chat_close_acknowledgements"),
-        &state.pending_chat_close_acknowledgements,
-    )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:closed_card_devices"),
-        &to_json(&state.closed_card_devices)?,
-    )?;
-    set_map_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:pending_chat_pane_removals"),
-        &state.pending_chat_pane_removals,
-    )?;
-    set_map_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:pending_pane_closes"),
-        &state.pending_pane_closes,
-    )?;
-    set_json_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:releasing_terminals"),
-        &state.releasing_terminals,
-    )?;
-    set_map_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:deferred_pane_removals"),
-        &state.deferred_pane_removals,
-    )?;
-    set_map_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:repository_navigation"),
-        &state.repository_navigation,
-    )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:workspace_model_identity"),
-        &to_json(&state.workspace_model_identity)?,
-    )?;
+    if prev.is_none_or(|prev| prev.device_layouts != state.device_layouts) {
+        metadata_dirty = true;
+        save_device_layouts(transaction, &device_layouts_key(&workspace_id), state)?;
+    }
+    if prev.is_none_or(|prev| {
+        prev.pending_chat_close_acknowledgements != state.pending_chat_close_acknowledgements
+    }) {
+        metadata_dirty = true;
+        set_json_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:pending_chat_close_acknowledgements"),
+            &state.pending_chat_close_acknowledgements,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.closed_card_devices != state.closed_card_devices) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:closed_card_devices"),
+            &to_json(&state.closed_card_devices)?,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.pending_chat_pane_removals != state.pending_chat_pane_removals) {
+        metadata_dirty = true;
+        set_map_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:pending_chat_pane_removals"),
+            &state.pending_chat_pane_removals,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.pending_pane_closes != state.pending_pane_closes) {
+        metadata_dirty = true;
+        set_map_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:pending_pane_closes"),
+            &state.pending_pane_closes,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.releasing_terminals != state.releasing_terminals) {
+        metadata_dirty = true;
+        set_json_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:releasing_terminals"),
+            &state.releasing_terminals,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.deferred_pane_removals != state.deferred_pane_removals) {
+        metadata_dirty = true;
+        set_map_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:deferred_pane_removals"),
+            &state.deferred_pane_removals,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.repository_navigation != state.repository_navigation) {
+        metadata_dirty = true;
+        set_map_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:repository_navigation"),
+            &state.repository_navigation,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.workspace_model_identity != state.workspace_model_identity) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:workspace_model_identity"),
+            &to_json(&state.workspace_model_identity)?,
+        )?;
+    }
 
-    let pending = state
+    let pending: HashMap<CardId, crate::chat::Session> = state
         .pending_chat_admissions
         .iter()
-        .filter(|(id, source)| open_chats.get(*id) == Some(source));
-    set_map_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:pending_chat_admissions"),
-        pending,
-    )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:local_only_cards"),
-        &ordered_set_json(&state.local_only_cards)?,
-    )?;
-    let history_chat_readers = state.history_chat_readers.iter().filter(|(card, reader)| {
-        state.local_only_cards.contains(card)
-            && open_chats
-                .get(*card)
-                .is_some_and(|source| source.id == reader.id())
-    });
-    set_map_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:history_chat_readers"),
-        history_chat_readers,
-    )?;
-    set_metadata(
-        transaction,
-        &format!("workspace:{workspace_id}:navigation:pending_terminal_creations"),
-        &ordered_set_json(&state.pending_terminal_creations)?,
-    )?;
+        .filter(|(id, source)| open_chats.get(*id) == Some(source))
+        .map(|(id, source)| (*id, source.clone()))
+        .collect();
+    if prev.is_none_or(|prev| prev.pending_chat_admissions != pending) {
+        metadata_dirty = true;
+        set_map_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:pending_chat_admissions"),
+            &pending,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.local_only_cards != state.local_only_cards) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:local_only_cards"),
+            &ordered_set_json(&state.local_only_cards)?,
+        )?;
+    }
+    let history_chat_readers: HashMap<CardId, crate::model::SavedHistoryChat> = state
+        .history_chat_readers
+        .iter()
+        .filter(|(card, reader)| {
+            state.local_only_cards.contains(card)
+                && open_chats
+                    .get(*card)
+                    .is_some_and(|source| source.id == reader.id())
+        })
+        .map(|(card, reader)| (*card, reader.clone()))
+        .collect();
+    if prev.is_none_or(|prev| prev.history_chat_readers != history_chat_readers) {
+        metadata_dirty = true;
+        set_map_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:history_chat_readers"),
+            &history_chat_readers,
+        )?;
+    }
+    if prev.is_none_or(|prev| prev.pending_terminal_creations != state.pending_terminal_creations) {
+        metadata_dirty = true;
+        set_metadata(
+            transaction,
+            &format!("workspace:{workspace_id}:navigation:pending_terminal_creations"),
+            &ordered_set_json(&state.pending_terminal_creations)?,
+        )?;
+    }
     let mut changed = prior_changes || before_navigation != transaction.total_changes();
 
     let mut card_generations = BTreeMap::new();
@@ -650,13 +821,59 @@ pub(super) fn save_workspace_transaction(
     }
     let carried_mark_wrote = transaction.total_changes() != before_carried_mark;
     let wrote = workspace_wrote || carried_mark_wrote;
-    Ok(WorkspaceCommit {
-        generation,
-        card_generations,
-        refused,
-        wrote,
-        user_authored_changed,
-    })
+    let next_metadata = metadata_dirty.then(|| SettledWorkspaceMetadata {
+        data_version,
+        total_changes: 0,
+        workspace_generation: generation,
+        active_worktree: state.active_worktree.clone(),
+        worktree_focus: state.worktree_focus.clone(),
+        project_order: state.project_order.clone(),
+        channels: state.channels.clone(),
+        active_channel: state.active_channel,
+        card_scopes: (*state.card_scopes).clone(),
+        workspace_history: state.workspace_history.clone(),
+        bot_pages: state.bot_pages.clone(),
+        bot_runs: state.bot_runs.clone(),
+        agent_updates: state.agent_updates.clone(),
+        unrestored,
+        chat_drafts: folded.drafts.into_owned(),
+        chat_draft_attachments: folded.attachments.into_owned(),
+        chat_draft_deliveries: folded.deliveries.into_owned(),
+        chat_drafts_sending: folded.sending.into_owned(),
+        chat_draft_models: models,
+        chat_waiting_messages: waiting,
+        chat_update_held: folded.held,
+        chat_reader_held: folded.reader_held,
+        chat_unconfirmed: unconfirmed,
+        recovered_chat_prompts: state.recovered_chat_prompts.clone(),
+        kept_chat_unconfirmed: kept_unconfirmed,
+        kept_chat_drafts: kept_drafts,
+        unsent_text: state.unsent_text.clone(),
+        stopping_chats: state.stopping_chats.clone(),
+        device_layouts: state.device_layouts.clone(),
+        pending_chat_close_acknowledgements: state.pending_chat_close_acknowledgements.clone(),
+        closed_card_devices: state.closed_card_devices.clone(),
+        pending_chat_pane_removals: state.pending_chat_pane_removals.clone(),
+        pending_pane_closes: state.pending_pane_closes.clone(),
+        releasing_terminals: state.releasing_terminals.clone(),
+        deferred_pane_removals: state.deferred_pane_removals.clone(),
+        repository_navigation: state.repository_navigation.clone(),
+        workspace_model_identity: state.workspace_model_identity,
+        pending_chat_admissions: pending,
+        local_only_cards: state.local_only_cards.clone(),
+        history_chat_readers,
+        pending_terminal_creations: state.pending_terminal_creations.clone(),
+    });
+    Ok((
+        WorkspaceCommit {
+            generation,
+            card_generations,
+            refused,
+            wrote,
+            user_authored_changed,
+        },
+        next_metadata,
+    ))
 }
 
 /// Stores what the window holds for each chat under `key`, keeping unknown

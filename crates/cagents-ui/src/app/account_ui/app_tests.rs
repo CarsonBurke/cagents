@@ -1749,6 +1749,32 @@ fn a_frame_looks_up_a_running_sign_in_without_scanning_the_cards() {
     );
 }
 
+/// Every update asks whether the accounts changed. One that changes none
+/// leaves them as they were, so nothing derived from them is worked out again.
+#[test]
+fn an_update_that_changes_no_account_works_out_nothing_about_them_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    linked_logins(&mut app, directory.path(), &["work@example.com"]);
+    end_bare_update(&mut app);
+
+    let (revision, scans, homes) = (
+        app.account_ui.revision(),
+        sign_in_scans(),
+        home_resolutions(),
+    );
+    for _ in 0..3 {
+        end_bare_update(&mut app);
+    }
+    assert_eq!(app.account_ui.revision(), revision);
+    assert_eq!(sign_in_scans(), scans, "an update passes over no card");
+    assert_eq!(
+        home_resolutions(),
+        homes,
+        "an update resolves no account's home"
+    );
+}
+
 /// The index follows its terminal: opening the sign-in, its process
 /// ending, a relaunch, and the terminal's close each show from the end of
 /// the update that made them. A failed runtime stops the sign-in at once.
@@ -4656,6 +4682,53 @@ fn an_open_account_choice_is_forecast() {
     let accounts = app.chat_accounts(Provider::Claude, &recipe).unwrap();
     let row = accounts.choices.iter().find(|row| row.id == &id).unwrap();
     assert_eq!(row.outlook(), None);
+}
+
+/// A bot's account menu says what each account has left as a chat's does, as
+/// usage is stated now.
+#[test]
+fn a_bots_accounts_say_what_they_have_left() {
+    let mut app = context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 911);
+    let unread = app.account_ui.add_managed_fixture(Provider::Claude, 912);
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let left = |app: &Cagents, id: &AccountId| {
+        let accounts = app.automation_account_choices();
+        let account = accounts.into_iter().find(|account| account.id == *id);
+        account.unwrap().left
+    };
+    let recipe = recipe_on(&app, &id);
+    let accounts = app.chat_accounts(Provider::Claude, &recipe).unwrap();
+    let row = accounts.choices.iter().find(|row| row.id == &id).unwrap();
+    assert!(row.detail.ends_with("5-hour: 60% left"), "{}", row.detail);
+    assert_eq!(left(&app, &id).as_deref(), Some("5-hour: 60% left"));
+    assert_eq!(left(&app, &unread), None);
+
+    // A week with room says little of an account whose 5 hours are used up.
+    let usage = app.account_ui.account_mut(&id).unwrap().usage_for_test();
+    let snapshot = usage.snapshot.as_mut().unwrap();
+    let resets_at = snapshot.windows[0].resets_at.unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.1,
+        resets_at: Some(resets_at + 5 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    assert_eq!(left(&app, &id).as_deref(), Some("Weekly: 90% left"));
+    let usage = app.account_ui.account_mut(&id).unwrap().usage_for_test();
+    usage.snapshot.as_mut().unwrap().windows[0].used = 1.0;
+    let said = left(&app, &id).unwrap();
+    assert!(
+        said.starts_with("Weekly: 90% left · 5-hour: out until "),
+        "{said}"
+    );
+
+    app.settings.account_usage_display = crate::settings::AccountUsageDisplay::Used;
+    let said = left(&app, &id).unwrap();
+    assert!(said.starts_with("Weekly: 10% used"), "{said}");
 }
 
 fn claude_report(used: f64) -> LiveReport {

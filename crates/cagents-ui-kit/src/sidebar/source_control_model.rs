@@ -280,6 +280,244 @@ fn build_change_tree_indices(
     (tree_index, flat_indices, flat_index)
 }
 
+/// Cached visible indices and [`TreeIndex`] for a change or branch tree when
+/// one or more folders are collapsed, keyed by the exact collapsed set so
+/// steady `view()` frames avoid rescanning the tree and rebuilding the index.
+#[derive(Default)]
+pub(super) struct FilteredTreeCache {
+    entry: std::sync::Mutex<Option<CachedFilteredTree>>,
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone)]
+struct CachedFilteredTree {
+    collapsed: BTreeSet<RepoPath>,
+    indices: Arc<[usize]>,
+    index: Arc<crate::sticky_tree::TreeIndex>,
+}
+
+impl FilteredTreeCache {
+    pub(super) fn get_or_build(
+        &self,
+        collapsed: &BTreeSet<RepoPath>,
+        build: impl FnOnce() -> (Vec<usize>, crate::sticky_tree::TreeIndex),
+    ) -> (Arc<[usize]>, Arc<crate::sticky_tree::TreeIndex>) {
+        let mut guard = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && cached.collapsed == *collapsed
+        {
+            return (Arc::clone(&cached.indices), Arc::clone(&cached.index));
+        }
+        let (indices, index) = build();
+        #[cfg(test)]
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let indices: Arc<[usize]> = indices.into();
+        let index = Arc::new(index);
+        *guard = Some(CachedFilteredTree {
+            collapsed: collapsed.clone(),
+            indices: Arc::clone(&indices),
+            index: Arc::clone(&index),
+        });
+        (indices, index)
+    }
+
+    #[cfg(test)]
+    pub(super) fn builds(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Debug for FilteredTreeCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("FilteredTreeCache").finish()
+    }
+}
+
+impl Clone for FilteredTreeCache {
+    fn clone(&self) -> Self {
+        let cached = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Self {
+            entry: std::sync::Mutex::new(cached),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl PartialEq for FilteredTreeCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for FilteredTreeCache {}
+
+/// O(1) structural fingerprint of a `FileRow` slice.
+///
+/// In production `SourceControlModel::files` is constructed once per snapshot
+/// and `set_file_search` clears [`FilesTreeCache`] explicitly; sampling the
+/// slice pointer, length, and first/middle/last `(path, directory, depth)`
+/// triples keeps steady-state cache hits O(1) even on 50k-file repositories
+/// while invalidating when tests mutate `SourceControlModel.files` in place.
+#[derive(Clone, PartialEq, Eq)]
+struct FileSliceKey {
+    ptr: usize,
+    len: usize,
+    first: Option<(RepoPath, bool, usize)>,
+    middle: Option<(RepoPath, bool, usize)>,
+    last: Option<(RepoPath, bool, usize)>,
+}
+
+impl FileSliceKey {
+    fn sample(row: &FileRow) -> (RepoPath, bool, usize) {
+        (row.path.clone(), row.directory, row.depth)
+    }
+
+    fn matches_row(expected: Option<&(RepoPath, bool, usize)>, row: Option<&FileRow>) -> bool {
+        match (expected, row) {
+            (None, None) => true,
+            (Some((path, directory, depth)), Some(row)) => {
+                *path == row.path && *directory == row.directory && *depth == row.depth
+            }
+            _ => false,
+        }
+    }
+
+    fn of(rows: &[FileRow]) -> Self {
+        Self {
+            ptr: rows.as_ptr() as usize,
+            len: rows.len(),
+            first: rows.first().map(Self::sample),
+            middle: rows.get(rows.len() / 2).map(Self::sample),
+            last: rows.last().map(Self::sample),
+        }
+    }
+
+    fn matches(&self, rows: &[FileRow]) -> bool {
+        self.ptr == rows.as_ptr() as usize
+            && self.len == rows.len()
+            && Self::matches_row(self.first.as_ref(), rows.first())
+            && Self::matches_row(self.middle.as_ref(), rows.get(rows.len() / 2))
+            && Self::matches_row(self.last.as_ref(), rows.last())
+    }
+}
+
+/// Cached visible row indices and [`TreeIndex`] for the Files tree across
+/// frames, keyed by the source slice, mode (flat vs tree), query, and expanded
+/// directories.
+#[derive(Default)]
+pub(super) struct FilesTreeCache {
+    entry: std::sync::Mutex<Option<CachedFilesTree>>,
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone)]
+struct CachedFilesTree {
+    slice: FileSliceKey,
+    flat: bool,
+    all_rows: bool,
+    query: String,
+    expanded: BTreeSet<RepoPath>,
+    indices: Arc<[usize]>,
+    index: Arc<crate::sticky_tree::TreeIndex>,
+}
+
+impl FilesTreeCache {
+    pub(super) fn clear(&self) {
+        *self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(super) fn get_or_build(
+        &self,
+        rows: &[FileRow],
+        flat: bool,
+        all_rows: bool,
+        query: &str,
+        expanded: &BTreeSet<RepoPath>,
+        build: impl FnOnce() -> (Vec<usize>, crate::sticky_tree::TreeIndex),
+    ) -> (Arc<[usize]>, Arc<crate::sticky_tree::TreeIndex>) {
+        let mut guard = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && cached.flat == flat
+            && cached.all_rows == all_rows
+            && cached.slice.matches(rows)
+            && (all_rows || !flat || cached.query == query)
+            && (flat || cached.expanded == *expanded)
+        {
+            return (Arc::clone(&cached.indices), Arc::clone(&cached.index));
+        }
+        let (indices, index) = build();
+        #[cfg(test)]
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let indices: Arc<[usize]> = indices.into();
+        let index = Arc::new(index);
+        *guard = Some(CachedFilesTree {
+            slice: FileSliceKey::of(rows),
+            flat,
+            all_rows,
+            query: if flat && !all_rows {
+                query.to_owned()
+            } else {
+                String::new()
+            },
+            expanded: if flat {
+                BTreeSet::new()
+            } else {
+                expanded.clone()
+            },
+            indices: Arc::clone(&indices),
+            index: Arc::clone(&index),
+        });
+        (indices, index)
+    }
+
+    #[cfg(test)]
+    pub(super) fn builds(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Debug for FilesTreeCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("FilesTreeCache").finish()
+    }
+}
+
+impl Clone for FilesTreeCache {
+    fn clone(&self) -> Self {
+        Self {
+            entry: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            builds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl PartialEq for FilesTreeCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for FilesTreeCache {}
+
 /// One `Changes` group: conflicts, staged, unstaged, or untracked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeGroup {
@@ -289,6 +527,7 @@ pub struct ChangeGroup {
     pub(super) tree_index: crate::sticky_tree::TreeIndex,
     pub(super) flat_indices: Vec<usize>,
     pub(super) flat_index: crate::sticky_tree::TreeIndex,
+    pub(super) filtered_cache: FilteredTreeCache,
     pub(super) path_order: Vec<usize>,
     pub(super) chrome: ChangeGroupChrome,
 }
@@ -338,6 +577,7 @@ impl ChangeGroup {
             tree_index,
             flat_indices,
             flat_index,
+            filtered_cache: FilteredTreeCache::default(),
             path_order,
             chrome,
         }
@@ -635,6 +875,7 @@ pub struct BranchChangesModel {
     pub(super) tree_index: crate::sticky_tree::TreeIndex,
     pub(super) flat_indices: Vec<usize>,
     pub(super) flat_index: crate::sticky_tree::TreeIndex,
+    pub(super) filtered_cache: FilteredTreeCache,
     /// The row count the Branch tab states beside its name.
     pub(super) count_label: Box<str>,
     pub(super) base_label: Box<str>,
@@ -712,6 +953,7 @@ impl BranchChangesModel {
             tree_index,
             flat_indices,
             flat_index,
+            filtered_cache: FilteredTreeCache::default(),
         }
     }
 }
@@ -831,6 +1073,7 @@ pub struct SourceControlModel {
     /// See [`crate::repository::RepositorySnapshot::upstream_others`].
     pub(super) upstream_others: Option<UpstreamOthers>,
     pub files: Vec<FileRow>,
+    pub(super) files_tree_cache: FilesTreeCache,
     pub(super) ignored_directory_errors: BTreeMap<RepoPath, String>,
     pub(super) groups: Vec<ChangeGroup>,
     /// How many distinct paths the change groups hold, as the Changes tab

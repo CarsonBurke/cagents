@@ -53,6 +53,11 @@ pub struct SharedDeviceLoad(Arc<SharedDeviceLoadInner>);
 struct SharedDeviceLoadInner {
     load: RwLock<DeviceLoad>,
     generation: AtomicU64,
+    /// Advances whenever a load update can change `DeviceLoadStatus`'s layout
+    /// width (variant transition or any gauge crossing `CALM_PERCENT` /
+    /// `WARNING_PERCENT`), so a retained status bar relayouts immediately while
+    /// calm steady-state ticks stay zero-rebuild.
+    layout_epoch: AtomicU64,
 }
 
 impl Default for SharedDeviceLoad {
@@ -66,6 +71,7 @@ impl SharedDeviceLoad {
         Self(Arc::new(SharedDeviceLoadInner {
             load: RwLock::new(initial),
             generation: AtomicU64::new(0),
+            layout_epoch: AtomicU64::new(0),
         }))
     }
 
@@ -79,6 +85,14 @@ impl SharedDeviceLoad {
 
     pub fn generation(&self) -> u64 {
         self.0.generation.load(Ordering::Acquire)
+    }
+
+    pub(in crate::app) fn layout_epoch(&self) -> u64 {
+        self.0.layout_epoch.load(Ordering::Acquire)
+    }
+
+    pub(in crate::app) fn same_load(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Updates the stored reading and classifies whether a view rebuild is
@@ -96,8 +110,12 @@ impl SharedDeviceLoad {
         // notice, which the view has to show.
         let stay_live = matches!((&*guard, &next), (DeviceLoad::Live(_), DeviceLoad::Live(_)))
             && disk_fill(&guard) == disk_fill(&next);
+        let layout_changed = !stay_live || gauge_bands(&guard) != gauge_bands(&next);
         *guard = next;
         self.0.generation.fetch_add(1, Ordering::Release);
+        if layout_changed {
+            self.0.layout_epoch.fetch_add(1, Ordering::Release);
+        }
         if stay_live {
             LoadChange::LiveUpdated
         } else {
@@ -195,6 +213,15 @@ fn gauges(load: &DeviceLoad) -> [Gauge; 3] {
                 .and_then(|disk| disk.percent()),
         },
     ]
+}
+
+fn gauge_bands(load: &DeviceLoad) -> [u8; 3] {
+    gauges(load).map(|gauge| match gauge.percent {
+        None => 0,
+        Some(percent) if percent < CALM_PERCENT => 1,
+        Some(percent) if percent < WARNING_PERCENT => 2,
+        Some(_) => 3,
+    })
 }
 
 /// How the device's home disk stands, as far as its notice goes.
@@ -488,11 +515,25 @@ impl Cagents {
     /// chooser it describes. The figures are quiet until one is high, and
     /// in a narrower window only that one is shown.
     pub(super) fn device_load_status(&self) -> Element<'_, Message> {
-        self.device_load(if self.status_bar_shows_load() {
-            Figures::All
-        } else {
-            Figures::High
-        })
+        build_device_load_status(&self.device_load_status_props())
+    }
+
+    /// Owned props for [`build_device_load_status`], used by the retained
+    /// status bar subtree.
+    pub(in crate::app) fn device_load_status_props(&self) -> DeviceLoadStatusProps {
+        let selected = crate::device::selected()
+            .map(|device| device.name.as_str())
+            .unwrap_or("local");
+        DeviceLoadStatusProps {
+            load: self.device_ui.load.clone(),
+            layout_epoch: self.device_ui.load.layout_epoch(),
+            device: super::device_ui::device_label(selected).to_owned(),
+            figures: if self.status_bar_shows_load() {
+                Figures::All
+            } else {
+                Figures::High
+            },
+        }
     }
 
     /// Whether the status bar has room for every figure, high or not.
@@ -510,21 +551,52 @@ impl Cagents {
         let selected = crate::device::selected()
             .map(|device| device.name.as_str())
             .unwrap_or("local");
-        let device = super::device_ui::device_label(selected).to_owned();
-        let load = self.device_ui.load.clone();
-        let gen_load = load.clone();
-        let tip_load = load.clone();
-        let tip_device = device.clone();
-        crate::interaction::tooltip_above_live(
-            Element::new(DeviceLoadStatus {
-                load,
-                device,
-                figures,
-            }),
-            move || gen_load.generation(),
-            move || detail(&tip_load.get(), &tip_device).into(),
-        )
+        build_device_load_status(&DeviceLoadStatusProps {
+            load: self.device_ui.load.clone(),
+            layout_epoch: self.device_ui.load.layout_epoch(),
+            device: super::device_ui::device_label(selected).to_owned(),
+            figures,
+        })
     }
+}
+
+/// Owned, `PartialEq` props for the status bar's live [`DeviceLoadStatus`] widget.
+#[derive(Clone)]
+pub(in crate::app) struct DeviceLoadStatusProps {
+    load: SharedDeviceLoad,
+    layout_epoch: u64,
+    device: String,
+    figures: Figures,
+}
+
+impl PartialEq for DeviceLoadStatusProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout_epoch == other.layout_epoch
+            && self.figures == other.figures
+            && self.device == other.device
+            && self.load.same_load(&other.load)
+    }
+}
+
+impl Eq for DeviceLoadStatusProps {}
+
+pub(in crate::app) fn build_device_load_status(
+    props: &DeviceLoadStatusProps,
+) -> Element<'static, Message> {
+    let load = props.load.clone();
+    let device = props.device.clone();
+    let gen_load = load.clone();
+    let tip_load = load.clone();
+    let tip_device = device.clone();
+    crate::interaction::tooltip_above_live(
+        Element::new(DeviceLoadStatus {
+            load,
+            device,
+            figures: props.figures,
+        }),
+        move || gen_load.generation(),
+        move || detail(&tip_load.get(), &tip_device).into(),
+    )
 }
 
 /// Which figures a [`DeviceLoadStatus`] draws, and how.
