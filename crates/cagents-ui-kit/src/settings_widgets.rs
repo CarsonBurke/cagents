@@ -17,7 +17,7 @@ mod switch_row;
 /// control moves beneath it.
 const LABEL_MIN_WIDTH: f32 = 140.0;
 
-/// The height of a setting's line, whichever control ends it.
+/// The least height of a setting's line, whichever control ends it.
 const ROW_LINE_HEIGHT: f32 = design::PRIMARY_CONTROL_SIZE;
 
 pub struct Setting<'a, Message> {
@@ -60,7 +60,7 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
     }
 
     /// Keep the label searchable when the native control already displays it.
-    /// The row is one line tall, unless it is also [`Self::stacked`].
+    /// The row is at least one line tall, unless it is also [`Self::stacked`].
     pub fn label_in_control(mut self) -> Self {
         self.label_in_control = true;
         self
@@ -431,7 +431,8 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
             .filter(|setting| include_all || setting.matches(&context, query))
             .map(|setting| {
                 // A lone line is as tall whether a switch or a button ends
-                // it, so the rows of a card keep one rhythm.
+                // it, so the rows of a card keep one rhythm. A name that wraps
+                // makes it taller.
                 let line = setting.label_in_control
                     && matches!(setting.line, Line::Ordinary)
                     && !setting.stacked
@@ -441,10 +442,13 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
                 let place = setting.line.clone();
                 let row = setting.view(query);
                 let row = if line {
-                    widget::container(row)
-                        .center_y(Length::Fixed(ROW_LINE_HEIGHT))
-                        .width(Length::Fill)
-                        .into()
+                    widget::row::with_children([
+                        iced::widget::Space::new().height(ROW_LINE_HEIGHT).into(),
+                        row,
+                    ])
+                    .align_y(iced::Alignment::Center)
+                    .width(Length::Fill)
+                    .into()
                 } else {
                     row
                 };
@@ -779,11 +783,11 @@ mod tests {
         use iced::advanced::{layout, widget::Tree};
 
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let height = |stacked: bool| {
+        let height = |control: f32, stacked: bool| {
             let row = field::<()>(
                 "What it says",
                 "",
-                widget::Space::new().width(1).height(200).into(),
+                widget::Space::new().width(1).height(control).into(),
             )
             .label_in_control();
             let row = if stacked { row.stacked() } else { row };
@@ -798,8 +802,56 @@ mod tests {
                 .size()
                 .height
         };
-        assert!(height(false) < 200.0, "a switch's row is one line tall");
-        assert!(height(true) >= 200.0, "nothing of it is cut off");
+        let line = height(ROW_LINE_HEIGHT, false);
+        assert_eq!(height(1.0, false), line, "a switch's row is one line tall");
+        assert!(height(1.0, true) < line);
+        for stacked in [false, true] {
+            assert!(height(200.0, stacked) >= 200.0, "nothing of it is cut off");
+        }
+    }
+
+    /// A switch whose name needs a second line has a row as tall as both.
+    #[test]
+    fn a_switchs_name_that_wraps_makes_its_row_taller() {
+        use iced::advanced::{layout, widget::Tree};
+
+        fn fits(node: &layout::Node) -> bool {
+            node.children().iter().all(|child| {
+                let bounds = child.bounds();
+                bounds.y >= -0.5
+                    && bounds.y + bounds.height <= node.size().height + 0.5
+                    && fits(child)
+            })
+        }
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let card = |width: f32| {
+            let mut card = group(
+                "",
+                "",
+                vec![toggle(
+                    "Mark worktrees with uncommitted changes",
+                    "",
+                    true,
+                    |_| (),
+                )],
+            )
+            .view("", "")
+            .unwrap();
+            let mut tree = Tree::new(&card);
+            card.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
+            )
+        };
+        let (wide, narrow) = (card(900.0), card(220.0));
+        assert!(
+            narrow.size().height > wide.size().height,
+            "the second line has no room"
+        );
+        assert!(fits(&wide));
+        assert!(fits(&narrow), "the name is cut off");
     }
 
     #[test]

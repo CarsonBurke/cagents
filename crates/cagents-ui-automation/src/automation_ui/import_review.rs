@@ -512,8 +512,7 @@ impl ImportReview {
                     .instructions
                     .as_ref()
                     .unwrap_or(&bot.shared.instructions);
-                // A row of its own, as tall as they are: the button's is one
-                // line, whatever is in it.
+                // A row of its own, apart from the button's.
                 rows.push(
                     field(
                         "",
