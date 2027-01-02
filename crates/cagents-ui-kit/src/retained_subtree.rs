@@ -352,7 +352,6 @@ where
 struct Holder {
     inner: Box<dyn Any>,
     release: fn(&mut dyn Any),
-    #[cfg(test)]
     layout_node: fn(&dyn Any) -> Option<&layout::Node>,
 }
 
@@ -366,7 +365,6 @@ impl Holder {
                     .expect("retained subtree state type");
                 state.release_parked();
             },
-            #[cfg(test)]
             layout_node: |any| {
                 let state = any
                     .downcast_ref::<State<D, Message>>()
