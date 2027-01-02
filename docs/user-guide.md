@@ -2533,7 +2533,8 @@ helpers, whether it ran in a chat, in a terminal or outside cagents.
   account.
 
 **Share** adds up different agents and models by weighing each response's
-tokens by their API prices. **Reported cost** is what an agent said its work
+tokens by their API prices, and is **unknown** for a model without a known
+price or a reported cost. **Reported cost** is what an agent said its work
 cost, which it may say on a subscription too. **At API prices** is an estimate,
 which a subscription isn't charged. Beside a reported cost it covers only the
 other turns, and is headed **Rest at API prices**. See
