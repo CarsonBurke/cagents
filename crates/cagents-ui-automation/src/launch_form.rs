@@ -407,6 +407,9 @@ impl ModelSelection {
         let mut labels = vec![DEFAULT.to_owned()];
         let mut choices = vec![ModelChoice::Default];
         for model in models {
+            if model.repeats(models, &[chosen]) {
+                continue;
+            }
             labels.push(model.label.clone());
             choices.push(ModelChoice::Listed(model.id.clone()));
         }

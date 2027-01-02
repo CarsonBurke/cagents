@@ -16720,6 +16720,53 @@ fn a_draft_offers_each_providers_default_ahead_of_its_models() {
     );
 }
 
+/// Oh My Pi lists Anthropic's models by alias and by date, under one name.
+#[test]
+fn a_model_listed_under_two_ids_is_one_row_and_the_one_in_use_stays() {
+    let models = [
+        model("anthropic/claude-opus-4-5", "Claude Opus 4.5"),
+        model("anthropic/claude-opus-4-5-20251101", "Claude Opus 4.5"),
+        model("anthropic/claude-opus-5-5", "Claude Opus 5.5"),
+    ];
+    let offers = [Offer {
+        provider: Provider::Omp,
+        models: &models,
+        catalog: None,
+    }];
+    let renderer = crate::app::tests::headless_renderer();
+    for (current, query) in [
+        (None, ""),
+        (Some("anthropic/claude-opus-4-5-20251101"), ""),
+        (None, "opus 4.5"),
+        // Typed out, the dated one is found.
+        (None, "20251101"),
+    ] {
+        let (mut list, _) = model_list(
+            Target {
+                card: CardId::new(),
+                generation: 1,
+            },
+            &offers,
+            false,
+            (Provider::Omp, current),
+            query,
+            Provider::Omp,
+        );
+        let (mut tree, node) = laid_out(&mut list, &renderer, iced::Size::new(900.0, 4000.0));
+        let texts = operated(&mut list, &mut tree, &node, &renderer, Texts(Vec::new()));
+        assert_eq!(
+            texts
+                .0
+                .iter()
+                .filter(|text| *text == "Claude Opus 4.5")
+                .count(),
+            1,
+            "{current:?} {query:?}: {:?}",
+            texts.0
+        );
+    }
+}
+
 /// Every provider's default reads one way: "Default" and the model it
 /// resolves to, whether the provider lists the default as an alias, as
 /// Claude does, or marks one of its models, as Codex, ACP agents and Muse

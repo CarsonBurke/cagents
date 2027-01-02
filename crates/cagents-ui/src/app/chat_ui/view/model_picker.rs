@@ -652,7 +652,15 @@ pub(super) fn model_list<'a>(
             .position(|offer| offer.provider == browsing)
             .map_or(offers, |index| &offers[index..=index])
     };
-    let groups = model_rows(listed_offers, query, draft);
+    let mut groups = model_rows(listed_offers, query, draft);
+    for (provider, rows) in &mut groups {
+        let in_use = (*provider == current.0).then_some(current.1).flatten();
+        let listed: Vec<_> = rows.iter().filter_map(|row| row.model).collect();
+        rows.retain(|row| {
+            row.model
+                .is_none_or(|model| !model.repeats(listed.iter().copied(), in_use.as_slice()))
+        });
+    }
     let matches = groups.iter().map(|(provider, _)| *provider).collect();
     // Only a search has a best match; Enter on an empty one would move the
     // conversation to whatever happens to be listed first.
