@@ -156,7 +156,10 @@ pub struct Profile {
     /// with the new one, its tools and background commands still running.
     /// Antigravity 1.5.25 gives its model the message when the next model
     /// response begins, after the running step's tools return, and drops it
-    /// if the turn is stopped first.
+    /// if the turn is stopped first. 1.6.7 has no way to take such a prompt
+    /// back, and holding it here until the running tool ends comes too late: one
+    /// sent at once when it ended was read at that step 6 of 6 times, one
+    /// sent 20 ms or more after it a step later 10 of 10 times.
     pub steers: bool,
     /// Whether `session/cancel` also ends the commands the agent left
     /// running in the background, as Antigravity 1.5.17's does.
