@@ -1556,6 +1556,13 @@ impl Cagents {
             intent.leave.clone(),
         );
         release.probe_only = intent.probe_only;
+        if intent.abandon_exited {
+            // It asks the daemon that hosts it to let it go, and stops
+            // nothing, in a version that doesn't know the request either.
+            release.abandon = true;
+            release.proof = Some(intent.proof.clone());
+            release.allow_active = false;
+        }
         release.last_worker = self
             .shared_views
             .terminal_source_workers
@@ -2212,9 +2219,8 @@ impl Cagents {
                 && match &outcome {
                     CloseOutcome::SourceChanged => self.source_changed_elsewhere(card),
                     CloseOutcome::Unreachable(_) => {
-                        !intent.abandon_exited
-                            && intent.allow_active
-                            && (!intent.probe_only || unasked)
+                        intent.abandon_exited
+                            || (intent.allow_active && (!intent.probe_only || unasked))
                     }
                     CloseOutcome::Kept(kept) => {
                         !intent.abandon_exited
@@ -2234,14 +2240,9 @@ impl Cagents {
         // Unreachable before the person said it may stop what runs, or for
         // a terminal that may only be proved gone, as one whose connection
         // was lost: Close asks whether to close a terminal that may still be
-        // running. A failed explicit abandon_exited reports honestly instead.
-        let asks_unconfirmed = {
-            let intent = self.terminal_close_state.intent.as_ref().unwrap();
-            identity_matches
-                && !intent.abandon_exited
-                && matches!(outcome, CloseOutcome::Unreachable(_))
-                && !closes_anyway
-        };
+        // running.
+        let asks_unconfirmed =
+            identity_matches && matches!(outcome, CloseOutcome::Unreachable(_)) && !closes_anyway;
         // Only a pane that stays is said to have been kept.
         if receipt_refused && !closes_anyway {
             self.shared_removal_refused(card);
@@ -2285,7 +2286,10 @@ impl Cagents {
                 tracing::warn!(%error, %card, "releasing a closed terminal later");
             }
             let mut release = self.owed_release_for(&intent);
-            if intent.probe_only && matches!(outcome, CloseOutcome::Unreachable(_)) {
+            if intent.probe_only
+                && !intent.abandon_exited
+                && matches!(outcome, CloseOutcome::Unreachable(_))
+            {
                 // Closed without asking, as the person chose: the release
                 // stops it, unless all it may do is prove a shared terminal
                 // gone, leaving it to the windows that show it.
@@ -2394,14 +2398,12 @@ impl Cagents {
                     | CloseOutcome::Active
                     | CloseOutcome::Stale
                     | CloseOutcome::SourceChanged
-                    | CloseOutcome::NotHosted => TERMINAL_CHANGED.into(),
+                    | CloseOutcome::NotHosted
+                    // What was asked about isn't what the pane holds now.
+                    | CloseOutcome::Unreachable(_) => TERMINAL_CHANGED.into(),
                     CloseOutcome::Kept(kept) => kept.reason,
                     CloseOutcome::Unconfirmed { reason, processes } => {
                         format_unconfirmed_exited_detail(&reason, &processes)
-                    }
-                    CloseOutcome::Unreachable(error) => {
-                        tracing::warn!(%error, "terminal close was not confirmed");
-                        "Cagents couldn't confirm this terminal closed, so it may still be running. The pane was kept and Cagents won't retry on its own. Try Close again in a moment. If this keeps happening, leave the pane in place.".into()
                     }
                 });
                 self.core.set_keyboard_nav(false);
@@ -2714,6 +2716,87 @@ fn source_close_outcome(
     }
 }
 
+/// Lets the ended terminal `intent` names go, as the person chose although
+/// processes it started may run on. It stops nothing.
+fn abandon_exited(
+    endpoint: PaneEndpoint,
+    intent: &CloseIntent,
+    authority: &super::shared_views::TerminalCleanupAuthority,
+) -> CloseOutcome {
+    let Some(source) = intent
+        .completed_source
+        .as_ref()
+        .or(intent.saved_source.as_ref())
+    else {
+        return CloseOutcome::Stale;
+    };
+    let mut client = match connect_for_terminal_close(endpoint) {
+        Ok(client) => client,
+        Err(error) => return error.outcome(),
+    };
+    if client.proof() != &intent.proof || !intent.proof.is_complete() {
+        return CloseOutcome::Stale;
+    }
+    let basis = match authority.read_basis(&mut client, source) {
+        Ok(basis) => basis,
+        Err(error) => return abandon_failed(error),
+    };
+    if matches!(
+        basis,
+        crate::workspace_model::views::TerminalRemovalBasis::Absent { .. }
+    ) {
+        return match super::daemon_recovery::prove_not_hosted_for(
+            endpoint,
+            source,
+            &intent.leave,
+            authority,
+        ) {
+            Ok(basis) => CloseOutcome::NotHostedWithBasis(basis),
+            Err(kept) => CloseOutcome::Kept(kept),
+        };
+    }
+    if !authority.permits_resolved(&basis) {
+        return CloseOutcome::SourceChanged;
+    }
+    let shared = authority.capture().is_some() || authority.worker().is_some();
+    let result = client.abandon_exited_terminal(
+        source.clone(),
+        shared.then(|| basis.clone()),
+        authority.capture().cloned(),
+    );
+    match result {
+        Ok(TerminalCloseResult::Unknown(reason)) => not_abandoned(&reason),
+        Err(error) => abandon_failed(error),
+        answered => match source_close_outcome(answered) {
+            CloseOutcome::Closed => CloseOutcome::ClosedWithBasis(authority.receipt(basis)),
+            outcome => outcome,
+        },
+    }
+}
+
+/// What letting an ended terminal go, whatever it left running, comes to when
+/// the daemon couldn't be asked, or refused.
+fn abandon_failed(error: crate::control::ControlError) -> CloseOutcome {
+    if error.is_transport_loss() || error.may_have_been_carried_out() {
+        return CloseOutcome::Unreachable(error.to_string());
+    }
+    match source_close_outcome(Err(error)) {
+        // It answered, and wouldn't.
+        CloseOutcome::Unreachable(reason) => not_abandoned(&reason),
+        outcome => outcome,
+    }
+}
+
+/// The daemon kept a terminal the person chose to close whatever it left
+/// running, as one that is running again. Close finds out what it is now.
+fn not_abandoned(reason: &str) -> CloseOutcome {
+    tracing::warn!(%reason, "terminal was not let go");
+    CloseOutcome::Kept(
+        "This terminal may still be running, so the pane was kept. Close it again to see what it runs."
+            .into(),
+    )
+}
+
 fn revalidate_and_close(
     endpoint: PaneEndpoint,
     intent: &CloseIntent,
@@ -2722,58 +2805,7 @@ fn revalidate_and_close(
     last_worker: Option<&crate::workspace_model::views::TerminalRemovalBasis>,
 ) -> CloseOutcome {
     if intent.abandon_exited {
-        let run = || -> Result<CloseOutcome, String> {
-            let Some(source) = intent
-                .completed_source
-                .as_ref()
-                .or(intent.saved_source.as_ref())
-            else {
-                return Ok(CloseOutcome::Stale);
-            };
-            let mut client = match connect_for_terminal_close(endpoint) {
-                Ok(client) => client,
-                Err(error) => return Ok(error.outcome()),
-            };
-            if client.proof() != &intent.proof || !intent.proof.is_complete() {
-                return Ok(CloseOutcome::Stale);
-            }
-            let basis = match authority.read_basis(&mut client, source) {
-                Err(error) if is_source_close_refusal(&error) => {
-                    return Ok(CloseOutcome::SourceChanged);
-                }
-                result => result.map_err(|error| error.to_string())?,
-            };
-            if matches!(
-                basis,
-                crate::workspace_model::views::TerminalRemovalBasis::Absent { .. }
-            ) {
-                return Ok(
-                    match super::daemon_recovery::prove_not_hosted_for(
-                        endpoint,
-                        source,
-                        &intent.leave,
-                        authority,
-                    ) {
-                        Ok(basis) => CloseOutcome::NotHostedWithBasis(basis),
-                        Err(kept) => CloseOutcome::Kept(kept),
-                    },
-                );
-            }
-            if !authority.permits_resolved(&basis) {
-                return Ok(CloseOutcome::SourceChanged);
-            }
-            let shared = authority.capture().is_some() || authority.worker().is_some();
-            let result = client.abandon_exited_terminal(
-                source.clone(),
-                shared.then(|| basis.clone()),
-                authority.capture().cloned(),
-            );
-            Ok(match source_close_outcome(result) {
-                CloseOutcome::Closed => CloseOutcome::ClosedWithBasis(authority.receipt(basis)),
-                outcome => outcome,
-            })
-        };
-        return run().unwrap_or_else(CloseOutcome::Unreachable);
+        return abandon_exited(endpoint, intent, authority);
     }
     if let Some(source) = &intent.completed_source {
         let run = || -> Result<CloseOutcome, String> {
@@ -3091,7 +3123,7 @@ pub(super) fn release_owed_terminal(
         unreadable: Vec::new(),
         leave: release.leave.clone(),
         lingering: Vec::new(),
-        abandon_exited: false,
+        abandon_exited: release.abandon,
         allow_active: release.allow_active,
         unconfirmed: false,
         leaves_running: false,
@@ -3109,6 +3141,25 @@ pub(super) fn release_owed_terminal(
         authority,
         release.last_worker.as_ref(),
     );
+    // Another daemon answers than the one that hosted it. What is left is to
+    // prove it gone, which stops nothing either.
+    let gone_since = release.abandon && matches!(outcome, CloseOutcome::Stale);
+    let outcome = if gone_since {
+        let intent = CloseIntent {
+            abandon_exited: false,
+            probe_only: true,
+            ..intent
+        };
+        revalidate_and_close(
+            endpoint,
+            &intent,
+            false,
+            authority,
+            release.last_worker.as_ref(),
+        )
+    } else {
+        outcome
+    };
     match outcome {
         CloseOutcome::ClosedWithBasis(receipt) | CloseOutcome::NotHostedWithBasis(receipt) => {
             ReleaseOutcome::Released(Some(receipt))
@@ -3119,9 +3170,10 @@ pub(super) fn release_owed_terminal(
         CloseOutcome::Stale => ReleaseOutcome::failed("the daemon hosts it differently".into()),
         // One beside processes the person chose to leave running only ever
         // proves its terminal gone too.
-        CloseOutcome::Kept(kept) => {
-            kept_release_outcome(kept, release.probe_only || !release.leave.is_empty())
-        }
+        CloseOutcome::Kept(kept) => kept_release_outcome(
+            kept,
+            release.probe_only || gone_since || !release.leave.is_empty(),
+        ),
         CloseOutcome::Unconfirmed { reason, .. } => ReleaseOutcome::failed(reason),
         CloseOutcome::Unreachable(error) => {
             unreachable_release_outcome(error, daemon_answers(endpoint))

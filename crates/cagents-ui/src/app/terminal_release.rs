@@ -157,6 +157,7 @@ impl Cagents {
             probe_only: false,
             allow_active,
             leave,
+            abandon: false,
             device: match crate::device::registry().canonical(self.card_device(card)) {
                 DeviceKey::Primary => None,
                 DeviceKey::Device(device) => Some(device),
@@ -640,6 +641,7 @@ impl Cagents {
                         if release.card == card && release.source.id == terminal {
                             release.authority = None;
                             release.probe_only = true;
+                            release.abandon = false;
                         }
                     }
                     self.persist();
@@ -737,12 +739,13 @@ impl Cagents {
             )
         } else if let Some(&card) = self.terminal_recovery.releases.reported.iter().next() {
             // Only a release that may stop its terminal is said to: not one
-            // that only checks whether it has ended, nor one beside
-            // processes the person chose to leave running.
+            // that only checks whether it has ended, nor one that leaves
+            // processes running as the person chose.
             let stops = self.durable.releasing_terminals.iter().any(|release| {
                 release.card == card
                     && release.proof.is_some()
                     && !release.probe_only
+                    && !release.abandon
                     && release.leave.is_empty()
             });
             let subject = self.released_terminal_subject(card);

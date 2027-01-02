@@ -3686,8 +3686,8 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     assert_eq!(intent.title(), "Close pane and leave sleep running?");
     assert!(intent.body().contains("sleep (PID 4242): sleep 60"));
 
-    // 3. Failure paths after clicking "Close anyway" (Active, Unreachable,
-    // Stale) must reset abandon_exited and keep the pane honestly instead of
+    // 3. Failure paths after clicking "Close anyway" (Active, refused, Stale)
+    // must reset abandon_exited and keep the pane honestly instead of
     // looping or queuing releasing_terminals.
     let make_abandoning =
         |app: &mut Cagents, card: CardId, session: &TerminalSession, generation: u64| {
@@ -3742,14 +3742,14 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     assert!(intent.active);
     assert_eq!(intent.question(), dialog_ui::Question::CloseActiveTerminal);
 
-    // 3b. Unreachable on abandon_exited keeps the pane with "Pane kept" (no releasing_terminals, no false "can't reach").
+    // 3b. A daemon that answers and won't let it go keeps the pane, and says so.
     make_abandoning(&mut app, card, &session, 2);
     drop(app.terminal_close_finished(
         card,
         session.id,
         proof.clone(),
         2,
-        CloseOutcome::Unreachable("daemon predates abandon".into()),
+        not_abandoned("the root process still runs"),
     ));
     assert!(!app.terminal_close_state.hidden.contains(&card));
     assert!(app.durable.releasing_terminals.is_empty());
@@ -3839,7 +3839,7 @@ fn rejected_abandon_exited_clears_attempt_fence_for_subsequent_close() {
         session.id,
         proof,
         generation,
-        CloseOutcome::Unreachable("Only a terminal whose root process has already exited".into()),
+        not_abandoned("Only a terminal whose root process has already exited"),
     ));
     assert!(
         !app.terminal_close_state.attempts.contains(&session.id),
@@ -4113,4 +4113,58 @@ async fn a_held_close_ends_with_its_terminal_or_when_called_off() {
     assert!(!app.close_held(card));
     assert!(held_notice(&app).is_none());
     assert!(app.card_state(card).unwrap().existence.is_open());
+}
+
+/// Close anyway, which a daemon that can't be reached doesn't refuse: the pane
+/// closes, and the daemon is asked to let the terminal go once it answers,
+/// stopping nothing.
+#[test]
+fn close_anyway_closes_while_the_service_cant_be_reached() {
+    let (mut app, card) = retry_close_fixture();
+    let intent = {
+        let mut intent = routing_intent(false, Some(terminal_source(&app, card)));
+        intent.card = card;
+        intent.terminal = terminal_source(&app, card).id;
+        intent.proof = terminal_continuity(app.card_state(card))
+            .unwrap()
+            .live_proof()
+            .unwrap();
+        intent.pending = true;
+        intent.generation = 1;
+        intent.allow_active = true;
+        intent.abandon_exited = true;
+        intent
+    };
+    let (terminal, proof) = (intent.terminal, intent.proof.clone());
+    app.terminal_close_state.attempts.insert(terminal);
+    app.terminal_close_state.intent = Some(intent);
+    drop(app.terminal_close_finished(
+        card,
+        terminal,
+        proof.clone(),
+        1,
+        abandon_failed(crate::control::ControlError::Connect(
+            std::io::ErrorKind::ConnectionRefused.into(),
+        )),
+    ));
+    assert!(app.terminal_close_state.intent.is_none(), "nothing to say");
+    assert!(!app.terminal_close_state.attempts.contains(&terminal));
+    drop(app.update(Message::CommitClose(card)));
+    let [release] = app.durable.releasing_terminals.as_slice() else {
+        panic!("{:?}", app.durable.releasing_terminals);
+    };
+    assert_eq!((release.card, release.source.id), (card, terminal));
+    assert_eq!(release.proof, Some(proof));
+    assert!(release.abandon);
+    assert!(!release.allow_active, "a version before this stops nothing");
+
+    // A daemon that answered it won't is another matter.
+    assert!(matches!(
+        abandon_failed(crate::control::ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            message: "its root process still runs".into(),
+            retryable: false,
+        }),
+        CloseOutcome::Kept(_)
+    ));
 }

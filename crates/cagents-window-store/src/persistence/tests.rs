@@ -3112,6 +3112,7 @@ fn owed_terminal_releases_and_deferred_removals_are_saved_until_paid() {
             probe_only: false,
             allow_active: false,
             leave: Vec::new(),
+            abandon: false,
             device: None,
         },
         ReleasingTerminal {
@@ -3123,6 +3124,7 @@ fn owed_terminal_releases_and_deferred_removals_are_saved_until_paid() {
             probe_only: true,
             allow_active: true,
             leave: Vec::new(),
+            abandon: true,
             device: None,
         },
     ];
