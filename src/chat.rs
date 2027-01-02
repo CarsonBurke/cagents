@@ -4425,14 +4425,18 @@ impl<'de> Deserialize<'de> for Item {
 
 impl Item {
     /// Up to v0.2.28, an Antigravity thought was given as what the agent said
-    /// between its steps. Its ID still says that it is a thought.
+    /// between its steps. Its ID still tells: `acp-thought:…`, or only a number,
+    /// `acp:N`, which nothing else that an agent said on the way had.
     fn fold_narrated_thought(&mut self) {
         if let ItemContent::Text {
             thinking: thinking @ false,
             phase: phase @ Phase::Commentary,
             ..
         } = &mut self.content
-            && self.id.starts_with("acp-thought:")
+            && self.role == Role::Assistant
+            && ["acp-thought:", "acp:"]
+                .iter()
+                .any(|thought| self.id.starts_with(thought))
         {
             *thinking = true;
             *phase = Phase::Final;

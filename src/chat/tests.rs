@@ -597,7 +597,7 @@ fn a_thought_an_older_version_narrated_reads_as_a_thought() {
         fields: [(8, 16), (0, 0)],
     }
     .id();
-    for id in ["acp-thought:step-3", long.as_str()] {
+    for id in ["acp-thought:step-3", long.as_str(), "acp:12"] {
         let narrated = item(id, false, Phase::Commentary);
         let thought = item(id, true, Phase::Final);
         let wire = postcard::to_stdvec(&narrated).unwrap();
@@ -607,7 +607,12 @@ fn a_thought_an_older_version_narrated_reads_as_a_thought() {
     }
     for said in [
         item("acp-message:step-3", false, Phase::Final),
+        item("acp:12", false, Phase::Final),
         item("msg-1:0", false, Phase::Commentary),
+        Item {
+            role: Role::System,
+            ..item("acp:12", false, Phase::Commentary)
+        },
     ] {
         let wire = postcard::to_stdvec(&said).unwrap();
         assert_eq!(postcard::from_bytes::<Item>(&wire).unwrap(), said);
