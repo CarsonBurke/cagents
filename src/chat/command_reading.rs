@@ -54,11 +54,11 @@ pub fn read(command: &str) -> Reading {
     let line = command.trim();
     let Work {
         directory,
-        moves,
+        skipped,
         shown,
     } = work(line);
     let kind = shell::commands(line)
-        .and_then(|simples| simples.get(moves..).map(classify))
+        .and_then(|simples| simples.get(skipped..).map(classify))
         .unwrap_or(Kind::Run);
     Reading {
         directory,
@@ -77,9 +77,10 @@ pub fn expands(path: &str) -> bool {
 struct Work<'a> {
     /// See [`Reading::directory`].
     directory: Option<String>,
-    /// How many commands the line opens with that move to a directory it
-    /// spells out, so what follows them reads files from there.
-    moves: usize,
+    /// How many leading simple commands the line opens with that only set up
+    /// what follows, without expanding or running anything else, so
+    /// classifying can start past them.
+    skipped: usize,
     /// The line from the command that does its work.
     shown: &'a str,
 }
@@ -94,7 +95,7 @@ fn work(line: &str) -> Work<'_> {
     let mut work = Work::default();
     // The first line of setup whose value another command made.
     let mut made = None;
-    let mut only_moves = true;
+    let mut only_setup = true;
     let mut from = 0;
     let mut openings = shell::openings(line).peekable();
     while let Some(opening) = openings.next() {
@@ -110,6 +111,7 @@ fn work(line: &str) -> Work<'_> {
             return work;
         };
         let mut next = opening.next;
+        let mut fallback = None;
         match opening.ends {
             "&&" | ";" | "\n" => {}
             // `|| exit 1` says what to do where it failed.
@@ -117,7 +119,8 @@ fn work(line: &str) -> Work<'_> {
                 .peek()
                 .is_some_and(|other| gives_up(other, matches!(setup, Setup::Moves(_)))) =>
             {
-                next = openings.next().map_or(next, |other| other.next);
+                fallback = openings.next();
+                next = fallback.as_ref().map_or(next, |other| other.next);
             }
             "" => break,
             _ => {
@@ -125,11 +128,12 @@ fn work(line: &str) -> Work<'_> {
                 return work;
             }
         }
+        let hidden = opening.substitutes || opening.runs_hidden || opening.writes;
         match setup {
             Setup::Nothing => {}
             Setup::Moves(target) => {
-                only_moves &= !expands(target);
-                work.moves += usize::from(only_moves);
+                only_setup &= !expands(target) && !hidden;
+                work.skipped += usize::from(only_setup);
                 work.directory = Some(match work.directory.take() {
                     Some(before) if !target.starts_with(['/', '~']) && !expands(target) => {
                         format!("{before}/{target}")
@@ -138,14 +142,26 @@ fn work(line: &str) -> Work<'_> {
                 });
             }
             Setup::Sets => {
-                only_moves = false;
+                only_setup &= !hidden;
                 if opening.substitutes && made.is_none() {
                     made = Some(Work {
                         directory: work.directory.clone(),
-                        moves: work.moves,
+                        skipped: work.skipped,
                         shown: line[from..].trim_start(),
                     });
                 }
+                if only_setup && !opening.words.is_empty() {
+                    work.skipped += 1;
+                }
+            }
+        }
+        if let Some(other) = fallback {
+            // `|| true` / `|| :` only ignores failure of a non-`cd` setup;
+            // `|| exit 1` / `|| return` can abort, so classifying keeps it.
+            let benign = matches!(other.words.first().map(String::as_str), Some("true" | ":"));
+            only_setup &= benign && !other.substitutes && !other.runs_hidden && !other.writes;
+            if only_setup && !other.words.is_empty() {
+                work.skipped += 1;
             }
         }
         from = next;
@@ -283,9 +299,8 @@ fn program(simple: &Simple) -> &str {
 fn part(simple: &Simple) -> Part {
     let arguments = &simple.argv[1..];
     match program(simple) {
-        "cd" | "pushd" | "popd" | "echo" | "printf" | "true" | ":" | "export" | "set" => {
-            Part::Setup
-        }
+        "cd" | "pushd" | "popd" | "echo" | "printf" | "true" | ":" | "export" | "unset" | "set"
+        | "shopt" | "source" | "." => Part::Setup,
         // A pager can be told to start another program or to log to a file.
         "bat" | "batcat" | "less" | "more"
             if arguments.iter().any(|argument| starts_or_logs(argument)) =>
@@ -754,9 +769,58 @@ mod tests {
         // What it did is still told where it only looked.
         let reading = read("set -e\ncat a.rs");
         assert_eq!(reading.kind, files(&["a.rs"]));
+        let reading = read("unset FOO\ncat a.rs");
+        assert_eq!(reading.shown, "cat a.rs");
+        assert_eq!(reading.kind, files(&["a.rs"]));
+        let reading = read("shopt -s globstar\nls");
+        assert_eq!(reading.shown, "ls");
+        assert_eq!(reading.kind, Kind::List(None));
+        let reading = read("source .env\ncat a.rs");
+        assert_eq!(reading.shown, "cat a.rs");
+        assert_eq!(reading.kind, files(&["a.rs"]));
+        let reading = read(". ./env.sh\nls src");
+        assert_eq!(reading.shown, "ls src");
+        assert_eq!(reading.kind, Kind::List(Some("src".into())));
+        // Setup keywords remain setup even after a `cd` with an expansion.
+        assert_eq!(kind("cd \"$WORK\"\nunset FOO\ncat a.rs"), files(&["a.rs"]));
+        assert_eq!(
+            kind("cd \"$WORK\"\nshopt -s globstar\nls"),
+            Kind::List(None)
+        );
+
+        for command in [
+            "cd src\nexport A=1\ncat a.rs",
+            "export A=1\ncd src\ncat a.rs",
+            "set -e\ncd src\ncat a.rs",
+            "A=1\ncd src\ncat a.rs",
+            "export A=1\ncd src\nexport B=2\ncat a.rs",
+            "source env.sh 2>/dev/null || true; cd src\ncat a.rs",
+        ] {
+            let reading = read(command);
+            assert_eq!(reading.directory.as_deref(), Some("src"), "{command}");
+            assert_eq!(reading.shown, "cat a.rs", "{command}");
+            assert_eq!(reading.kind, files(&["a.rs"]), "{command}");
+        }
         let reading = read("cd /repo\ncd src\ncat a.rs");
         assert_eq!(reading.directory.as_deref(), Some("/repo/src"));
         assert_eq!(reading.kind, files(&["a.rs"]));
+        let reading = read("cd /repo\nexport A=1\ncd src\ncat a.rs");
+        assert_eq!(reading.directory.as_deref(), Some("/repo/src"));
+        assert_eq!(reading.shown, "cat a.rs");
+        assert_eq!(reading.kind, files(&["a.rs"]));
+        // Setup that substitutes, writes, or aborts before `cd` stays `Kind::Run`.
+        for command in [
+            "export KEY=$(cat key)\ncd src\ncat a.rs",
+            "A=$(make)\ncd src\ncat a.rs",
+            "export A=1 > out.txt\ncd src\ncat a.rs",
+            "export A=1\ncd src || exit 1\ncat a.rs",
+            "LD_PRELOAD=/tmp/x.so export A=1\ncd src\ncat a.rs",
+        ] {
+            let reading = read(command);
+            assert_eq!(reading.directory.as_deref(), Some("src"), "{command}");
+            assert_eq!(reading.shown, "cat a.rs", "{command}");
+            assert_eq!(reading.kind, Kind::Run, "{command}");
+        }
     }
 
     #[test]

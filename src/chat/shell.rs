@@ -801,6 +801,11 @@ pub(super) struct Opening {
     pub(super) assigns: bool,
     /// Whether a word of it runs a command of its own; see [`substitutes`].
     pub(super) substitutes: bool,
+    /// Whether a prefix variable names a program to start, as `LD_PRELOAD`
+    /// or `LESSOPEN` does.
+    pub(super) runs_hidden: bool,
+    /// Whether a redirection writes to a file besides `/dev/null`.
+    pub(super) writes: bool,
     /// The byte its command starts at, past its `NAME=value` prefixes.
     /// `None` where there is none, as in a blank line or a comment.
     pub(super) starts: Option<usize>,
@@ -840,12 +845,25 @@ pub(super) fn openings(line: &str) -> impl Iterator<Item = Opening> {
                     opening.substitutes |= substitutes(word);
                     if opening.words.is_empty() && is_assignment(word) {
                         opening.assigns = true;
+                        let name = word.split_once('=').map_or("", |(name, _)| name);
+                        opening.runs_hidden |= PROGRAM_VARIABLES.contains(&name);
                     } else {
                         starts.get_or_insert(at);
                         opening.words.push(word.clone());
                     }
                 }
-                Some(Token::Redirect { .. } | Token::Descriptor { .. }) => {
+                Some(&Token::Redirect { operator, .. }) => {
+                    starts.get_or_insert(at);
+                    if let Some(Token::Word(target)) = lexer.tokens.get(1) {
+                        opening.substitutes |= substitutes(target);
+                        if matches!(operator, ">" | ">>" | ">|" | "<>" | ">&")
+                            && target.as_str() != "/dev/null"
+                        {
+                            opening.writes = true;
+                        }
+                    }
+                }
+                Some(Token::Descriptor { .. }) => {
                     starts.get_or_insert(at);
                 }
                 None => {}
