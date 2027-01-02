@@ -223,7 +223,7 @@ impl RepositoryRuntime {
             }
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::AskAboutLines { .. }
-            | RepositoryAction::OpenInDeviceFiles { .. }
+            | RepositoryAction::ShowFolder { .. }
             | RepositoryAction::OpenInSystemApp { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),

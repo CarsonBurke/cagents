@@ -386,19 +386,16 @@ impl Cagents {
         if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
-        let remote = crate::device::is_remote();
         match resolve_link(document, target) {
             Ok(DocumentLink::Local { path, .. }) if opener == FileOpener::System => {
                 self.open_in_system(path, source)
             }
+            Ok(DocumentLink::Local { path, .. }) if names_folder(&path) => {
+                self.show_linked_folder(source, path)
+            }
+            // A device's file opens in a pane, which reads it on the device.
             Ok(DocumentLink::Local { path, fragment }) => {
-                // A device's folder opens in Device files; its file opens in
-                // a pane, which reads it on the device.
-                if remote && path.as_os_str().as_encoded_bytes().ends_with(b"/") {
-                    self.update_device(super::device_ui::Action::OpenAt(path))
-                } else {
-                    self.open_file_in_pane(source, path, fragment)
-                }
+                self.open_file_in_pane(source, path, fragment)
             }
             Ok(DocumentLink::External(url)) => self.open_clicked_pull_request_or_link(source, url),
             Err(error) => {
@@ -406,6 +403,42 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Shows the files of the folder a link in pane `source` names, the same
+    /// way on every computer, beside that pane or in its own inspector.
+    fn show_linked_folder(&mut self, source: Option<CardId>, path: PathBuf) -> Task<Message> {
+        match source.or_else(|| self.placement_anchor()) {
+            Some(card) => self.show_named_folder(card, &path),
+            // There is no pane to show it beside.
+            None if crate::device::is_remote() => {
+                self.update_device(super::device_ui::Action::OpenAt(path))
+            }
+            None => self.open_file_in_pane(None, path, None),
+        }
+    }
+
+    /// Shows the files of the folder at `path`, which `card` names, as Show
+    /// files does for the folder `card` is in: see
+    /// [`Self::show_folder_files`].
+    pub(super) fn show_named_folder(&mut self, card: CardId, path: &Path) -> Task<Message> {
+        if self.workspace_inputs_blocked()
+            || self.refuse_card_elsewhere(card)
+            || self.refuse_in_deleting_worktree(path)
+        {
+            return Task::none();
+        }
+        // The slash a link ends a folder with is no part of its name.
+        let folder: PathBuf = path.components().collect();
+        // Unlike Show files, this isn't pressed in the inspector, which may
+        // be closed.
+        let reveal = if self.lists_files_of(card, &self.files_holding(&folder)) {
+            self.reveal_context_section(card, super::context_sections::Section::Workspace)
+        } else {
+            Task::none()
+        };
+        let show = self.show_folder_files(card, &folder);
+        Task::batch([reveal, show])
     }
 
     /// Opens the copy the daemon kept of a page an agent showed, never the
@@ -525,12 +558,12 @@ impl Cagents {
     /// Opens `path` with the application the system opens it with. In a
     /// device window it names the device's file: a file is copied here
     /// first, unless `asker`, the pane it was opened from, closes meanwhile,
-    /// and a folder opens in Device files.
+    /// and a folder's files are shown here.
     pub(super) fn open_in_system(&mut self, path: PathBuf, asker: Option<CardId>) -> Task<Message> {
         match system_open(crate::device::is_remote(), &path) {
             SystemOpen::Here => self.open_file_in_system(path),
             SystemOpen::DeviceCopy => self.open_device_file_in_system(path, asker),
-            SystemOpen::DeviceFolder => self.update_device(super::device_ui::Action::OpenAt(path)),
+            SystemOpen::DeviceFolder => self.show_linked_folder(asker, path),
         }
     }
 
@@ -1126,14 +1159,19 @@ enum SystemOpen {
     /// A device file, copied here first, since this computer's apps can't
     /// reach the device.
     DeviceCopy,
-    /// A device folder, which opens in Device files.
+    /// A device folder, whose files are shown in cagents.
     DeviceFolder,
+}
+
+/// Whether the link to `path` says that it is a folder, by a slash at its end.
+fn names_folder(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().ends_with(b"/")
 }
 
 fn system_open(remote: bool, path: &Path) -> SystemOpen {
     if !remote {
         SystemOpen::Here
-    } else if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+    } else if names_folder(path) {
         SystemOpen::DeviceFolder
     } else {
         SystemOpen::DeviceCopy
@@ -1209,8 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn the_system_app_gesture_copies_a_device_file_here_and_opens_a_device_folder_in_device_files()
-    {
+    fn the_system_app_gesture_copies_a_device_file_here_and_shows_a_device_folder() {
         let file = Path::new("/var/tmp/report.pdf");
         assert_eq!(system_open(false, file), SystemOpen::Here);
         assert_eq!(system_open(false, Path::new("/var/tmp/")), SystemOpen::Here);

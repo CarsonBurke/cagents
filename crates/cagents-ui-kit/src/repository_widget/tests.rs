@@ -19848,14 +19848,25 @@ fn remote_read_only_panes_and_file_menu_offer_open_in_system_app() {
         );
     }
 
-    // Remote NotRegularFile keeps "Open in Device files" (not system app) in
-    // both the placeholder and the file menu.
+    // What isn't a file may be a folder, whose files can be shown, on this
+    // computer as on a device.
+    for remote in [false, true] {
+        let (card, folder) = open_read_only(remote, "subdir", ReadOnlyReason::NotRegularFile);
+        let shown = folder.descriptor.worktree.join("subdir");
+        let emitted = click_button(view(card, &folder), "Show files");
+        assert!(
+            emitted.iter().any(|action| matches!(
+                action,
+                RepositoryAction::ShowFolder { card: from, path }
+                    if *from == card && *path == shown
+            )),
+            "remote: {remote}, {emitted:?}"
+        );
+    }
+    // No system app opens a device's: not in the placeholder, nor in the
+    // file menu.
     let (card, not_regular) = open_read_only(true, "subdir", ReadOnlyReason::NotRegularFile);
     let labels = element_labels(view(card, &not_regular));
-    assert!(
-        labels.iter().any(|label| label == "Open in Device files"),
-        "{labels:?}"
-    );
     assert!(
         !labels
             .iter()

@@ -1041,9 +1041,9 @@ pub enum RepositoryAction {
     OpenInstead {
         card: CardId,
     },
-    /// Shows what a link took for a file, but is none, in Device files. The
+    /// Shows the files of what a link took for a file, but is a folder. The
     /// application does this.
-    OpenInDeviceFiles {
+    ShowFolder {
         card: CardId,
         path: PathBuf,
     },
@@ -1439,7 +1439,7 @@ impl RepositoryAction {
             | Self::DiscardEdits { card }
             | Self::ReadAgain { card }
             | Self::OpenInstead { card }
-            | Self::OpenInDeviceFiles { card, .. }
+            | Self::ShowFolder { card, .. }
             | Self::Undo { card }
             | Self::Redo { card }
             | Self::BackToFiles { card }

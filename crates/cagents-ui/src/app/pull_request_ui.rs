@@ -2867,6 +2867,39 @@ pub(super) mod tests {
         );
     }
 
+    /// A link to a folder shows its files as Show files does: beside a chat,
+    /// whose inspector lists none, and in a terminal's own, which it opens.
+    #[test]
+    fn a_link_to_a_folder_shows_its_files() {
+        use context_sections::WorkspaceView;
+        const LINK: &str = "file:///repo/main/crates/app/";
+        for from_chat in [true, false] {
+            let (mut app, Panes { chat, terminal, .. }) = panes_in(["/repo/main", "/repo/main"]);
+            app.sidebar_state = crate::sidebar::test_support::panel_state(&app.sidebar_model);
+            let source = if from_chat { chat } else { terminal };
+            drop(app.workspace.focus(source));
+            app.sync_pane_inspectors();
+            drop(app.set_pane_inspector_open(source, false));
+            let before = app.workspace.order().count();
+
+            drop(app.open_document_link(Some(source), LINK));
+            let shown = app.workspace.focused().unwrap();
+            assert_eq!(shown != source, from_chat);
+            assert_eq!(
+                app.workspace.order().count(),
+                before + usize::from(from_chat)
+            );
+            assert!(app.pane_inspectors.is_open(shown));
+            assert!(app.workspace_open(shown));
+            assert_eq!(app.workspace_view_for(shown), WorkspaceView::Files);
+            assert_eq!(
+                app.sidebar_state.expanded_display_paths(),
+                ["crates", "crates/app"]
+            );
+            assert!(!app.device_ui.open);
+        }
+    }
+
     /// A worktree whose changes couldn't be read is read again by the next
     /// press on its row. What that press waits for goes with a press for
     /// another worktree's, and with whatever would have answered it, so no

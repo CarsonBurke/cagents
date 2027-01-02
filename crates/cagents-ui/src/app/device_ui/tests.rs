@@ -1819,14 +1819,30 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
             _ => None,
         })
         .unwrap();
+    // Its files are shown in an editor on it, as for one a link names with a
+    // slash, and never in the dialog.
+    let shows_folder = |app: &Cagents, directory: &str| {
+        let editor = app.workspace.focused().unwrap();
+        matches!(
+            app.cards.get(&editor),
+            Some(CardRuntime::Repository(runtime))
+                if runtime.files_on_device()
+                    && runtime.descriptor.worktree == Path::new(directory)
+                    && runtime.descriptor.selected_file.is_none()
+        ) && app.workspace_view_for(editor) == context_sections::WorkspaceView::Files
+    };
     drop(
-        links.update(Message::Repository(RepositoryAction::OpenInDeviceFiles {
+        links.update(Message::Repository(RepositoryAction::ShowFolder {
             card: folder,
             path: "/remote/folder".into(),
         })),
     );
-    assert!(links.device_ui.open);
-    assert_eq!(links.device_ui.path, "/remote/folder");
+    assert!(shows_folder(&links, "/remote/folder"));
+    drop(links.open_document_link(Some(chat), "notes/"));
+    assert!(shows_folder(&links, "/remote/chat-only-project/notes"));
+    drop(links.open_in_system("/remote/logs/".into(), Some(chat)));
+    assert!(shows_folder(&links, "/remote/logs"));
+    assert!(!links.device_ui.open);
     // Searching text there isn't offered, and its shortcut says so.
     drop(links.search_files());
     assert!(
