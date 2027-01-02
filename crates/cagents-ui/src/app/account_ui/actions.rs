@@ -2632,7 +2632,7 @@ impl Cagents {
                     }
                 }
             }
-            Action::LoginVerified { key, outcome } => self.login_verified(key, outcome),
+            Action::LoginVerified { key, outcome } => self.login_verified(key, *outcome),
             Action::LoginSettled { key, result } => {
                 self.login_settled(key, result.map(|settled| *settled))
             }
@@ -4747,7 +4747,7 @@ impl Cagents {
             };
             Message::AccountUi(Action::LoginVerified {
                 key,
-                outcome: with_callback_unread(unread, outcome),
+                outcome: Box::new(with_callback_unread(unread, outcome)),
             })
         })
     }

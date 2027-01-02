@@ -96,7 +96,7 @@ impl Request {
     pub fn answered(self, outcome: Outcome, profile_refreshed: bool) -> Reply {
         Reply {
             request: self,
-            outcome,
+            outcome: Box::new(outcome),
             profile_refreshed,
         }
     }
@@ -106,7 +106,8 @@ impl Request {
 #[must_use = "deliver the reply to the account's probe owner"]
 pub struct Reply {
     request: Request,
-    outcome: Outcome,
+    // A window's every message is as large as the largest one.
+    outcome: Box<Outcome>,
     profile_refreshed: bool,
 }
 
@@ -484,11 +485,11 @@ impl ProbeOwner {
         let outcome = if pending.login_replaced {
             // Auth can precede a login change even when the quota arrived later.
             // Cached replies already carry a shared observation to reconcile.
-            match reply.outcome {
+            match *reply.outcome {
                 Outcome::Answered { ref snapshot, .. }
                     if snapshot.source == cagents::account::UsageSource::Cache =>
                 {
-                    reply.outcome
+                    *reply.outcome
                 }
                 _ => Outcome::Busy,
             }
@@ -504,7 +505,7 @@ impl ProbeOwner {
             if reply.profile_refreshed && read.profile_revision == Some(self.profile_revision) {
                 self.profile_pending = false;
             }
-            reply.outcome
+            *reply.outcome
         };
         Some(Reading {
             outcome,
