@@ -981,3 +981,82 @@ fn a_drag_out_of_the_grid_follows_the_pointer_along_its_edge() {
         ]
     );
 }
+
+/// The mouse's back and forward buttons are the window's, whatever reads the
+/// mouse in the terminal, until Shift gives them to it.
+#[test]
+fn the_side_buttons_reach_a_program_only_with_shift() {
+    use cagents::terminal::MouseAction as Did;
+    let peer = Peer::new();
+    let renderer = renderer();
+    let mut widget = widget(
+        &peer,
+        "side-button-card",
+        ReviewInputBarrier::default(),
+        true,
+        false,
+    );
+    widget.snapshot_override = Some(Arc::new(RenderSnapshot {
+        generation: 1,
+        rows: 10,
+        columns: 40,
+        scroll: ScrollSnapshot {
+            mouse_tracking: true,
+            ..Default::default()
+        },
+        ..RenderSnapshot::empty()
+    }));
+    let mut tree = Tree::new(&widget as &dyn Widget<Message, Theme, Renderer>);
+    let layout = layout::Node::new(Size::new(640.0, 320.0));
+    // Whether the widget kept the event from the window.
+    let mut kept = |event| {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        widget.update(
+            &mut tree,
+            &event,
+            Layout::new(&layout),
+            mouse::Cursor::Available(Point::new(80.0, 80.0)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(layout.size()),
+        );
+        shell.is_event_captured()
+    };
+    for shift in [false, true] {
+        let modifiers = if shift {
+            keyboard::Modifiers::SHIFT
+        } else {
+            keyboard::Modifiers::empty()
+        };
+        kept(Event::Keyboard(keyboard::Event::ModifiersChanged(
+            modifiers,
+        )));
+        for button in [IcedMouseButton::Back, IcedMouseButton::Forward] {
+            for event in [
+                mouse::Event::ButtonPressed(button),
+                mouse::Event::ButtonReleased(button),
+            ] {
+                assert_eq!(kept(Event::Mouse(event)), shift, "{event:?}");
+            }
+        }
+    }
+    let sent: Vec<_> = peer
+        .fence()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientRequest::Mouse { input, .. } => Some((input.action, input.button)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (Did::Press, Some(MouseButton::Back)),
+            (Did::Release, Some(MouseButton::Back)),
+            (Did::Press, Some(MouseButton::Forward)),
+            (Did::Release, Some(MouseButton::Forward)),
+        ]
+    );
+}

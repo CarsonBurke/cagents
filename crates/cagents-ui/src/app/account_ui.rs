@@ -689,11 +689,6 @@ impl State {
         }
     }
 
-    /// Whether the registry changed since this was last asked.
-    pub(super) fn take_registry_changed(&mut self) -> bool {
-        std::mem::take(&mut self.registry_changed)
-    }
-
     pub(super) fn display_address<'a>(&self, address: &'a str) -> std::borrow::Cow<'a, str> {
         self.address_display.address(address)
     }
@@ -742,6 +737,31 @@ impl State {
             }
         } else {
             name
+        }
+    }
+
+    /// What the question of removing an account calls it and those its chats
+    /// can go to: its name alone, or its agent's where it has none. The
+    /// CLI's own account is told from another of that name by its folder.
+    fn plain_name(&self, account: &AccountState) -> String {
+        let system = account.account.is_system();
+        if system
+            && self.registry.label(&account.account).is_none()
+            && account.email(&self.registry).is_none()
+        {
+            return format!("{} account", account.account.provider.label());
+        }
+        let name = self.name(account, false);
+        let shared = system
+            && self
+                .of(account.account.provider)
+                .any(|other| other.id != account.id && self.name(other, false) == name);
+        match account.account.resolved_home().filter(|_| shared) {
+            Some(home) => format!(
+                "{name} ({})",
+                self.display_home_path(&home.to_string_lossy())
+            ),
+            None => name,
         }
     }
 
@@ -1152,13 +1172,16 @@ impl State {
         accounts
     }
 
-    /// The accounts that can take a copy of `account`'s saved chats.
-    fn copy_targets(&self, account: &AccountState) -> Vec<&AccountState> {
-        self.by(
-            self.of(account.account.provider)
-                .filter(|other| other.id != account.id && !other.account.is_brokered()),
-            Self::referred_name,
-        )
+    /// Whether another account can take over the chats of `account`.
+    fn has_other_account(&self, account: &AccountState) -> bool {
+        let now = now_ms();
+        self.of(account.account.provider).any(|other| {
+            other.id != account.id
+                && !other.account.is_brokered()
+                && other.usage().present
+                && self.login_conflict(other).is_none()
+                && !self.signed_out(other, now)
+        })
     }
 
     /// Whether new work of `provider` goes to whichever account has room.
@@ -2797,19 +2820,11 @@ pub enum Action {
     Remove(AccountId),
     RemoveConfirm(AccountId),
     RemoveCancel,
-    /// How many saved chats the account being removed has.
-    RemovalPlanned {
-        id: AccountId,
-        result: Result<account::remote::RemovalPlan, RequestError>,
-    },
-    /// Chooses the account that gets a copy of the removed one's saved
-    /// chats; `None` leaves them with it.
-    RemoveCopyTo(Option<AccountId>),
+    /// Goes to a pane that keeps the account from being removed.
+    RemovalPane(CardId),
     /// A managed account was signed out and archived, or why it wasn't.
-    /// `copied_to` names the account its chats were copied to.
     Archived {
         id: AccountId,
-        copied_to: Option<String>,
         result: Result<account::remote::Archived, RequestError>,
     },
     ArchiveDuplicate(AccountId),
@@ -2917,7 +2932,7 @@ impl Action {
                 | Self::RenameCommit
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
-                | Self::RemoveCopyTo(_)
+                | Self::RemovalPane(_)
                 | Self::ArchiveDuplicate(_)
                 | Self::ShowArchived(_)
                 | Self::Unarchive(_)
@@ -4444,6 +4459,13 @@ impl Accounts {
     /// Differs whenever the accounts may have changed.
     pub(super) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Whether the registry changed since this was last asked. Every update
+    /// asks, so unlike other changes to the state this one keeps the revision
+    /// and the choices, which don't depend on it.
+    pub(super) fn take_registry_changed(&mut self) -> bool {
+        std::mem::take(&mut self.state.registry_changed)
     }
 
     fn choices(&self, display: AccountUsageDisplay) -> &Choices {

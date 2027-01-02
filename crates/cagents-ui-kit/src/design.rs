@@ -146,30 +146,62 @@ pub const WINDOW_RESIZE_BORDER: f32 = 8.0;
 ///
 /// The three constants are one contract, not three independent numbers. A
 /// scrollbar occupies `SCROLLBAR_GUTTER` on its axis; the visible thumb is
-/// `SCROLLBAR_THUMB_WIDTH` and sits centred in that rail. Content is inset by
-/// the full rail, so a floating thumb never overlaps a label, icon, badge, or
-/// interactive target even at fractional display scales.
+/// `SCROLLBAR_THUMB_WIDTH` and sits centred in that rail, all of which grabs
+/// it. Content is inset by the full rail, so a floating thumb never overlaps a
+/// label, icon, badge, or interactive target even at fractional display
+/// scales.
 pub use crate::layout_metrics::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH};
 pub const BORDER_WIDTH: f32 = 1.0;
 
+/// The app's one scrollbar: a thin thumb with no track, shown while there is
+/// more than fits.
+///
+/// A scrollable that names no direction has it too, as it is the default of
+/// our copy of `iced_widget`, so this is for naming an axis. Nothing sizes or
+/// colors a bar of its own: `clippy.toml` refuses the setters that would. A
+/// widget that scrolls its own content draws its thumb with iced's
+/// `scrollable::draw_scroller`.
 pub fn scrollbar() -> iced::widget::scrollable::Scrollbar {
     iced::widget::scrollable::Scrollbar::default()
-        .width(SCROLLBAR_THUMB_WIDTH)
-        .scroller_width(SCROLLBAR_THUMB_WIDTH)
-        .margin(SCROLLBAR_MARGIN)
+}
+
+/// [`scrollbar`] along the inside of a bordered frame whose corners have
+/// `radius`: the bar ends where the corners begin to reach over it.
+pub fn scrollbar_in_frame(radius: f32) -> iced::widget::scrollable::Scrollbar {
+    let across = (radius - BORDER_WIDTH - SCROLLBAR_MARGIN).max(0.0);
+    let reach = radius - (radius * radius - across * across).sqrt() - BORDER_WIDTH;
+    #[expect(clippy::disallowed_methods, reason = "its place, not its looks")]
+    scrollbar().padding(reach.max(0.0).ceil())
 }
 
 /// Reserves the vertical scrollbar's rail inside `padding`.
 ///
 /// Every vertical scrollable insets its content this way rather than letting
-/// the thumb float over it. `Scrollbar::spacing` would reserve the space for
-/// us, but it also embeds the scrollbar, which then takes layout space and
-/// stays visible on content that does not scroll at all.
+/// the thumb float over it. `Scrollbar::spacing` reserves the rail only while
+/// the content overflows, so a list would shift sideways as it grows past its
+/// viewport. A table uses it for the rail beneath, where nothing shifts.
 pub fn with_vertical_rail(padding: Padding) -> Padding {
     Padding {
         right: padding.right + SCROLLBAR_GUTTER,
         ..padding
     }
+}
+
+/// `content` scrolling up and down, as wide as the area less the scrollbar's
+/// rail: for text or rows with no padding of their own to hold the rail.
+///
+/// It keeps the text color around it, which cosmic's default container would
+/// replace.
+pub fn scrolled<'a, Message: 'a>(
+    content: impl Into<cosmic::Element<'a, Message>>,
+) -> iced::widget::Scrollable<'a, Message, Theme, cosmic::Renderer> {
+    widget::scrollable(
+        widget::container(content)
+            .padding(with_vertical_rail(Padding::ZERO))
+            .width(iced::Length::Fill)
+            .class(transparent()),
+    )
+    .width(iced::Length::Fill)
 }
 
 /// Reserves the horizontal scrollbar's rail inside `padding`.
@@ -417,4 +449,36 @@ pub fn chrome_horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message>
 
 pub fn vertical_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
     crate::separator::vertical()
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+    use iced::widget::scrollable::{Catalog, Direction, Status};
+
+    /// A scrollable that names no scrollbar gets the measures its content is
+    /// inset by, which are also what the terminal's grid leaves free, and no
+    /// track.
+    #[test]
+    fn the_default_scrollbar_is_the_apps() {
+        #[expect(clippy::disallowed_methods, reason = "the measures themselves")]
+        let measured = iced::widget::scrollable::Scrollbar::default()
+            .width(SCROLLBAR_THUMB_WIDTH)
+            .scroller_width(SCROLLBAR_THUMB_WIDTH)
+            .margin(SCROLLBAR_MARGIN);
+        assert_eq!(scrollbar(), measured);
+        assert_eq!(Direction::default(), Direction::Vertical(measured));
+
+        for theme in [Theme::dark(), Theme::light()] {
+            let style = theme.style(
+                &<Theme as Catalog>::default(),
+                Status::Active {
+                    is_horizontal_scrollbar_disabled: false,
+                    is_vertical_scrollbar_disabled: false,
+                },
+            );
+            assert_eq!(style.vertical_rail.background, None);
+            assert_eq!(style.horizontal_rail, style.vertical_rail);
+        }
+    }
 }

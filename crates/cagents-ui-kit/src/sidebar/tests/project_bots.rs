@@ -18,7 +18,7 @@ fn bot_of(project: Option<ProjectId>, id: u128, name: &str) -> SidebarBot {
 fn project_bots() -> (SidebarModel, SidebarState, [SelectionRow; 2]) {
     let entry = display_project();
     let asks = SidebarBot {
-        end: Some(crate::bot::End::WaitsForInput),
+        end: Some(crate::bot::End::Asks(AttentionState::Waiting)),
         ..bot_of(Some(entry.id), 50, "Asks")
     };
     let quiet = bot_of(Some(entry.id), 51, "Quiet");
@@ -110,7 +110,7 @@ fn a_folded_project_shows_the_most_pressing_mark() {
         ..SidebarBot::default()
     };
     let asks = SidebarBot {
-        end: Some(End::WaitsForInput),
+        end: Some(End::Asks(AttentionState::Waiting)),
         ..SidebarBot::default()
     };
     let waiting = News::Agent(AttentionState::Waiting);

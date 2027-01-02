@@ -3523,6 +3523,14 @@ fn dispatch_with_claim(
     } else {
         None
     };
+    let request = if carry_on.is_none() && framed_prompt.is_none() && attachments.is_empty() {
+        Submit {
+            prompt: prompt_for_chat(host, &registry, accepted, request.prompt, &session),
+            ..request
+        }
+    } else {
+        request
+    };
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.
     #[cfg(test)]
@@ -3974,6 +3982,56 @@ fn lost_its_prompt(
             true
         }
     })
+}
+
+/// What `chat` is sent for the run of `accepted`, whose whole prompt is
+/// `prompt`. A chat that an automation goes on in and that has its instructions
+/// is told only what is new. One that may not have them, whatever the reason,
+/// gets them again, and hears it where they take the place of others.
+fn prompt_for_chat(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+    prompt: String,
+    chat: &chat::Session,
+) -> String {
+    let Origin::Automation { id } = accepted.agent.origin else {
+        return prompt;
+    };
+    let run = accepted.run.id;
+    let told = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .told_before(&accepted.agent, &accepted.run);
+    let told = match told {
+        Ok(Some(told)) => told,
+        Ok(None) => return prompt,
+        Err(error) => {
+            tracing::warn!(%run, %error, "cannot tell what an automation's chat was told before");
+            return prompt;
+        }
+    };
+    // Read outside the registry, as a long conversation takes a while.
+    let has = named_chat(registry, chat)
+        .and_then(|chat| transcript::instructions(host, &chat, &told))
+        .unwrap_or_else(|error| {
+            tracing::debug!(%run, %error, "cannot read what an automation's chat was told before");
+            transcript::Instructions::Unclear
+        });
+    let replaces = match has {
+        transcript::Instructions::Same if !told.changed => {
+            return chat::run_again::of(id, told.input.as_deref());
+        }
+        transcript::Instructions::Others => true,
+        _ => told.changed,
+    };
+    if replaces {
+        let replacing = chat::run_again::replacing(&prompt);
+        if replacing.len() <= crate::agent_execution::MAX_PROMPT_BYTES {
+            return replacing;
+        }
+    }
+    prompt
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed

@@ -369,6 +369,7 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
     let panel = widget::container(crate::app::dialog_ui::scrolling_with_actions(
         widget::column::with_children(rows).spacing(space::S),
         widget::row::with_children(buttons).spacing(space::S),
+        space::M,
         iced::Padding::ZERO.bottom(space::S),
         design::raised,
     ))

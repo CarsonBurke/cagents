@@ -460,6 +460,9 @@ pub enum Message {
     },
     /// The timer for releasing closed panes' terminals again fired.
     TerminalReleaseDue(Instant),
+    /// A chat's close that its shared views held up is due to be made again,
+    /// after the count of times it was.
+    CloseChatAgain(CardId, usize),
     SaveAndCloseRepository(CardId),
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),
@@ -743,7 +746,8 @@ pub enum Message {
         message: String,
     },
     ClipboardReadFailed,
-    /// The mouse's back or forward button, for the editor in front.
+    /// The mouse's back or forward button: through the jumps of the editor
+    /// in front, or else the places the window has been.
     Travel(repository_widget::Travel),
     #[cfg(target_os = "linux")]
     ClipboardRead {

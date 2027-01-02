@@ -1018,26 +1018,17 @@ pub(super) fn launch_recipe(working_directory: impl Into<PathBuf>) -> LaunchReci
 
 #[test]
 fn first_pane_width_uses_current_empty_window_and_preserves_measured_panes() {
-    // The cases below specify window widths with a client resize border.
-    // Adjust the native window width so each platform tests the same content
-    // width, including the exact threshold in the third case.
-    // Each pane carries its own inspector, so an open one takes nothing
-    // from the window's width.
+    // The third case is the exact threshold. Each pane carries its own
+    // inspector, so an open one takes nothing from the window's width.
     for (window, seed, with_project, expected, measured) in [
         (1280.0, 1340.0, false, 1.0, 1020.0),
         (1600.0, 600.0, false, 0.5, 1340.0),
-        (1368.0, 1340.0, false, 0.5, 1100.0),
+        (1360.0, 1340.0, false, 0.5, 1100.0),
         (1600.0, 1340.0, true, 0.5, 960.0),
-        (1360.0, 1340.0, true, 1.0, 960.0),
+        (1359.0, 1340.0, true, 1.0, 960.0),
         (2000.0, 600.0, true, 0.5, 1360.0),
         (900.0, 1340.0, true, 1.0, 640.0),
     ] {
-        let border = if cfg!(target_os = "macos") {
-            0.0
-        } else {
-            design::WINDOW_RESIZE_BORDER
-        };
-        let window = window - design::WINDOW_RESIZE_BORDER + border;
         let mut app = context_inspector_test_app(false);
         app.settings.default_column_fraction = 0.5;
         if with_project {
@@ -7565,7 +7556,7 @@ fn pull_request_recovery_survives_cancelling_an_unrelated_worktree_dialog() {
 }
 
 #[test]
-fn surfaces_and_rules_reach_a_free_right_edge_while_controls_keep_out_of_its_border() {
+fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out_of_its_border() {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     use iced_accessibility::accesskit::Role;
@@ -7593,12 +7584,11 @@ fn surfaces_and_rules_reach_a_free_right_edge_while_controls_keep_out_of_its_bor
         assert_eq!(app.trailing_edge_inset(), border);
         if inspector {
             // A pane measured wide enough to dock its inspector, as the
-            // strip beside the sidebar measures itself inside the resize
-            // border's inset, so the inspector ends where the strip does
-            // rather than past it.
+            // strip beside the sidebar measures itself, so the inspector ends
+            // where the strip does rather than past it.
             let sidebar =
                 sidebar::effective_width(app.projects_sidebar_mode(), app.settings.sidebar_width);
-            drop(app.workspace.resize_viewport(width - sidebar - border));
+            drop(app.workspace.resize_viewport(width - sidebar));
             let card = app.workspace.focused().unwrap();
             app.open_pane_inspector_now(card);
             assert_eq!(
@@ -7645,7 +7635,7 @@ fn surfaces_and_rules_reach_a_free_right_edge_while_controls_keep_out_of_its_bor
             .filter(|node| {
                 matches!(
                     node.node().role(),
-                    Role::Button | Role::Splitter | Role::ScrollBar | Role::Slider
+                    Role::Button | Role::Splitter | Role::Slider
                 )
             })
             .filter_map(|node| node.node().bounds())
@@ -7663,7 +7653,7 @@ fn surfaces_and_rules_reach_a_free_right_edge_while_controls_keep_out_of_its_bor
 // Window states are Wayland events.
 #[cfg(target_os = "linux")]
 #[test]
-fn content_stays_out_of_the_resize_border_of_a_free_right_edge() {
+fn a_free_right_edge_has_a_resize_border() {
     use cosmic::cctk::sctk::reexports::csd_frame::WindowState;
     use iced::event::{PlatformSpecific, wayland};
 
@@ -15590,6 +15580,40 @@ fn an_editor_drawing_source_control_pins_the_worktree_it_shows() {
     );
 }
 
+/// An editor whose inspector lists problems and references: a server that
+/// stopped, whose lines are open, and results from before it did.
+pub(super) fn editor_with_language_results() -> (Cagents, CardId) {
+    use crate::lsp::{LspCoordinates, LspDiagnostic, LspLocation, LspPosition, LspRange};
+    let mut app = lsp_test_app();
+    let card = repository_card(&mut app, "/repo");
+    let range = LspRange::new(LspPosition::new(7, 2), LspPosition::new(7, 9));
+    let context = &mut lsp_state(&mut app, card).context;
+    context.status = Some(crate::lsp::LspStatus::Failed {
+        server: "rust-analyzer".into(),
+        reason: "The server exited with status 101".into(),
+        stderr_tail: vec!["thread 'main' panicked".into()],
+    });
+    context.details_open = true;
+    context.attachment.results.diagnostics = vec![LspDiagnostic::new(
+        range,
+        crate::lsp::LspSeverity::Error,
+        "cannot find value `retries` in this scope".into(),
+        None,
+        None,
+    )];
+    context.attachment.results.locations = Some((
+        crate::lsp::LocationKind::References,
+        vec![LspLocation {
+            target: crate::lsp::LspTarget::Workspace {
+                path: "src/queue.rs".into(),
+            },
+            range,
+            coordinates: LspCoordinates::Utf16,
+        }],
+    ));
+    (app, card)
+}
+
 #[test]
 fn editor_language_results_expand_their_section() {
     use context_sections::Section;
@@ -20322,6 +20346,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         keyboard_layout: None,
         tab_history: crate::tab_history::TabHistory::default(),
         workspace_history: crate::tab_history::TabHistory::default(),
+        place_trail: Default::default(),
         workspace_cycle_modifiers: keyboard::Modifiers::empty(),
         keyboard_modifiers: keyboard::Modifiers::empty(),
         reopen_utility: None,
@@ -22623,6 +22648,11 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
         app.settings.pane_gap = gap;
         let tiled = app.strip_padding(app.pane_tiling());
         let alone = app.strip_padding(None);
+        assert_eq!(
+            (tiled.left, tiled.top, tiled.bottom),
+            (0.0, 0.0, 0.0),
+            "the sidebar and both bars have room of their own"
+        );
         let window = 1_600.0;
         drop(
             app.workspace
@@ -22630,9 +22660,22 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
         );
         assert_eq!(
             app.untiled_strip_width(),
-            window - alone.left - alone.right,
+            window - alone.left - alone.right - app.trailing_edge_inset(),
             "gap {gap}"
         );
+        app.settings.show_status_bar = false;
+        let bare = app.strip_padding(app.pane_tiling()).bottom;
+        assert_eq!(bare, f32::from(gap), "the window's bare edge");
+        for sharp in [false, true] {
+            app.core.window.sharp_corners = sharp;
+            let bottom = app.strip_padding(None).bottom;
+            assert_eq!(
+                bottom > 0.0,
+                !app.window_corners_sharp() && app.trailing_edge_inset() > 0.0,
+                "a pane alone ends above a rounded corner only"
+            );
+        }
+        app.settings.show_status_bar = true;
     }
 }
 

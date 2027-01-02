@@ -3737,6 +3737,26 @@ impl ClientHandle {
         (activity.state, activity.background.clone())
     }
 
+    /// What the agent does now, as [`Self::status`] says it. The snapshot
+    /// stands still while the chat is out of sight, and the activity reported
+    /// last can be from before the snapshot, so this is what the later of the
+    /// two says.
+    pub fn latest_status(&self) -> (ActivityState, Option<Background>) {
+        let snapshot = self.snapshot();
+        {
+            let activity = self
+                .inner
+                .activity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // The end of the connection leaves no activity to tell of.
+            if activity.generation > snapshot.generation && self.is_connected() {
+                return (activity.state, activity.background.clone());
+            }
+        }
+        (snapshot.activity(), snapshot.background())
+    }
+
     /// Drains one coalesced activity edge without touching presentation
     /// state, with what goes on for an agent that does nothing itself.
     pub fn take_activity(&self) -> (ActivityState, Option<Background>) {

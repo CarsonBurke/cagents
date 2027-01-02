@@ -1881,7 +1881,11 @@ async fn run_instance<P>(
                 window.note_event(&event);
                 // Initiates a drag resize window state when found.
                 if let Some(func) = window.drag_resize_window_func.as_mut() {
-                    match func(window.raw.as_ref(), &event) {
+                    // A scrollbar against the window's edge keeps its
+                    // scroller from the border that lies over it.
+                    let held =
+                        window.mouse_interaction == mouse::Interaction::Scroller;
+                    match func(window.raw.as_ref(), &event, held) {
                         drag_resize::Border::Consumed => continue,
                         drag_resize::Border::Crossed(on) => {
                             window.cross_resize_border(on);

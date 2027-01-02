@@ -3094,6 +3094,270 @@ fn a_long_saved_claude_conversation_opens_from_its_end_and_pages_to_its_start() 
     handle.close().unwrap();
 }
 
+/// Starts `host` again with just `rows` saved of which mode each conversation is
+/// to have, as 0.2.26 and every version since writes them.
+fn keep_modes(host: &SharedHost, rows: &[(&str, &str)]) {
+    let rows = rows
+        .iter()
+        .map(|(name, mode)| ((*name).into(), (*mode).into()))
+        .collect();
+    let registry = super::super::agent_execution::registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    registry.save_owed_modes(&rows).unwrap();
+    host.services().owed_modes().start_again(&registry);
+}
+
+/// Saves that a window shows `session`.
+fn show_in_a_pane(host: &SharedHost, session: &Session) {
+    use crate::workspace_model::{
+        ModelEdit,
+        views::{Pane, Scope},
+    };
+    // The folder that the chat's own was deleted from.
+    let project = session.launch.recipe.working_directory.parent().unwrap();
+    let channel = crate::model::ChannelId::new();
+    let pane = Pane {
+        id: crate::model::CardId::new(),
+        title: "Saved".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 1.0,
+        kind: crate::model::CardKind::Chat(session.clone()),
+        scope: None,
+    };
+    let registry = super::super::agent_execution::registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    for edit in [
+        ModelEdit::OpenProject {
+            repository: project.to_owned(),
+            name: "Saved".into(),
+            kind: crate::model::ProjectKind::Folder,
+        },
+        ModelEdit::CreateChannel {
+            id: channel,
+            repository: project.to_owned(),
+            title: "Saved".into(),
+            title_source: Default::default(),
+            checkout: None,
+        },
+        ModelEdit::SeedView {
+            scope: Scope::Channel(channel),
+            closed: Vec::new(),
+            panes: vec![pane],
+        },
+    ] {
+        registry.apply(&edit).unwrap();
+    }
+}
+
+/// What a window that reads `session` is told of its settings: the permission
+/// mode, the model and the effort.
+fn saved_settings(
+    host: &SharedHost,
+    session: &Session,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut session = session.clone();
+    session.id = TerminalId::new();
+    session.proof = None;
+    let (handle, opened) = open_long_saved(host, session);
+    handle.close().unwrap();
+    (
+        opened.permission_mode,
+        opened.selected_model,
+        opened.reasoning,
+    )
+}
+
+/// Nothing runs that could be asked, and the next message goes on in these.
+#[test]
+fn a_saved_codex_conversation_opens_with_the_settings_it_goes_on_with() {
+    let (root, host, mut session) = long_saved_claude(None);
+    let id = session.launch.session_id.clone().unwrap();
+    let home = root.path().join("codex-home");
+    let day = home.join("sessions/2026/12/30");
+    std::fs::create_dir_all(&day).unwrap();
+    let rollout = day.join(format!("rollout-2026-12-30T09-34-43-{id}.jsonl"));
+    session.launch.provider = Provider::Codex;
+    session.launch.recipe.program = "codex".into();
+    session.launch.recipe.environment = BTreeMap::from([
+        ("CODEX_HOME".into(), home.to_str().unwrap().into()),
+        ("HOME".into(), root.path().to_str().unwrap().into()),
+    ]);
+    let full = json!({"type": "disabled"});
+    let reads = json!({"type": "managed", "network": "restricted", "file_system": {
+        "type": "restricted", "entries": [
+            {"path": {"type": "special", "value": {"kind": "root"}}, "access": "read"}
+        ],
+    }});
+    let mut denies = reads.clone();
+    denies["file_system"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path": {"type": "path", "path": "/secret"}, "access": "deny"}));
+    // As Codex 0.177 writes them, what each is first.
+    let records = |approval: &str, profile: &Value| {
+        let at = "2026-12-30T09:34:45.181Z";
+        let settings = format!(
+            r#""approval_policy":"{approval}","permission_profile":{profile},"model":"gpt-6.3-astra""#
+        );
+        [
+            format!(r#""session_meta","payload":{{"id":"{id}","timestamp":"{at}","cwd":"/project","cli_version":"0.177.1"}}"#),
+            r#""event_msg","payload":{"type":"task_started","turn_id":"turn"}"#.into(),
+            format!(r#""turn_context","payload":{{"turn_id":"turn",{settings},"effort":"high"}}"#),
+            format!(r#""event_msg","payload":{{"type":"thread_settings_applied","thread_id":"{id}","thread_settings":{{{settings},"reasoning_effort":"high"}}}}"#),
+            r#""response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Question"}]}"#.into(),
+        ]
+        .map(|record| format!("{{\"timestamp\":\"{at}\",\"type\":{record}}}\n"))
+        .concat()
+    };
+    let (dated, most) = (format!("known:{id}"), format!("most:{id}"));
+    let (before, after) = ("1767000000000", "4102444800000");
+    let kept = |mode, known| vec![(id.as_str(), mode), (dated.as_str(), known)];
+    for (case, approval, profile, rows, mode) in [
+        ("nobody chose one", "never", &full, vec![], Some("yolo")),
+        (
+            "a narrower one was chosen",
+            "never",
+            &full,
+            kept("readOnly", after),
+            Some("readOnly"),
+        ),
+        (
+            "a wider one was chosen last",
+            "on-request",
+            &reads,
+            kept("yolo", after),
+            Some("yolo"),
+        ),
+        (
+            "it was narrowed in a terminal since",
+            "on-request",
+            &reads,
+            kept("yolo", before),
+            Some("readOnly"),
+        ),
+        (
+            "it has less than the most it was given",
+            "on-request",
+            &reads,
+            vec![(most.as_str(), "workspaceWrite")],
+            Some("readOnly"),
+        ),
+        (
+            "it has more than the most it is to have",
+            "never",
+            &full,
+            vec![(most.as_str(), "workspaceWrite")],
+            None,
+        ),
+        ("no mode says it", "on-request", &denies, vec![], None),
+        (
+            "no mode says what it was narrowed to",
+            "on-request",
+            &denies,
+            kept("yolo", before),
+            None,
+        ),
+    ] {
+        std::fs::write(&rollout, records(approval, profile)).unwrap();
+        // Codex last wrote it long before anything was `known` here.
+        let file = std::fs::File::options().write(true).open(&rollout).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_798_623_285))
+            .unwrap();
+        keep_modes(&host, &rows);
+        let (told, model, effort) = saved_settings(&host, &session);
+        assert_eq!(told.as_deref(), mode, "{case}");
+        assert_eq!(model.as_deref(), Some("gpt-6.3-astra"), "{case}");
+        assert_eq!(effort.as_deref(), Some("high"), "{case}");
+    }
+}
+
+/// Claude Code starts in the mode of its launch again, whatever it had last, so
+/// a mode is only told where nothing says otherwise.
+#[test]
+fn a_saved_claude_conversation_opens_with_the_settings_it_goes_on_with() {
+    let sent = json!({
+        "type": "user", "timestamp": "2026-12-30T09:34:45.181Z", "permissionMode": "acceptEdits",
+        "message": {"role": "user", "content": "Go on"},
+    });
+    let (root, host, mut session) = long_saved_claude(Some(sent));
+    let home = root.path().to_str().unwrap().to_owned();
+    let environment = &mut session.launch.recipe.environment;
+    environment.insert("HOME".into(), home);
+    let id = session.launch.session_id.clone().unwrap();
+    show_in_a_pane(&host, &session);
+    // One whose agent hadn't named the conversation yet is kept for its chat.
+    let chat = session.id.to_string();
+    for (launched, kept, mode) in [
+        (Some("acceptEdits"), None, Some("acceptEdits")),
+        (Some("plan"), None, None),
+        (
+            Some("plan"),
+            Some((&id, "acceptEdits")),
+            Some("acceptEdits"),
+        ),
+        (
+            Some("plan"),
+            Some((&chat, "acceptEdits")),
+            Some("acceptEdits"),
+        ),
+        (
+            None,
+            Some((&id, "bypassPermissions")),
+            Some("bypassPermissions"),
+        ),
+    ] {
+        session.launch.recipe.arguments = launched
+            .map(|mode| format!("--permission-mode={mode}"))
+            .into_iter()
+            .collect();
+        let rows: Vec<_> = kept
+            .map(|(name, mode)| (name.as_str(), mode))
+            .into_iter()
+            .collect();
+        keep_modes(&host, &rows);
+        let (told, model, effort) = saved_settings(&host, &session);
+        assert_eq!(told.as_deref(), mode, "{launched:?} {kept:?}");
+        assert_eq!(model.as_deref(), Some("default"), "nothing names one");
+        assert_eq!(effort, None);
+    }
+    // It is started with these, whatever answered last.
+    session.launch.recipe.arguments = vec!["--model=opus".into(), "--effort=low".into()];
+    let (_, model, effort) = saved_settings(&host, &session);
+    assert_eq!(model.as_deref(), Some("opus"));
+    assert_eq!(effort.as_deref(), Some("low"));
+
+    // An agent's own model and effort count before those, as does having none.
+    let registry = root.path().join("long-chat-model.sqlite");
+    let registry = rusqlite::Connection::open(registry).unwrap();
+    for (own, told) in [
+        (json!({}), ("default", None)),
+        (json!({"model": "haiku"}), ("haiku", None)),
+        (
+            json!({"model": "haiku", "reasoning_effort": "high"}),
+            ("haiku", Some("high")),
+        ),
+    ] {
+        let mut spec = own.clone();
+        spec["provider"] = json!(Provider::Claude);
+        let record = json!({"spec": spec, "session": {"Chat": {"launch": {"session_id": id}}}});
+        registry
+            .execute(
+                "INSERT OR REPLACE INTO agents(id, origin, record, session_id, closed)
+                 VALUES ('agent', 'user', ?1, ?2, 0)",
+                [record.to_string(), chat.clone()],
+            )
+            .unwrap();
+        let (_, model, effort) = saved_settings(&host, &session);
+        assert_eq!(
+            (model.as_deref(), effort.as_deref()),
+            (Some(told.0), told.1),
+            "{own}"
+        );
+    }
+}
+
 /// Its newest message answers a call from its start, so no end of it is
 /// enough to show that message.
 #[test]

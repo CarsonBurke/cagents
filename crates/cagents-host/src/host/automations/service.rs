@@ -414,6 +414,18 @@ fn process_hosted(
                 return Ok(Response::Proposal(Box::new(previous)));
             }
         }
+        // A bot's own chat is told to read its instructions this way where it
+        // no longer has them, whatever project it is in, if any.
+        Request::Show { id } => {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let runs = registry.agent_for_session(source)?.is_some_and(|agent| {
+                agent.origin == crate::agent_execution::Origin::Automation { id: *id }
+            });
+            if runs {
+                let automation = registry.shown_automation(*id)?;
+                return Ok(Response::Automation(Box::new(automation)));
+            }
+        }
         _ => {}
     }
     let (model, repository) = hosted_project(host, &registry, source)?;
