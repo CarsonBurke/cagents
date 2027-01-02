@@ -322,11 +322,7 @@ impl Cagents {
     /// Whether an open Candidates pane is on screen, the only place that lists
     /// candidates.
     pub(super) fn work_pane_visible(&self) -> bool {
-        self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Work
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        })
+        self.utility_pane_visible(&CardKind::Work)
     }
 
     /// Whether what a branch changes is on screen.

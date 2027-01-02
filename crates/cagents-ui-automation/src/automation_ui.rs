@@ -2874,6 +2874,11 @@ impl State {
     pub fn summaries(&self) -> &[Summary] {
         &self.rows
     }
+
+    /// Revision advanced whenever [`Self::summaries`] is mutably modified.
+    pub fn summaries_revision(&self) -> u64 {
+        self.rows.revision()
+    }
     pub fn selected_automation(&self) -> Option<&Automation> {
         self.selected.as_ref()
     }
