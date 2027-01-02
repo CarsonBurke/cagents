@@ -227,14 +227,14 @@ fn an_edit_leaves_a_chat_a_person_used_to_them() {
     let first = claim(&mut registry, automation.id, 200);
     answer(&mut registry, &first, true, 205);
     registry
-        .note_person_use(first.agent.id, &before_use(), 250)
+        .note_person_use(first.agent.id, Did::Allowed, &before_use(), 250)
         .unwrap();
     let used = claim(&mut registry, automation.id, 260);
     assert_eq!(used.agent.id, first.agent.id);
     assert_eq!(sent(&registry, &used), INPUT);
     answer(&mut registry, &used, true, 265);
     registry
-        .note_person_use(first.agent.id, &before_use(), 270)
+        .note_person_use(first.agent.id, Did::Allowed, &before_use(), 270)
         .unwrap();
 
     edit(&mut registry, automation.id, "Refuse every push", 300);

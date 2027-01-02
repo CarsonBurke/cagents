@@ -174,6 +174,12 @@ struct ExitedOutdated {
 }
 
 fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<Candidate> {
+    stoppable(state, id, record).filter(|candidate| candidate.handle.failure().is_none())
+}
+
+/// As [`idle_candidate`], also where the last thing asked of it failed, which
+/// its chat goes on to show.
+fn stoppable(state: &HostState, id: TerminalId, record: &Record) -> Option<Candidate> {
     let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
@@ -189,7 +195,6 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     } || !can_stop(state, id, record)
         || (!outdated_actor && !handle.supports_provider_retirement())
         || handle.confirmed_session_id().is_none()
-        || handle.failure().is_some()
     {
         return None;
     }
@@ -474,6 +479,49 @@ pub(in crate::host) enum Parking {
     Unsupported,
 }
 
+/// Whether the chat `source` of `agent` can be given its next run as it is,
+/// while what its last turn left running goes on. The caller holds the agent's
+/// gate, and neither the host nor the registry.
+pub(in crate::host) fn rests_for_run(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    agent: crate::model::AgentId,
+    source: &Session,
+) -> Result<bool, String> {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if message_waits(&registry, agent, source.id)? {
+        return Ok(false);
+    }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(serving(&state)
+        && state.chats.get(&source.id).is_some_and(|record| {
+            let handle = record.handle();
+            handle.is_ready()
+                && handle.continuity_loss().is_none()
+                && at_rest(&state, source.id, record)
+        }))
+}
+
+/// Whether a message of another agent's is on its way to the chat `id` of
+/// `agent`.
+fn message_waits(
+    registry: &crate::host::model::Registry,
+    agent: crate::model::AgentId,
+    id: TerminalId,
+) -> Result<bool, String> {
+    if registry
+        .agent_for_session(id)?
+        .is_none_or(|bound| bound.id != agent)
+    {
+        return Err("The conversation changed before its next run".into());
+    }
+    let lineage = registry
+        .session_lineage(id)?
+        .unwrap_or(crate::agent_execution::Lineage(id));
+    Ok(registry.pending_message_lineages()?.contains(&lineage)
+        || registry.exact_feedback_waits(lineage, id)?)
+}
+
 /// Stops the provider of the chat `source` of `agent`, whose next run opens it
 /// again, if nothing is under way there. The caller holds the agent's start
 /// gate and shared control admission, and neither the host nor the registry.
@@ -486,19 +534,7 @@ pub(in crate::host) fn park_for_run(
     let id = source.id;
     let retirement = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if registry
-            .agent_for_session(id)?
-            .is_none_or(|bound| bound.id != agent)
-        {
-            return Err("The conversation changed before its next run".into());
-        }
-        // Another agent's message is on its way there.
-        let lineage = registry
-            .session_lineage(id)?
-            .unwrap_or(crate::agent_execution::Lineage(id));
-        if registry.pending_message_lineages()?.contains(&lineage)
-            || registry.exact_feedback_waits(lineage, id)?
-        {
+        if message_waits(&registry, agent, id)? {
             return Ok(Parking::Waits);
         }
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -520,11 +556,13 @@ pub(in crate::host) fn park_for_run(
         };
         if !stops
             || !is_outdated_actor(record) && !handle.supports_provider_retirement()
-            || handle.failure().is_some()
+            // Its helper takes nothing more, and what came of its last work may
+            // be known only there.
+            || handle.continuity_loss().is_some()
         {
             return Ok(Parking::Unsupported);
         }
-        let Some(candidate) = idle_candidate(&state, id, record) else {
+        let Some(candidate) = stoppable(&state, id, record) else {
             return Ok(Parking::Waits);
         };
         let current = record.session();

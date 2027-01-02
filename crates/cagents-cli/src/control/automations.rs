@@ -869,7 +869,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                 let mut detail = run
                     .skip
                     .as_ref()
-                    .filter(|_| !run.awaited_answer())
+                    .filter(|_| run.skipped_as().is_none())
                     .map_or("", |skip| skip.why().trim_end_matches('.'))
                     .to_owned();
                 if let Some(note) = run.note() {
@@ -1071,8 +1071,11 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     }
     lines.extend(firing.describe_account(ToString::to_string));
     lines.extend(firing.unlisted().map(recorded));
-    // One skipped for a run that asked something says so in its diagnostic.
-    let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+    // Its diagnostic can say better what it was skipped for.
+    let skip = firing
+        .skip
+        .as_ref()
+        .filter(|_| firing.skipped_as().is_none());
     lines.extend(skip.map(|skip| skip.why().to_owned()));
     lines.extend(firing.note().map(recorded));
     if firing.release_pending && !firing.awaits_subagents() {
@@ -1178,8 +1181,11 @@ fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     if firing.waits_for().is_some() {
         lines.extend(firing.note().map(recorded));
     } else if !firing.state.is_active() {
-        // One skipped for a run that asked something says so in its diagnostic.
-        let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+        // Its diagnostic can say better what it was skipped for.
+        let skip = firing
+            .skip
+            .as_ref()
+            .filter(|_| firing.skipped_as().is_none());
         lines.extend(skip.map(|skip| skip.why().to_owned()));
         lines.extend(firing.note().map(recorded));
     }
