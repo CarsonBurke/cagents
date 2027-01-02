@@ -209,7 +209,6 @@ fn paused(
     label: &'static str,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
-    let refused = bot.offers.enable_refused();
     let enable = SidebarAction::Bots(BotsAction::Do {
         id: bot.id,
         revision: bot.revision,
@@ -229,11 +228,8 @@ fn paused(
     .class(crate::ui_controls::button::secondary_class())
     .padding([0.0, space::XS])
     .height(design::line_body())
-    .on_press_maybe(gated(enable, modal_open || refused.is_some()));
-    let button = match refused {
-        Some(reason) => crate::interaction::disabled_tooltip(button, reason),
-        None => crate::interaction::tooltip(button, BotAction::Enable.label()),
-    };
+    .on_press_maybe(gated(enable, modal_open));
+    let button = crate::interaction::tooltip(button, BotAction::Enable.label());
     // Its press may open the bot's page, whose own button takes a press of its
     // own: neither a double click nor a held Enter goes on to that. Space
     // presses it rather than the row around it.

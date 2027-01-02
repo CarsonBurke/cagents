@@ -1084,7 +1084,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
             && !firing.trigger.outlives_interruption();
         lines.push(
             if cut_off {
-                "The bot is paused because this run was cut off. Check what its chat got done, end that chat, then turn the bot on again."
+                "The bot is paused because this run was cut off."
             } else {
                 "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open."
             }

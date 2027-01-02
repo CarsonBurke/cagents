@@ -116,22 +116,17 @@ fn what_stopped_a_run_in_a_newer_version_still_reads() {
     assert_eq!(firing.stopped_by, Some(StartProblem::Other));
 }
 
-/// A window tells these two pauses apart by their words, which a daemon of
-/// another version may have sent.
+/// A window knows this pause by its words, which a daemon of another version
+/// may have sent.
 #[test]
-fn the_pauses_a_window_knows_by_their_words_keep_them() {
-    for (cause, words) in [
-        (
-            LifecycleCause::PrecheckInterrupted,
-            "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again.",
-        ),
-        (
-            LifecycleCause::ReleaseBlocked,
-            "Its last run is over, but its chat is still open. End that chat, then enable the automation again.",
-        ),
-    ] {
-        assert_eq!(cause.why_paused(None), Some(words));
+fn a_chat_that_stayed_open_is_known_by_the_words_of_each_version() {
+    const BEFORE: &str = "Its last run is over, but its chat is still open. End that chat, then enable the automation again.";
+    let now = LifecycleCause::ReleaseBlocked.why_paused(None).unwrap();
+    for why in [BEFORE, now] {
+        assert!(LifecycleCause::is_release_blocked(why), "{why}");
     }
+    let other = LifecycleCause::RunInterrupted.why_paused(None).unwrap();
+    assert!(!LifecycleCause::is_release_blocked(other));
 }
 
 /// The doubts about a folder are read back from these words, by clients from

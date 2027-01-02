@@ -4760,7 +4760,7 @@ fn automation_lifecycle_precheck_cleanup_recovery_is_atomic_and_does_not_reenabl
     assert_eq!(recovered.revision, current.revision);
     assert_eq!(
         why_paused(&registry, created.id).as_deref(),
-        Some(crate::automations::NOTHING_HOLDS_IT)
+        LifecycleCause::PrecheckInterrupted.why_paused(None)
     );
 }
 

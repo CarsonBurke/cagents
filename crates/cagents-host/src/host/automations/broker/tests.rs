@@ -1068,7 +1068,8 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
         assert_eq!(registry.automation_update_blockers().unwrap().len(), 1);
         drop(registry);
 
-        // Nothing changes until the computer restarts, which clears it.
+        // Looked at again soon after, it stays. A restart of the computer
+        // clears it at once.
         assert!(!handle.observe_precheck(&host, &interrupted, 400).unwrap());
         let blocked = |handle: &Handle| {
             let registry = handle.0.registry.lock().unwrap();
@@ -1097,6 +1098,63 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
         let settled = registry.automation_firing(interrupted.id).unwrap();
         assert_eq!(settled.state, FiringState::Interrupted);
         assert!(settled.run.is_none());
+    }
+}
+
+/// What became of it stays unknown, but no command may take longer than this,
+/// so it then holds neither its automation nor an update, and isn't repeated.
+/// A person who turned the automation on meanwhile finds it on.
+#[test]
+fn a_first_command_lost_sight_of_is_given_up_on() {
+    for turned_on in [false, true] {
+        let (_directory, host, handle, automation) = manual_precheck_fixture();
+        let (claim, launching) = handle
+            .claim_manual(
+                automation.id,
+                1,
+                Uuid::new_v4(),
+                None,
+                true,
+                None,
+                None,
+                None,
+                &AccountRoute::Saved,
+                200,
+            )
+            .unwrap();
+        save_unconfirmed_owner(&handle.0.root, &claim.firing);
+        drop(launching);
+        let look = |now| {
+            let firing = {
+                let registry = handle.0.registry.lock().unwrap();
+                registry.automation_firing(claim.firing.id).unwrap()
+            };
+            assert!(!handle.observe_precheck(&host, &firing, now).unwrap());
+            let registry = handle.0.registry.lock().unwrap();
+            registry.automation(automation.id).unwrap()
+        };
+        let stopped = look(300);
+        assert!(!stopped.enabled && stopped.blocked.is_some());
+        if turned_on {
+            let next = crate::automations::Occurrence {
+                due_ms: u64::MAX / 2,
+                local: "2099-01-01T00:00".into(),
+            };
+            let mut registry = handle.0.registry.lock().unwrap();
+            registry
+                .set_automation_enabled(automation.id, stopped.revision, Some(next), true, 350)
+                .unwrap();
+        }
+        let held = look(300 + FIRST_COMMAND_MS);
+        assert_eq!(held.active_firing, Some(claim.firing.id));
+        assert_eq!(held.enabled, turned_on);
+        let free = look(301 + FIRST_COMMAND_MS);
+        assert_eq!((free.active_firing, free.blocked), (None, None));
+        assert_eq!(free.enabled, turned_on);
+        let registry = handle.0.registry.lock().unwrap();
+        assert!(registry.automation_update_blockers().unwrap().is_empty());
+        let firing = registry.automation_firing(claim.firing.id).unwrap();
+        assert_eq!((firing.state, firing.run), (FiringState::Interrupted, None));
     }
 }
 
@@ -1981,6 +2039,18 @@ impl OneChat {
         released
     }
 
+    /// As the person's press of its switch does.
+    fn turn_on(&self) -> crate::automations::Automation {
+        let off = self.saved();
+        assert!(!off.enabled, "{off:?}");
+        service::enabled(&self.host, off.id, off.revision, true, true, None).unwrap()
+    }
+
+    /// What the fixture's provider was sent so far.
+    fn prompts(&self) -> String {
+        std::fs::read_to_string(self.root.join("prompts")).unwrap()
+    }
+
     fn saved(&self) -> crate::automations::Automation {
         self.registry
             .lock()
@@ -2359,11 +2429,12 @@ fn an_automation_starts_a_new_chat_while_a_window_shows_its_last_ones_history() 
     agent_execution::reconcile_agent_run(&fixture.host, &third, true).unwrap();
 }
 
-/// Why a chat can't be let go of is for the log: the person is told what to do.
+/// Why a chat can't be let go of is for the log. The person turns the
+/// automation on again, which leaves them the chat.
 #[test]
-fn an_automation_whose_chat_cannot_be_closed_says_what_to_do() {
+fn an_automation_whose_chat_cannot_be_closed_goes_on_once_turned_on() {
     if agent_execution::tests::isolated(
-        "host::automations::broker::tests::an_automation_whose_chat_cannot_be_closed_says_what_to_do",
+        "host::automations::broker::tests::an_automation_whose_chat_cannot_be_closed_goes_on_once_turned_on",
     )
     .is_some()
     {
@@ -2396,10 +2467,20 @@ fn an_automation_whose_chat_cannot_be_closed_says_what_to_do() {
     });
     assert_eq!(
         fixture.saved().blocked.as_deref(),
-        Some(
-            "The run ended, but its chat can't be used again as it is. End the chat, then turn the automation on again."
-        )
+        Some("Its last chat can't be used again.")
     );
+
+    fixture.turn_on();
+    soon("the run being let go of", || {
+        fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap();
+        fixture.saved().active_firing.is_none()
+    });
+    let on = fixture.saved();
+    assert!(on.enabled && on.blocked.is_none(), "{on:?}");
+    assert_eq!(on.reuse_agent, None);
 }
 
 /// A provider stopped only for now, to be started again in the same chat, has
@@ -2501,7 +2582,8 @@ fn an_automation_stops_when_its_provider_crashes_in_two_runs_in_a_row() {
 }
 
 /// A provider that ends without a failure leaves open what became of the run,
-/// so a person has to look before the automation goes on.
+/// so the automation stops. A person turning it on is all it takes: they keep
+/// the chat, nothing of the run is sent again, and the next one starts anew.
 #[test]
 fn an_automation_stops_when_a_run_in_its_chat_is_interrupted() {
     if agent_execution::tests::isolated(
@@ -2527,6 +2609,107 @@ fn an_automation_stops_when_a_run_in_its_chat_is_interrupted() {
     let paused = fixture.saved();
     assert!(!paused.enabled && paused.blocked.is_some(), "{paused:?}");
     assert_eq!(paused.active_firing, Some(firing.id));
+
+    let prompts = fixture.prompts();
+    fixture.turn_on();
+    soon("the run being let go of", || {
+        fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap();
+        fixture.saved().active_firing.is_none()
+    });
+    let on = fixture.saved();
+    assert!(on.enabled && on.blocked.is_none(), "{on:?}");
+    assert_eq!(on.reuse_agent, None);
+    assert_eq!(fixture.prompts(), prompts);
+    {
+        let registry = fixture.registry.lock().unwrap();
+        assert!(registry.automation_chat_detached(run.agent).unwrap());
+        assert!(!registry.agent(run.agent).unwrap().closed);
+    }
+    let next = fixture.succeed(600);
+    assert_ne!(next.agent, run.agent);
+    agent_execution::reconcile_agent_run(&fixture.host, &next, true).unwrap();
+}
+
+/// An agent can still be at the work of a run that was lost sight of. Turning
+/// the automation on leaves it at that, and no run starts beside it.
+#[test]
+fn an_automation_turned_on_waits_for_the_agent_of_its_lost_run() {
+    use crate::{
+        agent_execution::{State, Update},
+        automations::{Occurrence, SkipReason},
+    };
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_turned_on_waits_for_the_agent_of_its_lost_run",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::with(SessionMode::Reuse, Some("HOLD_CLEANUP_BUSY"));
+    let accepted = fixture.start(200);
+    soon("the provider beginning its held turn", || {
+        fixture.root.join("cleanup-busy").exists()
+    });
+    {
+        let mut registry = fixture.registry.lock().unwrap();
+        let current = registry.agent_run(accepted.run.id).unwrap();
+        let lost = Update::Finished {
+            state: State::Interrupted,
+            result: Default::default(),
+        };
+        registry
+            .update_agent_run(current.id, current.revision, lost, 210)
+            .unwrap();
+    }
+    let firing = fixture.firing(accepted.run.id);
+    assert!(fixture.saved().blocked.is_some());
+
+    let on = fixture.turn_on();
+    let now = service::now().unwrap();
+    let release = || {
+        fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap();
+        fixture.saved()
+    };
+    let held = release();
+    assert!(held.enabled && held.blocked.is_none(), "{held:?}");
+    assert_eq!(held.active_firing, Some(firing.id));
+    let due = on.next.unwrap();
+    let after = Occurrence {
+        due_ms: due.due_ms + 1,
+        local: "after".into(),
+    };
+    let beside = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .claim_automation(
+            held.id,
+            held.execution_revision,
+            Some(&due),
+            Trigger::Scheduled {
+                occurrence: due.clone(),
+            },
+            Some(after),
+            false,
+            None,
+            due.due_ms,
+        )
+        .unwrap();
+    assert_eq!(beside.firing.skip, Some(SkipReason::Overlap));
+
+    std::fs::write(fixture.root.join("cleanup-release"), "").unwrap();
+    soon("the run being let go of", || {
+        release().active_firing.is_none()
+    });
+    assert!(fixture.saved().enabled);
+    let registry = fixture.registry.lock().unwrap();
+    assert!(!registry.agent(accepted.run.agent).unwrap().closed);
 }
 
 #[test]

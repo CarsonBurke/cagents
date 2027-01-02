@@ -109,7 +109,6 @@ pub(super) fn why_paused(
     let why = match (blocked, pause.cause.blocks()) {
         (true, false) => None,
         (false, true) if held => None,
-        (false, true) => Some(crate::automations::NOTHING_HOLDS_IT),
         _ if pause.cause == LifecycleCause::StartPaused => {
             let Some(stopped_by) = current_start_problem(db, &pause)? else {
                 return Ok(None);

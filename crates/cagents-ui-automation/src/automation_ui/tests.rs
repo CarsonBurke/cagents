@@ -2509,7 +2509,7 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
 #[test]
 fn a_run_that_holds_its_automation_says_why() {
     let closing = "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.";
-    let paused = "Its bot was turned off because this run was cut off. Check what its chat got done, end that chat, then turn the bot on again.";
+    let paused = "Its bot was turned off because this run was cut off.";
     let mut detail = diagnostic_run(None, None);
     detail.firing.state = crate::automations::FiringState::Interrupted;
     detail.firing.release_pending = true;
@@ -2577,7 +2577,7 @@ fn a_paused_page_prefers_what_says_more_and_speaks_for_an_older_daemon() {
     let fixed = LifecycleCause::ReleaseBlocked.why_paused(None);
     automation.paused_because = fixed.map(str::to_owned);
     assert_eq!(paused_reason(&automation, None), fixed);
-    let particular = "You took over this chat. End it, then turn the automation on again.";
+    let particular = "You took over its last chat.";
     automation.blocked = Some(particular.into());
     assert_eq!(paused_reason(&automation, None), Some(particular));
     // Any other pause says the same everywhere.
@@ -7170,51 +7170,50 @@ fn an_automation_stopped_at_a_run_leads_to_that_run() {
 }
 
 #[test]
-fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup() {
-    use crate::automations::LifecycleCause;
+fn an_automation_says_why_it_cannot_be_removed_yet() {
     let mut held = automation();
     assert_eq!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some(), None),
+        held_reason(held.blocked.is_some(), held.active_firing.is_some()),
         None
     );
     held.active_firing = Some(Uuid::new_v4());
     assert!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some(), None)
+        held_reason(held.blocked.is_some(), held.active_firing.is_some())
             .unwrap()
             .contains("cancel it")
     );
     held.blocked = Some("Its session could not be closed".into());
     assert!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some(), None)
+        held_reason(held.blocked.is_some(), held.active_firing.is_some())
             .unwrap()
             .contains("needs your attention")
     );
-    let cleaning = held_reason(
-        held.blocked.is_some(),
-        held.active_firing.is_some(),
-        Some(LifecycleCause::PrecheckInterrupted),
-    );
-    assert!(
-        cleaning
-            .unwrap()
-            .contains("Restarting the computer it runs on")
-    );
+}
 
-    // What was said of the block is over once the daemon says so.
-    held.enabled = false;
-    held.paused_because = Some(crate::automations::NOTHING_HOLDS_IT.into());
-    let state = State {
-        selected: Some(held),
-        ..Default::default()
+/// What a bot was stopped over ends with a press of its switch, which its
+/// menus offer as well.
+#[test]
+fn a_bot_stopped_at_a_run_is_turned_on_with_its_switch() {
+    let mut bot = paused_bot();
+    bot.active_firing = Some(Uuid::new_v4());
+    bot.blocked = Some("Its last run was cut off.".into());
+    let offers = cagents_ui_kit::bot::Offers::of(&bot.summary(None));
+    assert!(offers.listed().any(|it| it == (BotAction::Enable, true)));
+    let mut state = State {
+        rows: vec![bot.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        history_status: HistoryStatus::Loaded,
+        ..State::default()
     };
-    let outline = Outline::of(&state, 900.0, 700.0);
-    outline.text(crate::automations::NOTHING_HOLDS_IT);
-    assert!(
-        !outline
-            .texts
-            .iter()
-            .any(|(text, _)| text == "Its session could not be closed")
-    );
+    let on = Action::Enable(Seen::of(&bot));
+    state.selected = Some(bot);
+    assert!(matches!(
+        state.update(on),
+        Some(Effect::Request {
+            request: Request::SetEnabled { enabled: true, .. },
+            ..
+        })
+    ));
 }
 
 #[test]

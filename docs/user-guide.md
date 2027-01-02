@@ -1941,7 +1941,7 @@ prints something different, the bot ignores that output, even after a restart.
 directory. If it exits with zero, the prompt is sent; any other exit skips the
 run. If it runs out of time, the run fails. If cagents stops while the command runs,
 the run is recorded as interrupted and isn't sent again; where it can't tell whether
-the command has ended, the automation is paused until the computer restarts. On
+the command has ended, the automation is paused, and can be turned on again at once. On
 macOS such a command can't run yet, so the run fails. At most four such
 commands run at once; a scheduled run that is due meanwhile waits up to 15 minutes.
 
@@ -2016,9 +2016,12 @@ also when you turn the automation on meanwhile.
 
 If the waiting run was cut off in the middle of its work, such as by a restart, it
 may have left something half done. Pausing the automation then ends that run with an
-uncertain outcome, and the automation can't be turned on again until you have ended
-the run's agent. One that answers permission prompts, or works through the steward
-queue, can.
+uncertain outcome.
+
+A run that was cut off pauses its automation, unless that answers permission prompts
+or works through the steward queue. Turn it on to carry on: the chat of that run stays
+open and is yours, its prompt isn't sent again, and the next run starts a new chat. If
+the agent is still at work there, runs are skipped until it is done.
 
 ### Keep one chat across runs
 
@@ -2088,8 +2091,8 @@ A fork of the chat is always yours, and the automation goes on in the original.
 If the chat's agent crashes in the middle of a run, that run fails, its prompt
 isn't sent again, and the automation stays on. The next run opens the same chat
 again in the same way. After two such runs in a row the automation pauses, since
-the chat itself may be what makes its agent crash. End that chat, then turn the
-automation on again: its next run starts a new chat.
+the chat itself may be what makes its agent crash. Turn it on again, and its next run
+starts a new chat.
 
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
 up to six hours. Until they are done, the run says that its subagents are still at

@@ -204,6 +204,16 @@ pub(in crate::host) fn is_at_work(host: &SharedHost, agent: &Agent) -> bool {
         .is_some_and(|handle| !handle.is_idle())
 }
 
+/// As [`is_at_work`], or whether the chat of `agent` is only being opened, as
+/// after a restart, which doesn't tell yet.
+pub(in crate::host) fn may_be_at_work(host: &SharedHost, agent: &Agent) -> bool {
+    let opens = hosted_chat(agent).is_some_and(|session| {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.chat_spawning.contains_key(&session.id)
+    });
+    opens || is_at_work(host, agent)
+}
+
 /// What in the chat of `agent` a run waits for that has to have its process
 /// started again. The caller holds neither the host nor the registry.
 pub(super) fn waits_for(host: &SharedHost, agent: &Agent) -> &'static str {

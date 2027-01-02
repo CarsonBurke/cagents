@@ -901,7 +901,9 @@ pub(super) fn enabled(
         // Resolving an explicit saved account fails if that account was removed;
         // enabling never silently substitutes a project's new default account.
         agent_execution::selected_account(&automation.definition.agent)?;
-        next_after_definition(&automation.definition, now)?
+        let next = next_after_definition(&automation.definition, now)?;
+        end_unopened(host, &registry, &automation)?;
+        next
     } else {
         None
     };
@@ -945,6 +947,37 @@ pub(super) fn enabled(
         }
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
+}
+
+/// Closes the agents `automation` is blocked over that never had a chat, so
+/// there is nothing to leave to the person. Refused while one may still start.
+fn end_unopened(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    automation: &Automation,
+) -> Result<(), String> {
+    if automation.blocked.is_none() {
+        return Ok(());
+    }
+    for held in automation.held() {
+        let agent = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(agent) = registry.automation_firing(held)?.agent else {
+                continue;
+            };
+            registry.agent(agent)?
+        };
+        if !agent.closed && agent.session.is_none() {
+            agent_execution::close_owned(
+                host,
+                &agent.origin,
+                agent.id,
+                None,
+                crate::chat::StopCause::Cagents,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuses to turn on work in a project's Git directory, where a built-in is

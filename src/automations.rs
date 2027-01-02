@@ -503,11 +503,6 @@ impl StartProblem {
     }
 }
 
-/// Said in place of [`LifecycleCause::why_paused`] once what blocked the
-/// automation is over.
-pub const NOTHING_HOLDS_IT: &str =
-    "Nothing holds this automation up any more. Turn it on to carry on.";
-
 /// Said of a run skipped because the one before it was asking the person
 /// something.
 pub const WAITED_FOR_ANSWER: &str = "The run before it was waiting for your answer.";
@@ -572,26 +567,17 @@ impl LifecycleCause {
     /// about it; `None` for a receipt that doesn't pause it. `stopped_by` is
     /// what kept the run of a [`Self::StartPaused`] from starting. Fixed text,
     /// so the page, the list, a notification and the CLI can all show it.
-    /// Windows, also of other versions, know [`Self::PrecheckInterrupted`] and
-    /// [`Self::ReleaseBlocked`] by these words.
+    /// Windows know [`Self::ReleaseBlocked`] by these words, and by those of
+    /// earlier versions, which [`Self::is_release_blocked`] has.
     pub fn why_paused(self, stopped_by: Option<StartProblem>) -> Option<&'static str> {
         Some(match self {
             Self::ProjectClosed | Self::ProjectUnavailable => {
                 "It was paused because its project was closed. Turn it on again once the project is open."
             }
             Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
-            Self::PrecheckInterrupted => {
-                "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again."
-            }
-            Self::PrecheckPaused => {
-                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then turn the automation on again."
-            }
-            Self::RunInterrupted => {
-                "Its last run was cut off. Check what its chat got done, end that chat, then turn the automation on again."
-            }
-            Self::ReleaseBlocked => {
-                "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
-            }
+            Self::PrecheckInterrupted | Self::PrecheckPaused => "Its first command was cut off.",
+            Self::RunInterrupted => "Its last run was cut off.",
+            Self::ReleaseBlocked => "Its last chat couldn't be closed.",
             Self::Created
             | Self::Edited
             | Self::Enabled
@@ -601,6 +587,14 @@ impl LifecycleCause {
             | Self::ReleaseRecovered
             | Self::Moved => return None,
         })
+    }
+
+    /// Whether `why` is what [`Self::why_paused`] says of
+    /// [`Self::ReleaseBlocked`], in this version or up to 0.2.27.
+    pub fn is_release_blocked(why: &str) -> bool {
+        Self::ReleaseBlocked.why_paused(None) == Some(why)
+            || why
+                == "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
     }
 
     /// Whether what it pauses over also blocks the automation, until the run

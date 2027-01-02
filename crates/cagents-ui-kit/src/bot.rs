@@ -4,7 +4,7 @@
 use crate::{
     automations::{
         AWAITING_COMMAND, AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE, Firing, FiringState,
-        LifecycleCause, Summary, When,
+        Summary, When,
     },
     interaction,
     moment::Calendar,
@@ -55,13 +55,11 @@ impl BotAction {
     }
 }
 
-/// The switch that turns the bot `name` on or off by what `turn` gives, unless
-/// it can't be turned on because it is `refused`. What that agrees to is to be
-/// read near it.
+/// The switch that turns the bot `name` on or off by what `turn` gives. What
+/// that agrees to is to be read near it.
 pub fn switch<'a, Message: 'static>(
     name: &str,
     on: bool,
-    refused: Option<&'static str>,
     id: widget::Id,
     turn: Option<impl Fn(bool) -> Message + 'a>,
 ) -> Element<'a, Message> {
@@ -70,36 +68,22 @@ pub fn switch<'a, Message: 'static>(
         .spacing(0.0)
         .name(name)
         .id(id)
-        .on_toggle_maybe(turn.filter(|_| refused.is_none()));
+        .on_toggle_maybe(turn);
     // A double click, or a key held down, turns it once.
     let switch = interaction::closes_whole(turned, interaction::presses_once(switch));
-    match refused {
-        Some(reason) => interaction::disabled_tooltip(switch, reason),
-        // Its name and state say as much.
-        None => interaction::tooltip_described(
-            switch,
-            format!("Turn {} {name}", if on { "off" } else { "on" }),
-            "",
-        ),
-    }
+    // Its name and state say as much.
+    interaction::tooltip_described(
+        switch,
+        format!("Turn {} {name}", if on { "off" } else { "on" }),
+        "",
+    )
 }
 
-/// Why a bot that is `blocked` over a run or `active` in one, and was paused by
-/// `cause`, can't be run by hand or removed yet, and what to do.
-pub fn held_reason(
-    blocked: bool,
-    active: bool,
-    cause: Option<LifecycleCause>,
-) -> Option<&'static str> {
+/// Why a bot that is `blocked` over a run or `active` in one can't be run by
+/// hand or removed yet. Turning it on lets go of what blocks it.
+pub fn held_reason(blocked: bool, active: bool) -> Option<&'static str> {
     if blocked {
-        Some(match cause {
-            // It has no session to close, and only a restart proves that a
-            // command nobody heard from again has ended.
-            Some(LifecycleCause::PrecheckInterrupted) => {
-                "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this"
-            }
-            _ => "Its last run needs your attention first",
-        })
+        Some("Its last run needs your attention first")
     } else if active {
         Some("Wait for its current run to end, or cancel it on the run's page")
     } else {
@@ -107,21 +91,11 @@ pub fn held_reason(
     }
 }
 
-/// The one cause of a pause that keeps a bot from being run, told from why it
-/// says it is paused.
-pub fn interrupted(paused_because: Option<&str>) -> Option<LifecycleCause> {
-    let cause = LifecycleCause::PrecheckInterrupted;
-    paused_because
-        .filter(|why| Some(*why) == cause.why_paused(None))
-        .map(|_| cause)
-}
-
 /// What a listed bot offers, as far as the list knows it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Offers {
     enabled: bool,
-    blocked: bool,
-    /// Whether a run can be started by hand, unless it is blocked.
+    /// Whether a run can be started by hand, unless it is held.
     runs: Runs,
     /// Why it can't be run by hand or removed now.
     held: Option<&'static str>,
@@ -137,7 +111,6 @@ enum Runs {
 
 impl Offers {
     pub fn of(row: &Summary) -> Self {
-        let blocked = row.blocked.is_some();
         // A daemon that doesn't say leaves it to what is known of its first
         // trigger.
         let by_hand = row.runs_by_hand.unwrap_or(row.next.is_some());
@@ -151,19 +124,9 @@ impl Offers {
         };
         Self {
             enabled: row.enabled,
-            blocked,
             runs,
-            held: held_reason(
-                blocked,
-                row.active_firing.is_some(),
-                interrupted(row.paused_because.as_deref()),
-            ),
+            held: held_reason(row.blocked.is_some(), row.active_firing.is_some()),
         }
-    }
-
-    /// Why it can't be turned on.
-    pub fn enable_refused(self) -> Option<&'static str> {
-        self.held.filter(|_| self.blocked)
     }
 
     /// What it names in its menu, in order, and whether each can be chosen.
@@ -175,7 +138,7 @@ impl Offers {
         let turn = if self.enabled {
             (BotAction::Pause, true)
         } else {
-            (BotAction::Enable, !self.blocked)
+            (BotAction::Enable, true)
         };
         run.map(|offered| (BotAction::Run, offered))
             .into_iter()
