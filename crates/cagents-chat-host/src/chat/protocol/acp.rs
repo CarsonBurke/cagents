@@ -656,11 +656,6 @@ struct PromptResult {
     has_stop_reason: bool,
 }
 
-/// Why the queue cannot be sent into a turn that answers a correlated run:
-/// it would change the answer the run's caller is waiting for.
-const RUN_TURN_REFUSAL: &str = "This turn is answering a message that waits for its reply, and \
-     sending more into it would change that reply. The queue goes when the turn ends.";
-
 /// A message written during a turn, held for the next one.
 struct Queued {
     input: QueuedInput,
@@ -1163,13 +1158,10 @@ impl Acp {
     }
 
     fn capabilities(&self) -> Event {
-        // A turn answering a correlated run takes no message into it, which
-        // would change the reply the run's caller waits for: what is written
-        // meanwhile is queued for the next turn. So it is while the agent waits
-        // for an answer, as it then refuses every message.
-        let steers = self.profile.steers
-            && !self.turn.as_ref().is_some_and(|turn| turn.run.is_active())
-            && !self.awaits_answer();
+        // The agent refuses every message while it waits for an answer: what
+        // is written meanwhile is queued for the next turn. A turn answering a
+        // correlated run takes messages like any other, and stays the run's.
+        let steers = self.profile.steers && !self.awaits_answer();
         Event::Capabilities(Capabilities {
             steer: steers,
             // A message queued during a turn waits here for the next one.
@@ -2858,9 +2850,8 @@ impl Acp {
             run_execution::publish_settled(run, &mut step.events);
             run_execution::publish_finished(run, kind, &mut step.events);
         }
-        // Once a run has answered, the conversation takes steering again; once
-        // a stop is over, what waits does so for the reader.
-        if turn.run.is_active() || turn.goes_after_stop {
+        // Once a stop is over, what waits does so for the reader.
+        if turn.goes_after_stop {
             step.events.push(self.capabilities());
         }
         TurnBoundary::Finished {
