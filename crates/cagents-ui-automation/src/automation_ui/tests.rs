@@ -634,6 +634,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             id: existing.definition.agent.account.clone().unwrap(),
             provider: Provider::Claude,
             new_chats: false,
+            left: None,
         };
         let target = TargetChoice {
             project: "Fixture".into(),
@@ -3498,6 +3499,7 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
             provider: Provider::Codex,
             id: agent.account.clone().unwrap(),
             new_chats: false,
+            left: None,
         }],
         models(),
     );
@@ -3522,6 +3524,7 @@ fn the_models_offered_are_the_accounts_own() {
         provider: Provider::Codex,
         id: own.clone(),
         new_chats: false,
+        left: None,
     });
     let mut models = models();
     let latest = models.latest[&Provider::Codex].clone();
@@ -3536,15 +3539,14 @@ fn the_models_offered_are_the_accounts_own() {
     };
     assert_eq!(offered(&state), (3, false), "its own list isn't known");
 
-    let codex = provider_index(Provider::Codex).unwrap();
     let other = state.accounts.len() - 1;
-    state.update(Action::Agent(codex, DraftAccount::Listed(other)));
+    state.update(Action::Account(DraftAccount::Listed(other)));
     assert_eq!(offered(&state), (1, true));
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.launch.model, "sol");
     assert_eq!(saved_effort(&state).unwrap().as_deref(), Some("xhigh"));
 
-    state.update(Action::Agent(codex, DraftAccount::Auto));
+    state.update(Action::Account(DraftAccount::Auto));
     assert_eq!(offered(&state), (3, false));
     state.models.accounts.insert(project, latest[1..].to_vec());
     assert_eq!(offered(&state), (2, false));
@@ -3562,7 +3564,7 @@ fn a_new_automation_needs_only_its_instructions_and_name() {
     let (mut state, _) = editing(None, None);
     state.update(Action::CancelEdit);
     state.update(Action::New);
-    state.update(Action::Agent(1, DraftAccount::Auto));
+    state.update(Action::Agent(1));
     state.update(Action::Field(Field::Name, "Daily review".into()));
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -3673,7 +3675,7 @@ fn a_new_automation_is_named_from_its_instructions_unless_one_is_typed() {
     let (mut state, _) = editing(None, None);
     state.update(Action::CancelEdit);
     state.update(Action::New);
-    state.update(Action::Agent(1, DraftAccount::Auto));
+    state.update(Action::Agent(1));
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     let save = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
@@ -3697,17 +3699,18 @@ fn the_form_keeps_one_order_at_any_width() {
     let (state, _) = editing(None, None);
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
-        let rows = ["Name", "Trigger", "Project", "Account", "Model"].map(|row| outline.text(row));
-        let [instructions, agent] = ["Instructions", "Agent"].map(|title| outline.text(title));
+        let rows = ["Name", "Trigger", "Project", "Agent", "Account", "Model"]
+            .map(|row| outline.text(row));
+        let [instructions, runs] = ["Instructions", "How it runs"].map(|title| outline.text(title));
         assert!(
             rows.is_sorted_by(|above, below| above.y < below.y && above.x == below.x),
             "{width}"
         );
         assert!(
-            rows[2].y < instructions.y && instructions.y < agent.y,
+            rows[2].y < instructions.y && instructions.y < runs.y,
             "{width}"
         );
-        assert!(agent.y < rows[3].y && agent.x == instructions.x, "{width}");
+        assert!(runs.y < rows[3].y && runs.x == instructions.x, "{width}");
     }
 }
 
@@ -3750,6 +3753,7 @@ fn a_new_automation_shows_every_setting() {
             provider: Provider::Claude,
             id: crate::account::Account::system(Provider::Claude).id(),
             new_chats: false,
+            left: None,
         }],
         Models::default(),
     );
@@ -3767,7 +3771,7 @@ fn a_new_automation_shows_every_setting() {
         "Repeats",
         "Project",
         "Instructions",
-        "Account",
+        "Agent",
         "Model",
         "Permissions",
         "Keep the same chat for",
@@ -3775,8 +3779,8 @@ fn a_new_automation_shows_every_setting() {
     ] {
         assert!(shows(&state, label), "{label}");
     }
-    // What is as anyone would have it goes without saying.
-    for label in ["Time", "Timezone", "Worktree"] {
+    // What is as anyone would have it, or has one choice, goes without saying.
+    for label in ["Time", "Timezone", "Worktree", "Account"] {
         assert!(!shows(&state, label), "{label}");
     }
     // The title is the name it will have.
@@ -3793,33 +3797,189 @@ fn a_new_automation_shows_every_setting() {
     }
 }
 
-/// The agent and its account are one choice: any of an agent's accounts, or
-/// one of them. An account that is gone is none of them.
+/// Each agent is offered once, and one turned off only to a bot saved on it.
+/// An account that is gone is none of its agent's, and the row says so.
 #[test]
-fn an_agent_is_chosen_with_its_account() {
+fn an_agent_is_chosen_apart_from_its_account() {
     let work = account("Work", Provider::Claude);
     let mut selected = automation();
+    selected.definition.agent.provider = Provider::Claude;
     selected.definition.agent.account = Some(account("Gone", Provider::Claude).id);
     let mut state = State {
         selected: Some(selected),
+        turned_off: BTreeSet::from([Provider::Claude, Provider::Codex]),
         ..State::default()
     };
     state.set_choices(Vec::new(), vec![work], Models::default());
     state.update(Action::Edit);
-    let turned_off = BTreeSet::from([Provider::Codex]);
-    let draft = state.draft.as_ref().unwrap();
-    let (names, choices): (Vec<_>, Vec<_>) = draft.agent_choices(&turned_off).into_iter().unzip();
-    // Their icon says whose each is.
-    assert_eq!(names[..2], [AUTO, "Work"]);
-    let of = |provider: Provider| {
-        let index = provider_index(provider).unwrap();
-        choices.iter().filter(|(of, _)| *of == index).count()
+    let claude = provider_index(Provider::Claude).unwrap();
+    let omp = provider_index(Provider::Omp).unwrap();
+    let offered = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.offered_providers(&state.turned_off)
     };
-    // One without accounts listed has only that, and one turned off nothing.
-    assert_eq!((of(Provider::Omp), of(Provider::Codex)), (1, 0));
-    assert!(!choices.contains(&(draft.provider, draft.account)));
-    Outline::of(&state, 1200.0, 2400.0)
-        .text("The account it was saved with is no longer listed. Choose another.");
+    let expected: Vec<_> = (0..AUTOMATION_PROVIDERS.len())
+        .filter(|index| AUTOMATION_PROVIDERS[*index] != Provider::Codex)
+        .collect();
+    assert_eq!(offered(&state), expected);
+    let accounts = |state: &State| state.draft.as_ref().unwrap().account_choices();
+    assert_eq!(
+        accounts(&state),
+        Some(vec![DraftAccount::Auto, DraftAccount::Listed(0)])
+    );
+    const GONE: &str = "The account it was saved with is no longer listed. Choose another.";
+    let outline = Outline::of(&state, 1200.0, 2400.0);
+    assert!(outline.text("Account").y < outline.text(GONE).y);
+    assert!(outline.text(GONE).y < outline.text("Model").y);
+
+    // Another agent has none to choose among, and leaves the way back.
+    state.update(Action::Agent(omp));
+    assert_eq!(accounts(&state), None);
+    assert_eq!(offered(&state), expected);
+    assert!(!Outline::of(&state, 1200.0, 2400.0).says("Account"));
+    state.update(Action::Agent(claude));
+    assert_eq!(selected_account(&state), "Gone");
+    assert!(!state.draft.as_ref().unwrap().dirty());
+}
+
+/// A bot kept to its agent's only account can be let go of it, and be kept to
+/// it again. One that never was has nothing to choose.
+#[test]
+fn an_only_account_is_a_choice_to_a_bot_kept_to_it() {
+    let (mut state, existing) = editing(None, None);
+    let offers = |state: &State| Outline::of(state, 1200.0, 2400.0).says("Account");
+    assert!(offers(&state));
+    state.update(Action::Account(DraftAccount::Auto));
+    assert!(offers(&state));
+    state.update(Action::Account(DraftAccount::Listed(0)));
+    assert_eq!(selected_account(&state), "Codex");
+
+    let mut selected = existing;
+    selected.definition.agent.account = None;
+    state.selected = Some(selected);
+    state.draft = None;
+    state.update(Action::Edit);
+    assert!(!offers(&state));
+}
+
+/// Another agent starts on Auto, with what it has in common with the one
+/// before. Going back before saving finds everything as it was.
+#[test]
+fn an_agent_left_and_returned_to_keeps_what_was_chosen() {
+    let (mut state, _) = editing(Some("sol"), Some("xhigh"));
+    let [codex, claude, antigravity] = [Provider::Codex, Provider::Claude, Provider::Antigravity]
+        .map(|agent| provider_index(agent).unwrap());
+    let listed = &state.models.latest[&Provider::Codex];
+    let (luna, mut sol) = (listed[0].clone(), listed[1].clone());
+    sol.reasoning = vec!["medium".into()];
+    state.models.latest.insert(Provider::Claude, vec![luna]);
+    state.models.latest.insert(Provider::Antigravity, vec![sol]);
+    let chosen = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        let (model, effort) = (draft.launch.model(), draft.launch.effort.clone());
+        (model, effort, draft.permission.clone(), draft.account)
+    };
+    let nothing = (None, None, String::new(), DraftAccount::Auto);
+    state.update(Action::Permission(3));
+    let before = chosen(&state);
+    assert_eq!(before.0.as_deref(), Some("sol"));
+    assert!(!before.2.is_empty() && before.3 == DraftAccount::Listed(0));
+
+    // The model this one lists too, without an effort it lacks.
+    state.update(Action::Agent(antigravity));
+    assert_eq!(
+        chosen(&state),
+        (Some("sol".into()), None, String::new(), DraftAccount::Auto)
+    );
+    // This one lists no such model.
+    state.update(Action::Agent(codex));
+    state.update(Action::Agent(claude));
+    assert_eq!(chosen(&state), nothing);
+    state.update(Action::Model(ModelChoice::Listed("luna".into())));
+    state.update(Action::Effort(Some("high".into())));
+    let there = chosen(&state);
+
+    state.update(Action::Agent(codex));
+    assert_eq!(chosen(&state), before);
+    state.update(Action::Permission(0));
+    let draft = state.draft.as_ref().unwrap();
+    assert!(!draft.dirty() && draft.account_chosen == draft.saved.as_ref().unwrap().account_chosen);
+    // An effort goes along where the model there has it.
+    state.update(Action::Model(ModelChoice::Listed("luna".into())));
+    state.update(Action::Effort(Some("medium".into())));
+    state.update(Action::Agent(claude));
+    assert_eq!(chosen(&state), there);
+
+    // Left unsaved there, what it was saved with still waits.
+    let left = state.unsent();
+    state.restore_unsent(left);
+    state.draft = None;
+    state.update(Action::Edit);
+    assert_eq!(chosen(&state), there);
+    state.update(Action::Agent(codex));
+    assert_eq!(
+        chosen(&state),
+        (
+            Some("sol".into()),
+            Some("xhigh".into()),
+            String::new(),
+            DraftAccount::Listed(0)
+        )
+    );
+}
+
+/// What an agent only came with isn't chosen for it: it comes again with what
+/// the one before has by then.
+#[test]
+fn an_agent_only_looked_at_is_new_again() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    let [codex, claude] =
+        [Provider::Codex, Provider::Claude].map(|agent| provider_index(agent).unwrap());
+    let permit = |state: &mut State, mode: &str| {
+        let choices = state.draft.as_ref().unwrap().permission_choices();
+        let index = choices.iter().position(|choice| choice == mode).unwrap();
+        state.update(Action::Permission(index));
+    };
+    let permission = |state: &State| state.draft.as_ref().unwrap().permission.clone();
+    state.update(Action::Agent(codex));
+    permit(&mut state, "never/danger-full-access");
+    // People see one name for it on both.
+    state.update(Action::Agent(claude));
+    assert_eq!(permission(&state), "bypassPermissions");
+    state.update(Action::Agent(codex));
+    permit(&mut state, "never/read-only");
+    state.update(Action::Agent(claude));
+    assert_eq!(permission(&state), "");
+    permit(&mut state, "plan");
+    state.update(Action::Agent(codex));
+    assert_eq!(permission(&state), "never/read-only");
+    state.update(Action::Agent(claude));
+    assert_eq!(permission(&state), "plan");
+}
+
+/// The account menu says what each account has left now, rather than when the
+/// form opened.
+#[test]
+fn an_account_is_offered_with_what_it_has_left() {
+    let (mut state, _) = editing(None, None);
+    let shown = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.account_options(&draft.account_choices().unwrap(), &state.accounts)
+    };
+    let names = vec![AUTO.to_owned(), "Codex".to_owned()];
+    assert_eq!(
+        shown(&state),
+        (names.clone(), vec![String::new(), String::new()])
+    );
+    let mut accounts = state.accounts.clone();
+    accounts[0].left = Some("Weekly: 43% left".into());
+    state.set_labels(accounts, true);
+    assert_eq!(
+        shown(&state),
+        (names, vec![String::new(), "Weekly: 43% left".into()])
+    );
 }
 
 /// The default may name another provider than the one chosen since, whose
@@ -4028,10 +4188,7 @@ fn efforts_follow_the_models_the_composer_lists() {
     state.update(Action::Field(Field::Model, String::new()));
     assert!(state.draft.as_ref().unwrap().launch.custom);
     // Model IDs and efforts belong to the provider they were chosen for.
-    state.update(Action::Agent(
-        provider_index(Provider::Claude).unwrap(),
-        DraftAccount::Auto,
-    ));
+    state.update(Action::Agent(provider_index(Provider::Claude).unwrap()));
     let draft = state.draft.as_ref().unwrap();
     assert!(draft.launch.model.is_empty() && draft.launch.effort.is_none());
 }
@@ -4066,10 +4223,7 @@ fn choosing_default_again_keeps_its_effort() {
     state.update(Action::Model(ModelChoice::Default));
     assert_eq!(saved_effort(&state), Ok(Some("high".into())));
     // The effort belongs to one provider all the same.
-    state.update(Action::Agent(
-        provider_index(Provider::Claude).unwrap(),
-        DraftAccount::Auto,
-    ));
+    state.update(Action::Agent(provider_index(Provider::Claude).unwrap()));
     assert_eq!(saved_effort(&state), Ok(None));
 }
 
@@ -4099,19 +4253,18 @@ fn an_effort_kept_from_another_account_is_checked_on_the_new_one() {
     state.set_choices(state.targets.clone(), accounts, models());
     state.draft = None;
     state.update(Action::Edit);
-    let codex = provider_index(Provider::Codex).unwrap();
     assert_eq!(saved_effort(&state), Ok(Some("low".into())));
 
     for account in [DraftAccount::Listed(1), DraftAccount::Auto] {
-        state.update(Action::Agent(codex, account));
+        state.update(Action::Account(account));
         let error = saved_effort(&state).unwrap_err();
         assert!(error.contains("SOL doesn’t offer Low"), "{error}");
         // Its own account again keeps it.
-        state.update(Action::Agent(codex, DraftAccount::Listed(0)));
+        state.update(Action::Account(DraftAccount::Listed(0)));
         assert_eq!(saved_effort(&state), Ok(Some("low".into())));
     }
 
-    state.update(Action::Agent(codex, DraftAccount::Listed(1)));
+    state.update(Action::Account(DraftAccount::Listed(1)));
     state.update(Action::Effort(Some("medium".into())));
     assert_eq!(saved_effort(&state), Ok(Some("medium".into())));
 }
@@ -4152,12 +4305,11 @@ fn another_worktree_of_the_project_keeps_the_saved_effort() {
 #[test]
 fn auto_says_which_account_runs_use() {
     let (mut state, _) = editing(None, None);
-    let codex = provider_index(Provider::Codex).unwrap();
     let says = |state: &mut State, targets: Vec<TargetChoice>, accounts: Vec<AccountChoice>| {
         state.set_choices(targets, accounts, models());
         state.draft = None;
         state.update(Action::Edit);
-        state.update(Action::Agent(codex, DraftAccount::Auto));
+        state.update(Action::Account(DraftAccount::Auto));
         state.draft.as_ref().unwrap().auto_account()
     };
     let mut targets = state.targets.clone();
@@ -4292,10 +4444,7 @@ fn a_form_asks_for_the_models_it_offers() {
     let account = existing.definition.agent.account.clone();
     assert_eq!(state.models_to_read(), Some((Provider::Codex, account)));
     assert_eq!(state.models_to_read(), None);
-    state.update(Action::Agent(
-        provider_index(Provider::Claude).unwrap(),
-        DraftAccount::Auto,
-    ));
+    state.update(Action::Agent(provider_index(Provider::Claude).unwrap()));
     assert_eq!(state.models_to_read(), Some((Provider::Claude, None)));
     state.draft = None;
     assert_eq!(state.models_to_read(), None);
@@ -4311,6 +4460,7 @@ fn account(label: &str, provider: Provider) -> AccountChoice {
             .parse()
             .unwrap(),
         new_chats: false,
+        left: None,
     }
 }
 
@@ -4380,21 +4530,17 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     };
     assert_eq!(selected_account(&state), AUTO);
     assert_eq!(saved(&state), None);
-    state.update(Action::Agent(0, DraftAccount::Listed(2)));
+    state.update(Action::Account(DraftAccount::Listed(2)));
     assert_eq!(selected_account(&state), "Personal");
     assert_eq!(saved(&state), Some(personal.id));
-    state.update(Action::Agent(
-        provider_index(Provider::Codex).unwrap(),
-        DraftAccount::Auto,
-    ));
+    state.update(Action::Agent(provider_index(Provider::Codex).unwrap()));
     assert_eq!(selected_account(&state), AUTO);
-    let index = provider_index(Provider::Codex).unwrap();
-    state.update(Action::Agent(index, DraftAccount::Listed(0)));
+    state.update(Action::Account(DraftAccount::Listed(0)));
     assert_eq!(selected_account(&state), "Codex");
     // One of another agent's is no choice.
-    state.update(Action::Agent(index, DraftAccount::Listed(1)));
+    state.update(Action::Account(DraftAccount::Listed(1)));
     assert_eq!(selected_account(&state), "Codex");
-    state.update(Action::Agent(index, DraftAccount::Auto));
+    state.update(Action::Account(DraftAccount::Auto));
     assert_eq!(selected_account(&state), AUTO);
 }
 
@@ -4689,6 +4835,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
                 provider: Provider::Codex,
                 id: saved.clone(),
                 new_chats: false,
+                left: None,
             }],
             models(),
         );
@@ -4714,10 +4861,10 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
     assert!(!chosen(&state));
     // The one it already names.
     let draft = state.draft.as_ref().unwrap();
-    let (provider, named) = (draft.provider, draft.account);
-    state.update(Action::Agent(provider, named));
+    let named = draft.account;
+    state.update(Action::Account(named));
     assert!(chosen(&state) && !says(&state, MOVES));
-    state.update(Action::Agent(provider, DraftAccount::Auto));
+    state.update(Action::Account(DraftAccount::Auto));
     assert!(!chosen(&state));
 }
 
@@ -5984,7 +6131,7 @@ fn paginated_list_refresh_rejects_bad_pages_and_yields_to_foreground_intent() {
     };
     receive_list(&mut state, sequence, rows[..PAGE].to_vec());
     state.update(Action::New);
-    state.update(Action::Agent(1, DraftAccount::Auto));
+    state.update(Action::Agent(1));
     state.update(Action::Field(Field::Name, "Saved outlier".into()));
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -8316,7 +8463,7 @@ fn writing_new() -> State {
     state.update(Action::CancelEdit);
     state.selected = None;
     state.update(Action::New);
-    state.update(Action::Agent(1, DraftAccount::Auto));
+    state.update(Action::Agent(1));
     state.update(Action::Field(Field::Name, "Daily review".into()));
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -8756,11 +8903,12 @@ fn permissions_are_chosen_from_those_the_agent_has() {
     Outline::of(&state, 900.0, 1600.0)
         .text("Skip approval checks. A run never stops for approval.");
 
-    state.update(Action::Agent(
-        provider_index(Provider::Claude).unwrap(),
-        DraftAccount::Auto,
-    ));
-    assert_eq!(saved(&state), None, "Codex's name means nothing to Claude");
+    state.update(Action::Agent(provider_index(Provider::Claude).unwrap()));
+    assert_eq!(
+        saved(&state).as_deref(),
+        Some("bypassPermissions"),
+        "what Claude calls the same permissions"
+    );
     // One that answers prompts runs in the mode the person chose for it, as any
     // other does.
     let accept_edits = state
@@ -8774,10 +8922,7 @@ fn permissions_are_chosen_from_those_the_agent_has() {
     state.update(Action::Permission(accept_edits));
     for chosen in [Provider::Claude, Provider::Antigravity] {
         if chosen != Provider::Claude {
-            state.update(Action::Agent(
-                provider_index(chosen).unwrap(),
-                DraftAccount::Auto,
-            ));
+            state.update(Action::Agent(provider_index(chosen).unwrap()));
         }
         let before = saved(&state);
         state.update(Action::Trigger(PERMISSION_PROMPT));
@@ -11111,6 +11256,7 @@ fn a_bot_keeps_its_other_triggers_whatever_its_first_one_becomes() {
         id: existing.definition.agent.account.clone().unwrap(),
         provider: Provider::Claude,
         new_chats: false,
+        left: None,
     };
     let target = TargetChoice {
         project: "Fixture".into(),

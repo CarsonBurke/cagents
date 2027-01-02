@@ -1809,8 +1809,7 @@ the next run doesn't start, and the automation pauses and says why.
 
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
-answer it, and later scheduled runs are skipped until then. Changing the agent
-sets it back to that agent's default.
+answer it, and later scheduled runs are skipped until then.
 
 Left empty, the **Name** is made from how the instructions begin. For **Run a
 command first**, see [When runs start, wait or are
@@ -1823,14 +1822,19 @@ removed in the meantime, the form says so, and saving once more adds it as a new
 one. An automation you open from a chat while another is being saved or changed
 opens once that is done.
 
-**Account** is where you choose the agent, by its icon, and which of its accounts runs
-use. With **Auto**, a run uses the account set for its project, if there is one. Next
-comes the account you chose for new chats under **Settings → Accounts**, until it is out
-of usage or signed out. Otherwise cagents picks each run's account by the usage each has
-left. When runs [keep one chat](#keep-one-chat-across-runs), that chat
-keeps the account it is on. Choose an account to keep every run on it. A line
-under the account says so where runs may still move, as they can for automations
-saved by an older cagents; choose the account again there to keep every run on it.
+**Agent** is which agent runs it, and **Account** which of that agent's accounts runs
+use, with what each has left. An agent with one account shows no **Account**, unless the
+automation was kept to it. Another agent starts on **Auto**, and keeps the model, effort
+and permissions that go by the same names there. While the form is open, going back to
+an agent brings back what you had chosen for it.
+
+With **Auto**, a run uses the account set for its project, if there is one. Next comes
+the account you chose for new chats under **Settings → Accounts**, until it is out of
+usage or signed out. Otherwise cagents picks each run's account by the usage each has
+left. When runs [keep one chat](#keep-one-chat-across-runs), that chat keeps the account
+it is on. Choose an account to keep every run on it. A line under the account says so
+where runs may still move, as they can for automations saved by an older cagents; choose
+the account again there to keep every run on it.
 
 A new automation starts with **Save and turn on**, or stays off with **Save**.
 Saving a change to one that is on leaves it on, and one that is off stays off

@@ -1975,6 +1975,7 @@ impl State {
                             move |choice| Action::VariantProvider(index, choices[choice])
                         },
                     )
+                    .providers(choices.iter().map(|choice| PROVIDERS[*choice]).collect())
                     .name("Agent"),
                 )
                 .width(Length::Fill)

@@ -722,6 +722,7 @@ fn a_moved_command_checks_its_effort_on_each_chosen_account() {
         label: label.into(),
         provider: Provider::Claude,
         new_chats: false,
+        left: None,
     };
     let [work, home, new] = [account(1, "Work"), account(2, "Home"), account(3, "New")];
     state.accounts = vec![work.clone(), home.clone(), new.clone()];

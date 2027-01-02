@@ -55,6 +55,7 @@ mod tests {
                 provider: of.agent.provider,
                 id: of.agent.account.clone().unwrap(),
                 new_chats: false,
+                left: None,
             }],
         )
     }
