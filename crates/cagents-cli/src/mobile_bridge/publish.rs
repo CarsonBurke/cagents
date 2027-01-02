@@ -23,7 +23,7 @@ use cagents::{
     digest::hex,
     github::{
         CreatePullRequestRequest, CreationRefusal, GitHubAvailability, PullRequestCreationOutcome,
-        remote_repository_key, shown_address,
+        is_address_of, remote_for_repository, remote_repository_key, shown_address,
     },
     repository::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
@@ -644,26 +644,36 @@ impl<R: Repository + Change> Steps<'_, R> {
                 }
             },
         };
+        let remotes = &standing.snapshot.remotes;
         let address = destination.address.or_else(|| {
-            let remotes = &standing.snapshot.remotes;
             let remote = remotes
                 .iter()
                 .find(|remote| remote.name == destination.remote)?;
             remote.push_url.clone().or_else(|| remote.fetch_url.clone())
         });
-        let Some(from) = address.as_deref().and_then(remote_repository_key) else {
+        let Some((from, address)) =
+            address.and_then(|address| Some((remote_repository_key(&address)?, address)))
+        else {
             return Ok(Err(format!(
                 "The branch is on {}, which isn't GitHub, so no pull request can be opened for it.",
                 destination.remote
             )));
         };
-        if !from.host.eq_ignore_ascii_case(&repository.host) || from.port != repository.port {
+        let listed = remote_for_repository(remotes, &repository);
+        let same = is_address_of(
+            &address,
+            &destination.remote,
+            destination.elsewhere,
+            listed.as_deref(),
+            &repository,
+        );
+        if !same && from.authority() != repository.authority() {
             return Ok(Err(format!(
                 "The branch is on {}, which {} can't open a pull request from.",
                 destination.remote, repository.host
             )));
         }
-        let head_name = if from.same_repository(&repository) {
+        let head_name = if same {
             destination.branch.clone()
         } else {
             format!("{}:{}", from.owner, destination.branch)

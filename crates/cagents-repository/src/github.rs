@@ -2316,6 +2316,23 @@ pub fn is_ssh_alias(address: &str, key: &GitHubRepoKey) -> bool {
     })
 }
 
+/// Whether a push to `address`, for which `remote` stands, goes to
+/// `repository`. An alias counts where no remote is spelled as GitHub does, or
+/// where Git makes this one's spelling into the alias, to fetch from it too.
+/// `listed` is the remote that is spelled as `repository`, and `elsewhere` says
+/// that `remote` isn't fetched from `address`.
+pub fn is_address_of(
+    address: &str,
+    remote: &str,
+    elsewhere: bool,
+    listed: Option<&str>,
+    repository: &GitHubRepoKey,
+) -> bool {
+    remote_repository_key(address).is_some_and(|key| key.same_repository(repository))
+        || (is_ssh_alias(address, repository)
+            && listed.is_none_or(|listed| listed == remote && !elsewhere))
+}
+
 /// Whether checking the effective SSH hostname could identify the fetch remote.
 pub fn has_review_alias_candidate(
     remotes: &[crate::git::RemoteRecord],

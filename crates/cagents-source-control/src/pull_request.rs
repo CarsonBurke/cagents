@@ -1,7 +1,7 @@
 //! What a pull request from a checkout's branch would send, and sending it.
 
 use cagents::{
-    github::{GitHubRepoKey, is_ssh_alias, remote_for_repository, remote_repository_key},
+    github::{GitHubRepoKey, is_address_of, remote_for_repository, remote_repository_key},
     repository::{
         CancellationToken, HeadState, HistoryRevision, MutationFailure, NoPushPlace, Oid,
         ProcessFailureKind, PushOutcome, PushPlace, PushPreview, PushRequest, RemoteBranch,
@@ -437,11 +437,7 @@ fn destination(
     let Some(key) = remote_repository_key(&address) else {
         return Err(elsewhere);
     };
-    // An alias counts where no remote is spelled as GitHub does, or where Git
-    // makes this one's spelling into the alias, to fetch from it too.
-    let same = key.same_repository(repository)
-        || (is_ssh_alias(&address, repository)
-            && listed.is_none_or(|listed| listed == remote && !preview.elsewhere));
+    let same = is_address_of(&address, &remote, preview.elsewhere, listed, repository);
     if !same && key.authority() != repository.authority() {
         return Err(elsewhere);
     }
