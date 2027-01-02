@@ -311,6 +311,7 @@ const CORPUS: &[&str] = &[
     "- ```\n  <a>\n```\n> ```\n<x>\n```\nVec<std::string> <br /> <https://a.b/c> <me@x.y\n",
     "## Notes\n<BR />\nfollowing\n- <br>\n  nested\n> a\n>\n> <br>\n> following\n",
     "From $5 to **$10**, or $5-$10 for $x$ of $$a$$.\nSet $A:$B, `$C`\nor $f$(x) and\n$y$.\n\n- $5 or\n  **$6**\n\n      $A:$B\n\n| $5 | $6-$7 |\n|---|---|\n| $x$ | $ |\n",
+    "Is $E\n= mc^2$, or $|a| +\nb$, $5 | 5 $ or \\(x^2\\)\n= `$A\n= $B` too?\n\n| $a | $5 |\n|---|---|\n",
     "So \\(x^2 + y\\) and \\(\\alpha_i\\) hold, but f\\(x\\), \\(.*\\) and `\\(a\\)` do not.\n",
     "Then\n\\[\n\\begin{cases}\n- x & x < 0 \\\\\n+ x & x \\ge 0\n\\end{cases}\n\\]\nafter <b>\r\n",
     "> Quoted\n> \\[\n> a = \\frac{1}{2}\n> \\]\n\n$$\n1. x\n# y\n$$ done\n\n\\[\nnever\n\nclosed \\]\n",
@@ -558,6 +559,11 @@ fn prices_and_shell_variables_are_not_handed_over_as_math() {
             "From $5 for \\(x\\) to **$10**.",
             "From \\$5 for $\\(x\\)$ to **\\$10**.",
         ),
+        // A sign after the amount opens nothing, so the math is still math.
+        (
+            "De 5 $ à 10 $ si \\(x = 2\\).",
+            "De 5 $ à 10 $ si $\\(x = 2\\)$.",
+        ),
         // One left as it is could pair with the math.
         ("$3 and $5-$6, so a=$x$.", "\\$3 and \\$5-\\$6, so a=$x$."),
     ] {
@@ -566,6 +572,10 @@ fn prices_and_shell_variables_are_not_handed_over_as_math() {
     for body in [
         "Math $x$, $\\text{a $5-$6 b}$, $$y$$-$z$ and $f$(x).",
         "Over $a +\nb$ lines, and **$c$**.",
+        // Nor does a line that starts with `=`, or one with a `|` in it, end
+        // the paragraph and the formula.
+        "The energy is $E\n= mc^2$, where $m$ is the mass.",
+        "Let $|x| +\ny$ hold, with $z$.",
         "One price, $5, and one more\n\n$6-",
         "Already \\$5-\\$6.",
         // Code, which would show an escape.

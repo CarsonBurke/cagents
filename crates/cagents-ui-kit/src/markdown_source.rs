@@ -662,6 +662,7 @@ impl Blocks {
             .unwrap_or(0);
         let item_indent = tracked.max(previous);
         let can_open_block = trailing_indent.saturating_sub(item_indent) < 4;
+        let paragraph = (!trimmed.starts_with('#')).then_some(beyond.following);
         let prose = Prose {
             complete,
             open: beyond.open,
@@ -674,8 +675,8 @@ impl Blocks {
             },
             // A heading is one line, and a table's cells are read apart, so
             // a code span left open in either does not run on.
-            following: (!trimmed.starts_with('#') && !text.contains('|'))
-                .then_some(beyond.following),
+            following: paragraph.filter(|_| !text.contains('|')),
+            paragraph,
             quote,
             content_start: Some(text.len() - trimmed.len()),
             code: !can_open_block,
@@ -760,6 +761,7 @@ impl Blocks {
             open: beyond.open,
             block_start: None,
             following: Some(beyond.following),
+            paragraph: Some(beyond.following),
             quote,
             content_start: None,
             code: false,
@@ -951,7 +953,9 @@ fn single_line_block(content: &str) -> bool {
 fn continues(line: &str) -> bool {
     let content = line.trim_start();
     !(content.is_empty()
-        || content.starts_with(['#', '>', '|', '='])
+        || content.starts_with(['#', '>', '|'])
+        // A heading's underline. "= mc^2" goes on with its paragraph.
+        || content.trim_end().bytes().all(|byte| byte == b'=')
         || list_prefix(line).0
         || fence_opener(content).is_some()
         || rule(line))
@@ -1056,6 +1060,9 @@ struct Prose<'a> {
     /// The lines after this one, where a code span or display math it leaves
     /// open could run on into them.
     following: Option<&'a str>,
+    /// Those lines, also where a `|` says that this one may be a table's row.
+    /// It may as well be an absolute value, whose formula runs on.
+    paragraph: Option<&'a str>,
     /// How many block quotes the line is in.
     quote: usize,
     /// Where the line's text starts, after its quote and list markers, if
@@ -1196,7 +1203,11 @@ fn inline(
                         out.push('\\');
                         copied = at;
                         dollars.escaped = true;
-                    } else {
+                    } else if bytes
+                        .get(at + 1)
+                        .is_some_and(|next| !next.is_ascii_whitespace())
+                    {
+                        // One before white space, as of "5 $", opens nothing.
                         dollars.open = true;
                     }
                 }
@@ -1301,7 +1312,7 @@ fn dollar(text: &str, at: usize, prose: Prose<'_>) -> (Dollar, bool) {
     let start = at + 1 + usize::from(display);
     let (mut signs, mut depth, mut read) = (usize::from(display), 0usize, 0);
     let (mut line, mut complete) = (&text[start..], prose.complete);
-    let mut following = prose.following.unwrap_or_default();
+    let mut following = prose.paragraph.unwrap_or_default();
     loop {
         let bytes = line.as_bytes();
         let mut index = 0;
@@ -1348,7 +1359,7 @@ fn dollar(text: &str, at: usize, prose: Prose<'_>) -> (Dollar, bool) {
         let next = following.split_inclusive('\n').next().unwrap_or_default();
         following = &following[next.len()..];
         if !complete || next.is_empty() {
-            return (Dollar::Alone, prose.following.is_none() || !prose.open);
+            return (Dollar::Alone, prose.paragraph.is_none() || !prose.open);
         }
         complete = next.ends_with('\n');
         line = next.trim_end_matches(['\r', '\n']);
