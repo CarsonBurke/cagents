@@ -421,7 +421,7 @@ Detail requests return one page in the request's `ok` reply.
 | `terminal.unwatch` | `session` | Stops following that terminal if it is the current watch. |
 | `terminal.history` | `session`, `above` | Reads the watched terminal's newest rows or, with `above`, those above a page read before. See [What is above the screen](#what-is-above-the-screen). |
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
-| `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
+| `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation: its own notices, and those of an automation's run in it. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
 | `conversation.load_earlier` | `session` | Extends the window to older items, when `has_earlier` is set. Fails when the computer can't read them. See [Earlier and newer messages](#earlier-and-newer-messages). |
 | `conversation.latest` | `session`, `following` | Shows the newest items again, when `has_later` is set. See [Earlier and newer messages](#earlier-and-newer-messages). |
 | `conversation.send` | `session`, `text`, `mode` | Sends a message. `mode` is `send` (default), `steer` (into the running turn) or `queue` (after it). |

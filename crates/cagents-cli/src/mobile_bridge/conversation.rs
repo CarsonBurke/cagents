@@ -202,7 +202,7 @@ type Open = dyn FnMut(TerminalId, OpenFor<'_>) -> Result<Opening, Failure> + Sen
 struct Opening {
     session: chat::Session,
     resume_note: Option<String>,
-    notice: Option<uuid::Uuid>,
+    notices: Vec<uuid::Uuid>,
     stream: UnixStream,
     /// The protocol the daemon speaks on it.
     protocol: u16,
@@ -260,20 +260,20 @@ impl Watch {
                         "Only a running chat can be followed from the phone.",
                     ))
                 })?;
-                // Capture the exact old notice before attaching and reading
+                // Capture the exact old notices before attaching and reading
                 // the snapshot the phone will display. Later notices keep
                 // their own identities, even for this same conversation.
-                let notice = control
+                let notices = control
                     .read_notifications()
-                    .ok()
-                    .and_then(|snapshot| unread_session_notice(snapshot, chat_id));
+                    .map(|snapshot| unread_notices(&snapshot, chat_id))
+                    .unwrap_or_default();
                 let own_window = control.supports(Capability::ChatOwnWindow);
                 let protocol = control.protocol();
                 let (stream, proof, next_request_id) = control.into_unsubscribed_stream();
                 Ok(Opening {
                     session,
                     resume_note,
-                    notice,
+                    notices,
                     stream,
                     protocol,
                     proof,
@@ -311,7 +311,7 @@ impl Watch {
                 let Opening {
                     session,
                     resume_note: _,
-                    notice,
+                    notices,
                     stream,
                     protocol,
                     proof,
@@ -362,7 +362,7 @@ impl Watch {
                     place: from.place,
                     starts_work: from.starts_work,
                 };
-                let end = connection.run(id, session, notice, from.returning);
+                let end = connection.run(id, session, notices, from.returning);
                 worker_stop.stop();
                 // Only a live watch can report an unexpected daemon loss.
                 // An unwatch also shuts down this stream to interrupt setup.
@@ -463,9 +463,11 @@ enum Pending {
     ReadCheckpoint {
         id: u64,
     },
+    /// The chat, or one of its notices, was marked as read; those in `left`
+    /// are next.
     AcknowledgeChat {
         id: u64,
-        notice: Option<uuid::Uuid>,
+        left: Vec<uuid::Uuid>,
     },
     Chat {
         id: u64,
@@ -494,7 +496,7 @@ struct Attached {
 struct ReadCheckpoint {
     id: u64,
     notification_request: u64,
-    notice: Option<uuid::Uuid>,
+    notices: Vec<uuid::Uuid>,
 }
 
 /// What the phone asked its window to show.
@@ -558,7 +560,7 @@ struct Followed {
     read_epoch: u64,
     read_checkpoint: uuid::Uuid,
     read_checkpoint_request: Option<u64>,
-    read_notice: Option<uuid::Uuid>,
+    read_notices: Vec<uuid::Uuid>,
     /// The daemon removed the chat or its provider completed. Try one
     /// final presentation read before ending the watch.
     ending: bool,
@@ -571,7 +573,7 @@ impl Connection {
         &mut self,
         id: u64,
         session: chat::Session,
-        notice: Option<uuid::Uuid>,
+        notices: Vec<uuid::Uuid>,
         returning: Option<bool>,
     ) -> End {
         let provider = session.launch.provider;
@@ -601,7 +603,7 @@ impl Connection {
             read_epoch: 0,
             read_checkpoint: uuid::Uuid::new_v4(),
             read_checkpoint_request: None,
-            read_notice: notice,
+            read_notices: notices,
             ending: false,
         };
         // Before `send`, as in `publish`: finding the pictures reads the disk.
@@ -1006,7 +1008,7 @@ impl Connection {
             *self.place.lock().unwrap_or_else(|p| p.into_inner()) = place;
             if let Some(refresh) = &refresh {
                 followed.read_checkpoint = uuid::Uuid::new_v4();
-                followed.read_notice = refresh.notice;
+                followed.read_notices.clone_from(&refresh.notices);
                 self.outbox.ok(refresh.id);
             }
             if let Some(mut update) = update.flatten() {
@@ -1105,7 +1107,7 @@ impl Connection {
                     request,
                     Pending::AcknowledgeChat {
                         id,
-                        notice: followed.read_notice,
+                        left: followed.read_notices.clone(),
                     },
                 );
                 Ok(())
@@ -1506,7 +1508,7 @@ impl Connection {
                         self.read_checkpoint_ready = Some(ReadCheckpoint {
                             id,
                             notification_request: request_id,
-                            notice: unread_session_notice(snapshot, self.chat_id),
+                            notices: unread_notices(&snapshot, self.chat_id),
                         });
                         followed.changed = true;
                     }
@@ -1525,22 +1527,15 @@ impl Connection {
                     }
                 }
             }
-            Some(Pending::AcknowledgeChat { id, notice }) => match envelope.message {
+            Some(Pending::AcknowledgeChat { id, mut left }) => match envelope.message {
                 ServerMessage::Response {
                     response: ServerResponse::Accepted,
                 } => {
-                    if let Some(notice) = notice {
+                    if let Some(notice) = left.pop() {
                         match self.request(ClientRequest::AcknowledgeNotification { id: notice }) {
                             Ok(request) => {
-                                self.pending.insert(
-                                    request,
-                                    Pending::Chat {
-                                        id,
-                                        attached: None,
-                                        changes: false,
-                                        again: None,
-                                    },
-                                );
+                                self.pending
+                                    .insert(request, Pending::AcknowledgeChat { id, left });
                             }
                             Err(error) => {
                                 self.outbox.error(Some(id), unavailable(&error));
@@ -1923,18 +1918,19 @@ fn readdressed(request: ClientRequest, chat_id: TerminalId) -> ClientRequest {
     }
 }
 
-fn unread_session_notice(
-    snapshot: cagents::notifications::Snapshot,
+/// The notices that reading the chat reads, as it does in the window: its own,
+/// and what was told of an automation's run in it.
+fn unread_notices(
+    snapshot: &cagents::notifications::Snapshot,
     chat_id: TerminalId,
-) -> Option<uuid::Uuid> {
-    snapshot
-        .notices
-        .into_iter()
-        .find(|notice| {
-            !notice.acknowledged
-                && notice.event.target == cagents::notifications::Target::Session(chat_id)
-        })
-        .map(|notice| notice.id)
+) -> Vec<uuid::Uuid> {
+    cagents::notifications::focused_notice_ids(
+        snapshot,
+        Some(&cagents::notifications::Target::Session(chat_id)),
+        Some(chat_id),
+        true,
+        false,
+    )
 }
 
 fn waiting_requests(inputs: &Receiver<Input>) -> impl Iterator<Item = u64> + '_ {

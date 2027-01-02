@@ -192,7 +192,7 @@ fn start_scripted(
             Ok(Opening {
                 session,
                 resume_note: None,
-                notice,
+                notices: notice.into_iter().collect(),
                 stream,
                 protocol: PROTOCOL_VERSION,
                 proof,
@@ -268,7 +268,7 @@ fn follow_reading(
             Ok(Opening {
                 session,
                 resume_note: None,
-                notice: None,
+                notices: Vec::new(),
                 stream,
                 protocol: PROTOCOL_VERSION,
                 proof: proof(),
@@ -1079,7 +1079,10 @@ fn a_retryable_read_keeps_the_checkpoint_for_the_next_retained_presentation() {
 }
 
 fn refresh_read_checkpoint(transient_read: bool) {
-    use cagents::notifications::{Event, Evidence, Kind, Notice, Snapshot};
+    use cagents::{
+        model::RunId,
+        notifications::{Event, Evidence, Kind, Notice, Snapshot, Target},
+    };
 
     let (bridge, daemon) = UnixStream::pair().unwrap();
     daemon.set_read_timeout(Some(WAIT)).unwrap();
@@ -1146,11 +1149,28 @@ fn refresh_read_checkpoint(transient_read: bool) {
         acknowledged: false,
         window: None,
     };
+    // An automation's run in this chat is told of by the run.
+    let run = Notice {
+        id: uuid::Uuid::new_v4(),
+        event: Event {
+            target: Target::AgentRun(RunId::new()),
+            ..notice.event.clone()
+        },
+        ..notice.clone()
+    };
+    let elsewhere = Notice {
+        id: uuid::Uuid::new_v4(),
+        event: Event {
+            source_session: Some(TerminalId::new()),
+            ..run.event.clone()
+        },
+        ..notice.clone()
+    };
     daemon.respond(
         &refresh,
         ServerResponse::Notifications {
             snapshot: Snapshot {
-                notices: vec![notice.clone()],
+                notices: vec![notice.clone(), elsewhere, run.clone()],
                 diagnostic: None,
             },
         },
@@ -1255,12 +1275,15 @@ fn refresh_read_checkpoint(transient_read: bool) {
         ClientRequest::ChatAcknowledge { .. }
     ));
     daemon.respond(&read, ServerResponse::Accepted);
-    let dismiss = daemon.receive();
-    assert_eq!(
-        dismiss.request,
-        ClientRequest::AcknowledgeNotification { id: notice.id }
-    );
-    daemon.respond(&dismiss, ServerResponse::Accepted);
+    for read in [run.id, notice.id] {
+        assert!(lines.outgoing.try_recv().is_err(), "not all are read yet");
+        let dismiss = daemon.receive();
+        assert_eq!(
+            dismiss.request,
+            ClientRequest::AcknowledgeNotification { id: read }
+        );
+        daemon.respond(&dismiss, ServerResponse::Accepted);
+    }
     assert_eq!(
         next_line(&lines),
         api::ServerLine::Ok {
@@ -1616,7 +1639,7 @@ fn own_watch(
             Ok(Opening {
                 session,
                 resume_note: None,
-                notice: None,
+                notices: Vec::new(),
                 stream,
                 protocol: PROTOCOL_VERSION,
                 proof: proof(),
