@@ -7028,11 +7028,13 @@ fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
     let first_id = scope.places_table().id;
     let (visible, _, counts) = resume_matches_cached(
         &rows,
+        0,
         "",
         None,
         &heard::Listening::default(),
         Some(&scope),
         &mut cache,
+        &mut None,
         None,
     );
     assert_eq!(visible, [0]);
@@ -7051,11 +7053,13 @@ fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
     assert_ne!(scope.places_table().id, first_id);
     let (visible, _, counts) = resume_matches_cached(
         &rows,
+        0,
         "",
         None,
         &heard::Listening::default(),
         Some(&scope),
         &mut cache,
+        &mut None,
         None,
     );
     assert_eq!(visible, [0, 1]);

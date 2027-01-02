@@ -1209,10 +1209,10 @@ fn cached_worktree_display_order(
 /// All worktrees of `project` in exact display order, reusing the per-revision
 /// precomputed `u32` permutation so repeated frames avoid `O(W log W)` string
 /// and path comparisons.
-pub(super) fn all_worktrees_in_display_order<'a>(
-    project: &'a SidebarProject,
+pub(super) fn all_worktrees_in_display_order(
+    project: &SidebarProject,
     sort: crate::settings::WorktreeSort,
-) -> Vec<&'a SidebarWorktree> {
+) -> Vec<&SidebarWorktree> {
     if project.worktrees.is_empty() {
         return Vec::new();
     }

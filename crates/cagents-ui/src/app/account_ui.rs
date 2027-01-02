@@ -4473,6 +4473,17 @@ impl Accounts {
         std::mem::take(&mut self.state.registry_changed)
     }
 
+    /// Records the card revision `sync_installs` last scanned without bumping
+    /// the account revision or clearing derived choices. Returns `true` if the
+    /// revision changed and a scan is needed.
+    pub(super) fn note_installs_cards_revision(&mut self, revision: u64) -> bool {
+        if self.state.installs_cards_revision == Some(revision) {
+            return false;
+        }
+        self.state.installs_cards_revision = Some(revision);
+        true
+    }
+
     fn choices(&self, display: AccountUsageDisplay) -> &Choices {
         let slot = match display {
             AccountUsageDisplay::Left => 0,

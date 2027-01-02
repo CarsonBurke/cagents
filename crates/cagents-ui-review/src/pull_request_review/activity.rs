@@ -1720,7 +1720,7 @@ pub(super) mod tests {
 
     #[test]
     fn long_timeline_only_mounts_visible_window() {
-        let mut state = test_support::state().0.with_descriptions(false);
+        let mut state = test_support::state().0.with_descriptions(true);
         drop(state.update(super::super::Action::Open(test_support::target(1))));
         let entries: Vec<ActivityEntry> = (0..100)
             .map(|index| ActivityEntry {
