@@ -24,50 +24,29 @@ pub fn installed() -> Vec<Editor> {
                 .collect()
         })
         .unwrap_or_default();
-    let data = desktop_directories();
+    let entries = editor_entries(&desktop_directories());
     let applications = application_directories();
     let mut editors: Vec<Editor> = Vec::new();
-    for (id, name, binaries, desktops, fallback_icon) in [
+    for (id, name, binaries, fallback_icon) in [
         (
             "ceditor",
             "ceditor",
             &["ceditor"][..],
-            &["io.github.cagents.ceditor.desktop"][..],
             "io.github.cagents.ceditor",
         ),
         (
             "code",
             "VS Code",
-            &["code"][..],
-            &["code.desktop", "visual-studio-code.desktop"][..],
+            &["code", "code-oss"][..],
             "visual-studio-code",
         ),
-        (
-            "codium",
-            "VSCodium",
-            &["codium"][..],
-            &["codium.desktop", "vscodium.desktop"][..],
-            "vscodium",
-        ),
-        (
-            "cursor",
-            "Cursor",
-            &["cursor"][..],
-            &["cursor.desktop"][..],
-            "cursor",
-        ),
-        (
-            "zed",
-            "Zed",
-            &["zed", "zeditor"][..],
-            &["dev.zed.Zed.desktop", "zed.desktop"][..],
-            "dev.zed.Zed",
-        ),
+        ("codium", "VSCodium", &["codium"][..], "vscodium"),
+        ("cursor", "Cursor", &["cursor"][..], "cursor"),
+        ("zed", "Zed", &["zed", "zeditor"][..], "dev.zed.Zed"),
         (
             "sublime",
             "Sublime Text",
-            &["subl"][..],
-            &["sublime_text.desktop", "sublime-text.desktop"][..],
+            &["subl", "sublime_text"][..],
             "sublime-text",
         ),
     ] {
@@ -98,11 +77,10 @@ pub fn installed() -> Vec<Editor> {
         let Some(executable) = executable else {
             continue;
         };
-        let icon = data
+        let icon = entries
             .iter()
-            .flat_map(|directory| desktops.iter().map(move |name| directory.join(name)))
-            .find_map(|path| desktop_value(&path, "Icon"))
-            .unwrap_or_else(|| fallback_icon.into());
+            .find(|entry| entry.runs(binaries, &executable))
+            .map_or_else(|| fallback_icon.into(), |entry| entry.icon.clone());
         editors.push(Editor {
             choice: SidebarEditor {
                 id: id.into(),
@@ -115,16 +93,81 @@ pub fn installed() -> Vec<Editor> {
     editors
 }
 
-/// How `editor` draws beside its name. macOS has no icon theme to name one
-/// from, so an editor there has the glyph for opening a file.
+/// How `editor` draws beside its name: its own icon, or the glyph for opening
+/// a file where no icon theme has one by that name, as on macOS.
 pub fn icon(editor: &SidebarEditor) -> cosmic::widget::icon::Handle {
     if Path::new(&editor.icon).is_absolute() {
-        cosmic::widget::icon::from_path(PathBuf::from(&editor.icon))
-    } else if cfg!(target_os = "macos") {
-        crate::ui_controls::Icon::OpenFile.handle()
-    } else {
-        cosmic::widget::icon::from_name(editor.icon.as_str()).handle()
+        return cosmic::widget::icon::from_path(PathBuf::from(&editor.icon));
     }
+    cosmic::widget::icon::from_name(editor.icon.as_str())
+        .found()
+        .unwrap_or_else(|| crate::ui_controls::Icon::OpenFile.handle())
+}
+
+/// A desktop entry that opens files in a program.
+#[derive(Debug, PartialEq, Eq)]
+struct EditorEntry {
+    /// The program, as the entry names it: a path, or a name on `PATH`.
+    program: PathBuf,
+    icon: String,
+}
+
+impl EditorEntry {
+    /// Whether it starts the editor installed at `executable`, one of whose
+    /// commands is in `binaries`. Packages name the entry itself as they
+    /// like, but not the program.
+    fn runs(&self, binaries: &[&str], executable: &Path) -> bool {
+        self.program
+            .file_name()
+            .is_some_and(|name| binaries.iter().any(|binary| name == *binary))
+            || self.program.is_absolute()
+                && matches!(
+                    (self.program.canonicalize(), executable.canonicalize()),
+                    (Ok(program), Ok(executable)) if program == executable
+                )
+    }
+}
+
+/// The desktop entries in `directories` that can open a file and have an icon
+/// that may draw, in the order the directories are in.
+fn editor_entries(directories: &[PathBuf]) -> Vec<EditorEntry> {
+    directories
+        .iter()
+        .flat_map(|directory| {
+            let mut paths: Vec<_> = fs::read_dir(directory)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|end| end == "desktop"))
+                .collect();
+            paths.sort();
+            paths
+        })
+        .filter_map(|path| {
+            let command = desktop_command(&path)?;
+            // One that takes no file starts something in the program, such as
+            // one project or its private window, under an icon of its own.
+            if !command
+                .iter()
+                .any(|part| ["%f", "%F", "%u", "%U"].contains(&part.as_str()))
+                || ["NoDisplay", "Hidden"]
+                    .iter()
+                    .any(|key| desktop_value(&path, key).as_deref() == Some("true"))
+            {
+                return None;
+            }
+            let program = command
+                .into_iter()
+                .find(|part| {
+                    !part.contains('=') && Path::new(part).file_name() != Some("env".as_ref())
+                })?
+                .into();
+            let icon = desktop_value(&path, "Icon")
+                .filter(|icon| !Path::new(icon).is_absolute() || Path::new(icon).is_file())?;
+            Some(EditorEntry { program, icon })
+        })
+        .collect()
 }
 
 /// Where macOS keeps applications; elsewhere there is no such place.
@@ -200,6 +243,42 @@ pub(crate) fn desktop_value(path: &Path, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The command the desktop entry at `path` runs, in its arguments.
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_command(path: &Path) -> Option<Vec<String>> {
+    shlex::split(&unescape(&desktop_value(path, "Exec")?))
+}
+
+/// Only Linux desktops have desktop entries.
+#[cfg(not(target_os = "linux"))]
+fn desktop_command(_: &Path) -> Option<Vec<String>> {
+    None
+}
+
+/// Undoes the escapes of a desktop entry's string, which come before the
+/// quoting of its `Exec` key.
+#[cfg(target_os = "linux")]
+fn unescape(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            text.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('s') => text.push(' '),
+            Some('n') => text.push('\n'),
+            Some('t') => text.push('\t'),
+            Some('r') => text.push('\r'),
+            Some('\\') => text.push('\\'),
+            Some(other) => text.extend(['\\', other]),
+            None => text.push('\\'),
+        }
+    }
+    text
 }
 
 /// Where the caret sits in the file being opened, measured in every unit an
@@ -540,6 +619,64 @@ fn spawn(mut command: Command, editor: &Editor, path: &Path) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The package here calls VS Code's entry `com.microsoft.VSCode.desktop`.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_editors_entry_is_found_by_the_program_it_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("sublime_text");
+        let command = root.path().join("subl");
+        fs::write(&program, "").unwrap();
+        std::os::unix::fs::symlink(&program, &command).unwrap();
+        for (name, exec, rest) in [
+            ("a-project", "code /work/project", "Icon=project"),
+            (
+                "b-links",
+                "code --open-url %U",
+                "Icon=links\nNoDisplay=true",
+            ),
+            ("c-gone", "code %F", "Icon=/nowhere/code.png"),
+            ("com.microsoft.VSCode", "code %F", "Icon=vscode"),
+            (
+                "code_code",
+                "env HINT=code.desktop /snap/bin/codium %F",
+                "Icon=snap",
+            ),
+            ("text", &format!("{} %F", program.display()), "Icon=text"),
+        ] {
+            fs::write(
+                root.path().join(name).with_added_extension("desktop"),
+                format!("[Desktop Entry]\nExec={exec}\n{rest}\n"),
+            )
+            .unwrap();
+        }
+        let entries = editor_entries(&[root.path().to_owned()]);
+        let icon = |binary: &str, executable: &Path| {
+            entries
+                .iter()
+                .find(|entry| entry.runs(&[binary], executable))
+                .map(|entry| entry.icon.as_str())
+        };
+        assert_eq!(icon("code", Path::new("/usr/bin/code")), Some("vscode"));
+        assert_eq!(icon("codium", Path::new("/snap/bin/codium")), Some("snap"));
+        assert_eq!(icon("subl", &command), Some("text"));
+        assert_eq!(icon("cursor", Path::new("/usr/bin/cursor")), None);
+    }
+
+    /// An icon no theme has left an empty space before the editor's name.
+    #[test]
+    fn an_editor_without_an_icon_has_the_glyph_for_opening_a_file() {
+        let editor = SidebarEditor {
+            id: "code".into(),
+            name: "VS Code".into(),
+            icon: "cagentsneverinstalled".into(),
+        };
+        assert_eq!(
+            format!("{:?}", icon(&editor)),
+            format!("{:?}", crate::ui_controls::Icon::OpenFile.handle())
+        );
+    }
 
     const PATH: &str = "/work/src/main.rs";
 

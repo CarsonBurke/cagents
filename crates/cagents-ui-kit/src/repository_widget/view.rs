@@ -1166,11 +1166,7 @@ pub(super) fn file_menu<'a, M: Clone + 'static>(
     if runtime.can_open_external() {
         external.extend(runtime.external_editors.iter().map(|editor| {
             command(
-                if Path::new(&editor.icon).is_absolute() {
-                    widget::icon::from_path(PathBuf::from(&editor.icon))
-                } else {
-                    widget::icon::from_name(editor.icon.clone()).handle()
-                },
+                crate::external_editor::icon(editor),
                 format!("Open in {}", editor.name),
                 RepositoryAction::OpenExternal {
                     card,

@@ -91,7 +91,10 @@ impl Named {
             if self.prefer_svg {
                 lookup = lookup.force_svg();
             }
-            lookup.find()
+            // XPM is the one format a theme may hold that nothing here draws.
+            lookup
+                .find()
+                .filter(|path| path.extension() != Some(OsStr::new("xpm")))
         };
 
         let theme = crate::icon_theme::DEFAULT.lock().unwrap();
@@ -133,8 +136,16 @@ impl Named {
         None
     }
 
+    /// The icon, or a stand-in where there is none by its name: an icon that
+    /// drew nothing would leave a hole in a row, or a button with no face.
     #[inline]
     pub fn handle(self) -> Handle {
+        self.found().unwrap_or_else(super::bundle::stand_in)
+    }
+
+    /// The icon, if an icon theme or these widgets have one by its name.
+    #[must_use]
+    pub fn found(self) -> Option<Handle> {
         let name = self.name.clone();
         let symbolic = self.symbolic;
         // An embedded icon is the COSMIC theme's own, so that theme needn't be
@@ -154,12 +165,8 @@ impl Named {
                     }
                 })
             })
-            .or_else(embedded)
-            .unwrap_or_else(|| {
-                let bytes: &'static [u8] = &[];
-                super::Data::Svg(iced_core::svg::Handle::from_memory(bytes))
-            });
-        Handle { symbolic, data }
+            .or_else(embedded)?;
+        Some(Handle { symbolic, data })
     }
 
     #[inline]

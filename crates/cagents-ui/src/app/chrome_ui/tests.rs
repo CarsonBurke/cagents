@@ -2437,6 +2437,24 @@ fn the_window_controls_say_what_they_do() {
     assert_eq!(names(true), named(["Minimize", "Restore", "Close"]));
 }
 
+/// An icon found nowhere left an empty space where it stood.
+#[test]
+fn an_icon_found_nowhere_still_draws() {
+    use cosmic::widget::icon::{Data, from_name};
+
+    let named = || from_name("cagentsneverinstalled");
+    assert!(named().found().is_none());
+    let icon = named().handle();
+    assert!(icon.symbolic, "it takes the color of the text beside it");
+    assert!(matches!(
+        icon.data,
+        Data::Svg(svg) if matches!(
+            svg.data(),
+            iced::advanced::svg::Data::Bytes(bytes) if !bytes.is_empty()
+        )
+    ));
+}
+
 /// A computer without the COSMIC icons drew the window's close button empty.
 #[test]
 fn the_widgets_icons_need_no_icon_theme() {
