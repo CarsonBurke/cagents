@@ -187,6 +187,24 @@ pub(super) fn parse(text: &str, cwd: &Path, home: Option<&Path>, quoted: bool) -
     Some(url)
 }
 
+/// The place at the start of `text` that what is said of it follows without a
+/// space, as grep writes `src/app.rs:42:fn main()`.
+fn before_message(text: &str) -> Option<&str> {
+    let (path, rest) = text.split_once(':')?;
+    if !names_file(path) {
+        return None;
+    }
+    let number = |text: &str| {
+        let (number, _) = text.split_once(':')?;
+        number.parse::<u32>().ok().map(|_| number.len())
+    };
+    let mut end = path.len() + 1 + number(rest)?;
+    if let Some(column) = number(&text[end + 1..]) {
+        end += 1 + column;
+    }
+    Some(&text[..end])
+}
+
 fn from_positions(
     rows: &[Arc<RowSnapshot>],
     positions: &[Position],
@@ -217,7 +235,8 @@ fn from_positions(
         let leading = text.trim_start_matches(['(', '[', '{']);
         (
             text.len() - leading.len(),
-            leading.trim_end_matches(['.', ',', ';', '!']),
+            // Compilers end a place with a colon, and then say what is there.
+            leading.trim_end_matches(['.', ',', ';', '!', ':']),
         )
     };
     if !quoted {
@@ -229,6 +248,15 @@ fn from_positions(
             }
         }
     }
+    let home = cagents::device::home_folder();
+    let (trimmed, url) = match parse(trimmed, cwd, home, quoted) {
+        Some(url) => (trimmed, url),
+        None if quoted => return None,
+        None => {
+            let place = before_message(trimmed)?;
+            (place, parse(place, cwd, home, false)?)
+        }
+    };
     let end = start + trimmed.len();
     let hit = positions.iter().position(|position| *position == hovered)?;
     // Wide character continuation cells have no text, but belong to the glyph.
@@ -236,7 +264,6 @@ fn from_positions(
     if hit_end <= start || hit_start >= end {
         return None;
     }
-    let url = parse(trimmed, cwd, cagents::device::home_folder(), quoted)?;
     let mut spans: Vec<(usize, u16, u16)> = Vec::new();
     for (&(row, column), &(cell_start, cell_end)) in positions.iter().zip(&offsets) {
         if cell_end < start || cell_start >= end || (cell_end == start && cell_start != cell_end) {
