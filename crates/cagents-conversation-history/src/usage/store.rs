@@ -11,6 +11,7 @@
 //! read again after a restart.
 mod batch;
 
+use super::SETTLING_MS;
 use super::read::{Place, Used};
 use crate::agent::Provider;
 use crate::chat::pricing::{Context, Response, Speed};
@@ -345,14 +346,26 @@ impl Store {
             .map_err(failed)?;
         let now = turn.now;
         // A turn recorded since the process was first seen is in its totals.
+        // One recorded until then is of the process before, however shortly it
+        // ended before this one began, and keeps what it covers.
+        let recorded_ms = before.map_or(i64::MIN, |before| before.at_ms);
         let since = turn
             .since
-            .filter(|since| before.is_none_or(|before| before.at_ms <= since.at_ms));
+            .filter(|since| recorded_ms <= since.at_ms.saturating_add(SETTLING_MS))
+            .map(|since| Live {
+                at_ms: since.at_ms.max(recorded_ms),
+                ..since
+            });
+        // An ACP agent says what its whole conversation cost, also as a process
+        // that resumed it, where it says so. Its tokens are of the process.
+        let spent = before
+            .filter(|_| turn.provider.is_acp())
+            .and_then(|before| before.cost);
         if let Some(before) = since.or(before) {
             let new = |now: u64, before: u64| if now < before { now } else { now - before };
             let cost = now
                 .cost
-                .map(|cost| new(cost, before.cost.unwrap_or(0)))
+                .map(|cost| new(cost, spent.or(before.cost).unwrap_or(0)))
                 .filter(|cost| *cost > 0);
             if let Some(cost) = cost {
                 tx.execute(
@@ -399,7 +412,7 @@ impl Store {
                  input = excluded.input, output = excluded.output, at_ms = excluded.at_ms",
             params![
                 conversation,
-                now.cost.map(signed),
+                now.cost.or(spent).map(signed),
                 signed(now.input),
                 signed(now.output),
                 now.at_ms
@@ -565,8 +578,9 @@ pub struct Turn<'a> {
     /// Whether a transcript says what it used.
     pub counted: bool,
     /// What its process had reported before this turn, where that is known:
-    /// nothing, for the first one. Otherwise what was recorded last is taken,
-    /// and where there is none, nothing up to this turn is claimed.
+    /// nothing, for the first one, as of [`SETTLING_MS`] before the process was
+    /// first seen. Otherwise what was recorded last is taken, and where there
+    /// is none, nothing up to this turn is claimed.
     pub since: Option<Live>,
     pub now: Live,
 }

@@ -148,6 +148,13 @@ impl Counter {
         self.save(sweep.now_ms)
     }
 
+    /// Adds what started running since the last look, as in
+    /// [`Sweep::running`]: a chat can be resumed while its transcript still
+    /// waits to be read.
+    pub fn resumed(&mut self, running: impl IntoIterator<Item = (String, i64)>) {
+        self.running.extend(running);
+    }
+
     /// Takes the totals a conversation reported at the end of a turn, and
     /// puts its transcripts first, those under any of the `roots`.
     pub fn settle(

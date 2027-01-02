@@ -289,9 +289,14 @@ fn a_reported_cost_covers_what_was_used_since_the_last_one() {
 #[test]
 fn a_chat_seen_from_its_start_claims_its_first_turn() {
     let (_folder, mut store) = open();
+    // It was first seen at 0.
+    let since = Some(Live {
+        at_ms: -SETTLING_MS,
+        ..Live::default()
+    });
     store
         .settle(&Turn {
-            since: Some(Live::default()),
+            since,
             ..turn(Live {
                 cost: Some(700),
                 at_ms: 1_000,
@@ -301,7 +306,7 @@ fn a_chat_seen_from_its_start_claims_its_first_turn() {
         .unwrap();
     // Later turns, and one that is settled again, add only what is new.
     for (cost, at_ms, since) in [
-        (700, 1_000, Some(Live::default())),
+        (700, 1_000, since),
         (900, 2_000, None),
         (1_000, 3_000, None),
     ] {
@@ -324,6 +329,117 @@ fn a_chat_seen_from_its_start_claims_its_first_turn() {
         .map(|reported| reported.microusd)
         .collect();
     assert_eq!(costs, [700, 200, 100]);
+}
+
+#[test]
+fn a_process_started_right_after_a_turn_claims_all_of_its_own_first_turn() {
+    let (_folder, mut store) = open();
+    let live = |cost, at_ms| Live {
+        cost: Some(cost),
+        at_ms,
+        ..Live::default()
+    };
+    // Nothing is known of what came before, so this turn's cost isn't claimed.
+    store.settle(&turn(live(500, 100_000))).unwrap();
+    // The next process is seen five seconds later. Its totals begin at nothing.
+    store
+        .settle(&Turn {
+            since: Some(Live {
+                at_ms: 105_000 - SETTLING_MS,
+                ..Live::default()
+            }),
+            ..turn(live(800, 130_000))
+        })
+        .unwrap();
+    advance(
+        &mut store,
+        "claude:a",
+        "/a/chat",
+        &[used(1, 90_000, 1), used(2, 110_000, 2)],
+    );
+    let recorded = store.read(0, DAY).unwrap();
+    assert_eq!(recorded.reported[0].microusd, 800);
+    // That covers nothing the turn before it used.
+    let mut rows: Vec<_> = recorded
+        .rows
+        .iter()
+        .map(|row| (row.reported, row.tokens.output))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [(false, 1), (true, 2)]);
+
+    // Exact SETTLING_MS boundary: recorded_ms == since.at_ms + SETTLING_MS
+    // still claims the new process's turn in full, while 1 ms earlier rejects it.
+    let (_folder2, mut boundary) = open();
+    boundary.settle(&turn(live(500, 100_000))).unwrap();
+    boundary
+        .settle(&Turn {
+            since: Some(Live {
+                at_ms: 100_000 - SETTLING_MS,
+                ..Live::default()
+            }),
+            ..turn(live(400, 110_000))
+        })
+        .unwrap();
+    // 110_000 > (110_000 - SETTLING_MS - 1) + SETTLING_MS -> `since` is rejected
+    // so cost 600 vs prior 400 adds only the 200 delta.
+    boundary
+        .settle(&Turn {
+            since: Some(Live {
+                at_ms: 110_000 - SETTLING_MS - 1,
+                ..Live::default()
+            }),
+            ..turn(live(600, 120_000))
+        })
+        .unwrap();
+    let boundary_costs: Vec<u64> = boundary
+        .read(0, DAY)
+        .unwrap()
+        .reported
+        .iter()
+        .map(|reported| reported.microusd)
+        .collect();
+    assert_eq!(boundary_costs, [400, 200]);
+}
+
+#[test]
+fn a_resumed_acp_chat_claims_what_its_conversation_cost_once() {
+    let (_folder, mut store) = open();
+    let mut settle = |cost, input, at_ms, first_seen: Option<i64>| {
+        store
+            .settle(&Turn {
+                provider: Provider::OpenCode,
+                counted: false,
+                since: first_seen.map(|seen| Live {
+                    at_ms: seen - SETTLING_MS,
+                    ..Live::default()
+                }),
+                ..turn(Live {
+                    cost,
+                    input,
+                    at_ms,
+                    ..Live::default()
+                })
+            })
+            .unwrap();
+    };
+    settle(Some(700), 100, 100_000, Some(0));
+    // Resumed a moment later, and much later after a turn that was stopped
+    // before the new process said a cost. The cost goes on from what it was,
+    // and the tokens begin at nothing.
+    settle(Some(900), 30, 130_000, Some(105_000));
+    settle(None, 0, 500_000, Some(450_000));
+    settle(Some(1_000), 40, 900_000, Some(800_000));
+    let recorded = store.read(0, DAY).unwrap();
+    let mut costs: Vec<_> = recorded
+        .reported
+        .iter()
+        .map(|reported| reported.microusd)
+        .collect();
+    costs.sort_unstable();
+    assert_eq!(costs, [100, 200, 700]);
+    let input: u64 = recorded.rows.iter().map(|row| row.tokens.input).sum();
+    assert_eq!(input, 170);
 }
 
 #[test]
