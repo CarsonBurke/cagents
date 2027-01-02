@@ -18,7 +18,7 @@ fn bot(name: &str) -> Summary {
     row
 }
 
-fn list(app: &mut Cagents, bots: &[Summary]) {
+pub(in crate::app) fn list(app: &mut Cagents, bots: &[Summary]) {
     app.automation_ui.make_way();
     let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::ReadList) else {
         panic!("the list is read");
@@ -547,6 +547,75 @@ fn a_bots_chat_closes_at_the_first_try_after_the_window_started_again() {
     assert!(!open(&app, chat));
     assert!(!app.notice_stands(notices::NoticeKey::CloseKept(chat)));
     assert!(app.terminal_close_state.held_chats.is_empty());
+}
+
+/// What an earlier version took for the title of a chat a bot is asked in.
+const HEADING: &str = "[cagents permission request from session c50f9174]";
+
+#[test]
+fn a_chat_titled_with_what_heads_a_permission_request_goes_by_its_bot() {
+    let (mut app, mut runs, ..) = Runs::new();
+    runs.list(&mut app);
+    let chat = runs.start(&mut app);
+    // As an earlier daemon calls its agent.
+    let id = crate::model::AgentId::from_uuid(chat.as_uuid());
+    let labels = vec![(id, HEADING.to_owned())];
+    let labels = super::super::workspace_model_sync::ModelUpdate::AgentLabels(labels);
+    drop(app.apply_workspace_model_update(labels));
+    app.card_state_mut(chat).unwrap().title = HEADING.into();
+    let shown = |app: &Cagents| {
+        let card = app.card_state(chat).unwrap();
+        app.card_display_title(card).to_owned()
+    };
+    assert_eq!(shown(&app), "WhatsApp");
+    assert_eq!(app.notice_pane_name(chat).as_deref(), Some("“WhatsApp”"));
+    // Closed, or in a window that no longer knows the run's agent.
+    runs.model
+        .agents
+        .retain(|agent| agent.id.as_uuid() != chat.as_uuid());
+    runs.publish(&mut app);
+    assert_eq!(shown(&app), "WhatsApp");
+    // A title of its own stays, and a bot no longer listed has no name.
+    app.card_state_mut(chat).unwrap().title = "Which tests to allow".into();
+    assert_eq!(shown(&app), "Which tests to allow");
+    app.card_state_mut(chat).unwrap().title = HEADING.into();
+    list(&mut app, &[]);
+    assert_eq!(shown(&app), crate::workspace_model::NEW_CHAT);
+}
+
+/// A run goes by what the daemon says it is called, and not by what its
+/// provider makes of it, also in a window that was started again.
+#[test]
+fn a_run_keeps_its_name_when_the_window_is_started_again() {
+    let (mut app, mut runs, ..) = Runs::new();
+    runs.list(&mut app);
+    let chat = runs.start(&mut app);
+    let id = crate::model::AgentId::from_uuid(chat.as_uuid());
+    let label = |app: &mut Cagents| {
+        let labels = vec![(id, "WhatsApp".to_owned())];
+        let labels = super::super::workspace_model_sync::ModelUpdate::AgentLabels(labels);
+        drop(app.apply_workspace_model_update(labels));
+    };
+    label(&mut app);
+    app.card_state_mut(chat).unwrap().title = "Review of a command".into();
+    app.chrome_ui.agent_labels.clear();
+    app.chrome_ui.agent_title_sources.clear();
+    let shown = |app: &Cagents| {
+        let card = app.card_state(chat).unwrap();
+        app.card_display_title(card).to_owned()
+    };
+    assert_eq!(shown(&app), "Review of a command");
+    label(&mut app);
+    app.chrome_ui.agent_title_sources.clear();
+    assert_eq!(shown(&app), "WhatsApp");
+    // Another conversation in its pane has a name of its own.
+    let CardKind::Chat(session) = &mut app.card_state_mut(chat).unwrap().kind else {
+        panic!("a run's chat")
+    };
+    session.id = crate::model::TerminalId::new();
+    session.launch.session_id = Some("another".into());
+    session.proof = None;
+    assert_eq!(shown(&app), "Review of a command");
 }
 
 #[test]

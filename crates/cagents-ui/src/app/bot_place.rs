@@ -20,7 +20,7 @@ use crate::model::ChannelId;
 use uuid::Uuid;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// The folder the strips of bots are named under. It names them the same
 /// whichever device the window works with.
@@ -119,6 +119,31 @@ impl Cagents {
             .summaries()
             .iter()
             .find(|row| row.id == id)
+    }
+
+    /// What the bot `id` is called, if it is listed and its name says anything.
+    pub(super) fn bot_name(&self, id: Uuid) -> Option<&str> {
+        self.bot_summary(id)
+            .map(|row| row.name.trim())
+            .filter(|name| crate::names::normalize_card_name(name).is_some())
+    }
+
+    /// What the daemon calls `agent`, if that names it. An earlier daemon
+    /// calls one by the line cagents heads a permission request with.
+    pub(super) fn agent_name_label(&self, agent: crate::model::AgentId) -> Option<&str> {
+        self.chrome_ui
+            .agent_labels
+            .get(&agent)
+            .map(String::as_str)
+            .filter(|label| {
+                !crate::agent_execution::mailbox::opens_with_heading(label)
+                    && crate::names::normalize_card_name(label).is_some()
+            })
+    }
+
+    /// [`Self::bot_name`] of the bot whose own folder `directory` is.
+    pub(super) fn folder_bot_name(&self, directory: &Path) -> Option<&str> {
+        self.bot_name(crate::automations::folder_bot(directory)?)
     }
 
     /// The channel that is `row`'s place: the one made for its runs. One the

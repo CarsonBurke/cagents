@@ -73,13 +73,15 @@ impl<'a> ChatNames<'a> {
 
 /// Whether `title`, saved as a chat's own, says only that it had none when it
 /// was saved: the name a build from before [`NEW_CHAT`] saved for a new chat
-/// or one it could not name.
+/// or one it could not name, or the line cagents heads another chat's message
+/// or permission request with, which such a build took for a title.
 pub fn is_unnamed_chat(title: &str, provider: crate::agent::Provider) -> bool {
     let title = title.trim();
     title.is_empty()
         || title == NEW_CHAT
         || title == provider.chat_title()
         || title == UNNAMED_CONVERSATION
+        || crate::agent_execution::mailbox::opens_with_heading(title)
 }
 
 /// What a conversation that opened with nothing that could name it was
@@ -346,6 +348,7 @@ fn candidates(
     prompt: &str,
     mut has_image: bool,
 ) -> impl Iterator<Item = (Option<usize>, String)> + '_ {
+    let prompt = crate::agent_execution::mailbox::naming_words(prompt);
     // What cagents says of the values under a request is no part of it.
     let prompt = prompt_data::instructions(prompt).unwrap_or(prompt);
     let limit = prompt.floor_char_boundary(prompt.len().min(INPUT_BYTES));
@@ -1142,6 +1145,40 @@ mod tests {
         }
         assert!(!is_unnamed_chat("Claude chat", Provider::Codex));
         assert!(!is_unnamed_chat("Fix history paging", Provider::Claude));
+    }
+
+    #[test]
+    fn what_cagents_heads_a_message_with_names_no_chat() {
+        use crate::agent::Provider;
+        for heading in [
+            "[cagents permission request from session c50f9174]",
+            "[cagents permission request from Fix login bug (c50f9174); sent from laptop]",
+            "[cagents message from Builder (1a2b3c4d)]",
+            // As a title too long to show whole was cut.
+            "[cagents task from A chat whose title goes on",
+        ] {
+            assert!(is_unnamed_chat(heading, Provider::Claude), "{heading:?}");
+        }
+        let own = "[cagents UI] Fix the tabs of a narrow window";
+        assert!(!is_unnamed_chat(own, Provider::Claude));
+        assert_eq!(request_title(own).as_deref(), Some(own));
+
+        // The sender's words name it, and a permission request nothing.
+        assert_eq!(
+            request_title(
+                "[cagents task from Builder (1a2b3c4d)]\nPort the config parser\n[Your final answer goes to them]"
+            )
+            .as_deref(),
+            Some("Port the config parser")
+        );
+        assert_eq!(
+            request_title("[cagents message from Builder (1a2b3c4d)] Port the config parser")
+                .as_deref(),
+            Some("Port the config parser")
+        );
+        let asks = "[cagents permission request from session c50f9174]\nAsks permission for: cargo test\n\nFix the login bug\n[When you have decided, answer]";
+        assert_eq!(request_title(asks), None);
+        assert_eq!(channel_title_from_prompt(asks), None);
     }
 
     #[test]

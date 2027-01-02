@@ -3015,11 +3015,7 @@ impl Cagents {
         // sees the old local descriptor. Its label is ready when that happens;
         // a replacement that matches neither source never inherits the label.
         if self.chrome_ui.agent_title_sources.get(&card_id) != Some(&session)
-            && self
-                .chrome_ui
-                .agent_labels
-                .get(&agent.id)
-                .is_some_and(|title| crate::names::normalize_card_name(title).is_some())
+            && self.agent_name_label(agent.id).is_some()
         {
             self.chrome_ui
                 .agent_title_sources
@@ -3126,27 +3122,24 @@ impl Cagents {
             HostedSession::Chat(session) => CardKind::Chat(session.clone()),
             HostedSession::Terminal(session) => CardKind::Terminal(session.clone()),
         };
-        let label = self.chrome_ui.agent_labels.get(&agent.id);
-        if !automation && label.is_none() {
+        if !automation && !self.chrome_ui.agent_labels.contains_key(&agent.id) {
             return None;
         }
         let title = display
             .pane
             .as_ref()
-            .map(|pane| &pane.title)
-            .into_iter()
-            .chain(label)
-            .find(|title| crate::names::normalize_card_name(title).is_some())
-            .cloned()
+            .map(|pane| pane.title.as_str())
+            .filter(|title| {
+                crate::names::normalize_card_name(title).is_some()
+                    && !crate::agent_execution::mailbox::opens_with_heading(title)
+            })
+            .or_else(|| self.agent_name_label(agent.id))
+            .map(str::to_owned)
             .or_else(|| match agent.origin {
                 // As its bot is called, until it says what it is about.
                 Origin::Automation { id } => self
-                    .automation_ui
-                    .summaries()
-                    .iter()
-                    .find(|row| row.id == id)
-                    .map(|row| crate::hidden_text::shown_line(&row.name).into_owned())
-                    .filter(|name| crate::names::normalize_card_name(name).is_some()),
+                    .bot_name(id)
+                    .map(|name| crate::hidden_text::shown_line(name).into_owned()),
                 _ => None,
             })
             .unwrap_or_else(|| if automation { "Automation" } else { "Agent" }.into());
