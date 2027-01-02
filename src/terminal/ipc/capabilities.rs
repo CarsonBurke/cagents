@@ -159,6 +159,7 @@ pub enum Capability {
     WorktreeCleanup,
     DaemonSettings,
     RenameProject,
+    ChatReattach,
     TerminalsRunning,
 }
 
@@ -284,6 +285,7 @@ impl Capability {
         Self::WorktreeCleanup,
         Self::DaemonSettings,
         Self::RenameProject,
+        Self::ChatReattach,
         Self::TerminalsRunning,
     ];
 
@@ -413,6 +415,7 @@ impl Capability {
             Self::WorktreeCleanup => "worktree.cleanup.v1",
             Self::DaemonSettings => "settings.daemon.v1",
             Self::RenameProject => "workspace.project.rename.v1",
+            Self::ChatReattach => "chat.reattach.v1",
             Self::TerminalsRunning => "terminal.running.v1",
         }
     }

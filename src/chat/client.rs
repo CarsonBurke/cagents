@@ -37,6 +37,7 @@ mod append;
 mod handshake;
 mod places;
 mod publication;
+mod reattach;
 mod retirement;
 
 use handshake::*;
@@ -45,6 +46,8 @@ pub use places::Place;
 use places::Places;
 use publication::*;
 pub use publication::{SourceClock, UpgradeRecovery};
+use reattach::Reattachment;
+pub use reattach::Reconnect;
 use retirement::*;
 /// How long the agent's process may miss transcript reads before the reader
 /// shows that it is not responding.
@@ -1358,9 +1361,44 @@ enum PaneConnection {
     Resume(ipc::PaneResumeOrigin),
 }
 
+#[derive(Clone)]
 enum AttachmentTarget {
     Upgrade(Box<Session>),
     Exact,
+}
+
+enum ConnectError {
+    /// The daemon refused or the connection failed directly.
+    Failed(StartFailure),
+    /// `ChatReattach`'s reply could not be decoded or did not fit `held`;
+    /// reconnect on a fresh stream without `held`.
+    ReattachMismatch(StartFailure),
+}
+
+impl ConnectError {
+    fn into_start_failure(self) -> StartFailure {
+        match self {
+            Self::Failed(failure) | Self::ReattachMismatch(failure) => failure,
+        }
+    }
+}
+
+impl From<StartFailure> for ConnectError {
+    fn from(failure: StartFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+impl From<&str> for ConnectError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+impl From<String> for ConnectError {
+    fn from(message: String) -> Self {
+        Self::Failed(message.into())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1822,7 +1860,7 @@ impl ClientHandle {
 
     pub fn connect(
         endpoint: DeviceEndpoint,
-        session: Session,
+        conversation: impl Into<Reconnect>,
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
@@ -1831,15 +1869,15 @@ impl ClientHandle {
         // A restore runs right after an application update has stopped the
         // daemon it is about to ask for, so it starts one for the same reason a
         // new conversation does instead of failing on an absent socket.
-        Self::connect_on(
+        Self::connect_retrying_plainly(
             endpoint,
-            chat_stream(endpoint, intent)?,
-            session,
+            || chat_stream(endpoint, intent),
+            conversation,
             intent,
             source,
             terminate_source,
             None,
-            None,
+            WindowEnvironment::Inherit,
             wake,
         )
     }
@@ -1850,19 +1888,17 @@ impl ClientHandle {
     /// account settings.
     pub fn connect_without_window_environment(
         endpoint: DeviceEndpoint,
-        session: Session,
+        conversation: impl Into<Reconnect>,
         intent: Intent,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
-        Self::connect_on_with_pane_and_environment(
+        Self::connect_retrying_plainly(
             endpoint,
-            chat_stream(endpoint, intent)?,
-            session,
+            || chat_stream(endpoint, intent),
+            conversation,
             intent,
             None,
             false,
-            None,
-            None,
             None,
             WindowEnvironment::Withhold,
             wake,
@@ -1898,18 +1934,18 @@ impl ClientHandle {
     /// A different incarnation cannot resolve or restart this conversation.
     pub fn connect_exact_existing(
         endpoint: DeviceEndpoint,
-        session: Session,
+        conversation: impl Into<Reconnect>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
-        Self::connect_on(
+        Self::connect_retrying_plainly(
             endpoint,
-            chat_stream(endpoint, Intent::RestoreExisting)?,
-            session,
+            || chat_stream(endpoint, Intent::RestoreExisting),
+            conversation,
             Intent::RestoreExisting,
             None,
             false,
-            None,
             Some(AttachmentTarget::Exact),
+            WindowEnvironment::Inherit,
             wake,
         )
     }
@@ -1975,7 +2011,7 @@ impl ClientHandle {
         Self::connect_on_with_pane_and_environment(
             endpoint,
             chat_stream(endpoint, intent)?,
-            session,
+            session.into(),
             intent,
             None,
             false,
@@ -1991,26 +2027,27 @@ impl ClientHandle {
     /// saved source. Unlike ordinary restore, this never starts a provider.
     pub fn connect_upgrade_with_intent(
         endpoint: DeviceEndpoint,
-        source: Session,
+        source: impl Into<Reconnect>,
         expected: Session,
         intent: Intent,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
+        let source = source.into();
         if !matches!(intent, Intent::Restore | Intent::RestoreExisting) {
             return Err("Canonical recovery must attach an existing conversation".into());
         }
-        if UpgradeRecovery::candidate(&source, &expected).is_none() {
+        if UpgradeRecovery::candidate(&source.session, &expected).is_none() {
             return Err("The canonical chat is not an exact upgrade of the saved source".into());
         }
-        Self::connect_on(
+        Self::connect_retrying_plainly(
             endpoint,
-            chat_stream(endpoint, intent)?,
+            || chat_stream(endpoint, intent),
             source,
             intent,
             None,
             false,
-            None,
             Some(AttachmentTarget::Upgrade(Box::new(expected))),
+            WindowEnvironment::Inherit,
             wake,
         )
     }
@@ -2231,13 +2268,13 @@ impl ClientHandle {
     #[doc(hidden)]
     pub fn fixture_restore_on(
         stream: UnixStream,
-        session: Session,
+        conversation: impl Into<Reconnect>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         Self::connect_on(
             crate::device::registry().primary(),
             stream,
-            session,
+            conversation,
             Intent::Restore,
             None,
             false,
@@ -2270,7 +2307,7 @@ impl ClientHandle {
     fn connect_on(
         endpoint: DeviceEndpoint,
         stream: impl Into<ChatStream>,
-        session: Session,
+        conversation: impl Into<Reconnect>,
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
@@ -2281,7 +2318,7 @@ impl ClientHandle {
         Self::connect_on_with_pane(
             endpoint,
             stream,
-            session,
+            conversation,
             intent,
             source,
             terminate_source,
@@ -2295,7 +2332,7 @@ impl ClientHandle {
     fn connect_on_with_pane(
         endpoint: DeviceEndpoint,
         stream: impl Into<ChatStream>,
-        session: Session,
+        conversation: impl Into<Reconnect>,
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
@@ -2307,7 +2344,7 @@ impl ClientHandle {
         Self::connect_on_with_pane_and_environment(
             endpoint,
             stream,
-            session,
+            conversation.into(),
             intent,
             source,
             terminate_source,
@@ -2319,10 +2356,66 @@ impl ClientHandle {
         )
     }
 
+    fn connect_retrying_plainly<S: Into<ChatStream>>(
+        endpoint: DeviceEndpoint,
+        mut open_stream: impl FnMut() -> Result<S, StartFailure>,
+        conversation: impl Into<Reconnect>,
+        intent: Intent,
+        source: Option<HostSessionProof>,
+        terminate_source: bool,
+        attachment: Option<AttachmentTarget>,
+        window_environment: WindowEnvironment,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        let conversation = conversation.into();
+        let session = conversation.session.clone();
+        let wake: Arc<dyn Fn(Wake) + Send + Sync> = Arc::new(wake);
+        let first_stream = open_stream()?;
+        let first_wake = Arc::clone(&wake);
+        match Self::try_connect_on_with_pane_and_environment(
+            endpoint,
+            first_stream,
+            conversation,
+            intent,
+            source.clone(),
+            terminate_source,
+            None,
+            attachment.clone(),
+            None,
+            window_environment,
+            move |change| first_wake(change),
+        ) {
+            Ok(handle) => Ok(handle),
+            Err(ConnectError::Failed(failure)) => Err(failure),
+            Err(ConnectError::ReattachMismatch(_)) => {
+                // Native recovery only admits one attach per connection, so a
+                // failed reattach never falls back on the same stream.
+                let retry_stream = open_stream()?;
+                Self::try_connect_on_with_pane_and_environment(
+                    endpoint,
+                    retry_stream,
+                    Reconnect {
+                        session,
+                        held: None,
+                    },
+                    intent,
+                    source,
+                    terminate_source,
+                    None,
+                    attachment,
+                    None,
+                    window_environment,
+                    move |change| wake(change),
+                )
+                .map_err(ConnectError::into_start_failure)
+            }
+        }
+    }
+
     fn connect_on_with_pane_and_environment(
         endpoint: DeviceEndpoint,
         stream: impl Into<ChatStream>,
-        session: Session,
+        conversation: Reconnect,
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
@@ -2332,6 +2425,35 @@ impl ClientHandle {
         window_environment: WindowEnvironment,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
+        Self::try_connect_on_with_pane_and_environment(
+            endpoint,
+            stream,
+            conversation,
+            intent,
+            source,
+            terminate_source,
+            account_recovery,
+            attachment,
+            pane,
+            window_environment,
+            wake,
+        )
+        .map_err(ConnectError::into_start_failure)
+    }
+
+    fn try_connect_on_with_pane_and_environment(
+        endpoint: DeviceEndpoint,
+        stream: impl Into<ChatStream>,
+        Reconnect { session, held }: Reconnect,
+        intent: Intent,
+        source: Option<HostSessionProof>,
+        terminate_source: bool,
+        account_recovery: Option<AccountMove<'_>>,
+        attachment: Option<AttachmentTarget>,
+        pane: Option<PaneConnection>,
+        window_environment: WindowEnvironment,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, ConnectError> {
         let allow_window_environment = window_environment == WindowEnvironment::Inherit;
         let (pane, resume_origin) = match pane {
             Some(PaneConnection::FirstSend(pane)) => (Some(pane), None),
@@ -2414,7 +2536,8 @@ impl ClientHandle {
         {
             return Err(StartFailure::from(
                 "Only an exact stopped conversation can be resumed in its card",
-            ));
+            )
+            .into());
         }
         if let Some(AttachmentTarget::Upgrade(expected)) = &attachment
             && (!matches!(intent, Intent::Restore | Intent::RestoreExisting)
@@ -2477,7 +2600,7 @@ impl ClientHandle {
         });
         enum AttachRequest {
             Baseline(Box<ClientRequest>),
-            History(ipc::named::NamedEnvelope),
+            Named(ipc::named::NamedEnvelope),
         }
         impl AttachRequest {
             fn baseline(request: ClientRequest) -> Self {
@@ -2485,7 +2608,7 @@ impl ClientHandle {
             }
         }
         let request = if open_history {
-            AttachRequest::History(
+            AttachRequest::Named(
                 ipc::named::NamedEnvelope::new(
                     codec.protocol(),
                     attach_request,
@@ -2680,7 +2803,7 @@ impl ClientHandle {
         };
         let baseline = match &request {
             AttachRequest::Baseline(request) => Some(request.as_ref()),
-            AttachRequest::History(_) => None,
+            AttachRequest::Named(_) => None,
         };
         if (endpoint.is_remote() || crate::device::is_bridge_stream(&stream))
             && let Some(request) = baseline
@@ -2703,6 +2826,16 @@ impl ClientHandle {
         let pane_retry = baseline
             .filter(|request| matches!(request, ClientRequest::ChatStartInPane { .. }))
             .cloned();
+        let mut reattachment =
+            baseline.and_then(|request| Reattachment::instead_of(request, held, capabilities));
+        let request = match &reattachment {
+            Some(reattachment) => AttachRequest::Named(
+                reattachment
+                    .request(codec.protocol(), attach_request, &proof)
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => request,
+        };
         let pane_deadline = Instant::now() + Duration::from_secs(15);
         let mut pane_wait = Duration::from_millis(50);
         // A switch cancelled by now is never asked for; one cancelled from
@@ -2714,18 +2847,23 @@ impl ClientHandle {
         if let Some(asked) = move_asked {
             asked.set(Some(Instant::now()));
         }
-        let mut writer = DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT);
-        let sent = match request {
-            AttachRequest::Baseline(request) => codec.write(
-                &mut writer,
+        let ask = |stream: &mut UnixStream, codec: &mut FrameCodec, request| {
+            codec.write(
+                &mut DeadlineWriter::new(stream, Instant::now() + CHAT_IO_TIMEOUT),
                 &ClientEnvelope {
                     version: codec.protocol(),
                     request_id: attach_request,
                     proof: Some(proof.clone()),
-                    request: *request,
+                    request,
                 },
+            )
+        };
+        let sent = match request {
+            AttachRequest::Baseline(request) => ask(&mut stream, &mut codec, *request),
+            AttachRequest::Named(named) => codec.write(
+                &mut DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT),
+                &named.wire(),
             ),
-            AttachRequest::History(history) => codec.write(&mut writer, &history.wire()),
         };
         sent.map_err(|error| {
             // Cancelling closed the write side under the request, so
@@ -2757,12 +2895,18 @@ impl ClientHandle {
             #[cfg(feature = "ui")]
             let health_request = crate::daemon_health::begin();
             let mut reader = DeadlineReader::new(&mut stream, attach_deadline);
+            let protocol = codec.protocol();
             let frame = codec.read_decoding(&mut reader, |payload| {
                 if open_history {
-                    read_history_attachment(payload, attach_request)
-                } else {
-                    ipc::named::Frame::decode(payload)?.baseline()
+                    return read_history_attachment(payload, attach_request).map(Some);
                 }
+                let frame = ipc::named::Frame::decode(payload)?;
+                if let Some(reattachment) = &mut reattachment
+                    && reattachment.hears(&frame, protocol, attach_request, &proof)?
+                {
+                    return Ok(None);
+                }
+                frame.baseline().map(Some)
             });
             #[cfg(feature = "ui")]
             match &frame {
@@ -2775,9 +2919,23 @@ impl ClientHandle {
                 Ok(None) => crate::daemon_health::disconnected(&stream, health_request),
                 _ => {}
             }
-            let envelope: ServerEnvelope = frame
+            if frame.is_err()
+                && reattachment
+                    .as_ref()
+                    .is_some_and(Reattachment::decode_failed)
+            {
+                tracing::warn!(chat = %id, "cannot decode where held conversation messages belong; reconnecting to ask for all of it");
+                return Err(ConnectError::ReattachMismatch(StartFailure::retry(
+                    "Cannot decode where held conversation messages belong.",
+                )));
+            }
+            let Some(envelope) = frame
                 .map_err(|error| frame_read_error(error, CHAT_ATTACH_TIMEOUT))?
-                .ok_or("Daemon disconnected")?;
+                .ok_or("Daemon disconnected")?
+            else {
+                // The conversation follows.
+                continue;
+            };
             if envelope.version != codec.protocol() {
                 #[cfg(feature = "ui")]
                 crate::daemon_health::incompatible_stream(
@@ -2864,10 +3022,22 @@ impl ClientHandle {
                     early_side_answers.push(answer);
                 }
                 ServerMessage::Response {
-                    response: ServerResponse::ChatAttached { session, snapshot },
+                    response:
+                        ServerResponse::ChatAttached {
+                            session,
+                            mut snapshot,
+                        },
                 } if session.id == id && envelope.request_id == Some(attach_request) => {
                     #[cfg(feature = "ui")]
                     crate::daemon_health::frame(&stream, None, health_request);
+                    if let Some(reattachment) = reattachment.take()
+                        && !reattachment.complete(&mut snapshot)
+                    {
+                        tracing::warn!(chat = %id, "what is left here of a conversation doesn't fit what its daemon sent; reconnecting to ask for all of it");
+                        return Err(ConnectError::ReattachMismatch(StartFailure::retry(
+                            "What is left here of the conversation doesn't fit what its daemon sent.",
+                        )));
+                    }
                     break (session, snapshot);
                 }
                 ServerMessage::Error(error) if envelope.request_id == Some(attach_request) => {
@@ -2886,19 +3056,7 @@ impl ClientHandle {
                         // candidate off the UI thread, never a fresh identity.
                         thread::sleep(pane_wait);
                         pane_wait = (pane_wait * 2).min(Duration::from_millis(200));
-                        codec
-                            .write(
-                                &mut DeadlineWriter::new(
-                                    &mut stream,
-                                    Instant::now() + CHAT_IO_TIMEOUT,
-                                ),
-                                &ClientEnvelope {
-                                    version: codec.protocol(),
-                                    request_id: attach_request,
-                                    proof: Some(proof.clone()),
-                                    request: request.clone(),
-                                },
-                            )
+                        ask(&mut stream, &mut codec, request.clone())
                             .map_err(|error| error.to_string())?;
                         attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
                         continue;
@@ -2923,7 +3081,7 @@ impl ClientHandle {
                             failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Try again only reconnects to it.");
                         }
                     }
-                    return Err(failure);
+                    return Err(failure.into());
                 }
                 ServerMessage::HostShuttingDown => return Err("Daemon disconnected".into()),
                 _ => return Err("Daemon did not attach the exact native chat".into()),
@@ -2942,16 +3100,14 @@ impl ClientHandle {
                 || !initial.ready
                 || initial.read_only_reason.is_some())
         {
-            return Err(StartFailure::retry(
-                "The original conversation did not reopen.",
-            ));
+            return Err(StartFailure::retry("The original conversation did not reopen.").into());
         }
         if stopped_codex_retry
             && (initial.exited || !initial.ready || initial.read_only_reason.is_some())
         {
-            return Err(StartFailure::retry(
-                "The original Codex conversation did not reopen.",
-            ));
+            return Err(
+                StartFailure::retry("The original Codex conversation did not reopen.").into(),
+            );
         }
         if let Some((revision, model)) = early_model {
             initial.active_model_revision = revision;
@@ -4929,5 +5085,7 @@ pub mod fixture {
 
 #[cfg(test)]
 mod antigravity_resume_tests;
+#[cfg(test)]
+mod reattach_tests;
 #[cfg(test)]
 mod tests;

@@ -14,26 +14,26 @@ use crate::terminal_ipc::named::{
     CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatBranchBefore, ChatBranchBeforeReply, ChatChildren, ChatContinueOn,
     ChatFind, ChatFindReply, ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply,
-    ChatOwnWindow, ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime,
-    ChatRequestTimes, ChatRequestTimesReply, ChatResumesAfterStop, ChatResumesAfterStopReply,
-    ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop,
-    ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply,
-    ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply,
-    DaemonShutdownWaiting, DaemonShutdownWaitingReply, DeviceAnswerers, DeviceAnswerersReply,
-    DevicePrompts, DevicePromptsReply, FindInTranscript, HostedChat, InterruptAgent,
-    LimitWaitChange, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
-    MobileSessions, MobileSessionsV2, ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation,
-    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    PresentNotices, PresentNoticesReply, PromptDevices, PromptDevicesReply, Recorded,
-    RecoverTerminal, RemoveAgentName, RenameProject, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RestartHostedChat, RestartHostedChatReply,
-    RoutingUsage, SearchFiles, SendAsking, SendOnce, SessionListing, SessionListingV2,
-    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, TerminalsRunning, UpdateInterruptionImpact, UpdateStatus,
-    UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    ChatOwnWindow, ChatPendingRequests, ChatPendingRequestsReply, ChatReattach, ChatReattachReply,
+    ChatReopens, ChatRequestTime, ChatRequestTimes, ChatRequestTimesReply, ChatResumesAfterStop,
+    ChatResumesAfterStopReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
+    ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply,
+    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    CommandJson, CommandJsonReply, DaemonShutdownWaiting, DaemonShutdownWaitingReply,
+    DeviceAnswerers, DeviceAnswerersReply, DevicePrompts, DevicePromptsReply, FindInTranscript,
+    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
+    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, ModelCatalog,
+    ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply,
+    PromptDevices, PromptDevicesReply, Recorded, RecoverTerminal, RemoveAgentName, RenameProject,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RestartHostedChat,
+    RestartHostedChatReply, RoutingUsage, SearchFiles, SendAsking, SendOnce, SessionListing,
+    SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply,
+    StartAttached, StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue,
+    StewardQueueReply, TerminalHookActivity, TerminalsRunning, UpdateInterruptionImpact,
+    UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch,
+    WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply,
+    WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -113,8 +113,11 @@ pub(super) fn serve(
             Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
         };
     }
-    let replay =
-        (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
+    let replay = match capability {
+        Some(AttachCheckedTerminal::CAPABILITY) => Some(delivery.replay_hold()),
+        Some(ChatReattach::CAPABILITY) => Some(delivery.chat_attach_hold()),
+        _ => None,
+    };
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
         || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
@@ -170,9 +173,18 @@ pub(super) fn serve(
             let pushed = if let Some(replay) = &replay {
                 replay.push(reply).is_ok()
                     && extras.into_iter().all(|message| {
-                        replay
-                            .push(super::super::delivery::Outbound::broadcast(&proof, message))
-                            .is_ok()
+                        // An answer that follows the reply is to the same request.
+                        let envelope = match message {
+                            ServerMessage::Response { response } => {
+                                super::super::delivery::Outbound::response(
+                                    &proof,
+                                    frame.request_id,
+                                    crate::terminal_ipc::PreparedResponse::Decoded(response),
+                                )
+                            }
+                            other => super::super::delivery::Outbound::broadcast(&proof, other),
+                        };
+                        replay.push(envelope).is_ok()
                     })
             } else {
                 debug_assert!(extras.is_empty());
@@ -354,6 +366,7 @@ fn dispatch(
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
         Some(RestartHostedChat::CAPABILITY) => chats::restart_hosted(host, client_id, frame, proof),
+        Some(ChatReattach::CAPABILITY) => chats::reattach(host, client_id, stream, frame, proof),
         Some(terminals::EndCodexForChat::CAPABILITY) => {
             terminals::end_codex_for_chat(host, client_id, frame, proof)
         }
@@ -829,6 +842,10 @@ fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
         Some(ChatStop::CAPABILITY) => payload::<ChatStop>(frame).map_or(Needs::Nothing, |stop| {
             Needs::Session(Kind::Native, stop.chat)
         }),
+        Some(ChatReattach::CAPABILITY) => payload::<ChatReattach>(frame)
+            .map_or(Needs::Nothing, |attach| {
+                Needs::Session(Kind::Native, attach.session.id)
+            }),
         Some(LimitWaits::CAPABILITY) => {
             payload::<LimitWaits>(frame).map_or(Needs::Nothing, limit_waits_needs)
         }

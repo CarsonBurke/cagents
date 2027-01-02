@@ -14,7 +14,7 @@ pub(super) struct Checkpoint {
 
 pub(super) fn attach(
     endpoint: crate::device::DeviceEndpoint,
-    session: chat::Session,
+    conversation: chat::client::Reconnect,
     recreate_reader: bool,
     wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
 ) -> Result<ClientHandle, chat::StartFailure> {
@@ -23,7 +23,7 @@ pub(super) fn attach(
     // recreated by this recovery path, including after a daemon restart.
     let attached = ClientHandle::connect(
         endpoint,
-        session.clone(),
+        conversation.clone(),
         chat::Intent::RestoreExisting,
         None,
         false,
@@ -34,7 +34,7 @@ pub(super) fn attach(
     }
     ClientHandle::connect(
         endpoint,
-        session,
+        conversation.session,
         chat::Intent::OpenHistory,
         None,
         false,
