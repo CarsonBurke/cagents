@@ -102,6 +102,17 @@ impl Cagents {
         Ok(view.panes.pop().map(|pane| (view.scope, pane)))
     }
 
+    /// Whether the registry has yet to take in `card`'s new terminal, which
+    /// starts once it has and can't be removed before. Not while the daemon's
+    /// disk is full, as nothing says when that ends.
+    pub(in crate::app) fn terminal_insert_unanswered(&self, card: CardId) -> bool {
+        self.shared_views.pending.iter().any(|(_, _, change)| {
+            matches!(change, Change::Insert { pane, .. }
+                if pane.id == card && matches!(pane.kind, CardKind::Terminal(_)))
+        }) && !self.waits_for_disk_space(card)
+            && self.expected_shared_pane(card).is_err()
+    }
+
     pub(in crate::app) fn capture_shared_removal(&mut self, card: CardId) -> bool {
         let captured = (|| {
             let expected = self.expected_shared_pane(card)?;

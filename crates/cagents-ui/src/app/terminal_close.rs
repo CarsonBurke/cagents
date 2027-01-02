@@ -1,6 +1,7 @@
 use super::close_queue::{Effect, QueuedCardClose, Transition};
 use super::daemon_recovery::KeptPane;
 use super::device_keys::PaneEndpoint;
+use super::held_press::CloseWait;
 use super::terminal_release::Shown;
 use super::*;
 use crate::{
@@ -854,6 +855,7 @@ impl Cagents {
                 && open(self)
                 && !self.pane_close_owned(card)
                 && !self.terminal_close_state.held_chats.contains_key(&card)
+                && !self.close_held(card)
             {
                 kept.push(card);
             }
@@ -896,6 +898,7 @@ impl Cagents {
             || self.terminal_close_state.completed_release == Some(card)
             || self.terminal_close_state.queued.contains(card)
             || self.terminal_close_state.held_chats.contains_key(&card)
+            || self.close_held(card)
     }
 
     /// Whether a pane's Close control takes a press. One waiting its turn
@@ -1239,8 +1242,13 @@ impl Cagents {
         {
             return Task::none();
         }
+        // Before its removal is captured, which takes what its start settles.
+        if self.terminal_start_unsettled(card) {
+            self.hold_close(card, CloseWait::Start, unasked);
+            return Task::none();
+        }
         if !self.prepare_shared_removal(card)
-            && !self.close_despite_refused_capture(card, allow_active)
+            && !self.close_despite_refused_capture(card, allow_active, unasked)
         {
             return self.close_chat_again_later(card, unasked);
         }
@@ -1259,17 +1267,6 @@ impl Cagents {
                 Task::none()
             };
             return Task::batch([out_of_sight, release]);
-        }
-        if self.pending_terminal_spawn(card) {
-            let notice = TransientNotice::warning(
-                Raised::Asked,
-                format!(
-                    "{} is still starting, so it was kept open. Close it again once it has started.",
-                    self.notice_pane_subject(card)
-                ),
-            );
-            self.report_close_kept_while(card, CloseKeptCondition::TerminalStarting, notice);
-            return Task::none();
         }
         if let Some(CardState {
             kind: CardKind::Terminal(session),
@@ -1627,6 +1624,18 @@ impl Cagents {
             && self.terminal_start_in_flight(card)
             && terminal_continuity(self.card_state(card))
                 .is_some_and(|continuity| continuity.live_proof().is_none())
+    }
+
+    /// Whether `card`'s start is under way, or over here while the registry
+    /// has yet to list the pane with what it started. One it couldn't save is
+    /// for the person to retry.
+    pub(super) fn terminal_start_unsettled(&self, card: CardId) -> bool {
+        self.pending_terminal_spawn(card)
+            || self.terminal_insert_unanswered(card)
+            || (terminal_continuity(self.card_state(card))
+                .is_some_and(|continuity| continuity.live_proof().is_some())
+                && self.terminal_save_reservation(card).is_some()
+                && !self.terminal_save_failed(card))
     }
 
     pub(super) fn request_card_removal(&mut self, card: CardId) -> Task<Message> {
@@ -2340,6 +2349,14 @@ impl Cagents {
                 self.core.set_keyboard_nav(false);
                 self.open_terminal_close_question()
             }
+            // Nothing was hosted for it yet, so there was nothing to stop. What
+            // runs once it has started is asked about then.
+            CloseOutcome::NotHosted if starting && identity_matches => {
+                self.bring_back_closing_pane(card);
+                self.finish_terminal_close_dialog();
+                self.hold_close(card, CloseWait::Start, false);
+                Task::none()
+            }
             outcome => {
                 let source_changed = matches!(&outcome, CloseOutcome::SourceChanged);
                 let abandoned = intent.abandon_exited;
@@ -2371,18 +2388,13 @@ impl Cagents {
                     }
                 }
                 intent.detail = Some(match outcome {
-                    CloseOutcome::NotHosted if starting => {
-                        "This terminal is starting, so the pane was kept. Close it again when it finishes.".into()
-                    }
                     CloseOutcome::Closed
                     | CloseOutcome::ClosedWithBasis(_)
                     | CloseOutcome::NotHostedWithBasis(_)
                     | CloseOutcome::Active
                     | CloseOutcome::Stale
                     | CloseOutcome::SourceChanged
-                    | CloseOutcome::NotHosted => {
-                        TERMINAL_CHANGED.into()
-                    }
+                    | CloseOutcome::NotHosted => TERMINAL_CHANGED.into(),
                     CloseOutcome::Kept(kept) => kept.reason,
                     CloseOutcome::Unconfirmed { reason, processes } => {
                         format_unconfirmed_exited_detail(&reason, &processes)

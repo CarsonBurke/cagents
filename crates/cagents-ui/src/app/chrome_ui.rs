@@ -708,6 +708,10 @@ pub(super) fn notice_reopen_id(id: u64) -> String {
     format!("chrome.notices.reopen.{id}")
 }
 
+pub(super) fn notice_call_off_id(id: u64) -> String {
+    format!("chrome.notices.call-off.{id}")
+}
+
 pub(super) fn notice_why_missed_id(id: u64) -> String {
     format!("chrome.notices.why-missed.{id}")
 }
@@ -1671,7 +1675,7 @@ impl Cagents {
             Popup::Notices => {
                 let listed = self.listed_notices();
                 let mut ring = Vec::new();
-                if !listed.is_empty() {
+                if listed.iter().any(Listed::can_be_dismissed) {
                     ring.push(Cow::Borrowed(NOTICES_DISMISS_ALL_ID));
                 }
                 ring.push(Cow::Borrowed(NOTICES_CLOSE_ID));
@@ -1704,7 +1708,9 @@ impl Cagents {
                             continue;
                         }
                     };
-                    ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
+                    if entry.notice.can_be_dismissed() {
+                        ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
+                    }
                     ring.extend(
                         self.entry_actions(entry)
                             .into_iter()
@@ -3044,7 +3050,7 @@ impl Cagents {
             notice.view(source, self.chrome_ui.notice_details.open(source))
         }));
         let listed = self.listed_notices();
-        let dismissible = !listed.is_empty();
+        let dismissible = listed.iter().any(Listed::can_be_dismissed);
         for listed in listed {
             let entry = match listed {
                 Listed::One(entry) => entry,
@@ -3149,12 +3155,14 @@ impl Cagents {
             notices.push(super::notice_surface_with_footer(
                 entry.notice.severity,
                 body,
-                Some(super::notice_surface_quiet_action(
-                    "Dismiss",
-                    "Dismiss notice",
-                    widget::Id::new(notice_dismiss_id(entry.id)),
-                    Message::DismissNotice(entry.id),
-                )),
+                entry.notice.can_be_dismissed().then(|| {
+                    super::notice_surface_quiet_action(
+                        "Dismiss",
+                        "Dismiss notice",
+                        widget::Id::new(notice_dismiss_id(entry.id)),
+                        Message::DismissNotice(entry.id),
+                    )
+                }),
                 footer,
             ));
         }
@@ -4677,7 +4685,9 @@ impl Cagents {
             },
         };
         match self.cards.get(&id) {
-            _ if self.close_waiting_its_turn(id) => Some(busy("Waiting to close")),
+            _ if self.close_waiting_its_turn(id) || self.close_held(id) => {
+                Some(busy("Waiting to close"))
+            }
             _ if self.terminal_close_in_progress(id) => Some(busy("Checking before closing")),
             _ if self.pane_transfer_pending(id) => Some(busy("Moving to channel")),
             _ if self.reopen_preparing(id) => Some(busy("Reopening chat")),

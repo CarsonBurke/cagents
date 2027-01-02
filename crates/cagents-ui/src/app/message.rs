@@ -463,6 +463,8 @@ pub enum Message {
     /// A chat's close that its shared views held up is due to be made again,
     /// after the count of times it was.
     CloseChatAgain(CardId, usize),
+    /// A press that waits is due, or called off.
+    HeldPress(held_press::Action),
     SaveAndCloseRepository(CardId),
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),

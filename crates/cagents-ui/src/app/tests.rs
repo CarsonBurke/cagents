@@ -11707,7 +11707,8 @@ mod repository_clone_navigation {
                         message @ (Message::Repository(_)
                         | Message::FileSearch(..)
                         | Message::BranchUi(_)
-                        | Message::CommitUi(_)),
+                        | Message::CommitUi(_)
+                        | Message::HeldPress(_)),
                     )) = action
                     {
                         pending.push_back(app.update(message));
@@ -13720,7 +13721,8 @@ mod repository_clone_navigation {
                     while let Some(action) = stream.next().await {
                         if let iced::runtime::Action::Output(cosmic::Action::App(
                             message @ (Message::Repository(_)
-                            | Message::SourceControlMutated { .. }),
+                            | Message::SourceControlMutated { .. }
+                            | Message::HeldPress(_)),
                         )) = action
                         {
                             pending.push_back(app.update(message));
@@ -13814,6 +13816,37 @@ mod repository_clone_navigation {
             "the saved edits are what is staged"
         );
         assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Behind a commit begun while the file saved, it is staged once that
+        // ends.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        app.review_advanced = None;
+        let save = app.update(Message::ReviewFinishFile { card });
+        app.begin_mutation(&key, MutationKind::Commit, None)
+            .unwrap();
+        finish(&mut app, save).await;
+        assert!(!runtime(&app, card).is_dirty());
+        assert!(git(&["diff", "--name-only"]).contains("other.txt"));
+        assert!(app.presses_held());
+        assert_eq!(
+            app.notice_row_says()
+                .map(|(words, actions, _)| (words, actions)),
+            Some((
+                "other.txt will be staged once Git is free.".to_owned(),
+                vec!["Don't stage".to_owned()]
+            ))
+        );
+        app.source_control_mutations.remove(&key.canonical_path);
+        read(&mut app);
+        let ended = app.settle_held_presses();
+        finish(&mut app, ended).await;
+        assert!(!app.presses_held());
+        assert!(!git(&["diff", "--name-only"]).contains("other.txt"));
 
         // Nothing is staged before its comparison is on screen.
         read(&mut app);
@@ -14885,7 +14918,7 @@ mod repository_clone_navigation {
             key.clone(),
             RepoPath::parse("current.txt").unwrap(),
             Some(RepoPath::parse("previous.txt").unwrap()),
-            basis,
+            basis.clone(),
             app.panel_opener(),
         );
         settle(&mut app, task).await;
@@ -14904,6 +14937,47 @@ mod repository_clone_navigation {
             app.notice_row_says().map(|(words, ..)| words).as_deref(),
             Some("Save or discard your changes to current.txt to open this comparison")
         );
+
+        // One that only waits for the save opens by itself after it, unless
+        // the person has gone elsewhere.
+        let renamed = |app: &mut Cagents| {
+            app.open_committed_file(
+                key.clone(),
+                RepoPath::parse("current.txt").unwrap(),
+                Some(RepoPath::parse("previous.txt").unwrap()),
+                basis.clone(),
+                app.panel_opener(),
+            )
+        };
+        let save = Message::Repository(RepositoryAction::Save {
+            card: first,
+            overwrite: false,
+        });
+        for leaves in [true, false] {
+            if leaves {
+                assert!(runtime(&app, first).is_dirty());
+            } else {
+                edit(&mut app, first);
+            }
+            let saving = app.update(save.clone());
+            drop(renamed(&mut app));
+            assert!(app.holds_a_press());
+            assert_eq!(
+                app.status.as_ref().unwrap().message,
+                "The comparison will open once current.txt is saved."
+            );
+            if leaves {
+                // A press on another pane waits for the save too, but a pane
+                // that opens takes the front.
+                drop(app.workspace.focus(second));
+                drop(app.settle_held_presses());
+            }
+            assert_eq!(app.holds_a_press(), !leaves);
+            settle(&mut app, saving).await;
+            assert!(!runtime(&app, first).is_saving());
+            assert!(!app.holds_a_press());
+            assert_eq!(runtime(&app, first).shows_diff(), !leaves);
+        }
         assert_eq!(app.repository_browsers(&fixture.root).count(), 2);
     }
 
@@ -20364,6 +20438,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         tab_moves_focus: false,
         pending_panel_open: None,
         stage_after_save: HashMap::new(),
+        held_presses: held_press::State::default(),
         review_advanced: None,
         file_searches: file_search::Searches::default(),
         deferred_navigation: VecDeque::new(),

@@ -3252,9 +3252,9 @@ fn a_deferred_removal_survives_a_restart() {
 }
 
 /// Once the views have answered, a refused capture closes a pane here only
-/// for a real change by another window, and never a running terminal's:
-/// a removal held up only for now, as while the terminal's start is on its
-/// way, keeps the pane, as does a running terminal another window changed.
+/// for a real change by another window, and never a running terminal's: one
+/// another window changed keeps its pane, and while the terminal's start is on
+/// its way the close waits for it.
 #[test]
 fn a_running_listed_terminal_whose_capture_is_refused_stays() {
     let directory = tempfile::tempdir_in("/var/tmp").unwrap();
@@ -3282,7 +3282,11 @@ fn a_running_listed_terminal_whose_capture_is_refused_stays() {
             "{change}"
         );
         assert!(
-            app.notice_stands(NoticeKey::CloseKept(pane.id)),
+            if change == "starting" {
+                app.close_held(pane.id)
+            } else {
+                app.notice_stands(NoticeKey::CloseKept(pane.id))
+            },
             "{change}: it says so: {:?}",
             notices(&app)
         );

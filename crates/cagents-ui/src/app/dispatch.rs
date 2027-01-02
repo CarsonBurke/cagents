@@ -1941,9 +1941,11 @@ impl Cagents {
                 keyboard.chain(self.update_update_ui(update))
             }
             // A tab whose chat goes on without the person is only put away.
-            Message::CloseCard(id) => self
-                .put_away(id)
-                .unwrap_or_else(|| self.end_chat_asking(id)),
+            Message::CloseCard(id) => self.put_away(id).unwrap_or_else(|| {
+                let closing = self.end_chat_asking(id);
+                self.held_close_is_of_tab(id);
+                closing
+            }),
             Message::EndCard(id) => self.end_chat_asking(id),
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
             Message::Slots(action) => self.handle_slots(action),
@@ -1984,6 +1986,7 @@ impl Cagents {
             } => self.terminal_released(card, terminal, outcome),
             Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
             Message::CloseChatAgain(card, tries) => self.close_chat_again(card, tries),
+            Message::HeldPress(action) => self.update_held_press(action),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
                 if self.dialogs.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();
@@ -3917,7 +3920,9 @@ impl Cagents {
                     self.put_update_failure_aside(None),
                     self.put_update_news_aside(None),
                 ]);
-                self.status = None;
+                if (self.status.as_ref()).is_none_or(TransientNotice::can_be_dismissed) {
+                    self.status = None;
+                }
                 self.notices.clear();
                 // An update or save-health notice can keep the popup open
                 // after the Dismiss all control that held focus is gone.
@@ -4503,6 +4508,8 @@ impl Cagents {
                 .settle_choices(self.settings.account_usage_display)
         );
         let takeover_reveal = self.maybe_reveal_takeover();
+        // After everything above that may end what they wait for.
+        let held_presses = self.settle_held_presses();
         Task::batch([
             settled_projection,
             task,
@@ -4526,6 +4533,7 @@ impl Cagents {
             start_page,
             device_trust,
             takeover_reveal,
+            held_presses,
             device_worktree_cleanup,
             device_daemon_settings,
         ])

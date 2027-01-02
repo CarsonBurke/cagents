@@ -129,6 +129,16 @@ pub(super) enum Listed<'a> {
     Joined(Vec<&'a LoggedNotice>),
 }
 
+impl Listed<'_> {
+    pub(super) fn can_be_dismissed(&self) -> bool {
+        match self {
+            Self::One(entry) => entry.notice.can_be_dismissed(),
+            // They failed.
+            Self::Joined(_) => true,
+        }
+    }
+}
+
 /// Whose words the row has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -556,6 +566,10 @@ impl Cagents {
                     Message::NoticeRow(Action::ReopenKept(*card)),
                 )]
             }
+            Some(NoticeKey::HeldPress(id)) => self
+                .held_press_action(*id, chrome_ui::notice_call_off_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::BotRunMissed(bot)) => vec![NoticeAction::new(
                 "See why",
                 "Open the bot's page, which says why the run never began",
