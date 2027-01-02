@@ -159,6 +159,10 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
             mode: ANTIGRAVITY_BYPASS.into(),
         })
         .unwrap();
+    // It shows at once, beside the mode the turn goes on in.
+    let waiting = eventually(&handle, |snapshot| snapshot.next_permission_mode.is_some());
+    assert_eq!(waiting.permission_mode.as_deref(), Some("default"));
+    assert_eq!(waiting.permission_mode_ahead(), Some(ANTIGRAVITY_BYPASS));
     // A message queued meanwhile goes to the new process, which no longer
     // asks before the edit.
     handle
@@ -185,6 +189,7 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
             && snapshot.permission_mode.as_deref() == Some(ANTIGRAVITY_BYPASS)
     });
     assert!(switched.requests.is_empty());
+    assert_eq!(switched.next_permission_mode, None);
     assert_eq!(switched.session_id, session);
     assert!(switched.error.is_none(), "{:?}", switched.error);
     let started = launches(&state);
@@ -224,6 +229,7 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
             && snapshot.permission_mode.as_deref() == Some("default")
     });
     assert_eq!(asking.session_id, session);
+    assert_eq!(asking.next_permission_mode, None);
     let started = launches(&state);
     assert!(!started[2].iter().any(|argument| argument == SWITCH));
     assert_ne!(private(&started[1]), private(&started[2]));

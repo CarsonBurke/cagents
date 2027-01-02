@@ -9238,11 +9238,37 @@ fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
         );
     }
 
-    // One that the turn goes on as if it had reads as in force.
+    // So does one that Claude is started again for: until then it asks.
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     let modes = &mut snapshot.capabilities.permission_modes;
     modes.push("bypassPermissions".into());
     snapshot.next_permission_mode = Some("bypassPermissions".into());
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Next turn: YOLO"), "{text}");
+    let names = laid.footer_names.join(" | ");
+    assert!(
+        names.contains("Choose permissions, now Auto-accept edits, next turn YOLO"),
+        "{names}"
+    );
+
+    // With no turn left to wait for, it is the one that counts.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.next_permission_mode = Some("default".into());
+    snapshot.busy = false;
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Ask before edits"), "{text}");
+    assert!(!text.contains("Next turn"), "{text}");
+
+    // Codex's turn goes on as if it had YOLO, which reads as in force.
+    runtime.session.launch.provider = Provider::Codex;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.permission_modes =
+        vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()];
+    snapshot.permission_mode = Some("workspaceWrite".into());
+    snapshot.next_permission_mode = Some("yolo".into());
     let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
     let text = laid.footer_text.join(" | ");
     assert!(
@@ -9253,19 +9279,10 @@ fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
     assert!(names.contains("next turn YOLO"), "{names}");
 
     // A turn that never asks goes on without it.
-    let snapshot = Arc::make_mut(&mut runtime.snapshot);
-    snapshot.permission_mode = Some("dontAsk".into());
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("never/workspace-write".into());
     let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
     let text = laid.footer_text.join(" | ");
     assert!(text.contains("Next turn: YOLO"), "{text}");
-
-    // With no turn left to wait for, it is the one that counts.
-    Arc::make_mut(&mut runtime.snapshot).next_permission_mode = Some("default".into());
-    Arc::make_mut(&mut runtime.snapshot).busy = false;
-    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
-    let text = laid.footer_text.join(" | ");
-    assert!(text.contains("Ask before edits"), "{text}");
-    assert!(!text.contains("Next turn"), "{text}");
 }
 
 #[test]

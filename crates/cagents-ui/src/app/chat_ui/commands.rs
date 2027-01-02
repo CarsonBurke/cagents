@@ -2849,7 +2849,7 @@ impl Runtime {
         if !snapshot.busy {
             // With an older host, wait for the reported choice and child.
             return (snapshot.next_permission_mode.as_deref() == Some(next)
-                && snapshot.waiting_on_subagent_access())
+                && snapshot.work_keeps_earlier_mode(self.session.launch.provider))
             .then_some(next);
         }
         // A turn that a message sent after the choice begins has it already.
@@ -2979,8 +2979,8 @@ impl Runtime {
 mod tests {
     use super::super::tests::{
         KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_mut, composer_key_messages,
-        history_app_for, live_chat, live_chat_for_provider, permission_key, settle, texts,
-        visible_text,
+        history_app_for, live_app_for, live_chat, live_chat_for_provider, permission_key, settle,
+        subagent, texts, visible_text,
     };
     use super::*;
 
@@ -6704,6 +6704,46 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
         assert_eq!(runtime.permission_mode_from_next_turn(), None);
+    }
+
+    /// An agent that is started again for a mode goes on as before until
+    /// nothing runs. Until then the picker shows the choice and says so, also
+    /// for a subagent that outlasts the turn.
+    #[test]
+    fn a_mode_that_restarts_the_agent_is_shown_while_it_waits() {
+        let (mut app, card, target) = live_app_for(Provider::Antigravity, Some("choices"));
+        for (now, next, keeps) in [
+            (
+                "default",
+                "bypassPermissions",
+                "Ask before edits stays until the work under way ends.",
+            ),
+            (
+                "bypassPermissions",
+                "default",
+                "Always proceed stays until the work under way ends.",
+            ),
+        ] {
+            let chosen = |app: &mut Cagents, change: fn(&mut Snapshot)| {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                change(Arc::make_mut(&mut runtime.snapshot));
+                let runtime = chat_runtime(app, card);
+                assert_eq!(runtime.chosen_permission_mode(), Some(next));
+                (runtime.turn_keeps_mode(), runtime.stop_brings_mode())
+            };
+            let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+            snapshot.ready = true;
+            snapshot.permission_mode = Some(now.into());
+            snapshot.next_permission_mode = Some(next.into());
+            snapshot.subagents = vec![subagent("child", chat::ToolStatus::Running, Vec::new())];
+            let keeps = Some(keeps.to_owned());
+            let in_turn = chosen(&mut app, |snapshot| snapshot.busy = true);
+            assert_eq!(in_turn, (keeps.clone(), true));
+            let after = chosen(&mut app, |snapshot| snapshot.busy = false);
+            assert_eq!(after, (keeps, false));
+            let restarting = chosen(&mut app, |snapshot| snapshot.subagents.clear());
+            assert_eq!(restarting, (None, false));
+        }
     }
 
     /// An error that goes away as the provider takes a choice refuses

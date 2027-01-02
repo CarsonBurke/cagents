@@ -758,14 +758,15 @@ fn mode_until_turn_ends(
 ) -> Option<(&str, Cow<'static, str>)> {
     let next = snapshot.next_permission_mode.as_deref()?;
     let now = snapshot.permission_mode.as_deref();
-    let runs = snapshot.busy || snapshot.waiting_on_subagent_access();
+    let runs = snapshot.busy || snapshot.work_keeps_earlier_mode(provider);
     if !runs || now == Some(next) {
         return None;
     }
     let keeps =
         chat::permission_mode::turn_keeps(provider, now, next, snapshot.granted_access.as_ref())?;
     Some(match now {
-        Some(now) if snapshot.granted_access.is_some() => (now, keeps.into()),
+        // Work that outlasts the turn can be all that keeps it.
+        Some(now) if snapshot.granted_access.is_some() || !snapshot.busy => (now, keeps.into()),
         Some(now) => (now, chat::permission_mode::UNTIL_TURN_ENDS.into()),
         None => (next, keeps.into()),
     })

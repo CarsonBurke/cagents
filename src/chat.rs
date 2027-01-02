@@ -1692,6 +1692,14 @@ impl Snapshot {
         )
     }
 
+    /// Whether work that outlasts the turn has the conversation stay in an
+    /// earlier permission mode: a subagent with a grant, or, where the agent of
+    /// `provider` is started again for another mode, any subagent at work.
+    pub fn work_keeps_earlier_mode(&self, provider: Provider) -> bool {
+        self.waiting_on_subagent_access()
+            || (!permission_mode::changes_between_turns(provider) && self.a_subagent_runs())
+    }
+
     /// Whether an agent that the conversation started runs, as far as is known.
     pub fn a_subagent_runs(&self) -> bool {
         self.subagents

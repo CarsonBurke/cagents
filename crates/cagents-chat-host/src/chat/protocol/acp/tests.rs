@@ -11581,6 +11581,92 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert_eq!(follows(&switched, false), (true, None));
 }
 
+/// A mode that waits for a new process is told as the next one from when it is
+/// chosen until that process is ready in it, or nothing waits for it any more.
+#[test]
+fn a_mode_that_waits_for_a_new_process_is_told_as_the_next_one() {
+    let told = |step: &Step| -> Vec<Option<String>> {
+        let next = |event: &Event| match event {
+            Event::NextPermissionMode(mode) => Some(mode.clone()),
+            _ => None,
+        };
+        step.events.iter().filter_map(next).collect()
+    };
+    let choose = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+    let bypass = || Some(BYPASS.to_owned());
+    let (_directories, mut acp) = restartable();
+    let session = ready(&mut acp);
+    let running = prompt(&mut acp, "Keep going");
+    assert_eq!(told(&acp.command(choose(BYPASS)).unwrap()), [bypass()]);
+    // Nothing else the reader does meanwhile says it again.
+    assert!(told(&acp.command(choose(BYPASS)).unwrap()).is_empty());
+    assert!(
+        told(
+            &acp.receive(json!({"jsonrpc": "2.0", "method": "other"}))
+                .unwrap()
+        )
+        .is_empty()
+    );
+    // A mode of the running process withdraws it, also one it doesn't offer.
+    let step = acp.command(choose("acceptEdits")).unwrap();
+    assert_eq!(told(&step), [None]);
+    acp.receive(reply(
+        only_write(&step),
+        json!({"configOptions": mode_options("accept-edits")}),
+    ))
+    .unwrap();
+    acp.command(choose(BYPASS)).unwrap();
+    let step = acp.command(choose("invented")).unwrap();
+    assert_eq!(told(&step), [None]);
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::Error { message, fatal: false } if message.contains("does not offer"))));
+    assert!(acp.command(choose("invented")).is_err());
+    assert!(acp.settle_mode_at_exit().is_empty());
+
+    // Should the process end first, the chat reopens asking as before.
+    acp.command(choose(BYPASS)).unwrap();
+    assert_eq!(acp.settle_mode_at_exit(), [Event::NextPermissionMode(None)]);
+    acp.receive(reply(&running, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let restart = acp.take_restart().unwrap().unwrap();
+    assert!(acp.settle_mode_at_exit().is_empty());
+    assert!(told(&restart.initial).is_empty(), "it still waits");
+    let mut fresh = restart.adapter;
+    let open = |fresh: &mut dyn Adapter, initialize: &Value| {
+        let opening = fresh.receive(reply(initialize, agy_initialize())).unwrap();
+        let mut opened = agy_new();
+        opened["sessionId"] = json!(session);
+        let mut step = fresh.receive(reply(only_write(&opening), opened)).unwrap();
+        let mut events = std::mem::take(&mut step.events);
+        while let Some(setting) = step.writes.first().cloned() {
+            let options = json!({"configOptions": agy_new()["configOptions"]});
+            step = fresh.receive(reply(&setting, options)).unwrap();
+            events.extend(std::mem::take(&mut step.events));
+        }
+        assert!(events.contains(&Event::Ready(true)), "{events:?}");
+        Step {
+            events,
+            ..Step::default()
+        }
+    };
+    let step = open(fresh.as_mut(), only_write(&restart.initial));
+    assert_eq!(told(&step), [None]);
+    assert!(fresh.settle_mode_at_exit().is_empty());
+
+    // Asking again is saved as it is chosen, so that is what the chat reopens
+    // in, whether its process ends before or while another is started for it.
+    let asks = || Event::PermissionMode(Some("default".into()));
+    let reopens_asking = [asks(), Event::NextPermissionMode(None)];
+    let step = fresh.command(choose("default")).unwrap();
+    assert_eq!(told(&step), [Some("default".to_owned())]);
+    assert_eq!(fresh.settle_mode_at_exit(), reopens_asking);
+    let restart = fresh.take_restart().unwrap().unwrap();
+    let mut asking = restart.adapter;
+    assert_eq!(asking.settle_mode_at_exit(), reopens_asking);
+    let step = open(asking.as_mut(), only_write(&restart.initial));
+    assert_eq!(told(&step), [None]);
+}
+
 /// Asking again holds from when the reader chooses it, not from when the turn
 /// that delays it ends: a conversation whose process or daemon goes away in
 /// between reopens asking, whatever its launch named.
