@@ -2559,9 +2559,12 @@ impl Application for Cagents {
         // The bar comes and goes, but the tree around the workspace must not:
         // iced matches widget state by position, so wrapping the surface only
         // while the bar shows would reset every scroll offset and focus in it.
-        let bar = self
-            .status_bar()
-            .unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into());
+        let bar = self.status_bar();
+        // Its tips open upward over the panes, and a browser page draws over
+        // what the window draws.
+        #[cfg(target_os = "linux")]
+        let bar = bar.map(|bar| self.chrome_tips(chrome_tip::TipSource::StatusBar, bar));
+        let bar = bar.unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into());
         let (switch, switch_advice) = self.device_switch_said();
         let surface: Element<'_, Message> = widget::column::with_children(vec![
             surface,

@@ -59,6 +59,14 @@ pub struct SurfaceTip {
 }
 
 impl SurfaceTip {
+    /// Whether a [`TipSide::Below`] tip opens above its control, as it does
+    /// drawn in a window of size `window`, which has no room for it below. A
+    /// surface only minds the screen's edge, and would open out of the window.
+    pub fn opens_above(&self, window: Size) -> bool {
+        self.side == TipSide::Below
+            && self.anchor.y + self.anchor.height + TIP_GAP + self.size.height > window.height
+    }
+
     /// Where its surface goes beside, in the window's coordinates: its
     /// anchor, grown by the gap a tip keeps from its control on the sides it
     /// can open on, and kept within a window of size `window`.
@@ -612,6 +620,23 @@ mod tests {
             matches!(told.as_slice(), [Some(tip)] if tip.anchor == CONTROL),
             "hosting again told {told:?}"
         );
+    }
+
+    /// A tip below its control goes above it where the window ends before the
+    /// tip would.
+    #[test]
+    fn a_tip_with_no_room_below_opens_above() {
+        let window = Size::new(600.0, 400.0);
+        let at = |side, y| SurfaceTip {
+            anchor: Rectangle::new(Point::new(0.0, y), Size::new(30.0, 20.0)),
+            side,
+            body: TipBody::from("Usage"),
+            size: Size::new(40.0, 20.0),
+        };
+        let lowest = 400.0 - 20.0 - TIP_GAP - 20.0;
+        assert!(!at(TipSide::Below, lowest).opens_above(window));
+        assert!(at(TipSide::Below, lowest + 1.0).opens_above(window));
+        assert!(!at(TipSide::Leading, 380.0).opens_above(window));
     }
 
     /// Kept beside its control, a tip's surface opens off its gap, within
