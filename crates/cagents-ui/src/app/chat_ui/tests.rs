@@ -51407,7 +51407,7 @@ fn a_choice_made_while_disconnected_shows_and_connects_nothing() {
 }
 
 /// What was chosen while the agent wasn't there is still chosen in the window
-/// that opens next, with what it was chosen with.
+/// that opens next. New chats stay as they start by then.
 #[test]
 fn a_choice_made_while_disconnected_is_kept_with_the_window() {
     let (mut app, card, target) = live_app(Some("choices"));
@@ -51424,8 +51424,10 @@ fn a_choice_made_while_disconnected_is_kept_with_the_window() {
     runtime.disconnected = true;
     drop(app.handle_chat_ui(Action::Model(target, "other-model".into())));
     drop(app.handle_chat_ui(Action::PermissionMode(target, "auto".into(), true)));
-    let chosen = chat_runtime(&app, card).held_choices.to_save();
+    let mut chosen = chat_runtime(&app, card).held_choices.to_save();
     assert_eq!(chosen.len(), 2);
+    assert_eq!(chosen[1].terms, held_choice::Terms::Remember);
+    chosen[1].terms = held_choice::Terms::Plain;
 
     let saved = app.persistent_workspace();
     let mut next = crate::app::tests::context_inspector_test_app(false);
@@ -51441,6 +51443,49 @@ fn a_choice_made_while_disconnected_is_kept_with_the_window() {
     assert_eq!(runtime.held_model(), Some(("other-model", None)));
     assert_eq!(runtime.held_permission_mode(), Some("auto"));
     assert_eq!(runtime.held_choices.to_save(), chosen);
+}
+
+/// Settings saved for a chat's next message aren't set in the window that
+/// opens next where the chat went on without them meanwhile: the person may
+/// have chosen others where they wrote, and sent nothing here.
+#[test]
+fn saved_choices_give_way_where_the_chat_went_on_without_them() {
+    let then = [("u-1", "Start")];
+    let meanwhile = [("u-1", "Start"), ("u-2", "Plan only, please")];
+    let later = [("u-8", "Much later"), ("u-9", "Later still")];
+    for (shown, has_earlier, still_chosen) in [
+        (&then[..], false, true),
+        (&meanwhile[..], false, false),
+        (&later[..], true, false),
+    ] {
+        let (mut app, card, target) = live_app(Some("choices"));
+        show_said(&mut app, card, &then, |snapshot| {
+            snapshot.ready = true;
+            snapshot.permission_mode = Some("plan".into());
+            snapshot.capabilities.permission_modes = vec!["plan".into(), "yolo".into()];
+        });
+        app.chat_runtime_mut(target).unwrap().disconnected = true;
+        drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into(), true)));
+        let saved = app.persistent_workspace().chat_next_choices[&card].clone();
+        assert_eq!(saved.after.as_deref(), Some("u-1"));
+
+        // The next window finds the agent still there for the chat.
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.disconnected = false;
+        runtime.held_choices = held_choice::HeldChoices::default();
+        show_said(&mut app, card, shown, |snapshot| {
+            snapshot.has_earlier = has_earlier;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.restore_next_choices(saved);
+        assert_eq!(runtime.held_permission_mode(), Some("yolo"));
+        drop(app.dispatch_queued(target));
+        let runtime = chat_runtime(&app, card);
+        let held = runtime.held_permission_mode();
+        assert_eq!(held, still_chosen.then_some("yolo"), "{shown:?}");
+        assert_eq!(runtime.held_choices.being_set().is_some(), still_chosen);
+        assert_eq!(runtime.composer_note().is_none(), still_chosen);
+    }
 }
 
 /// A permission choice the conversation can't take changes nothing: plan

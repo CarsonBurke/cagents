@@ -190,9 +190,19 @@ impl Runtime {
         if account.is_none() && settings.is_empty() {
             return None;
         }
+        let after = if settings.is_empty() {
+            None
+        } else if let Some(last) = self.held_choices.saved_after() {
+            // Not looked at here yet.
+            Some(last.to_owned())
+        } else {
+            self.held_prompt_anchor()
+                .and_then(|anchor| anchor.last_user)
+        };
         Some(ChatNextChoices {
             provider: self.session.launch.provider,
             conversation: self.session.launch.session_id.clone()?,
+            after,
             account,
             settings,
         })
@@ -211,7 +221,7 @@ impl Runtime {
                 .ok()
                 .filter(|next| next.is_ahead_of(&self.session));
         }
-        self.held_choices.restore(saved.settings);
+        self.held_choices.restore(saved.settings, saved.after);
     }
 
     /// Whether nothing is under way, asked or waiting in this conversation,

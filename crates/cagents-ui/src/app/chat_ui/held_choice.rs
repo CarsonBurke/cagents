@@ -7,7 +7,9 @@
 //! passes, sends no message while one is held. Where the agent refuses it, the
 //! message stays unsent, as it was written to be answered with that choice.
 //!
-//! It is saved with the window, as the composer shows it.
+//! It is saved with the window, as the composer shows it. A window that opens
+//! with one gives it up where the chat went on meanwhile, from the phone or
+//! another window: see [`Runtime::leave_outrun_choices`].
 use super::*;
 use crate::model::ChatNextSetting;
 pub(super) use crate::model::ChatSettingTerms as Terms;
@@ -19,6 +21,9 @@ pub(super) struct HeldChoices {
     choices: Vec<HeldChoice>,
     /// The command that sets one of them now.
     going: Option<(u64, Command)>,
+    /// The person's last message in the chat when an earlier window saved
+    /// these, until this one has seen whether the chat went on since.
+    saved_after: Option<String>,
 }
 
 #[derive(Debug)]
@@ -71,8 +76,14 @@ impl HeldChoices {
             .collect()
     }
 
-    /// Holds what an earlier window, or the chat's last runtime, saved.
-    pub(super) fn restore(&mut self, saved: Vec<ChatNextSetting>) {
+    pub(super) fn saved_after(&self) -> Option<&str> {
+        self.saved_after.as_deref()
+    }
+
+    /// Holds what an earlier window, or the chat's last runtime, saved after
+    /// the message `last`. What new chats start in can have been chosen anew
+    /// since, so that stays.
+    pub(super) fn restore(&mut self, saved: Vec<ChatNextSetting>, last: Option<String>) {
         for ChatNextSetting { command, terms } in saved {
             if matches!(
                 command,
@@ -80,9 +91,14 @@ impl HeldChoices {
                     | Command::SetFastMode { .. }
                     | Command::SetPermissionMode { .. }
             ) {
+                let terms = match terms {
+                    Terms::Remember => Terms::Plain,
+                    terms => terms,
+                };
                 self.hold(command, terms);
             }
         }
+        self.saved_after = last.filter(|_| !self.is_empty());
     }
 
     /// Tells `mark` what [`Self::to_save`] says.
@@ -207,6 +223,50 @@ impl Runtime {
             _ => false,
         }
     }
+
+    /// Gives up the settings an earlier window saved for the next message once
+    /// `snapshot` shows that one went without them, from the phone or another
+    /// window. The person may have chosen others there, and where the agent
+    /// still runs these would be set at once, with nothing sent from here.
+    /// What is already on its way here was sent with them in view.
+    pub(super) fn leave_outrun_choices(&mut self, snapshot: &Snapshot) {
+        let Some(last) = self.held_choices.saved_after.as_deref() else {
+            return;
+        };
+        let sent_here = self.idle_resume.is_some()
+            || self.commands.outgoing().next().is_some()
+            || (!self.followups_stopped && self.going_followups().next().is_some());
+        let went_on = if sent_here {
+            false
+        } else if let Some(went_on) = went_on_since(snapshot, last) {
+            went_on
+        } else {
+            return;
+        };
+        self.held_choices.saved_after = None;
+        if went_on && !self.held_choices.is_empty() && self.held_choices.going.is_none() {
+            self.held_choices = HeldChoices::default();
+            self.note_waiting_message(OUTRUN);
+        }
+    }
+}
+
+const OUTRUN: &str = "This chat went on without the settings you chose for your next message, so it keeps those it has. Choose again if you still want them.";
+
+/// Whether the person wrote in the conversation `snapshot` shows after their
+/// message `last`. `None` while its latest messages aren't in view.
+fn went_on_since(snapshot: &Snapshot, last: &str) -> Option<bool> {
+    if snapshot.history_loading || snapshot.has_later {
+        return None;
+    }
+    let last = own_messages::stored_id(last);
+    let mut messages = user_messages(snapshot).map(|(id, _)| own_messages::stored_id(id));
+    if messages.next_back()? == last {
+        return Some(false);
+    }
+    // With all of it in view and `last` nowhere, its provider names messages
+    // anew, which says nothing.
+    Some(snapshot.has_earlier || messages.any(|id| id == last))
 }
 
 impl Cagents {
@@ -221,6 +281,8 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // What an earlier window saved shows beside what is chosen now.
+        runtime.held_choices.saved_after = None;
         if runtime.has_choice(&command) && runtime.held_choices.going.is_none() {
             // Chosen back to what the chat has.
             let setting = std::mem::discriminant(&command);

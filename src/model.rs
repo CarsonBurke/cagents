@@ -2136,6 +2136,10 @@ pub struct ChatNextChoices {
     pub provider: crate::agent::Provider,
     /// The conversation it was chosen in, as its provider names it.
     pub conversation: String,
+    /// The person's last message there when `settings` were saved, by its item
+    /// ID. Absent where that wasn't in view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
     /// The account the message takes the chat to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<ChatNextAccount>,
