@@ -209,6 +209,11 @@ impl Cagents {
                 && !self.settings_ui.pending.contains_key(&field)
             {
                 self.settings_ui.invalid.insert(field, state.not_saved());
+                // What became of an earlier value would be read as this one's.
+                state
+                    .asking
+                    .failed
+                    .take_if(|failed| field_of(&failed.request) == Some(field));
             }
         }
     }

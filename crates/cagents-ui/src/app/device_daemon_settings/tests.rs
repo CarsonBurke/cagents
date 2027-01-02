@@ -352,6 +352,7 @@ fn text_entered_while_the_device_is_read_again_is_still_asked_for() {
     drop(app.update(Message::SelectSettingsCategory(SettingsCategory::Projects)));
     answered(&mut app, &there());
     assert!(shows(&app, "../there", "10"));
+    assert_eq!(error(&app), None);
 }
 
 #[test]
