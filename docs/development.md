@@ -3017,10 +3017,11 @@ must not count processes or files that they did not make.
 
 ##### Which suites a change runs
 
-`run --base origin/main` runs the suites a branch's commits can affect, before it
+`run --base origin/main` runs the suites a branch can affect, before it
 lands: those whose own file it changes, and those that declare a changed file. It
-adds the source checks' own suites that load one. `plan --base REF` lists the
-same choice, and `scripts/land-pr`'s dry run names it with the time it takes. `main` chooses alike, by what changed since the commit that last
+adds the source checks' own suites that load one. Changes that aren't committed
+count too, and so does a new file that a suite declares. `plan --base REF` chooses
+by the commits alone, and `scripts/land-pr`'s dry run names it with the time it takes. `main` chooses alike, by what changed since the commit that last
 passed; the plan step's log names it. A suite declares the files it
 tests or reads as `sources`, or as `reads` globs when there are too many to
 list. A check that only looks through the whole tree, such as the credential
