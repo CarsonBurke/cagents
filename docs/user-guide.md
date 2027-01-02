@@ -2288,7 +2288,9 @@ as it would into any task, then answers in a sentence, such as "Denied. The last
 deletes your home directory." You can write to it there.
 
 cagents acts on the answer only when it starts with "Allowed.", "Denied." or "Left for
-you."; anything else, such as a yes on a condition, leaves the request for you. A yes
+you."; anything else, such as a yes on a condition or one that goes on to say it
+couldn't look, is asked about once more, and the request is left for you if the answer
+still isn't clear. A yes
 allows the request once, never for longer. A line under the answer says so when it
 couldn't be used, as when you had answered first.
 
@@ -2346,7 +2348,7 @@ you are notified of the first failure only. Each decision appears in the chat's
 transcript, such as "Allowed by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
-decided nothing, such as failed ones, are under **Runs**; **Run history** has
+didn't finish, such as failed ones, are under **Runs**; **Run history** has
 them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
 answer prompts it left for you or that waited before you turned it on. In a terminal,
 use `cagents bot run-now`. A waiting prompt says whether an automation will

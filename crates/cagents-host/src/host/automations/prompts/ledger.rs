@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
-    automations::prompts::{self as shared, PromptRef},
+    automations::prompts::{self as shared, PromptRef, Unclear},
     chat::{self, runtime::names_one_prompt},
     host::model::automation_prompts::{RequestDigest, SettledRequest},
     model::TerminalId,
@@ -58,6 +58,10 @@ struct Tracked {
     /// How often its session couldn't be read to begin one, or a linked
     /// device's took too long.
     unread: usize,
+    /// Whether it was given back for an unclear reply, which is done once.
+    asked_again: bool,
+    /// Why that reply decided nothing, until a clear one came.
+    unclear: Option<Unclear>,
 }
 
 impl Tracked {
@@ -72,6 +76,8 @@ impl Tracked {
             own_failures: 0,
             others_decided: false,
             unread: 0,
+            asked_again: false,
+            unclear: None,
         }
     }
 }
@@ -603,6 +609,40 @@ impl Ledger {
         }
         self.prompts.get_mut(key).expect("current").reviewing = false;
         true
+    }
+
+    /// Gives a prompt whose turn ended in an unclear reply back to its
+    /// automation, to be asked about once more. False when it no longer waits
+    /// on that turn, or was asked about again already.
+    pub(super) fn ask_again(
+        &mut self,
+        key: &Key,
+        request: &chat::Request,
+        unclear: Unclear,
+    ) -> bool {
+        if !unclear.may_be_cleared_up()
+            || self.prompts.get(key).is_none_or(|it| it.asked_again)
+            || !self.give_back(key, request)
+        {
+            return false;
+        }
+        let tracked = self.prompts.get_mut(key).expect("given back");
+        tracked.asked_again = true;
+        tracked.unclear = Some(unclear);
+        true
+    }
+
+    /// A clear reply about `key` came, so that the next question, if its
+    /// session needs one, doesn't speak of the unclear one.
+    pub(super) fn cleared_up(&mut self, key: &Key) {
+        if let Some(tracked) = self.prompts.get_mut(key) {
+            tracked.unclear = None;
+        }
+    }
+
+    /// Why the last reply about `key` decided nothing, if it was unclear.
+    pub(super) fn unclear(&self, key: &Key) -> Option<Unclear> {
+        self.prompts.get(key)?.unclear
     }
 
     /// As [`Self::retry`], for a prompt whose session couldn't be read, or
