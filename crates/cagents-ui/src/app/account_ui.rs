@@ -2846,7 +2846,7 @@ pub enum Action {
     },
     LoginVerified {
         key: uuid::Uuid,
-        outcome: Outcome,
+        outcome: Box<Outcome>,
     },
     LoginSettled {
         key: uuid::Uuid,
