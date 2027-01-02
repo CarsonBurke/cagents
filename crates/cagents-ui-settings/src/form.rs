@@ -107,6 +107,7 @@ pub enum SettingsField {
     TerminalFontSize,
     TerminalFontFamily,
     ConfirmMultilinePaste,
+    BrowserSearchEngine,
     BrowserSearchUrl,
     EditorFontFamily,
     EditorFontSize,
@@ -418,7 +419,8 @@ impl SettingsField {
             Self::InterfaceFontSize => "Font size",
             Self::ChatFontFamily => "Font",
             Self::ChatFontSize => "Font size",
-            Self::BrowserSearchUrl => "Search with",
+            Self::BrowserSearchEngine => "Search with",
+            Self::BrowserSearchUrl => "Search address",
             Self::ConfirmMultilinePaste => "Ask before pasting several lines",
             Self::TerminalScrollOnInput => "Return to the prompt when you type",
             Self::TerminalClipboardWrite => "Let programs copy to the clipboard",
@@ -613,6 +615,7 @@ impl SettingsField {
             Self::LinkOpenDestination
             | Self::LinkOpenGesture
             | Self::PullRequestOpenTarget
+            | Self::BrowserSearchEngine
             | Self::BrowserSearchUrl => SettingsCategory::Links,
             Self::ShortcutNewTerminal
             | Self::ShortcutToggleProjects
@@ -879,6 +882,9 @@ pub struct SettingsDraft {
     pub(crate) chat_font_size: String,
     pub(crate) confirm_multiline_paste: bool,
     pub(crate) browser_search_url: String,
+    /// The person writes the search address themselves, which stays so while
+    /// what they have written is the address of an engine with a name.
+    pub(crate) browser_search_custom: bool,
     pub(crate) terminal_scrollback_mib: String,
     pub(crate) managed_worktree_directory: String,
     pub(crate) notify_merged_worktrees: bool,
@@ -938,7 +944,56 @@ pub struct SettingsDraft {
     pub(crate) keyboard_shortcuts: ShortcutDraft,
 }
 
+/// A search engine Settings offers by name. The settings file holds its
+/// address, as it does one the person writes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SearchEngine {
+    pub(crate) name: &'static str,
+    pub(crate) address: &'static str,
+}
+
+impl SearchEngine {
+    /// The choice to write the address instead.
+    pub(crate) const CUSTOM: &'static str = "Custom";
+
+    pub(crate) const ALL: [Self; 7] = [
+        Self::new("DuckDuckGo", "https://duckduckgo.com/?q={query}"),
+        Self::new("Google", "https://www.google.com/search?q={query}"),
+        Self::new("Bing", "https://www.bing.com/search?q={query}"),
+        Self::new("Brave Search", "https://search.brave.com/search?q={query}"),
+        Self::new("Ecosia", "https://www.ecosia.org/search?q={query}"),
+        Self::new("Kagi", "https://kagi.com/search?q={query}"),
+        Self::new(
+            "Startpage",
+            "https://www.startpage.com/sp/search?query={query}",
+        ),
+    ];
+
+    const fn new(name: &'static str, address: &'static str) -> Self {
+        Self { name, address }
+    }
+
+    pub(crate) fn named(name: &str) -> Option<&'static Self> {
+        const { &Self::ALL }
+            .iter()
+            .find(|engine| engine.name == name)
+    }
+
+    pub(crate) fn at(address: &str) -> Option<&'static Self> {
+        const { &Self::ALL }
+            .iter()
+            .find(|engine| engine.address == address)
+    }
+}
+
 impl SettingsDraft {
+    /// Keeps the search address open to be written, as `shown` has it, when
+    /// the settings are read again and hold the same one.
+    pub fn keep_writing_search_address(&mut self, shown: &Self) {
+        self.browser_search_custom |=
+            shown.browser_search_custom && shown.browser_search_url == self.browser_search_url;
+    }
+
     /// Takes over the text typed for `field` in `typed`, which the settings
     /// do not hold: it waits to be saved, or was refused. A choice is never
     /// either, so it always shows the setting.
@@ -990,10 +1045,17 @@ impl SettingsDraft {
     /// offered, so a page needs no check of its own. Two kinds are decided
     /// elsewhere: a group missing as a whole, as dictation is without its
     /// helper, and the editor's own, which `ceditor` shares.
-    pub(crate) fn offers(&self, field: SettingsField) -> bool {
+    pub fn offers(&self, field: SettingsField) -> bool {
         match field {
             SettingsField::SidebarWorktrees | SettingsField::ShowWorktreeChangesIcons => {
                 self.shows_experiment(settings::Experiment::SidebarCheckouts)
+            }
+            // Only Linux has the browser in cagents.
+            SettingsField::LinkOpenDestination | SettingsField::BrowserSearchEngine => {
+                cfg!(target_os = "linux")
+            }
+            SettingsField::BrowserSearchUrl => {
+                cfg!(target_os = "linux") && self.browser_search_custom
             }
             SettingsField::PaneHighlightActive => self.pane_outline_width.trim() != "0",
             SettingsField::DeleteFinishedWorktreesAfterHours => self.delete_finished_worktrees,
@@ -1117,6 +1179,7 @@ impl SettingsDraft {
             experiments: experiments(settings),
             confirm_multiline_paste: settings.confirm_multiline_paste,
             browser_search_url: settings.browser_search_url.clone(),
+            browser_search_custom: SearchEngine::at(&settings.browser_search_url).is_none(),
             chat_enter_sends: settings.chat_enter_sends,
             chat_expand_tool_groups: settings.chat_expand_tool_groups,
             chat_content_fraction: settings.chat_content_fraction.to_string(),
@@ -1178,7 +1241,17 @@ impl SettingsDraft {
             SettingsField::TerminalFontSize => self.terminal_font_size = value,
             SettingsField::TerminalFontFamily => self.terminal_font_family = value,
             SettingsField::ConfirmMultilinePaste => self.confirm_multiline_paste = value == "true",
-            SettingsField::BrowserSearchUrl => self.browser_search_url = value,
+            SettingsField::BrowserSearchEngine => match SearchEngine::named(&value) {
+                Some(engine) => {
+                    self.browser_search_url = engine.address.to_owned();
+                    self.browser_search_custom = false;
+                }
+                None => self.browser_search_custom = true,
+            },
+            SettingsField::BrowserSearchUrl => {
+                self.browser_search_custom |= SearchEngine::at(&value).is_none();
+                self.browser_search_url = value;
+            }
             SettingsField::EditorFontFamily => self.editor_font_family = value,
             SettingsField::EditorFontSize => self.editor_font_size = value,
             SettingsField::InterfaceFontFamily => self.interface_font_family = value,
@@ -1702,6 +1775,15 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|value| next.confirm_multiline_paste = value)
             .map_err(|_| "Choose whether multiline pastes require confirmation.".to_owned()),
+        SettingsField::BrowserSearchEngine => match SearchEngine::named(value) {
+            Some(engine) => {
+                next.browser_search_url = engine.address.to_owned();
+                Ok(())
+            }
+            // The address in use is where writing one starts.
+            None if value == SearchEngine::CUSTOM => Ok(()),
+            None => Err("Choose a search engine.".to_owned()),
+        },
         SettingsField::BrowserSearchUrl => {
             next.browser_search_url = value.to_owned();
             Ok(())

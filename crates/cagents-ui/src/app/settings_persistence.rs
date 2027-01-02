@@ -1072,6 +1072,20 @@ impl Cagents {
         }
         self.settings_ui.pending.remove(&field);
         self.settings_ui.draft.set(field, value.clone());
+        // An engine replaces the address being written.
+        if field == SettingsField::BrowserSearchEngine
+            && !self
+                .settings_ui
+                .draft
+                .offers(SettingsField::BrowserSearchUrl)
+        {
+            self.settings_ui
+                .pending
+                .remove(&SettingsField::BrowserSearchUrl);
+            self.settings_ui
+                .invalid
+                .remove(&SettingsField::BrowserSearchUrl);
+        }
         match settings_update(&self.settings, field, &value) {
             SettingsDecision::Invalid(message) => {
                 self.settings_ui.invalid.insert(field, message);
@@ -1225,7 +1239,7 @@ impl Cagents {
 
     /// Shows the settings now in force in the Settings pane, except in a
     /// field whose text is still being typed or was refused.
-    fn refresh_settings_draft(&mut self) {
+    pub(super) fn refresh_settings_draft(&mut self) {
         let mut draft = SettingsDraft::from_settings(&self.settings);
         for field in self
             .settings_ui
@@ -1235,6 +1249,7 @@ impl Cagents {
         {
             draft.keep_typed(*field, &self.settings_ui.draft);
         }
+        draft.keep_writing_search_address(&self.settings_ui.draft);
         self.settings_ui.draft = draft;
     }
 
