@@ -20,7 +20,7 @@
 //! subagent it started as working. So while the turn lasts, each subagent's
 //! own conversation is looked at, and one whose steps have come to rest is
 //! listed as finished; one that takes up work again is listed working.
-use super::child_steps::{Reading, Shown};
+use super::child_steps::{News, Reading, Shown};
 use super::subagent_records::{ChildState, Records, Stamp};
 use super::tool_item;
 use super::tools::{self, CallEnd, Calls};
@@ -66,6 +66,8 @@ const REOPENED_SCANS: i64 = 32;
 /// be read, which the stream told only some of.
 pub(super) const STEPS_MISSING: &str =
     "Antigravity told cagents only some of this subagent's steps.";
+/// The row that says so.
+const MISSING_ID: &str = "antigravity-steps-missing";
 /// How many looks a subagent watched after its turn may go without its
 /// conversation changing, or while it is missing, before it is listed
 /// ended: half an hour. One whose step stays live because agy lost it would
@@ -115,6 +117,10 @@ struct Watch {
     steps: Reading,
     /// Looks that could not read its steps since it came to rest.
     misses: u8,
+    /// Its conversation has changed and could not be read since.
+    behind: bool,
+    /// Its transcript says that steps are missing.
+    noted: bool,
 }
 
 struct Child {
@@ -399,7 +405,8 @@ impl Subagents {
             let new = known.is_none();
             let recorded = self.muse_aliases.get(&child).cloned().or_else(|| {
                 if new && !self.invocations.is_empty() {
-                    self.recorded_invocation(session, &child)
+                    self.spawned_as(&child)
+                        .or_else(|| self.recorded_invocation(session, &child))
                 } else {
                     None
                 }
@@ -498,7 +505,14 @@ impl Subagents {
                 detail: None,
             });
         }
-        if let Some((item, content)) = item {
+        // What its conversation showed of a call that has ended is all of it.
+        let told = |item: &str| {
+            let call = item.strip_prefix("tool:").unwrap_or(item);
+            self.watch
+                .get(&known.subagent)
+                .is_some_and(|watch| watch.steps.has_ended(call))
+        };
+        if let Some((item, content)) = item.filter(|(item, _)| !told(item)) {
             events.push(Event::SubagentItem {
                 id: known.subagent.clone(),
                 item: tool_item(item, content),
@@ -666,6 +680,24 @@ impl Subagents {
         }
     }
 
+    /// The listing of the call that the parent's conversation says started
+    /// `child`.
+    fn spawned_as(&self, child: &str) -> Option<String> {
+        self.watch
+            .iter()
+            .find(|(id, watch)| id.starts_with("tool:") && watch.child.as_deref() == Some(child))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Whether the conversation `child` shows as another subagent's than
+    /// `id`. One can be listed twice until the child that asked is known to
+    /// be the call's, and is read for the listing its steps are under.
+    fn shown_as_another(&self, id: &str, child: &str) -> bool {
+        self.children
+            .get(child)
+            .is_some_and(|known| known.subagent != id)
+    }
+
     fn recorded_invocation(&self, session: Option<&str>, child: &str) -> Option<String> {
         let call = self.records.as_ref()?.invocation(session?, child)?;
         Some(listed(&call))
@@ -768,7 +800,10 @@ impl Subagents {
         // approval. Wait until the request is settled before moving its row.
         if !self.unmatched.is_empty() {
             provisional.retain(|child| {
-                let Some(id) = self.recorded_invocation(session, &child.id) else {
+                let Some(id) = self
+                    .spawned_as(&child.id)
+                    .or_else(|| self.recorded_invocation(session, &child.id))
+                else {
                     return true;
                 };
                 if let Some(index) = self.unmatched.iter().position(|call| call.id == id) {
@@ -846,9 +881,14 @@ impl Subagents {
         self.live.retain(|live| live.as_str() != id);
         if let Some(watch) = self.watch.remove(id)
             && let Some(merged) = self.watch.get_mut(target)
-            && merged.child.is_none()
         {
-            *merged = watch;
+            if merged.child.is_none() {
+                *merged = watch;
+            } else if merged.child == watch.child {
+                // Its rows go over, so it is read on from where they end.
+                merged.steps = watch.steps;
+                merged.noted |= watch.noted;
+            }
         }
         Some(Event::SubagentMerged {
             from: id.to_owned(),
@@ -958,7 +998,9 @@ impl Subagents {
         let mut events = Vec::new();
         self.reconcile(session, &mut events);
         // One may have finished since the last look.
-        if let Some((session, records)) = session.zip(self.records.take()) {
+        if let Some(session) = session
+            && let Some(records) = self.records.take()
+        {
             self.find_children(&records, session);
             self.read_steps(&records, session, false, &mut events);
             self.records = Some(records);
@@ -989,15 +1031,14 @@ impl Subagents {
                     && self.background.len() < MAX_INVOCATIONS
                 {
                     self.background.push(child.subagent.clone());
+                } else if !finished {
+                    told_in_part.push(child.subagent.clone());
                 }
                 events.push(detached(
                     child.subagent.clone(),
                     ToolStatus::Running,
                     waiting,
                 ));
-                if !finished {
-                    told_in_part.push(child.subagent.clone());
-                }
             } else {
                 let end = if stopped {
                     CallEnd::Stopped
@@ -1207,6 +1248,11 @@ impl Subagents {
         let mut came_to_rest = Vec::new();
         for id in self.live.iter().chain(&self.background) {
             let background = !self.live.contains(id);
+            let elsewhere = self
+                .watch
+                .get(id)
+                .and_then(|watch| watch.child.as_deref())
+                .is_some_and(|child| self.shown_as_another(id, child));
             let Some(watch) = self.watch.get_mut(id) else {
                 continue;
             };
@@ -1272,7 +1318,7 @@ impl Subagents {
             let settled = state.status.filter(|_| previous == Some(state));
             // Its last steps are shown before it is listed finished, unless
             // they can't be read.
-            if watch.steps.stamp != Some(stamp) {
+            if watch.steps.stamp != Some(stamp) && !elsewhere {
                 if watch.misses < REVISITS {
                     watch.misses += 1;
                     watch.revisits = watch.revisits.max(u8::from(finished));
@@ -1328,8 +1374,9 @@ impl Subagents {
         recheck: bool,
         events: &mut Vec<Event>,
     ) {
-        for id in self.live.iter().chain(&self.background) {
-            let Some(watch) = self.watch.get_mut(id) else {
+        let listed: Vec<String> = self.live.iter().chain(&self.background).cloned().collect();
+        for id in listed {
+            let Some(watch) = self.watch.get(&id) else {
                 continue;
             };
             if watch.finished.is_some() && !recheck && watch.revisits == 0 {
@@ -1338,45 +1385,81 @@ impl Subagents {
             let Some(child) = watch.child.clone() else {
                 continue;
             };
-            let stamp = records.stamp(&child);
-            if stamp.is_none() || stamp == watch.steps.stamp {
+            if self.shown_as_another(&id, &child) {
                 continue;
             }
-            let Some(shown) = records.steps(&child, &mut watch.steps) else {
+            let Some(watch) = self.watch.get_mut(&id) else {
                 continue;
             };
-            events.extend(self.told(Some(session), id, &child, shown));
+            let stamp = records.stamp(&child);
+            if stamp.is_some() && stamp == watch.steps.stamp {
+                watch.behind = false;
+                continue;
+            }
+            // agy may have changed it during the first read.
+            let news = records
+                .steps(&child, &mut watch.steps)
+                .or_else(|| records.steps(&child, &mut watch.steps));
+            watch.behind = news.is_none();
+            let Some(news) = news else {
+                continue;
+            };
+            if std::mem::take(&mut watch.noted) {
+                events.push(Event::SubagentItemsRemoved {
+                    id: id.clone(),
+                    ids: vec![MISSING_ID.to_owned()],
+                });
+            }
+            self.told(Some(session), &id, &child, news, events);
         }
     }
 
-    /// What the conversation `child` shows, as the transcript of the subagent
-    /// listed as `id`. A call the stream told is shown as it told it, with
-    /// the reader's own answers to it; the conversation says where it belongs.
+    /// Adds what the conversation `child` shows to the transcript of the
+    /// subagent listed as `id`. A call the stream is telling is shown as it
+    /// tells it, with the reader's own answers to it, until the conversation
+    /// has the end of it, and all that came of it.
     fn told(
-        &self,
+        &mut self,
         session: Option<&str>,
         id: &str,
         child: &str,
-        shown: Vec<Shown>,
-    ) -> Option<Event> {
-        let streamed = self.children.get(child).map(|child| &child.calls);
-        let items: Vec<Item> = shown
-            .into_iter()
-            .map(|Shown { call, mut item }| {
-                if let Some((_, content)) = call
-                    .as_deref()
-                    .and_then(|call| streamed.and_then(|calls| calls.shown(call)))
-                {
+        news: News,
+        events: &mut Vec<Event>,
+    ) {
+        let mut streamed = self.children.get_mut(child).map(|child| &mut child.calls);
+        let mut gone = news.gone;
+        gone.retain(|row| {
+            let call = row.strip_prefix("tool:").unwrap_or(row);
+            !streamed.as_ref().is_some_and(|calls| calls.contains(call))
+        });
+        if !gone.is_empty() {
+            events.push(Event::SubagentItemsRemoved {
+                id: id.to_owned(),
+                ids: gone,
+            });
+        }
+        let mut items = Vec::new();
+        for Shown { mut item, ended } in news.rows {
+            if let Some(calls) = &mut streamed {
+                let told = match &ended {
+                    Some(update) => calls.saved(update),
+                    None => item.id.strip_prefix("tool:").and_then(|id| calls.shown(id)),
+                };
+                if let Some((_, content)) = told {
                     item.content = content;
                 }
-                self.address(session, &mut item.content);
-                item
-            })
-            .collect();
-        (!items.is_empty()).then(|| Event::SubagentHistory {
-            id: id.to_owned(),
-            items,
-        })
+            }
+            items.push(item);
+        }
+        for item in &mut items {
+            self.address(session, &mut item.content);
+        }
+        if !items.is_empty() {
+            events.push(Event::SubagentHistory {
+                id: id.to_owned(),
+                items,
+            });
+        }
     }
 
     /// Ends the steps its conversation left under way as the subagent `id`
@@ -1384,7 +1467,7 @@ impl Subagents {
     fn close_steps(&mut self, id: &str, status: ToolStatus, events: &mut Vec<Event>) {
         if let Some(watch) = self.watch.get_mut(id) {
             let children = &self.children;
-            let running = watch.steps.take_running().into_iter().filter(|row| {
+            let running = watch.steps.settle().into_iter().filter(|row| {
                 // The stream's own calls are settled as what it told.
                 let call = row.strip_prefix("tool:").unwrap_or(row);
                 !child_of(call)
@@ -1405,18 +1488,24 @@ impl Subagents {
         events.extend(self.missing_steps(id));
     }
 
-    /// Says that the stream told only some of what the subagent `id` did,
-    /// where its own conversation has not been read.
-    fn missing_steps(&self, id: &str) -> Option<Event> {
-        let read = self
-            .watch
-            .get(id)
-            .is_some_and(|watch| watch.steps.stamp.is_some());
+    /// Says that the transcript of the subagent `id` has only some of what it
+    /// did, where its own conversation has more that could not be read.
+    fn missing_steps(&mut self, id: &str) -> Option<Event> {
         let streamed = self.children.values().any(|child| child.subagent == id);
-        (self.told_in_part && streamed && !read).then(|| Event::SubagentHistory {
+        let missing = match self.watch.get(id) {
+            Some(watch) if watch.steps.stamp.is_some() => watch.behind,
+            _ => streamed,
+        };
+        if !self.told_in_part || !missing {
+            return None;
+        }
+        if let Some(watch) = self.watch.get_mut(id) {
+            watch.noted = true;
+        }
+        Some(Event::SubagentHistory {
             id: id.to_owned(),
             items: vec![Item {
-                id: "antigravity-steps-missing".into(),
+                id: MISSING_ID.into(),
                 role: Role::System,
                 content: ItemContent::Text {
                     text: STEPS_MISSING.into(),
@@ -1431,54 +1520,38 @@ impl Subagents {
 
     /// What the newest subagents of the conversation just reopened did. Its
     /// replay lists them and tells none of their steps.
-    pub fn reopened(&self, session: &str) -> Vec<Event> {
+    pub fn reopened(&mut self, session: &str) -> Vec<Event> {
         let mut events = Vec::new();
-        let Some(records) = self
-            .records
-            .as_ref()
-            .filter(|_| !self.invocations.is_empty())
-        else {
+        let Some(records) = self.records.take() else {
             return events;
         };
-        let latest = records.latest_step(session).unwrap_or_default();
-        let mut after = (latest - REOPENED_SCANS * super::subagent_records::SCAN_STEPS).max(-1);
-        let mut spawned = HashMap::new();
-        for _ in 0..REOPENED_SCANS {
-            let Some(scan) = records.spawns(session, after) else {
-                break;
-            };
-            after = scan.through;
-            spawned.extend(
-                scan.spawns
-                    .into_iter()
-                    .filter_map(|spawn| Some((spawn.call, spawn.child?))),
-            );
-            if scan.complete {
-                break;
-            }
-        }
-        for (call, _) in self.invocations.iter().rev().take(REOPENED) {
+        let newest = self.invocations.iter().rev().take(REOPENED);
+        let calls: Vec<String> = newest.map(|(call, _)| call.clone()).collect();
+        let spawned = spawned_by(&records, session, &calls);
+        for call in &calls {
             let Some(child) = spawned.get(call) else {
                 continue;
             };
             let mut reading = Reading::default();
-            let Some(mut shown) = records.steps(child, &mut reading) else {
+            let Some(mut news) = records.steps(child, &mut reading) else {
                 continue;
             };
             // What was under way ended with the process that ran it.
-            let running = reading.take_running();
-            for row in shown
+            let running = reading.settle();
+            for row in news
+                .rows
                 .iter_mut()
                 .filter(|row| running.contains(&row.item.id))
             {
                 row.item.settle_tool(ToolStatus::Ended, None, None, None);
             }
             let id = listed(call);
-            events.extend(self.told(Some(session), &id, child, shown));
+            self.told(Some(session), &id, child, news, &mut events);
             if let Some(status) = records.child(child).and_then(|state| state.status) {
                 events.push(ended(id, status));
             }
         }
+        self.records = Some(records);
         events
     }
 
@@ -1576,6 +1649,35 @@ impl Child {
 
 fn names(prompt: &str, text: &str) -> bool {
     text.len() >= MIN_EVIDENCE && prompt.contains(text)
+}
+
+/// The child each of `calls` started, where the latest steps of the
+/// conversation `session` say. The newest are read first, and no more of them
+/// than it takes.
+fn spawned_by(records: &Records, session: &str, calls: &[String]) -> HashMap<String, String> {
+    let mut spawned = HashMap::new();
+    let Some(mut before) = records.latest_step(session).filter(|_| !calls.is_empty()) else {
+        return spawned;
+    };
+    for _ in 0..REOPENED_SCANS {
+        // The first step is 0.
+        let after = (before - super::subagent_records::SCAN_STEPS).max(-1);
+        let Some(scan) = records.spawns(session, after) else {
+            break;
+        };
+        for spawn in scan.spawns {
+            if let Some(child) = spawn.child
+                && calls.contains(&spawn.call)
+            {
+                spawned.entry(spawn.call).or_insert(child);
+            }
+        }
+        if after < 0 || spawned.len() == calls.len() {
+            break;
+        }
+        before = after;
+    }
+    spawned
 }
 
 /// The ID the subagent the call `id` started is listed under: the ID of the

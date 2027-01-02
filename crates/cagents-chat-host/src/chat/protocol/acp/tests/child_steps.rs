@@ -162,3 +162,149 @@ fn a_reopened_conversation_shows_what_its_subagents_did() {
         )
     );
 }
+
+/// Until the child that asks is known to be the call's, both are listed.
+#[test]
+fn a_subagent_listed_twice_is_read_for_one_listing() {
+    let home = tempfile::tempdir().unwrap();
+    let mut acp = antigravity(home.path(), None);
+    let session = ready(&mut acp);
+    let turn = prompt(&mut acp, "Have two subagents check the changes.");
+    for (call, role) in [("call_1", "Checker"), ("call_2", "Reader")] {
+        acp.receive(update(
+            &session,
+            invoke(call, role, "Check the changes", "completed"),
+        ))
+        .unwrap();
+    }
+    let records = AgyRecords::new(home.path(), &session);
+    write(&records, 0, answers("I'll look first."), true);
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "a", "git log", "in_progress"),
+    ))
+    .unwrap();
+    // Only now does the parent's conversation name its child.
+    records.spawn(3, "call_1", Some(CHILD));
+    records.record(CHILD, 3, "ALIVE");
+    let under = |events: &[Event]| -> Vec<String> {
+        let told = events.iter().filter_map(Event::subagent_items);
+        told.map(|(id, _)| id.to_owned()).collect()
+    };
+    let at = acp.observation_deadline().unwrap();
+    let step = acp.observe(at).unwrap();
+    assert_eq!(under(&step.events), [CHILD]);
+
+    write(&records, 1, answers("All of it passes."), true);
+    let step = acp
+        .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::SubagentMerged { from, into } if from == CHILD && into == "tool:call_1")));
+    let read = step
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::SubagentHistory { .. }))
+        .cloned()
+        .collect::<Vec<_>>();
+    // Read on from where it was, for the call's listing.
+    assert_eq!(under(&read), ["tool:call_1"]);
+    assert_eq!(rows(&read), ["All of it passes."]);
+}
+
+#[test]
+fn a_call_the_stream_told_in_part_ends_as_the_conversation_has_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mut acp = antigravity(home.path(), None);
+    let (session, _turn) = with_a_subagent(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    records.spawn(3, "call_1", Some(CHILD));
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "a", "git log", "in_progress"),
+    ))
+    .unwrap();
+    write(&records, 0, runs("a", "git log", "plum", 3), true);
+    let at = acp.observation_deadline().unwrap();
+    let step = acp.observe(at).unwrap();
+    assert_eq!(rows(&step.events), ["git log Succeeded"]);
+    let output = |events: &[Event]| {
+        let items = events.iter().filter_map(Event::subagent_items);
+        let mut items = items.flat_map(|(_, items)| items);
+        items.find_map(|item| match &item.content {
+            ItemContent::Command { output, .. } => Some(output.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(output(&step.events).as_deref(), Some("plum"));
+    // What the stream says of it later is no more than that.
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": format!("{CHILD}:a"),
+                "status": "completed"}),
+        ))
+        .unwrap();
+    assert_eq!(rows(&step.events), Vec::<String>::new());
+}
+
+#[test]
+fn a_step_taken_back_leaves_the_transcript() {
+    let home = tempfile::tempdir().unwrap();
+    let mut acp = antigravity(home.path(), None);
+    let (session, _turn) = with_a_subagent(&mut acp);
+    let records = AgyRecords::new(home.path(), &session);
+    records.spawn(3, "call_1", Some(CHILD));
+    write(&records, 0, runs("a", "git log", "", 2), false);
+    assert_eq!(looked(&mut acp), ["git log Running"]);
+    records
+        .conversation(CHILD)
+        .execute("DELETE FROM steps WHERE idx = 0", [])
+        .unwrap();
+    write(&records, 1, answers("Nothing to look at."), true);
+    let at = acp.observation_deadline().unwrap();
+    let step = acp.observe(at).unwrap();
+    let row = format!("tool:{CHILD}:a");
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::SubagentItemsRemoved { id, ids } if id == "tool:call_1" && *ids == [row.clone()])));
+}
+
+/// Opening a database whose provider is gone must not make files beside it.
+#[test]
+fn a_subagents_conversation_is_read_without_a_trace() {
+    let home = tempfile::tempdir().unwrap();
+    let records = AgyRecords::new(home.path(), SESSION);
+    records.spawn(3, "call_1", Some(CHILD));
+    write(&records, 0, answers("All of it passes."), true);
+    let folder = home.path().join(".gemini/antigravity-cli/conversations");
+    for id in [SESSION, CHILD] {
+        let journal = records
+            .conversation(id)
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0));
+        assert_eq!(journal.unwrap(), "wal");
+    }
+    let files = || {
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    assert_eq!(before.len(), 2);
+    let mut acp = antigravity(home.path(), Some(SESSION));
+    let initialize = acp.initialize().unwrap();
+    let step = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let load = only_write(&step).clone();
+    acp.receive(update(
+        SESSION,
+        invoke("call_1", "Checker", "Check the changes", "completed"),
+    ))
+    .unwrap();
+    let step = acp.receive(reply(&load, muse_new())).unwrap();
+    assert_eq!(rows(&step.events), ["All of it passes."]);
+    assert_eq!(files(), before);
+}

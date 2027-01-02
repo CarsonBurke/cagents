@@ -104,10 +104,18 @@ fn give_files_to(db: &Connection, old: &str, new: &str, revision: u64) -> Result
         "UPDATE file_patch_chunks SET source=?1 WHERE source=?2",
         params![new, old],
     )?;
+    // `new` may have edits of its own of the same file.
     db.execute(
-        "UPDATE file_totals SET source=?1, revision=?3 WHERE source=?2",
+        "INSERT INTO file_totals SELECT ?1,path,succeeded,pending,failed,imported,additions,
+         deletions,unknown,too_large,?3,resolved FROM file_totals WHERE source=?2
+         ON CONFLICT(source,path) DO UPDATE SET succeeded=succeeded+excluded.succeeded,
+         pending=pending+excluded.pending,failed=failed+excluded.failed,
+         imported=imported+excluded.imported,additions=additions+excluded.additions,
+         deletions=deletions+excluded.deletions,unknown=unknown+excluded.unknown,
+         too_large=too_large+excluded.too_large,revision=excluded.revision",
         params![new, old, revision],
     )?;
+    db.execute("DELETE FROM file_totals WHERE source=?1", [old])?;
     Ok(moved > 0)
 }
 
@@ -493,6 +501,58 @@ impl Store {
         Ok(())
     }
 
+    /// Lets go of the edits of `old` that `new` has as well, as where a
+    /// subagent was listed twice and its conversation read for both, and
+    /// counts once the files that both have edits of.
+    fn keep_one_of_each(&mut self, old: &str, new: &str) -> Result<(), StoreError> {
+        let both = {
+            let mut items = self.db.prepare(
+                "SELECT DISTINCT item_id FROM file_edits WHERE source=?1
+                 AND item_id IN (SELECT item_id FROM file_edits WHERE source=?2)",
+            )?;
+            items
+                .query_map([old, new], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for item in both {
+            self.remove_file_item(old, &item)?;
+        }
+        let shared = {
+            let mut paths = self.db.prepare(
+                "SELECT o.path,o.resolved,o.succeeded>0 AND n.succeeded>0 FROM file_totals o
+                 JOIN file_totals n ON n.source=?2 AND n.path=o.path WHERE o.source=?1",
+            )?;
+            paths
+                .query_map([old, new], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (path, resolved, both_applied) in shared {
+            self.file_keys = self.file_keys.saturating_sub(1);
+            if !both_applied {
+                continue;
+            }
+            if let Some(resolved) = resolved {
+                self.db.execute(
+                    "UPDATE file_paths SET applied=applied-1 WHERE identity=?1",
+                    [format!("p:{resolved}")],
+                )?;
+            } else {
+                self.db.execute(
+                    "DELETE FROM file_paths WHERE identity=?1",
+                    [unresolved_file_identity(old, &path)],
+                )?;
+                self.applied_files = self.applied_files.saturating_sub(1);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn index_child_event(&mut self, event: &Event) -> Result<(), StoreError> {
         if let Some((id, items)) = event.subagent_items() {
             for item in items {
@@ -506,12 +566,10 @@ impl Store {
                 // statement later. A commit would end this by itself, but the
                 // file index savepoint is part of a longer transaction.
                 self.db.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-                let moved = give_files_to(
-                    &self.db,
-                    &format!("c:{from}"),
-                    &format!("c:{into}"),
-                    revision,
-                );
+                let (from, into) = (format!("c:{from}"), format!("c:{into}"));
+                let moved = self
+                    .keep_one_of_each(&from, &into)
+                    .and_then(|()| give_files_to(&self.db, &from, &into, revision));
                 self.db.execute_batch("PRAGMA defer_foreign_keys=OFF")?;
                 if moved? {
                     self.file_revision = revision;
@@ -1363,6 +1421,56 @@ mod tests {
             .unwrap();
         assert_eq!(summary(&mut store).total_files, 0);
     }
+    /// Its conversation can have been read for both of its listings.
+    #[test]
+    fn a_subagent_listed_twice_keeps_one_of_each_edit() {
+        let mut store = Store::new().unwrap();
+        let mut edit = |child: &str, id: &str, path: &str| {
+            store
+                .apply(Event::SubagentItem {
+                    id: child.into(),
+                    item: item(id, path, DIFF, ToolStatus::Succeeded, ChangeKind::Updated),
+                })
+                .unwrap();
+        };
+        for path in ["a.rs", "/work/b.rs"] {
+            edit("child", &format!("both {path}"), path);
+            edit("tool:invocation", &format!("both {path}"), path);
+            edit("child", &format!("one {path}"), path);
+        }
+        edit("child", "alone", "c.rs");
+        store
+            .apply(Event::SubagentMerged {
+                from: "child".into(),
+                into: "tool:invocation".into(),
+            })
+            .unwrap();
+        let result = summary(&mut store);
+        assert_eq!((result.total_files, result.applied_files), (3, 3));
+        let files = result.files.iter();
+        let mut edits: Vec<_> = files
+            .map(|file| (file.key.path.as_str(), file.succeeded))
+            .collect();
+        edits.sort_unstable();
+        assert_eq!(edits, [("/work/b.rs", 2), ("a.rs", 2), ("c.rs", 1)]);
+        // Taking them back leaves nothing counted.
+        let ids = [
+            "both a.rs",
+            "one a.rs",
+            "both /work/b.rs",
+            "one /work/b.rs",
+            "alone",
+        ];
+        store
+            .apply(Event::SubagentItemsRemoved {
+                id: "tool:invocation".into(),
+                ids: ids.map(str::to_owned).to_vec(),
+            })
+            .unwrap();
+        let result = summary(&mut store);
+        assert_eq!((result.total_files, result.applied_files), (0, 0));
+    }
+
     #[test]
     fn identifying_a_subagent_moves_its_file_patches_to_its_role() {
         let mut store = Store::new().unwrap();

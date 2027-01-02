@@ -206,8 +206,8 @@ impl Acp {
                 unfetched: None,
             });
             step.events.extend(plan.map(|steps| Event::Plan { steps }));
-            step.events
-                .extend(self.subagents.reopened(self.session_id()));
+            let session = self.session_id().to_owned();
+            step.events.extend(self.subagents.reopened(&session));
             // The transcript store consumes History before it reaches the
             // snapshot. End loading after the replay has been saved.
             step.events.push(Event::HistoryLoading(false));

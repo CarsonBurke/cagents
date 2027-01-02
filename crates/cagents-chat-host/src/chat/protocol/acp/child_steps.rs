@@ -6,9 +6,11 @@
 use super::saved_steps::{ERROR_MESSAGE, GENERIC, PLANNER_RESPONSE, SavedStep};
 use super::subagent_records::{Records, Stamp, step_time};
 use super::tools::Calls;
-use super::{Item, ItemContent, Phase, Role, tool_item};
+use super::{Item, ItemContent, Role, tool_item};
+use crate::chat::Phase;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde_json::Value;
+use std::collections::VecDeque;
 
 /// The most steps one look reads, the newest. A subagent's transcript keeps
 /// fewer rows than this.
@@ -27,22 +29,53 @@ pub(super) struct Reading {
     pub stamp: Option<Stamp>,
     /// The last step seen.
     through: Option<i64>,
-    /// The steps that were still under way, and the row each is shown by.
-    open: Vec<(i64, Option<String>)>,
+    /// The steps that were still under way.
+    open: Vec<Open>,
+    /// The latest calls it showed the end of.
+    ended: VecDeque<String>,
+}
+
+#[derive(Clone)]
+struct Open {
+    step: i64,
+    /// The row that shows it.
+    row: Option<String>,
+    /// The subagent came to rest with it under way, so its row was settled.
+    /// Only its own end changes that.
+    settled: bool,
 }
 
 impl Reading {
-    /// The rows shown as under way. Whoever takes them settles them.
-    pub fn take_running(&mut self) -> Vec<String> {
-        let open = self.open.iter_mut();
-        open.filter_map(|(_, row)| row.take()).collect()
+    /// The rows shown as under way, for the caller to settle.
+    pub fn settle(&mut self) -> Vec<String> {
+        let open = self.open.iter_mut().filter(|open| !open.settled);
+        open.filter_map(|open| {
+            open.settled = true;
+            open.row.clone()
+        })
+        .collect()
+    }
+
+    /// Whether it showed how the call `id` ended, which has all of the call.
+    pub fn has_ended(&self, id: &str) -> bool {
+        self.ended.iter().any(|ended| ended == id)
     }
 }
 
-/// A row of the subagent's transcript, and the call it shows, if it does.
+/// What one read of a subagent's conversation found.
+#[derive(Default)]
+pub(super) struct News {
+    pub rows: Vec<Shown>,
+    /// The rows of steps that it has no more.
+    pub gone: Vec<String>,
+}
+
+/// A row of the subagent's transcript.
 pub(super) struct Shown {
-    pub call: Option<String>,
     pub item: Item,
+    /// What the conversation says of the call it shows, if it shows one that
+    /// has ended.
+    pub ended: Option<Value>,
 }
 
 struct Found {
@@ -108,48 +141,58 @@ impl Records {
     /// What the subagent's conversation `child` shows that `reading` has not,
     /// in order. `None` when it can't be read now, which leaves `reading` as
     /// it was.
-    pub fn steps(&self, child: &str, reading: &mut Reading) -> Option<Vec<Shown>> {
+    pub fn steps(&self, child: &str, reading: &mut Reading) -> Option<News> {
         let stamp = self.stamp(child)?;
-        let mut connection = self.conversation(child)?;
-        // One read, so that no step is passed over as others end.
-        let connection = connection.transaction().ok()?;
-        let after = reading.through.unwrap_or(i64::MIN);
-        let steps = newest(&connection, after).ok()?;
-        let through = steps.last().copied().or(reading.through);
-        let again = reading.open.iter().map(|(step, _)| *step);
-        let mut statement = connection
-            .prepare(&format!("{COLUMNS} WHERE idx = ?1"))
-            .ok()?;
+        let (found, through) = self.read(child, |connection| {
+            let after = reading.through.unwrap_or(i64::MIN);
+            let steps = newest(connection, after)?;
+            let through = steps.last().copied().or(reading.through);
+            let again = reading.open.iter().map(|open| open.step);
+            let mut statement = connection.prepare(&format!("{COLUMNS} WHERE idx = ?1"))?;
+            let found = again
+                .chain(steps)
+                .map(|index| statement.query_row([index], found).optional())
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((found, through))
+        })?;
+        let mut before = std::mem::take(&mut reading.open).into_iter();
         let mut calls = Calls::default();
-        let (mut shown, mut open) = (Vec::new(), Vec::new());
-        for index in again.chain(steps) {
+        let (mut news, mut open) = (News::default(), Vec::new());
+        for found in found {
+            let before = before.next();
             // One that is gone was taken back.
-            let Some(found) = statement.query_row([index], found).optional().ok()? else {
+            let Some(found) = found else {
+                news.gone.extend(before.and_then(|open| open.row));
                 continue;
             };
             let rows = self.show(child, &found, &mut calls);
             if found.live {
                 let row = rows.first().map(|row| row.item.id.clone());
-                let before = reading
-                    .open
-                    .iter()
-                    .find(|(step, _)| *step == index)
-                    .and_then(|(_, row)| row.clone());
-                open.push((index, row.clone()));
-                if before.is_some() && before == row {
+                let settled = before.as_ref().is_some_and(|open| open.settled);
+                open.push(Open {
+                    step: found.step.index,
+                    row: row.clone(),
+                    settled,
+                });
+                if settled || before.is_some_and(|open| open.row.is_some() && open.row == row) {
                     continue;
                 }
             }
-            shown.extend(rows);
+            news.rows.extend(rows);
         }
         let past = open.len().saturating_sub(MOST_OPEN);
         open.drain(..past);
-        *reading = Reading {
-            stamp: Some(stamp),
-            through,
-            open,
-        };
-        Some(shown)
+        reading.open = open;
+        reading.through = through;
+        reading.stamp = Some(stamp);
+        reading.ended.extend(
+            news.rows
+                .iter()
+                .filter_map(|row| Some(row.ended.as_ref()?["toolCallId"].as_str()?.to_owned())),
+        );
+        let past = reading.ended.len().saturating_sub(MOST_STEPS);
+        reading.ended.drain(..past);
+        Some(news)
     }
 
     /// The rows of a step. What the agent is still writing has none yet.
@@ -161,11 +204,11 @@ impl Records {
         let mut shown = Vec::new();
         // Each message has a row of its own, so none stands apart from others.
         for mut update in step.updates(&self.folder, &mut false) {
-            let (call, mut item) = match update["toolCallId"].as_str().map(str::to_owned) {
+            let (ended_call, mut item) = match update["toolCallId"].as_str().map(str::to_owned) {
                 Some(call) => {
                     // As its stream tells it, which may yet tell of this call.
                     let call = format!("{child}:{call}");
-                    update["toolCallId"] = call.as_str().into();
+                    update["toolCallId"] = call.into();
                     if *live {
                         update["status"] = "in_progress".into();
                         if let Some(raw) = update["rawOutput"].as_object_mut() {
@@ -175,7 +218,7 @@ impl Records {
                     let Some((id, content)) = calls.merge(false, &update, None) else {
                         continue;
                     };
-                    (Some(call), tool_item(id, content))
+                    ((!live).then_some(update), tool_item(id, content))
                 }
                 None => {
                     let Some(item) = written(child, &update) else {
@@ -185,7 +228,10 @@ impl Records {
                 }
             };
             item.at = ended.filter(|_| !live);
-            shown.push(Shown { call, item });
+            shown.push(Shown {
+                item,
+                ended: ended_call,
+            });
         }
         shown
     }

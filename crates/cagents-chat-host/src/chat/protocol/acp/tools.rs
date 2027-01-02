@@ -176,6 +176,18 @@ impl Calls {
         Some((format!("tool:{id}"), call.content(&body)))
     }
 
+    /// Takes in what was saved of a call that has ended, which is all of it
+    /// where the stream told a part. What the reader refused, or can still
+    /// answer, stays as they see it. `None` for a call the stream never told.
+    pub fn saved(&mut self, update: &Value) -> Option<(String, ItemContent)> {
+        let id = update["toolCallId"].as_str()?;
+        if self.calls.get(id)?.declined || self.requests.contains(id) {
+            return self.shown(id);
+        }
+        // Its end is known now, so it replaces an inferred stop.
+        self.merge(true, update, None)
+    }
+
     pub fn needs_question_title(&self, id: &str) -> bool {
         self.calls
             .get(id)
