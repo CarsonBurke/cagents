@@ -121,6 +121,7 @@ impl RequestReview {
         .map(|allows| crate::hidden_text::shown_line(&allows).into_owned());
         let mut triggers = trigger_rows(definition, calendar);
         triggers.iter_mut().for_each(TriggerRow::write_out);
+        super::triggers::note_time_limits(&mut triggers, definition);
         Self {
             triggers,
             facts,
@@ -355,7 +356,13 @@ mod tests {
             interval_seconds: 60,
             timeout_seconds: 30,
         };
-        assert!(!review(&asked).revealed);
+        let said = review(&asked);
+        assert!(!said.revealed);
+        assert!(
+            format!("{:?}", said.triggers).contains("Stopped if it runs for over 30 seconds."),
+            "{:?}",
+            said.triggers
+        );
     }
 
     #[test]

