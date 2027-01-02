@@ -638,6 +638,20 @@ impl Turn {
     fn queue_goes_after_stop(&self) -> bool {
         self.goes_after_stop && self.queue_blocked_at.is_none()
     }
+
+    /// Whether `outcome` answers a message steered into the turn with an error.
+    fn failed_steer(&self, request: u64, outcome: &Result<&Value, &Value>) -> bool {
+        request != self.first_request && self.requests.contains(&request) && outcome.is_err()
+    }
+
+    /// Whether `outcome` refuses a message steered into the turn, which leaves
+    /// the work with the prompt before it. Work seen while a steer was the only
+    /// prompt open makes its result the turn's. It can be the end of the reply
+    /// before it, so only what the agent then says of the steer tells whether
+    /// it was read.
+    fn refused_steer(&self, request: u64, outcome: &Result<&Value, &Value>) -> bool {
+        self.failed_steer(request, outcome) && self.observed_steer != Some(request)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -655,11 +669,6 @@ struct PromptResult {
     /// owns foreground work once all later requests have answered.
     has_stop_reason: bool,
 }
-
-/// Why the queue cannot be sent into a turn that answers a correlated run:
-/// it would change the answer the run's caller is waiting for.
-const RUN_TURN_REFUSAL: &str = "This turn is answering a message that waits for its reply, and \
-     sending more into it would change that reply. The queue goes when the turn ends.";
 
 /// A message written during a turn, held for the next one.
 struct Queued {
@@ -1163,13 +1172,10 @@ impl Acp {
     }
 
     fn capabilities(&self) -> Event {
-        // A turn answering a correlated run takes no message into it, which
-        // would change the reply the run's caller waits for: what is written
-        // meanwhile is queued for the next turn. So it is while the agent waits
-        // for an answer, as it then refuses every message.
-        let steers = self.profile.steers
-            && !self.turn.as_ref().is_some_and(|turn| turn.run.is_active())
-            && !self.awaits_answer();
+        // The agent refuses every message while it waits for an answer: what
+        // is written meanwhile is queued for the next turn. A turn answering a
+        // correlated run takes messages like any other, and stays the run's.
+        let steers = self.profile.steers && !self.awaits_answer();
         Event::Capabilities(Capabilities {
             steer: steers,
             // A message queued during a turn waits here for the next one.
@@ -2543,11 +2549,8 @@ impl Acp {
             Self::confirm_turn_start(&mut self.activity, &mut step.events);
         }
         let cancelling = turn.phase == TurnPhase::Cancelling;
-        let failed_steer = request != turn.first_request && outcome.is_err();
-        // Work seen while a steer was the only prompt open makes its result
-        // the turn's. It can be the end of the reply before it, so only what
-        // the agent then says of the steer tells whether it was read.
-        let refused_steer = failed_steer && turn.observed_steer != Some(request);
+        let failed_steer = turn.failed_steer(request, &outcome);
+        let refused_steer = turn.refused_steer(request, &outcome);
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
         let (outcome_kind, notice) = self.turn_outcome(outcome, cancelling);
         let failure_kind = notice
@@ -2858,9 +2861,8 @@ impl Acp {
             run_execution::publish_settled(run, &mut step.events);
             run_execution::publish_finished(run, kind, &mut step.events);
         }
-        // Once a run has answered, the conversation takes steering again; once
-        // a stop is over, what waits does so for the reader.
-        if turn.run.is_active() || turn.goes_after_stop {
+        // Once a stop is over, what waits does so for the reader.
+        if turn.goes_after_stop {
             step.events.push(self.capabilities());
         }
         TurnBoundary::Finished {

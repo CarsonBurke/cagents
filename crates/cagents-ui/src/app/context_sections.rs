@@ -2269,9 +2269,7 @@ impl Cagents {
             })
             .flatten();
         let body = match body {
-            Some(body) if view == WorkspaceView::Search => Some(Body::Rows(body)),
-            // The sidebar's rows and notices, which keep no inset of their own.
-            Some(body) => Some(Body::Text(body)),
+            Some(body) => Some(Body::Rows(body)),
             None => open.then(|| {
                 Body::Text(match scope {
                     pull_request_ui::WorkScope::Removed(missing) => {
@@ -3308,18 +3306,38 @@ pub(super) mod tests {
         let mut checked = Vec::new();
         for pane in app.context_panes(card).0 {
             let section = pane.section;
-            // The checkout's rows are still on the sidebar's own columns.
-            if section == Section::Workspace {
+            let checkout = section == Section::Workspace;
+            // With none to show, a button stands where its lists would.
+            if checkout && app.sidebar_model.source_control.is_none() {
                 continue;
             }
             let body = pane
                 .body
                 .unwrap_or_else(|| panic!("{section:?} is open"))
                 .inset();
-            let leaves = leaves(body, width);
-            assert!(!leaves.is_empty(), "{section:?} shows something");
+            let mut leaves = leaves(body, width);
             let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+            if checkout {
+                // The tabs, fields and Commit above its lists have edges of
+                // their own, and take the highlights' width.
+                let lists = leaves
+                    .iter()
+                    .filter(|leaf| near(leaf.x, list::INSET))
+                    .map(|leaf| leaf.y)
+                    .fold(f32::INFINITY, f32::min);
+                leaves.retain(|leaf| leaf.y + leaf.height > lists);
+            }
+            assert!(!leaves.is_empty(), "{section:?} shows something");
             for leaf in &leaves {
+                // A folder that its tree can pin is drawn by the tree, which
+                // lays out only the row's place.
+                if checkout
+                    && near(leaf.x, 0.0)
+                    && near(leaf.width, width)
+                    && near(leaf.height, design::DENSE_ROW_HEIGHT)
+                {
+                    continue;
+                }
                 // A row's own ground, which its parts lie on.
                 if near(leaf.x, 0.0)
                     && leaves
@@ -3329,25 +3347,35 @@ pub(super) mod tests {
                     continue;
                 }
                 let (left, right) = (leaf.x, leaf.x + leaf.width);
+                // A file or folder stands one step further in for each folder
+                // it is in.
                 let in_icon_column = |part: &iced::Rectangle| {
+                    let inward = part.center_x() - (list::INSET + list::ICON / 2.0);
+                    let step = f32::from(list::TREE_INDENT);
+                    let steps = (inward / step).round().max(0.0);
                     part.width <= list::ICON
-                        && near(part.center_x(), list::INSET + list::ICON / 2.0)
+                        && near(part.width, part.height)
+                        && near(inward, if checkout { steps * step } else { 0.0 })
                 };
-                let mut before = leaves
+                let before: Vec<_> = leaves
                     .iter()
                     .filter(|part| {
                         part.x + part.width <= left
                             && part.y < leaf.y + leaf.height
                             && leaf.y < part.y + part.height
                     })
-                    .peekable();
-                let on_a_line = if before.peek().is_none() {
-                    near(left, list::INSET)
-                        || in_icon_column(leaf)
-                        || near(left, list::label_offset())
-                } else {
+                    .collect();
+                let on_a_line = match before[..] {
+                    [] => {
+                        near(left, list::INSET)
+                            || in_icon_column(leaf)
+                            || near(left, list::label_offset())
+                    }
                     // Text beside an icon has a line of its own.
-                    !before.all(in_icon_column) || near(left, list::label_offset())
+                    [icon] if in_icon_column(icon) => {
+                        near(left, icon.center_x() + list::ICON / 2.0 + list::GAP)
+                    }
+                    _ => true,
                 };
                 assert!(
                     on_a_line,
@@ -3372,14 +3400,68 @@ pub(super) mod tests {
     /// beside icons another, whichever module draws the section.
     #[test]
     fn every_section_keeps_the_same_lines() {
-        let mut unchecked: Vec<Section> = Section::ALL
-            .into_iter()
-            .filter(|section| *section != Section::Workspace)
-            .collect();
+        let mut unchecked = Section::ALL.to_vec();
         let (chat, chat_card) = crate::app::chat_ui::view::tests::busy_inspector();
         let (bot, bot_card) = crate::app::bot_inspector::tests::paused_bot();
         let (editor, editor_card) = crate::app::tests::editor_with_language_results();
-        for (mut app, card) in [(chat, chat_card), (bot, bot_card), (editor, editor_card)] {
+        let mut apps = vec![(chat, chat_card), (bot, bot_card), (editor, editor_card)];
+        let inspect_model = |model, view, tab, mode| {
+            let mut app = crate::app::tests::context_inspector_test_app(true);
+            app.sidebar_model = model;
+            app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+            let key = sidebar::test_support::main_key();
+            for choice in [
+                SidebarAction::SetChangesTab {
+                    key: key.clone(),
+                    tab,
+                },
+                SidebarAction::SetChangeListMode {
+                    key: key.clone(),
+                    mode,
+                },
+                SidebarAction::ToggleDirectory {
+                    key,
+                    path: sidebar::test_support::repo_path("src"),
+                },
+            ] {
+                app.sidebar_state.apply(&choice);
+            }
+            app.context_sections.workspace_view = view;
+            let card = app.workspace.focused().unwrap();
+            app.open_pane_inspector_now(card);
+            (app, card)
+        };
+        let inspect = |view, tab, mode| {
+            inspect_model(
+                sidebar::test_support::compared_panel_model(),
+                view,
+                tab,
+                mode,
+            )
+        };
+        apps.push(inspect_model(
+            sidebar::test_support::open_commit_panel_model(),
+            WorkspaceView::SourceControl,
+            sidebar::ChangesTab::History,
+            sidebar::FileListMode::Flat,
+        ));
+        for mode in [sidebar::FileListMode::Flat, sidebar::FileListMode::Tree] {
+            for tab in sidebar::ChangesTab::ALL {
+                apps.push(inspect(WorkspaceView::SourceControl, tab, mode));
+            }
+        }
+        let files = || {
+            inspect(
+                WorkspaceView::Files,
+                sidebar::ChangesTab::Changes,
+                sidebar::FileListMode::Flat,
+            )
+        };
+        apps.push(files());
+        let (mut search, search_card) = files();
+        crate::app::file_search::tests::show_found_files(&mut search, search_card);
+        apps.push((search, search_card));
+        for (mut app, card) in apps {
             for section in Section::ALL {
                 app.context_sections.set_open(section, true);
             }

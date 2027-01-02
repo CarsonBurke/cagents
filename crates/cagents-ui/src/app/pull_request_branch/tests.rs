@@ -430,8 +430,43 @@ async fn a_failed_push_or_check_never_asks_github() {
     let checked = open(&app).check().unwrap().run().await;
     for ready in [pushed, checked] {
         let stopped = ready.clone().expect_err("no checkout");
-        let result = pull_request_cards::create_once(ready, || panic!("GitHub was asked")).await;
+        let asked = || panic!("GitHub was asked");
+        let result = pull_request_cards::create_once(ready, &[], asked).await;
         assert_eq!(result, Err(stopped));
+    }
+}
+
+/// GitHub can take a moment to find a branch it was just sent, so it is asked
+/// again, and only for as long as it says just that.
+#[tokio::test]
+async fn a_branch_just_published_is_waited_for() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let refused = || {
+        Ok(PullRequestCreationOutcome::NotCreated {
+            failure: pull_request_test_failure(1),
+            existing: None,
+        })
+    };
+    let unknown = || {
+        Ok(PullRequestCreationOutcome::OutcomeUnknown {
+            failure: pull_request_test_failure(1),
+        })
+    };
+    let waits = [Duration::ZERO; 3];
+    for (answers, asked) in [
+        (vec![head_missing(), head_missing(), refused()], 3),
+        (vec![head_missing(), unknown()], 2),
+        (vec![refused()], 1),
+        (vec![head_missing(); 4], 4),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let create = {
+            let (answers, count) = (answers.clone(), Arc::clone(&count));
+            move || answers[count.fetch_add(1, Ordering::SeqCst)].clone()
+        };
+        let result = pull_request_cards::create_once(Ok(()), &waits, create).await;
+        assert_eq!(result, *answers.last().unwrap());
+        assert_eq!(count.load(Ordering::SeqCst), asked);
     }
 }
 
@@ -457,7 +492,7 @@ fn a_branch_that_was_published_is_said_to_be_when_creating_fails() {
     for (result, message) in [
         (
             head_missing(),
-            format!("{created}GitHub didn't find the branch yet. Wait a moment, then try again."),
+            format!("{created}GitHub still can't find the branch. Try again in a minute."),
         ),
         (
             Ok(PullRequestCreationOutcome::NotCreated {

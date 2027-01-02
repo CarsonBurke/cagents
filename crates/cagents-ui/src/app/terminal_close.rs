@@ -36,6 +36,8 @@ pub(super) struct State {
     /// must not start again.
     pub(super) proven_gone_cards: HashSet<CardId>,
     pub(super) uncertain_proofs: HashMap<CardId, HostSessionProof>,
+    /// Chats whose close their shared views hold up, which is made again.
+    pub(super) held_chats: HashMap<CardId, chat_close::HeldClose>,
 }
 
 #[cfg(test)]
@@ -56,6 +58,7 @@ mod state_tests {
         assert!(state.closed_cards.is_empty());
         assert!(state.proven_gone_cards.is_empty());
         assert!(state.uncertain_proofs.is_empty());
+        assert!(state.held_chats.is_empty());
     }
 }
 
@@ -847,7 +850,11 @@ impl Cagents {
             }
             // Started, it holds the queue until it settles. Otherwise it was
             // turned away, and nothing else would tell the reader.
-            if !self.close_queue_held() && open(self) && !self.pane_close_owned(card) {
+            if !self.close_queue_held()
+                && open(self)
+                && !self.pane_close_owned(card)
+                && !self.terminal_close_state.held_chats.contains_key(&card)
+            {
                 kept.push(card);
             }
         }
@@ -888,6 +895,7 @@ impl Cagents {
             })
             || self.terminal_close_state.completed_release == Some(card)
             || self.terminal_close_state.queued.contains(card)
+            || self.terminal_close_state.held_chats.contains_key(&card)
     }
 
     /// Whether a pane's Close control takes a press. One waiting its turn
@@ -972,6 +980,12 @@ impl Cagents {
             .as_ref()
             .is_some_and(|intent| intent.pending)
             || self.terminal_close_state.completed_release.is_some()
+    }
+
+    /// A chat was closed and waits for its views to agree. An update that took
+    /// the window now would bring it back with nothing said.
+    pub(super) fn chat_closes_held(&self) -> bool {
+        !self.terminal_close_state.held_chats.is_empty()
     }
 
     /// Closes a fenced pane, whatever its kind, or a kept copy of a draft,
@@ -1175,8 +1189,9 @@ impl Cagents {
 
     fn close_card_as(&mut self, card: CardId, allow_active: bool, unasked: bool) -> Task<Message> {
         // Any pane waits behind a chat's question, so no second dialog opens
-        // underneath it and takes its keys.
-        if self.chat_close_asked(card) {
+        // underneath it and takes its keys. A chat whose close is held goes on
+        // by itself; only one closed without asking has something to add.
+        if self.chat_close_asked(card) || (!unasked && self.chat_close_held(card)) {
             return Task::none();
         }
         if self.chat_close_dialog_visible() {
@@ -1227,7 +1242,7 @@ impl Cagents {
         if !self.prepare_shared_removal(card)
             && !self.close_despite_refused_capture(card, allow_active)
         {
-            return Task::none();
+            return self.close_chat_again_later(card, unasked);
         }
         // Closing here only asks nothing of the daemon: what the pane ran
         // stays for the windows that still show it, or is released once its

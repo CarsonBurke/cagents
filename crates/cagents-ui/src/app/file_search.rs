@@ -591,7 +591,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app::tests::{context_inspector_test_app, repository_runtime as runtime};
     use cosmic::iced::futures::StreamExt;
@@ -633,6 +633,38 @@ mod tests {
         }
     }
 
+    /// A search for "tide" that has found three files' matches.
+    fn searched() -> State {
+        let mut state = State::default();
+        let [Effect::Search(ticket)] = state.search_for("tide".into())[..] else {
+            panic!("new words are searched for");
+        };
+        state.update(Action::Found(
+            ticket,
+            vec![
+                found("one.txt", 0, "", "tide one"),
+                found("two.txt", 1, "first", "tide two"),
+                found("three.txt", 0, "", "tide three"),
+            ],
+        ));
+        state
+    }
+
+    /// Has `card`'s inspector show the search of its checkout's files.
+    pub(in crate::app) fn show_found_files(app: &mut Cagents, card: CardId) {
+        let key = app.file_search_key(card).expect("the pane has a checkout");
+        app.pane_inspectors
+            .set_workspace_view(card, super::super::context_sections::WorkspaceView::Search);
+        app.file_searches.panes.insert(
+            card,
+            Search {
+                key,
+                state: searched(),
+                running: None,
+            },
+        );
+    }
+
     /// Going from match to match shows each in one pane beside the search,
     /// and a file with unsaved text keeps both its pane and its text.
     #[tokio::test]
@@ -658,18 +690,6 @@ mod tests {
         app.settings.editor_auto_save = false;
         app.workspace.resize_viewport(1200.0);
         let from = app.workspace.focused().unwrap();
-        let mut state = State::default();
-        let [Effect::Search(ticket)] = state.search_for("tide".into())[..] else {
-            panic!("new words are searched for");
-        };
-        state.update(Action::Found(
-            ticket,
-            vec![
-                found("one.txt", 0, "", "tide one"),
-                found("two.txt", 1, "first", "tide two"),
-                found("three.txt", 0, "", "tide three"),
-            ],
-        ));
         app.file_searches.panes.insert(
             from,
             Search {
@@ -678,7 +698,7 @@ mod tests {
                     worktree_id: sidebar::test_support::main_key().worktree_id,
                     canonical_path: root.clone(),
                 },
-                state,
+                state: searched(),
                 running: None,
             },
         );

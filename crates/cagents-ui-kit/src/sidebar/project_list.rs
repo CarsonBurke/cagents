@@ -2784,16 +2784,11 @@ fn reason_block(
             )
             .padding(space::XS)
             .width(Length::Fill)
-            .class(theme::Container::custom(|theme| {
-                cosmic::iced::widget::container::Style {
-                    background: Some(cosmic::iced::Background::Color(design::raised(theme))),
-                    border: cosmic::iced::Border {
-                        radius: design::RADIUS_S.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            }))
+            .class(design::surface(
+                Some(design::raised),
+                [design::RADIUS_S; 4],
+                false,
+            ))
             .into()
         })));
     }

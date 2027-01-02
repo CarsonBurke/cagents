@@ -27,7 +27,7 @@ use crate::{
     agent::Provider,
     chat,
     model::{AgentId, ChannelId, RunId, TerminalId, TerminalSession},
-    workspace_model::request_title,
+    workspace_model::{names_nothing, request_title},
 };
 
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
@@ -58,7 +58,8 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
 /// The name and task line shared by pane titles and coordination rows.
 /// An agent without a name is named by its task's short form
 /// ([`request_title`]), as its conversation is, with no task after it; "an
-/// agent" names only an agent with neither.
+/// agent" names only an agent with neither. A named one whose task's short
+/// form would say nothing of it ([`names_nothing`]) goes by its name alone.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
     /// At most `limit` characters of `text`; where it shows, a name too long
     /// for its room fades rather than ending in an ellipsis.
@@ -70,7 +71,7 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
     // Already normalized and bounded.
     let task = task.and_then(request_title);
     match (preview(name, 60), task) {
-        (Some(name), task) => (name, task),
+        (Some(name), task) => (name, task.filter(|task| !names_nothing(task))),
         (None, Some(task)) => (task, None),
         (None, None) => ("an agent".into(), None),
     }
@@ -1644,6 +1645,19 @@ mod tests {
             agent_label("check-expiry", Some("Check expiry alerts")),
             "check-expiry · Check expiry alerts"
         );
+        // A task whose words would be any other agent's leaves the name alone.
+        assert_eq!(
+            agent_label("gate-47", Some("Read first: /srv/briefs/gate.md")),
+            "gate-47"
+        );
+        assert_eq!(
+            agent_label(
+                "gate-47",
+                Some("You review pull requests for the editor. Review the paging change")
+            ),
+            "gate-47 · Review the paging change"
+        );
+        assert_eq!(agent_label("scout", Some("continue")), "scout · continue");
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
         // Bounded, with no ellipsis: where it shows, what has no room fades.
         assert_eq!(label.chars().count(), 60 + 3 + 80);

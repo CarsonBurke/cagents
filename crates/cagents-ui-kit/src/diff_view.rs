@@ -140,26 +140,14 @@ pub struct IgnoredWhitespace {
     pub other_hunks: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffModel {
-    /// Complete line extents, retained for constant-time review anchor checks.
-    pub line_counts: [usize; 2],
-    /// Exact source baseline, including original line endings and final newline.
-    pub before: Arc<str>,
-    /// Exact compared text, as exact as [`Self::before`].
-    pub after: Arc<str>,
-    /// Digest of both texts and how they were compared: comparisons with the
-    /// same one have the same rows.
-    pub rows_digest: u64,
+/// Immutable row, hunk, and unchanged-run collections of a [`DiffModel`],
+/// shared behind an [`Arc`] so [`color_diff`] can attach syntax highlighting
+/// in O(1) without deep-cloning every row and intraline change range.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffRows {
     /// Every change region, in file order: hunk `i` is the one whose rows
     /// start at `change_starts(mode)[i]`.
     pub hunks: Vec<DiffHunk>,
-    /// Whether `[before, after]` was a path that does not exist, which reads
-    /// as empty text. Creating or deleting a file is a whole-file change, not
-    /// a hunk of one.
-    pub absent: [bool; 2],
-    /// Whether the mode of `[before, after]` lets the file be run.
-    pub executable: [bool; 2],
     /// Set when the lines were compared without their whitespace.
     pub ignored_whitespace: Option<IgnoredWhitespace>,
     pub inline_rows: Vec<InlineDiffRow>,
@@ -171,11 +159,44 @@ pub struct DiffModel {
     /// one names exactly the lines of run `i` of the other; only their row
     /// indices differ. Presentation decides how much of each run to fold.
     pub unchanged: [Vec<Range<usize>>; 2],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffModel {
+    /// Complete line extents, retained for constant-time review anchor checks.
+    pub line_counts: [usize; 2],
+    /// Exact source baseline, including original line endings and final newline.
+    pub before: Arc<str>,
+    /// Exact compared text, as exact as [`Self::before`].
+    pub after: Arc<str>,
+    /// Digest of both texts and how they were compared: comparisons with the
+    /// same one have the same rows.
+    pub rows_digest: u64,
+    /// Whether `[before, after]` was a path that does not exist, which reads
+    /// as empty text. Creating or deleting a file is a whole-file change, not
+    /// a hunk of one.
+    pub absent: [bool; 2],
+    /// Whether the mode of `[before, after]` lets the file be run.
+    pub executable: [bool; 2],
+    /// Immutable row and hunk collections shared across plain and coloured builds.
+    pub rows: Arc<DiffRows>,
     pub additions: u32,
     pub deletions: u32,
     /// Shaped logical-pixel extents for [light, dark], rounded up on the worker.
     pub max_line_width: [u32; 2],
+    /// The font [`Self::max_line_width`] was measured with, or `None` when
+    /// widths have not been measured.
+    pub(crate) measured_font: Option<cosmic::iced::Font>,
     pub syntax: DiffSyntax,
+}
+
+impl std::ops::Deref for DiffModel {
+    type Target = DiffRows;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
 }
 
 /// Compact syntax span (16 bytes, `Copy`): UTF-8 byte offsets within a line,
@@ -1597,8 +1618,18 @@ fn color_diff(
     )
     .ok()?;
     let mut model = DiffModel {
+        line_counts: plain.line_counts,
+        before: Arc::clone(&plain.before),
+        after: Arc::clone(&plain.after),
+        rows_digest: plain.rows_digest,
+        absent: plain.absent,
+        executable: plain.executable,
+        rows: Arc::clone(&plain.rows),
+        additions: plain.additions,
+        deletions: plain.deletions,
+        max_line_width: plain.max_line_width,
+        measured_font: plain.measured_font,
         syntax,
-        ..plain.clone()
     };
     measure_diff(&mut model, font, cancellation).ok()?;
     Some(model)
@@ -2125,23 +2156,38 @@ pub(crate) fn wrapped_rows(
     cancellation: &CancellationToken,
 ) -> Result<Vec<(usize, u16)>, Cancelled> {
     use cosmic::iced::advanced::graphics::text::cosmic_text;
-    let mut measurer = LineMeasurer::default();
-    let mut wrapping = WorkerShaper::new();
-    wrapping.buffer = cosmic_text::Buffer::new(
-        wrapping.system.as_mut().expect("active worker font system"),
-        cosmic_text::Metrics::new(size, size),
-    );
-    wrapping.buffer.set_wrap(cosmic_text::Wrap::WordOrGlyph);
-    wrapping.buffer.set_size(Some(width), None);
+    const MAX_KNOWN: usize = 32_768;
+
+    check_cancelled(cancellation)?;
     // A line this much narrower than the width is one line without asking
     // where it breaks: advances scale with the size.
     let fits = (width - 1.0) * DIFF_FONT_SIZE / size;
+    if model.row_count(mode) == 0
+        || (model.measured_font == Some(font)
+            && f64::from(model.max_line_width[usize::from(dark)]) <= f64::from(fits))
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut measurer = LineMeasurer::default();
+    let mut wrapping: Option<WorkerShaper> = None;
     let mut known: HashMap<ShapeKey<'_>, u16> = HashMap::new();
     let mut rows = Vec::new();
     for row in 0..model.row_count(mode) {
         check_cancelled(cancellation)?;
+        let skip_second = mode == DiffMode::Split && {
+            let split = &model.split_rows[row];
+            split.kind == DiffRowKind::Context
+                && model
+                    .syntax
+                    .context_sides_share_syntax(split.old_line, split.new_line)
+                && !model.hides_whitespace_in(split)
+        };
         let mut lines = 1;
-        for (old, line, text) in model.row_sides(mode, row) {
+        for (side_index, (old, line, text)) in model.row_sides(mode, row).enumerate() {
+            if skip_second && side_index == 1 {
+                break;
+            }
             let Some(text) = text.filter(|text| !text.is_empty()) else {
                 continue;
             };
@@ -2151,10 +2197,21 @@ pub(crate) fn wrapped_rows(
             }
             let key = ShapeKey::new(text, syntax, font);
             let taken = known.get(&key).copied().unwrap_or_else(|| {
-                key.native_width(&mut wrapping, font);
-                let taken =
-                    u16::try_from(wrapping.buffer.layout_runs().count()).unwrap_or(u16::MAX);
-                known.insert(key, taken);
+                let shaper = wrapping.get_or_insert_with(|| {
+                    let mut shaper = WorkerShaper::new();
+                    shaper.buffer = cosmic_text::Buffer::new(
+                        shaper.system.as_mut().expect("active worker font system"),
+                        cosmic_text::Metrics::new(size, size),
+                    );
+                    shaper.buffer.set_wrap(cosmic_text::Wrap::WordOrGlyph);
+                    shaper.buffer.set_size(Some(width), None);
+                    shaper
+                });
+                key.native_width(shaper, font);
+                let taken = u16::try_from(shaper.buffer.layout_runs().count()).unwrap_or(u16::MAX);
+                if known.len() < MAX_KNOWN {
+                    known.insert(key, taken);
+                }
                 taken
             });
             lines = lines.max(taken);
@@ -2232,6 +2289,7 @@ fn measure_diff(
         widths[1] = widths[0];
     }
     model.max_line_width = widths.map(|width| width.ceil() as u32);
+    model.measured_font = Some(font);
     Ok(())
 }
 impl DiffModel {
@@ -2841,25 +2899,9 @@ fn build_diff_rows(
             ranges.push((offset, offset + line.text.len()));
             offset += raw.len();
         }
-        let mut model = DiffModel {
-            line_counts: [ranges.len(); 2],
-            before: Arc::clone(before),
-            after: Arc::clone(before),
-            rows_digest: rows_digest(before, after, ignore_whitespace),
-            hunks: Vec::new(),
-            absent: [false; 2],
-            executable: [false; 2],
-            ignored_whitespace: ignore_whitespace.then(IgnoredWhitespace::default),
-            inline_rows: Vec::with_capacity(ranges.len()),
-            split_rows: Vec::with_capacity(ranges.len()),
-            inline_change_starts: Vec::new(),
-            split_change_starts: Vec::new(),
-            unchanged: Default::default(),
-            additions: 0,
-            deletions: 0,
-            max_line_width: [0; 2],
-            syntax: DiffSyntax::default(),
-        };
+        let mut inline_rows = Vec::with_capacity(ranges.len());
+        let mut split_rows = Vec::with_capacity(ranges.len());
+        let mut unchanged = <[Vec<Range<usize>>; 2]>::default();
         let mut old_cursor = 0;
         let mut new_cursor = 0;
         append_context(
@@ -2872,13 +2914,34 @@ fn build_diff_rows(
             ranges.len(),
             &mut new_cursor,
             ranges.len(),
-            &mut model.inline_rows,
-            &mut model.split_rows,
-            &mut model.unchanged,
+            &mut inline_rows,
+            &mut split_rows,
+            &mut unchanged,
             cancellation,
         )?;
         check_cancelled(cancellation)?;
-        return Ok(model);
+        return Ok(DiffModel {
+            line_counts: [ranges.len(); 2],
+            before: Arc::clone(before),
+            after: Arc::clone(before),
+            rows_digest: rows_digest(before, after, ignore_whitespace),
+            absent: [false; 2],
+            executable: [false; 2],
+            rows: Arc::new(DiffRows {
+                hunks: Vec::new(),
+                ignored_whitespace: ignore_whitespace.then(IgnoredWhitespace::default),
+                inline_rows,
+                split_rows,
+                inline_change_starts: Vec::new(),
+                split_change_starts: Vec::new(),
+                unchanged,
+            }),
+            additions: 0,
+            deletions: 0,
+            max_line_width: [0; 2],
+            measured_font: None,
+            syntax: DiffSyntax::default(),
+        });
     }
     let diff = if ignore_whitespace {
         let mut input = InternedInput::default();
@@ -3115,18 +3178,21 @@ fn build_diff_rows(
         before: Arc::clone(before),
         after: Arc::clone(after),
         rows_digest: rows_digest(before, after, ignore_whitespace),
-        hunks,
         absent: [false; 2],
         executable: [false; 2],
-        ignored_whitespace,
-        inline_rows,
-        split_rows,
-        inline_change_starts,
-        split_change_starts,
-        unchanged,
+        rows: Arc::new(DiffRows {
+            hunks,
+            ignored_whitespace,
+            inline_rows,
+            split_rows,
+            inline_change_starts,
+            split_change_starts,
+            unchanged,
+        }),
         additions: diff.count_additions(),
         deletions: diff.count_removals(),
         max_line_width: [0; 2],
+        measured_font: None,
         syntax: DiffSyntax::default(),
     })
 }

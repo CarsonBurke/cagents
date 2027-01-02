@@ -342,7 +342,7 @@ impl Project {
                     index::read_census(
                         &index_path,
                         identity,
-                        record.head_oid.as_deref(),
+                        index::oid_bytes(record.head_oid.as_deref(), &common_dir)?,
                         prior,
                         &mut directories,
                         || Directories::of(retained.values().map(|worktree| &worktree.census)),

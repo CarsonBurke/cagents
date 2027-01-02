@@ -48,7 +48,9 @@ mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
 mod decision_inbox;
+mod device_asking;
 mod device_copy;
+mod device_daemon_settings;
 mod device_github;
 mod device_health;
 mod device_keys;
@@ -651,9 +653,9 @@ pub struct Cagents {
     bot_chat_sought: Option<uuid::Uuid>,
     bot_places: bot_place::State,
     project_page: project_page::State,
-    /// The [`account_ui::Accounts`] revision the Automations pane last took
-    /// its account names from.
-    automation_accounts: u64,
+    /// The [`account_ui::Accounts`] revision, and how usage is stated, that the
+    /// Automations pane last took its accounts from.
+    automation_accounts: Option<(u64, settings::AccountUsageDisplay)>,
     /// The model lists the bot and command forms were last given.
     form_models: u64,
     automation_reads_ahead: automation_ui::ReadsAhead,
@@ -1750,6 +1752,8 @@ impl Application for Cagents {
             .map(|device| device_project_trust::State::new(device.name.clone()));
         settings_ui.device_worktree_cleanup = crate::device::selected()
             .map(|device| device_worktree_cleanup::State::new(device.name.clone()));
+        settings_ui.device_daemon_settings = crate::device::selected()
+            .map(|device| device_daemon_settings::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -1886,7 +1890,7 @@ impl Application for Cagents {
             bot_chat_sought: None,
             bot_places: bot_place::State::default(),
             project_page: project_page::State::default(),
-            automation_accounts: 0,
+            automation_accounts: None,
             form_models: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),

@@ -813,7 +813,7 @@ impl Cagents {
             spoken,
             count: summary
                 .filter(|_| !open)
-                .and_then(|row| cagents_ui_kit::bot::End::of(row)?.off_label())
+                .and_then(|row| cagents_ui_kit::bot::off(row)?.off_label())
                 .map(|off| (off.into(), crate::ui_controls::CountTone::Neutral)),
             scope: None,
             description: None,

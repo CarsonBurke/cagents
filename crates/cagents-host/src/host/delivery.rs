@@ -231,7 +231,7 @@ impl Outbound {
     }
 
     pub(crate) fn response(
-        proof: &HostSessionProof,
+        proof: &Arc<HostSessionProof>,
         request_id: u64,
         response: crate::terminal_ipc::PreparedResponse,
     ) -> Self {
@@ -248,9 +248,25 @@ impl Outbound {
         Self {
             version: PROTOCOL_VERSION,
             request_id: Some(request_id),
-            proof: Arc::new(proof.clone()),
+            proof: Arc::clone(proof),
             payload: Payload::Direct(ServerMessage::Response { response }),
             encoded_response,
+            encoding: Encoding::Baseline,
+            flushed: None,
+        }
+    }
+
+    pub(crate) fn error(
+        proof: &Arc<HostSessionProof>,
+        request_id: u64,
+        error: ProtocolError,
+    ) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            request_id: Some(request_id),
+            proof: Arc::clone(proof),
+            payload: Payload::Direct(ServerMessage::Error(error)),
+            encoded_response: None,
             encoding: Encoding::Baseline,
             flushed: None,
         }
@@ -274,11 +290,11 @@ impl Outbound {
         }
     }
 
-    pub(crate) fn named(reply: NamedEnvelope) -> Self {
+    pub(crate) fn named(proof: &Arc<HostSessionProof>, reply: NamedEnvelope) -> Self {
         Self {
             version: reply.version,
             request_id: Some(reply.request_id),
-            proof: Arc::new(reply.proof.clone()),
+            proof: Arc::clone(proof),
             // The queue only uses this to classify the reply as non-bulk.
             // Encoding::Named supplies the complete wire frame.
             payload: Payload::Direct(ServerMessage::Response {
@@ -1327,7 +1343,7 @@ mod tests {
     fn encoded_transcripts_keep_wire_bytes_and_bulk_page_credits() {
         use crate::terminal_ipc::{FrameCodec, PreparedResponse, ServerResponse, read_frame};
         let id = TerminalId::new();
-        let proof = redraw(id, 0).proof;
+        let proof = Arc::new(redraw(id, 0).proof);
         let snapshot = crate::chat::Snapshot {
             generation: 2,
             title: Some("answer λ".into()),
@@ -1374,7 +1390,7 @@ mod tests {
             let expected = ServerEnvelope {
                 version: PROTOCOL_VERSION,
                 request_id: Some(42),
-                proof: proof.clone(),
+                proof: (*proof).clone(),
                 message: ServerMessage::Response { response },
             };
             let mut ordinary = Vec::new();
@@ -1516,10 +1532,11 @@ mod tests {
         };
         let queue = DeliveryQueue::new(1, 4);
         queue.speak_older(OlderClient::knowing(7, 7, 2));
+        let proof = Arc::new(redraw(TerminalId::new(), 0).proof);
         let reply = NamedEnvelope::new(
             7,
             3,
-            redraw(TerminalId::new(), 0).proof,
+            (*proof).clone(),
             Capability::WorkspaceSequenceNamed,
             WorkspaceSequenceReply {
                 identity: uuid::Uuid::nil(),
@@ -1527,7 +1544,7 @@ mod tests {
             },
         )
         .unwrap();
-        queue.push(Outbound::named(reply)).unwrap();
+        queue.push(Outbound::named(&proof, reply)).unwrap();
         queue.close_after_drain();
         let mut bytes = Vec::new();
         queue
@@ -2176,7 +2193,7 @@ mod tests {
 
     #[test]
     fn outbound_flush_notify_reports_ok_err_and_drop_disconnect() {
-        let proof = redraw(TerminalId::new(), 0).proof;
+        let proof = Arc::new(redraw(TerminalId::new(), 0).proof);
         for expected in [true, false] {
             let (tx, rx) = crossbeam_channel::bounded(1);
             let outbound = Outbound::response(

@@ -268,14 +268,8 @@ fn holds_pictures(
 }
 
 impl Renderer {
-    fn logical_descendants(&self, _items: &[markdown::Item]) -> virtualized::LogicalRanges {
-        self.descendants(false)
-    }
-    fn descendants(&self, chunk: bool) -> virtualized::LogicalRanges {
-        self.descendants_at(&self.path, chunk)
-    }
-    /// [`Self::descendants`] of the node at `path`, a path from the same
-    /// root as this renderer's.
+    /// Logical descendants of the node at `path`, a path from the same root as
+    /// this renderer's.
     fn descendants_at(&self, path: &[u32], chunk: bool) -> virtualized::LogicalRanges {
         self.document.logical_ranges(
             &self.item,
@@ -327,15 +321,10 @@ impl Renderer {
     /// grew again rather than every block shown (#7161).
     #[cfg(test)]
     fn block_revision(&self, settings: &markdown::Settings) -> crate::fingerprint::Hasher {
-        self.node_revision(&self.style_revision(settings))
+        self.node_revision_at(&self.path, &self.style_revision(settings))
     }
-    /// [`Self::block_revision`] from `style`, the [`Self::style_revision`]
-    /// its siblings share, so a long list or table hashes that once.
-    fn node_revision(&self, style: &crate::fingerprint::Hasher) -> crate::fingerprint::Hasher {
-        self.node_revision_at(&self.path, style)
-    }
-    /// [`Self::node_revision`] of the node at `path`, a path from the same
-    /// root as this renderer's.
+    /// Revision hash of the node at `path`, a path from the same root as this
+    /// renderer's.
     fn node_revision_at(
         &self,
         path: &[u32],
@@ -736,91 +725,89 @@ impl Renderer {
                 .ceil()
         });
         let style = self.style_revision(&settings);
-        let rows = bullets
-            .iter()
-            .enumerate()
-            .map(|(index, bullet)| {
-                let renderer = self.child(index as u32);
-                let (markdown::Bullet::Point { items } | markdown::Bullet::Task { items, .. }) =
-                    bullet;
-                let descendants = renderer.logical_descendants(items);
-                let key = selection::logical_identity(&self.item, &renderer.path);
+        let build: virtualized::Shared<'static, Message> = {
+            let parent = self.clone();
+            std::rc::Rc::new(move |index, _revision| {
+                let renderer = parent.child(index as u32);
+                let prose_document::Node::Bullet(bullet) = renderer.node() else {
+                    unreachable!("bullet path")
+                };
+                let (items, task): (_, Option<Element<'static, Message>>) = match bullet {
+                    markdown::Bullet::Point { items } => (items, None),
+                    markdown::Bullet::Task { items, done } => (
+                        items,
+                        Some(
+                            widget::container(crate::text_selection::markdown_blocks::task(
+                                settings, *done,
+                            ))
+                            .center_y(
+                                iced::widget::text::LineHeight::default()
+                                    .to_absolute(settings.text_size),
+                            )
+                            .into(),
+                        ),
+                    ),
+                };
+                let number: Option<Element<'static, Message>> = start.map(|start| {
+                    iced::widget::text(format!("{}.", index as u64 + start))
+                        .font(settings.style.font)
+                        .size(settings.text_size)
+                        .align_x(iced::alignment::Horizontal::Right)
+                        .width(settings.text_size * ((digits.unwrap_or(1.0) / 2.0).ceil() + 1.0))
+                        .into()
+                });
+                let marker = match (number, task) {
+                    (Some(number), Some(task)) => iced::widget::row![number, task]
+                        .spacing(settings.spacing.0)
+                        .into(),
+                    (Some(marker), None) | (None, Some(marker)) => marker,
+                    (None, None) => iced::widget::text("•")
+                        .font(settings.style.font)
+                        .size(settings.text_size)
+                        .into(),
+                };
+                let mut prefix = start.map_or_else(
+                    || "-".to_owned(),
+                    |start| format!("{}.", index as u64 + start),
+                );
+                if let markdown::Bullet::Task { done, .. } = bullet {
+                    prefix.push_str(if *done { " [x]" } else { " [ ]" });
+                }
+                widget::container(
+                    iced::widget::row![
+                        marker,
+                        selection::wrap(
+                            renderer.items(items.iter(), nested),
+                            selection::Kind::ListItem(prefix)
+                        )
+                    ]
+                    .spacing(settings.spacing.0),
+                )
+                .padding(iced::Padding::ZERO.bottom(settings.spacing.0 * 0.75))
+                .into()
+            })
+        };
+        let mut path = self.path.clone();
+        path.push(0);
+        let rows = (0..bullets.len())
+            .map(|index| {
+                *path.last_mut().expect("bullet index") = index as u32;
+                let descendants = self.descendants_at(&path, false);
+                let key = selection::logical_identity(&self.item, &path);
                 let revision = {
                     use std::hash::{Hash, Hasher};
-                    let mut revision = renderer.node_revision(&style);
+                    let mut revision = self.node_revision_at(&path, &style);
                     // A number's width allows for the list's last one.
                     (start, digits.map(f32::to_bits)).hash(&mut revision);
                     revision.finish()
                 };
-                let mut descriptor = virtualized::Row::new(
-                    key,
-                    revision,
-                    renderer.stats().estimate(nested) + settings.spacing.0 * 0.75,
-                    None,
-                    move || {
-                        let prose_document::Node::Bullet(bullet) = renderer.node() else {
-                            unreachable!("bullet path")
-                        };
-                        let (items, task): (_, Option<Element<'static, Message>>) = match bullet {
-                            markdown::Bullet::Point { items } => (items, None),
-                            markdown::Bullet::Task { items, done } => (
-                                items,
-                                Some(
-                                    widget::container(
-                                        crate::text_selection::markdown_blocks::task(
-                                            settings, *done,
-                                        ),
-                                    )
-                                    .center_y(
-                                        iced::widget::text::LineHeight::default()
-                                            .to_absolute(settings.text_size),
-                                    )
-                                    .into(),
-                                ),
-                            ),
-                        };
-                        let number: Option<Element<'static, Message>> = start.map(|start| {
-                            iced::widget::text(format!("{}.", index as u64 + start))
-                                .font(settings.style.font)
-                                .size(settings.text_size)
-                                .align_x(iced::alignment::Horizontal::Right)
-                                .width(
-                                    settings.text_size
-                                        * ((digits.unwrap_or(1.0) / 2.0).ceil() + 1.0),
-                                )
-                                .into()
-                        });
-                        let marker = match (number, task) {
-                            (Some(number), Some(task)) => iced::widget::row![number, task]
-                                .spacing(settings.spacing.0)
-                                .into(),
-                            (Some(marker), None) | (None, Some(marker)) => marker,
-                            (None, None) => iced::widget::text("•")
-                                .font(settings.style.font)
-                                .size(settings.text_size)
-                                .into(),
-                        };
-                        let mut prefix = start.map_or_else(
-                            || "-".to_owned(),
-                            |start| format!("{}.", index as u64 + start),
-                        );
-                        if let markdown::Bullet::Task { done, .. } = bullet {
-                            prefix.push_str(if *done { " [x]" } else { " [ ]" });
-                        }
-                        widget::container(
-                            iced::widget::row![
-                                marker,
-                                selection::wrap(
-                                    renderer.items(items.iter(), nested),
-                                    selection::Kind::ListItem(prefix)
-                                )
-                            ]
-                            .spacing(settings.spacing.0),
-                        )
-                        .padding(iced::Padding::ZERO.bottom(settings.spacing.0 * 0.75))
-                        .into()
-                    },
-                );
+                let estimate = self
+                    .document
+                    .stats(&path[self.root_path..])
+                    .estimate(nested)
+                    + settings.spacing.0 * 0.75;
+                let mut descriptor =
+                    virtualized::Row::shared(key, revision, estimate, &build, index);
                 descriptor.descendants = descendants;
                 descriptor.anchor = true;
                 descriptor
@@ -888,74 +875,89 @@ impl Renderer {
             style
         };
         let last_row = rows.len();
+        let build_row: virtualized::Shared<'static, Message> = {
+            let parent = self.clone();
+            let style = style.clone();
+            let alignments = alignments.clone();
+            let widths = widths.clone();
+            std::rc::Rc::new(move |row, _revision| {
+                let renderer = parent.child(row as u32);
+                let has_divider = row < last_row;
+                let row_estimate = renderer.stats().estimate(settings) + settings.spacing.0;
+                let build_cell: virtualized::Shared<'static, Message> = {
+                    let row_renderer = renderer.clone();
+                    let alignments = alignments.clone();
+                    let widths = widths.clone();
+                    std::rc::Rc::new(move |column, _revision| {
+                        let cell_renderer = row_renderer.child(column as u32);
+                        widths.cell(
+                            column,
+                            widget::container(selection::wrap(
+                                cell_renderer.items_at(settings),
+                                selection::Kind::Cell { row, column },
+                            ))
+                            .width(Length::Fill)
+                            .align_x(alignments[column])
+                            .padding(padding),
+                        )
+                    })
+                };
+                let mut cell_path = renderer.path.clone();
+                cell_path.push(0);
+                let descriptors = (0..alignments.len())
+                    .map(|column| {
+                        use std::hash::{Hash, Hasher};
+                        *cell_path.last_mut().expect("cell index") = column as u32;
+                        let key = selection::logical_identity(&renderer.item, &cell_path);
+                        let descendants = renderer.descendants_at(&cell_path, true);
+                        let mut revision = renderer.node_revision_at(&cell_path, &style);
+                        column.hash(&mut revision);
+                        let mut descriptor = virtualized::Row::shared(
+                            key,
+                            revision.finish(),
+                            widths.width(column),
+                            &build_cell,
+                            column,
+                        );
+                        descriptor.descendants = descendants;
+                        descriptor
+                    })
+                    .collect();
+                let line = virtualized::row(descriptors, row_estimate, Default::default());
+                if has_divider {
+                    widget::column::with_children(vec![line, step::hairline_divider()])
+                        .width(Length::Fill)
+                        .into()
+                } else {
+                    line
+                }
+            })
+        };
+        let mut path = self.path.clone();
+        path.push(0);
         let descriptors = (0..=last_row)
             .map(|row| {
                 use std::hash::{Hash, Hasher};
-                let renderer = self.child(row as u32);
+                *path.last_mut().expect("table row index") = row as u32;
                 let has_divider = row < last_row;
-                let mut revision = renderer.node_revision(&style);
+                let mut revision = self.node_revision_at(&path, &style);
                 has_divider.hash(&mut revision);
                 let revision = revision.finish();
-                let style = style.clone();
-                let key = selection::logical_identity(&self.item, &renderer.path);
-                let descendants = renderer.descendants(false);
-                let row_estimate = renderer.stats().estimate(settings) + settings.spacing.0;
+                let key = selection::logical_identity(&self.item, &path);
+                let descendants = self.descendants_at(&path, false);
+                let row_estimate = self
+                    .document
+                    .stats(&path[self.root_path..])
+                    .estimate(settings)
+                    + settings.spacing.0;
                 let estimate = row_estimate
                     + if has_divider {
                         design::BORDER_WIDTH
                     } else {
                         0.0
                     };
-                let alignments = alignments.clone();
-                let widths = widths.clone();
                 let mut descriptor =
-                    virtualized::Row::new(key, revision, estimate, None, move || {
-                        let descriptors = alignments
-                            .iter()
-                            .enumerate()
-                            .map(|(column, alignment)| {
-                                let renderer = renderer.child(column as u32);
-                                let key =
-                                    selection::logical_identity(&renderer.item, &renderer.path);
-                                let alignment = *alignment;
-                                let prose_document::Node::Items(_items) = renderer.node() else {
-                                    unreachable!("cell path")
-                                };
-                                let descendants = renderer.descendants(true);
-                                let mut revision = renderer.node_revision(&style);
-                                column.hash(&mut revision);
-                                let widths = widths.clone();
-                                let mut descriptor = virtualized::Row::new(
-                                    key,
-                                    revision.finish(),
-                                    widths.width(column),
-                                    None,
-                                    move || {
-                                        widths.cell(
-                                            column,
-                                            widget::container(selection::wrap(
-                                                renderer.items_at(settings),
-                                                selection::Kind::Cell { row, column },
-                                            ))
-                                            .width(Length::Fill)
-                                            .align_x(alignment)
-                                            .padding(padding),
-                                        )
-                                    },
-                                );
-                                descriptor.descendants = descendants;
-                                descriptor
-                            })
-                            .collect();
-                        let line = virtualized::row(descriptors, row_estimate, Default::default());
-                        if has_divider {
-                            widget::column::with_children(vec![line, step::hairline_divider()])
-                                .width(Length::Fill)
-                                .into()
-                        } else {
-                            line
-                        }
-                    });
+                    virtualized::Row::shared(key, revision, estimate, &build_row, row);
                 descriptor.descendants = descendants;
                 descriptor.anchor = true;
                 descriptor
@@ -1225,7 +1227,8 @@ pub(super) fn code_text(
     )
 }
 
-fn code_text_with_lines(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn code_text_with_lines(
     text: Arc<str>,
     lines: Option<virtualized::LineRanges>,
     highlight: Option<Highlight>,
@@ -1249,55 +1252,106 @@ fn code_text_with_lines(
     let line_height = iced::widget::text::LineHeight::default()
         .to_absolute(size)
         .0;
-    use std::hash::{Hash, Hasher};
-    let mut revision = crate::fingerprint::hasher();
-    (
-        Arc::as_ptr(&text) as *const u8 as usize,
-        &find,
-        font,
-        size.0.to_bits(),
-    )
-        .hash(&mut revision);
+    // Decouple settled lines' revision from `Arc::as_ptr(&text)` so appending
+    // new lines to a growing >2 KiB code block keeps already-visible settled
+    // lines' retained widgets and shaped paragraphs intact. Include the
+    // logical block identity/start/owner so reparenting or Find owner changes
+    // invalidate cached lines.
+    let base_revision = {
+        use std::hash::{Hash, Hasher};
+        let mut revision = crate::fingerprint::hasher();
+        (
+            target,
+            &find,
+            font,
+            size.0.to_bits(),
+            logical
+                .as_ref()
+                .map(|logical| (logical.identity, logical.start, logical.owner())),
+        )
+            .hash(&mut revision);
+        revision.finish()
+    };
     let line_source = logical
         .as_ref()
         .map(|logical| (logical.identity, logical.start));
     virtualized::lines(
+        text.clone(),
         ranges,
-        revision.finish(),
+        base_revision,
         line_height,
         line_source,
-        move |range| {
-            let logical = logical.clone().map(|mut logical| {
-                logical.start += range.start;
-                logical.block = Some(text.clone());
-                logical
-            });
-            // Keep the real LF/CRLF bytes even for blank physical lines.
-            // A spacer cannot represent their caret or selection endpoints.
-            if matches!(&text[range.clone()], "\n" | "\r\n") {
-                return cosmic::widget::container(leaf_text(
-                    vec![Span::new(text[range].to_owned())].into(),
+        move |range, live_text| {
+            let block_source = selectable_prose::BlockSource::from_shared(live_text);
+            if range.len() > 2048 {
+                let logical = logical.clone().map(|mut logical| {
+                    logical.start += range.start;
+                    logical.block = Some(block_source);
+                    logical
+                });
+                return code_line(
+                    text.clone(),
+                    highlight.clone(),
+                    range,
                     size,
                     font,
                     target,
-                    find.map(|_| ""),
+                    find,
                     logical,
-                ))
-                .height(line_height)
-                .into();
+                    flow_cache.clone(),
+                    reader_source.clone(),
+                );
             }
-            code_line(
-                text.clone(),
-                highlight.clone(),
-                range,
-                size,
-                font,
-                target,
-                find,
-                logical,
-                flow_cache.clone(),
-                reader_source.clone(),
-            )
+            let line_revision = {
+                use std::hash::{Hash, Hasher};
+                let mut rev = crate::fingerprint::hasher();
+                (base_revision, range.start).hash(&mut rev);
+                match &highlight {
+                    Some(highlight) => highlight
+                        .line_fingerprint(&text, range.clone())
+                        .hash(&mut rev),
+                    None => (false, &text[range.clone()]).hash(&mut rev),
+                }
+                rev.finish()
+            };
+            let text = text.clone();
+            let highlight = highlight.clone();
+            let logical = logical.clone();
+            let flow_cache = flow_cache.clone();
+            let reader_source = reader_source.clone();
+            retained::kept(line_revision, move || {
+                let logical = logical.clone().map(|mut logical| {
+                    logical.start += range.start;
+                    logical.block = Some(block_source.clone());
+                    logical
+                });
+                // Keep the real LF/CRLF bytes even for blank physical lines.
+                // A spacer cannot represent their caret or selection endpoints.
+                if matches!(&text[range.clone()], "\n" | "\r\n") {
+                    return cosmic::widget::container(leaf_text(
+                        vec![Span::new(text[range.clone()].to_owned())].into(),
+                        size,
+                        font,
+                        target,
+                        find.map(|_| ""),
+                        logical,
+                    ))
+                    .height(line_height)
+                    .into();
+                }
+                code_line(
+                    text.clone(),
+                    highlight.clone(),
+                    range.clone(),
+                    size,
+                    font,
+                    target,
+                    find,
+                    logical,
+                    flow_cache.clone(),
+                    reader_source.clone(),
+                )
+            })
         },
     )
 }
@@ -3179,6 +3233,101 @@ mod tests {
         assert!(
             bounds_n.x < 1.0 && (bounds_n.width - expected_clamped).abs() <= 2.0,
             "Find bounds on over-wide formula should span whole box from x=0: {bounds_n:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_large_code_block_reuses_settled_lines_without_reshaping() {
+        use iced::advanced::{layout, widget::Tree};
+        let renderer = crate::app::tests::headless_renderer();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let theme = crate::settings::SyntaxTheme::Mocha;
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 400.0));
+        let mut source = String::new();
+        for i in 0..120 {
+            source.push_str(&format!("let line_{i:03} = {i}usize;\n"));
+        }
+        assert!(source.len() > CodeBlock::PARAGRAPH);
+
+        let build = |code: &str, theme: crate::settings::SyntaxTheme, owner: &str| {
+            let text: Arc<str> = Arc::from(code);
+            let weak = Arc::downgrade(&text);
+            let lines = virtualized::LineRanges::new(code);
+            let highlight = CodeBlock::new(Some("rust"), code, theme)
+                .highlight(true)
+                .clone();
+            let element = code_text_with_lines(
+                text,
+                Some(lines),
+                Some(highlight),
+                iced::Pixels(14.0),
+                CodeBlock::FONT,
+                target,
+                None,
+                Some(selectable_prose::Logical::new(77, 0).of(owner)),
+                None,
+                None,
+            );
+            (element, weak)
+        };
+
+        let (mut first, first_weak) = build(&source, theme, "item-a");
+        let mut tree = Tree::new(&first);
+        let _ = first.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let shapes_after_first = selectable_prose::SHAPES.with(std::cell::Cell::get);
+
+        // Append two new lines (brand-new Arc<str> and Highlight): settled
+        // visible lines must keep their retained layouts, must not reshape,
+        // and must release the stale historical `Arc<str>` snapshot.
+        source.push_str("let line_080 = 80usize;\nlet line_081 = 81usize;\n");
+        let (mut second, _) = build(&source, theme, "item-a");
+        second.as_widget_mut().diff(&mut tree);
+        let _ = second.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        drop(first);
+        assert!(
+            first_weak.upgrade().is_none(),
+            "retained settled lines must not pin stale historical Arc<str> prefixes"
+        );
+        let shapes_on_append =
+            selectable_prose::SHAPES.with(std::cell::Cell::get) - shapes_after_first;
+        assert_eq!(
+            shapes_on_append, 2,
+            "appending 2 lines must shape only the 2 new lines (shaped {shapes_on_append})"
+        );
+
+        // Changing the syntax theme must invalidate and reshape mounted lines.
+        let before_retheme = selectable_prose::SHAPES.with(std::cell::Cell::get);
+        let (mut rethemed, _) = build(&source, crate::settings::SyntaxTheme::Ocean, "item-a");
+        rethemed.as_widget_mut().diff(&mut tree);
+        let _ = rethemed
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let shapes_on_retheme =
+            selectable_prose::SHAPES.with(std::cell::Cell::get) - before_retheme;
+        assert!(
+            shapes_on_retheme > 5,
+            "changing syntax theme must reshape mounted code lines (shaped {shapes_on_retheme})"
+        );
+
+        // Changing logical owner updates base_revision (distinct owner hashes)
+        // while Selectable still reuses already-shaped glyph buffers for identical text.
+        assert_ne!(
+            selectable_prose::Logical::new(77, 0).of("item-a").owner(),
+            selectable_prose::Logical::new(77, 0).of("item-b").owner(),
+        );
+        let before_owner = selectable_prose::SHAPES.with(std::cell::Cell::get);
+        let (mut reowned, _) = build(&source, crate::settings::SyntaxTheme::Ocean, "item-b");
+        reowned.as_widget_mut().diff(&mut tree);
+        let _ = reowned
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let shapes_on_owner = selectable_prose::SHAPES.with(std::cell::Cell::get) - before_owner;
+        assert_eq!(
+            shapes_on_owner, 0,
+            "changing only logical owner should keep shaped glyph buffers intact (shaped {shapes_on_owner})"
         );
     }
 }

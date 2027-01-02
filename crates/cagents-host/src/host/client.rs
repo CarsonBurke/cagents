@@ -17,8 +17,8 @@ use crate::{
         ClientEnvelope, ClientRequest, DAEMON_DRAINING, FrameCodec, FrameError, LIST_PAGE_BYTES,
         MAX_CLIENT_FRAME_BYTES, MAX_FRAME_BYTES, MAX_INPUT_BYTES, MAX_RESUME_TERMINALS,
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION,
-        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
-        ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
+        ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation, ShutdownOutcome,
+        TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
         any_version::{First, read_first},
         capabilities::{Capabilities, Capability, Hello, Trailer},
@@ -62,6 +62,8 @@ mod terminal_recovery;
 mod terminal_retained_close;
 mod worktree_creation;
 
+#[cfg(test)]
+use crate::terminal_ipc::ServerEnvelope;
 #[cfg(test)]
 mod automation_authority_tests;
 #[cfg(test)]
@@ -463,13 +465,17 @@ fn record_peer(
         requires_session_authority = false;
     }
     let pid = peer.map(|peer| peer.pid);
-    let confinement = peer.map(|peer| crate::daemon::socket_peer_confinement(reader, peer));
+    // Only hosted sessions (`requires_session_authority`) ever consult
+    // `peer_unconfined` (for provider-sandbox escalation checks). Skipping
+    // Linux `/proc` confinement inspection for normal CLI and UI connections
+    // avoids ~45-50 syscalls per handshake while staying fail-closed (`false`).
+    let confinement = peer
+        .filter(|_| requires_session_authority)
+        .map(|peer| crate::daemon::socket_peer_confinement(reader, peer));
     let unconfined = match confinement {
         Some(crate::daemon::Confinement::Unconfined) => true,
         Some(crate::daemon::Confinement::Confined(reason)) => {
-            if requires_session_authority {
-                tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
-            }
+            tracing::debug!(client_id, pid, ?reason, "peer classified as confined");
             false
         }
         None => false,
@@ -762,7 +768,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                     turn: host.turn(),
                 }
             });
-            let proof = current_proof(&host);
+            let proof = host.proof_arc();
             if let Some(expected) = expected_host.as_ref()
                 && let Err(error) = validate_proof(Some(expected), &proof)
             {
@@ -790,7 +796,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 }
             };
             let response = ServerResponse::Connected {
-                proof: proof.clone(),
+                proof: (*proof).clone(),
                 resumed,
             };
             if delivery
@@ -812,12 +818,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 delivery.knows_last_word();
             }
             for message in replay {
-                let message = ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: None,
-                    proof: proof.clone(),
-                    message,
-                };
+                let message = super::delivery::Outbound::broadcast(&proof, message);
                 let queued = match &hold {
                     Some(hold) => hold.push(message),
                     None => delivery.push(message),
@@ -963,7 +964,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                         continue;
                     }
                 };
-                let proof = current_proof(&host);
+                let proof = host.proof_arc();
                 let response = match response {
                     crate::terminal_ipc::PreparedResponse::Decoded(
                         ServerResponse::ChatListed { sessions },
@@ -1030,12 +1031,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                     break;
                 }
                 for message in extras {
-                    let message = ServerEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id: None,
-                        proof: proof.clone(),
-                        message,
-                    };
+                    let message = super::delivery::Outbound::broadcast(&proof, message);
                     let queued = match &hold {
                         Some(hold) => hold.push(message),
                         None => delivery.push(message),
@@ -2992,7 +2988,7 @@ fn current_proof(host: &SharedHost) -> HostSessionProof {
 
 fn push_response(
     delivery: &Arc<DeliveryQueue>,
-    proof: &HostSessionProof,
+    proof: &Arc<HostSessionProof>,
     request_id: u64,
     response: impl Into<crate::terminal_ipc::PreparedResponse>,
 ) -> Result<(), ()> {
@@ -3012,12 +3008,11 @@ fn push_error(
     error: ProtocolError,
 ) -> Result<(), ()> {
     delivery
-        .push(ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: Some(request_id),
-            proof: current_proof(host),
-            message: ServerMessage::Error(error),
-        })
+        .push(super::delivery::Outbound::error(
+            &host.proof_arc(),
+            request_id,
+            error,
+        ))
         .map_err(|_| ())
 }
 
@@ -3044,9 +3039,7 @@ fn answer_later(
             let _in_hand = in_hand;
             let _peer_request = peer_request;
             let _ = match unanswered.settle() {
-                Ok(response) => {
-                    push_response(&delivery, &current_proof(&host), request_id, response)
-                }
+                Ok(response) => push_response(&delivery, &host.proof_arc(), request_id, response),
                 Err(error) => push_error(&delivery, &host, request_id, error),
             };
         }

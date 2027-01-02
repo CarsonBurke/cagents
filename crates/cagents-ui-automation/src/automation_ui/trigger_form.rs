@@ -154,7 +154,9 @@ impl TriggerForm {
                 if selected.enabled {
                     // Adding it is all it takes; the page says it of one
                     // that is off.
-                    form = form.push(crate::design::caption(super::triggers::RUNS_COMMAND));
+                    form = form.push(crate::design::caption(super::triggers::runs_command(
+                        super::devices_row::host(),
+                    )));
                 }
                 form = form
                     .push(typed(

@@ -114,10 +114,7 @@ fn change(
     context: &ServiceRequestContext,
     apply: impl FnOnce(&mut Definition) -> Result<(TriggerId, &'static str), AppError>,
 ) -> Result<CommandOutput, AppError> {
-    person_only(
-        context,
-        "An inherited agent capability cannot change what starts a bot",
-    )?;
+    person_only(context, "An agent can't change what starts a bot")?;
     let mut client = context.connect()?;
     let before = saved(&mut client, id, context)?;
     let mut definition = before.definition;

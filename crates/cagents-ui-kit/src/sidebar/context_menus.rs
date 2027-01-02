@@ -212,8 +212,8 @@ pub(super) fn project_menu_commands(
     if git {
         commands.push(("New worktree".to_owned(), None, ProjectCommand::NewWorktree));
     }
-    // A bot is this computer's, whose projects it works in.
-    if worktree_id.is_none() && menus.device.is_none() {
+    // Like the project, it is on the computer this window works with.
+    if worktree_id.is_none() {
         commands.push(("New bot".to_owned(), None, ProjectCommand::NewBot));
     }
     commands.push(("Copy path".into(), None, ProjectCommand::CopyPath));
