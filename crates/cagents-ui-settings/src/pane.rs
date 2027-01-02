@@ -748,7 +748,7 @@ fn trusted_projects_setting<'a>(
             &chosen,
         )
         .filled()
-        .enabled(enabled)
+        .waiting(!enabled)
         .placeholder("None")
         .search("Find a project")
         .view(state)
@@ -759,13 +759,10 @@ fn trusted_projects_setting<'a>(
         let rows = unanswered
             .iter()
             .map(|answer| project_answer(answer, &answer.name, enabled));
-        interaction::region_focus_fallback(
-            widget::column::with_children(rows)
-                .spacing(space::S)
-                .width(Length::Fill),
-            interaction::Watch::Leaving,
-            ui_controls::multi_select::trigger_id("settings.trusted_projects"),
-        )
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .width(Length::Fill)
+            .into()
     });
 
     let (control, stacked): (Element<'a, Action>, bool) = match (picker, unanswered_rows) {
@@ -782,6 +779,11 @@ fn trusted_projects_setting<'a>(
     };
 
     let setting = setting_field("Trusted projects", detail, control)
+        // An answer takes its project's row, and the last one moves the picker
+        // beside the name.
+        .hands_keyboard_to(ui_controls::multi_select::trigger_id(
+            "settings.trusted_projects",
+        ))
         .keywords("trust project_trust")
         .keywords(keywords);
     Some(if stacked { setting.stacked() } else { setting })
@@ -6015,6 +6017,96 @@ mod keyboard_table_tests {
             keyboard_after(&mut tree, &mut page(&default), None),
             [Some(add_shortcut_button(field))]
         );
+    }
+
+    /// A project that is answered for leaves the rows with both answers for
+    /// the picker, which the keyboard goes on from once no row is left, on
+    /// either computer.
+    #[test]
+    fn the_last_project_answered_for_hands_the_keyboard_to_the_picker() {
+        use iced::advanced::widget::operation::focusable;
+        let projects = |answers: [Option<bool>; 2]| {
+            ["kept", "new"]
+                .into_iter()
+                .zip(answers)
+                .map(|(name, trusted)| ProjectAnswer {
+                    project: format!("/work/{name}"),
+                    name: name.into(),
+                    trusted,
+                    off_with: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        static CLOSED: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let here = |answers| {
+            settings_group(
+                "Trust",
+                "",
+                Trust::Here(projects(answers)).settings(&draft, &CLOSED),
+            )
+            .view("Projects", "")
+            .unwrap()
+        };
+        let there = |answers| {
+            device_trust(DeviceAnswers::Known {
+                automatic: true,
+                projects: projects(answers),
+                saving: false,
+                automatic_error: None,
+                projects_error: None,
+            })
+            .view("Projects", "")
+            .unwrap()
+        };
+        let picker = ui_controls::multi_select::trigger_id("settings.trusted_projects");
+        for page in [
+            &here as &dyn Fn([Option<bool>; 2]) -> Element<'static, Action>,
+            &there,
+        ] {
+            // The picker is there already, or the answer brings it.
+            for before in [[Some(true), None], [None, None]] {
+                let mut shown = page(before);
+                let mut tree = iced::advanced::widget::Tree::new(shown.as_widget());
+                // Its first button, which has no Id of its own.
+                let renderer = ui_controls::accessibility_probe::headless_renderer();
+                let node = shown.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &iced::advanced::layout::Limits::new(
+                        iced::Size::ZERO,
+                        iced::Size::new(900.0, 4000.0),
+                    ),
+                );
+                // The master switch and the picker come first.
+                let stops = if before[0].is_some() { 3 } else { 2 };
+                for _ in 0..stops {
+                    let mut next: Box<dyn iced::advanced::widget::Operation> =
+                        Box::new(focusable::focus_next::<()>());
+                    loop {
+                        shown.as_widget_mut().operate(
+                            &mut tree,
+                            iced::advanced::Layout::new(&node),
+                            &renderer,
+                            next.as_mut(),
+                        );
+                        match next.finish() {
+                            iced::advanced::widget::operation::Outcome::Chain(then) => next = then,
+                            _ => break,
+                        }
+                    }
+                }
+                let on = keyboard_after(&mut tree, &mut shown, None);
+                assert_eq!(on.len(), 1);
+                assert_ne!(on, [Some(picker.clone())], "on Trust");
+                assert_eq!(
+                    keyboard_after(&mut tree, &mut page([Some(true), Some(true)]), None),
+                    [Some(picker.clone())],
+                    "{before:?}"
+                );
+            }
+        }
     }
 
     /// What `page` says to a screen reader by itself, drawn over what `tree`

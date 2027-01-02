@@ -371,6 +371,121 @@ fn answers_are_read_when_someone_looks_at_them() {
     assert_eq!(asked(&app), Some(&Request::Read));
 }
 
+/// Sends the picker of trusted projects `event`, as the pane draws it.
+fn on_picker(app: &mut Cagents, event: iced::Event) {
+    use crate::ui_controls::{Chosen, MultiOption, multi_select};
+    use iced::{
+        advanced::{clipboard, mouse},
+        runtime::{UserInterface, user_interface::Cache},
+    };
+    let (_, projects, saving) = switches(app).unwrap();
+    let options = projects
+        .iter()
+        .map(|(project, _)| MultiOption::new(project.clone(), "example"))
+        .collect();
+    let chosen = Chosen::These(
+        projects
+            .into_iter()
+            .filter_map(|(project, trusted)| (trusted == Some(true)).then_some(project))
+            .collect(),
+    );
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        multi_select(
+            "settings.trusted_projects",
+            "Trusted projects",
+            options,
+            &chosen,
+        )
+        .waiting(saving)
+        .view(&app.settings_ui.trusted_projects),
+        iced::Size::new(600.0, 600.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let mut actions = Vec::new();
+    let _ = ui.update(
+        &[
+            iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
+            event,
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(iced::Point::new(10.0, 10.0)),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut actions,
+    );
+    drop(ui);
+    for action in actions {
+        drop(app.update(Message::SettingsTrustedProjects(action)));
+    }
+}
+
+fn press_picker(app: &mut Cagents) {
+    on_picker(
+        app,
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+    );
+}
+
+fn enter_in_picker(app: &mut Cagents) {
+    let key = iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter);
+    on_picker(
+        app,
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }),
+    );
+}
+
+#[test]
+fn the_picker_stays_open_for_the_next_change_unless_one_fails() {
+    let (mut app, _directory) = device_window();
+    answer(&mut app, answers(true, true));
+    press_picker(&mut app);
+    let open = |app: &Cagents| app.settings_ui.trusted_projects.is_open();
+    assert!(open(&app));
+
+    for trusted in [false, true] {
+        enter_in_picker(&mut app);
+        let request = Request::SetProject {
+            project: SAME.into(),
+            trusted,
+        };
+        assert_eq!(asked(&app), Some(&request));
+        assert!(open(&app), "while the device saves it");
+        enter_in_picker(&mut app);
+        assert_eq!(asked(&app), Some(&request), "one change at a time");
+        answer(&mut app, answers(true, trusted));
+        assert!(asked(&app).is_none());
+        assert!(open(&app), "for another");
+    }
+
+    // What went wrong is said where the open list is.
+    enter_in_picker(&mut app);
+    answer(&mut app, Err(Unanswered::Refused("no space".into())));
+    assert!(error(&app).is_some());
+    assert!(!open(&app));
+
+    // Nor does it come back open with the device.
+    press_picker(&mut app);
+    assert!(open(&app));
+    out_of_reach(&mut app, true);
+    out_of_reach(&mut app, false);
+    answer(&mut app, answers(true, true));
+    assert!(!open(&app));
+}
+
 const UNCONFIRMED: &str = "amd didn’t confirm this change. It may or may not have been saved.";
 
 #[test]

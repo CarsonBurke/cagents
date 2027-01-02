@@ -163,6 +163,8 @@ struct Offer<K> {
     id: Cow<'static, str>,
     every: Option<(String, Option<Icon>)>,
     options: Vec<MultiOption<K>>,
+    /// See [`MultiSelect::waiting`].
+    waiting: bool,
 }
 
 /// A row that a search leaves, and the part of its name it found.
@@ -546,6 +548,17 @@ impl<K: Clone + Eq> MultiSelectState<K> {
         let Some(open) = &mut self.open else {
             return (Changed::No, iced::Task::none());
         };
+        // A click on a row takes the keyboard from the search. What it found
+        // stays, selected, so the next words typed take its place.
+        let keyboard = if open.searched {
+            iced::widget::operation::focus(offer.search())
+                .chain(iced::widget::operation::select_all(offer.search()))
+        } else {
+            interaction::leave_keyboard_on(offer.trigger())
+        };
+        if offer.waiting {
+            return (Changed::No, keyboard);
+        }
         let found = offer.find(&open.query);
         if let Some(row) = found
             .iter()
@@ -571,15 +584,7 @@ impl<K: Clone + Eq> MultiSelectState<K> {
                 Changed::Chosen
             }
         };
-        // A click on a row takes the keyboard from the search. What it found
-        // stays, selected, so the next words typed take its place.
-        let task = if open.searched {
-            iced::widget::operation::focus(offer.search())
-                .chain(iced::widget::operation::select_all(offer.search()))
-        } else {
-            interaction::leave_keyboard_on(offer.trigger())
-        };
-        (changed, task)
+        (changed, keyboard)
     }
 }
 
@@ -685,6 +690,7 @@ pub fn multi_select<'a, K: Clone>(
             id: id.into(),
             every: None,
             options,
+            waiting: false,
         },
         name: name.into(),
         chosen: chosen.clone(),
@@ -738,6 +744,15 @@ where
         self
     }
 
+    /// Whether the last change waits for an answer, as one that another
+    /// computer saves does. Nothing is chosen until it's there. The list
+    /// doesn't open meanwhile, but one that is open stays, and the keyboard
+    /// and the search in it, so that several can be changed in one go.
+    pub fn waiting(mut self, waiting: bool) -> Self {
+        self.offer.waiting = waiting;
+        self
+    }
+
     /// Draws the resting trigger on the shared lifted control surface, as
     /// [`Select`](super::Select) does, so multi-selects and single-choice
     /// selects in the same Settings group share one silhouette.
@@ -758,6 +773,7 @@ where
             enabled,
             filled,
         } = self;
+        let enabled = enabled && (!offer.waiting || state.is_open());
         let offer = Arc::new(offer);
         let trigger = value(
             &offer,
@@ -868,7 +884,9 @@ where
             bottom: 0.0,
             left: TRIGGER_PAD_LEFT,
         })
-        .on_press_maybe(offers.then(|| MultiSelectAction(Act::Toggle(offer.clone()))));
+        .on_press_maybe(offers.then(|| MultiSelectAction(Act::Toggle(offer.clone()))))
+        // Until the answer is there and it can be pressed again.
+        .focus_stop(offer.waiting);
     widget::row::with_children([
         widget::container(interaction::expanded(trigger, open))
             .class(design::transparent())
@@ -1041,6 +1059,7 @@ where
                 .matching(found.matching.clone())
                 .highlighted(highlighted == Some(index))
                 .id(offer.row(found.option))
+                .waits(offer.waiting)
                 .on_press(MultiSelectAction(Act::Pick(place.clone(), offer.clone())));
             if let Some(kept) = kept {
                 row = row.accessible_description(kept);

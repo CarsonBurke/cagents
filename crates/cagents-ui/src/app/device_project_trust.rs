@@ -57,7 +57,20 @@ impl Cagents {
             return Task::none();
         };
         match action {
-            Action::Answered { number, result } => state.answered(number, result),
+            Action::Answered { number, result } => {
+                let task = state.answered(number, result);
+                let picker = &mut self.settings_ui.trusted_projects;
+                if state.failed.is_none() || !picker.is_open() {
+                    return task;
+                }
+                // What went wrong is said under the picker, where its open
+                // list would cover it.
+                picker.close();
+                let keyboard = crate::ui_controls::return_focus(
+                    crate::ui_controls::multi_select::trigger_id("settings.trusted_projects"),
+                );
+                Task::batch([task, keyboard.map(cosmic::Action::App)])
+            }
             Action::Retry => state.retry(),
         }
     }
@@ -71,10 +84,15 @@ impl Cagents {
             && self.settings_visible()
             || self.project_page.project().is_some() && self.settings_pane_visible();
         let out_of_reach = self.daemon_out_of_reach();
-        match &mut self.settings_ui.device_trust {
-            Some(state) => state.settle(visible, out_of_reach),
-            None => Task::none(),
+        let Some(state) = &mut self.settings_ui.device_trust else {
+            return Task::none();
+        };
+        let task = state.settle(visible, out_of_reach);
+        // The picker goes with the answers, and isn't to come back open.
+        if !matches!(state.shown, Shown::Known(_)) {
+            self.settings_ui.trusted_projects.close();
         }
+        task
     }
 
     /// Answers whether chats trust projects nobody answered for. `None` when

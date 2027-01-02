@@ -3354,69 +3354,34 @@ impl Cagents {
             Message::SettingsTrustedProjects(action) => {
                 self.settings_ui.font_picker.close();
                 self.settings_ui.composer_status_bar.close();
-                let (remote, saving, before) = match self.project_trust() {
-                    cagents_ui_settings::Trust::Here(answers) => (
-                        false,
-                        false,
-                        answers
-                            .into_iter()
-                            .filter(|answer| answer.trusted == Some(true))
-                            .map(|answer| answer.project)
-                            .collect::<Vec<_>>(),
-                    ),
-                    cagents_ui_settings::Trust::Device {
+                let answers = match self.project_trust() {
+                    cagents_ui_settings::Trust::Here(answers)
+                    | cagents_ui_settings::Trust::Device {
                         answers:
                             cagents_ui_settings::DeviceAnswers::Known {
-                                projects: answers,
-                                saving,
-                                ..
+                                projects: answers, ..
                             },
                         ..
-                    } => (
-                        true,
-                        saving,
-                        answers
-                            .into_iter()
-                            .filter(|answer| answer.trusted == Some(true))
-                            .map(|answer| answer.project)
-                            .collect::<Vec<_>>(),
-                    ),
+                    } => answers,
                     _ => {
                         self.settings_ui.trusted_projects.close();
                         return Task::none();
                     }
                 };
-                if saving {
-                    if action.is_close() {
-                        self.settings_ui.trusted_projects.close();
-                    }
-                    return Task::none();
-                }
+                let before: Vec<String> = answers
+                    .into_iter()
+                    .filter(|answer| answer.trusted == Some(true))
+                    .map(|answer| answer.project)
+                    .collect();
                 let mut chosen = crate::ui_controls::Chosen::These(before.clone());
                 let (changed, focus_task) = self
                     .settings_ui
                     .trusted_projects
                     .update(action, &mut chosen);
-                let mut tasks: Vec<Task<Message>> = Vec::new();
+                let mut tasks: Vec<Task<Message>> = vec![focus_task];
                 if changed == crate::ui_controls::Changed::Chosen
                     && let crate::ui_controls::Chosen::These(after) = chosen
                 {
-                    if remote {
-                        // A remote toggle disables the control while saving;
-                        // close the popup so it doesn't snap back open later
-                        // or try to focus a vanished search field.
-                        self.settings_ui.trusted_projects.close();
-                        tasks.push(
-                            crate::ui_controls::return_focus(
-                                crate::ui_controls::multi_select::trigger_id(
-                                    "settings.trusted_projects",
-                                ),
-                            )
-                            .map(cosmic::Action::App),
-                        );
-                    } else {
-                        tasks.push(focus_task);
-                    }
                     for project in &after {
                         if !before.contains(project) {
                             tasks.push(self.trust_project(project.clone(), true));
@@ -3427,8 +3392,6 @@ impl Cagents {
                             tasks.push(self.trust_project(project.clone(), false));
                         }
                     }
-                } else {
-                    tasks.push(focus_task);
                 }
                 Task::batch(tasks)
             }
