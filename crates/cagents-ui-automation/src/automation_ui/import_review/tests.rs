@@ -28,6 +28,7 @@ fn file(changes: &[Value]) -> Vec<Found> {
         .unwrap()
         .into_iter()
         .map(|shared| Found {
+            pictures: Default::default(),
             shared,
             command: SavedCommand::Missing,
         })
@@ -53,22 +54,12 @@ fn web() -> Vec<Place> {
     vec![place("docs", &[]), place("site", &["github.com/acme/web"])]
 }
 
-/// The ID and definition of a step that adds a bot, which is all a step may
-/// ask for.
+/// The ID and definition of a step that adds a bot.
 fn adds(step: Option<Step>) -> (Uuid, Definition) {
-    let Some(Step::Save { id, request }) = step else {
+    let Some(Step::Save { id, definition, .. }) = step else {
         panic!("{step:?} adds no bot");
     };
-    match *request {
-        Request::Create {
-            id: Some(made),
-            definition,
-        } => {
-            assert_eq!(id, made);
-            (id, definition)
-        }
-        other => panic!("{other:?} adds no bot"),
-    }
+    (id, *definition)
 }
 
 fn refused(why: &str) -> Result<(), Unsaved> {
@@ -287,6 +278,39 @@ fn the_page_shows_all_a_hostile_bot_would_run_and_may_do() {
     );
     review.update(Message::Instructions(0));
     assert!(texts(&review, 900.0).contains(&"Tidy.\\u{2066} Then more.".to_owned()));
+}
+
+/// What a file says of its images is for the person to see before the bot is
+/// added, and they are the page's until then.
+#[test]
+fn a_bots_images_show_with_its_instructions_and_are_kept_with_it() {
+    let png = "iVBORw0KGgoAAAA=";
+    let bots = file(&[json!({
+        "instructions": "Like [Image 8], not [Image 3].",
+        "images": [
+            {"number": 3, "name": "old.png", "data": png},
+            {"number": 8, "name": "new.png", "data": png},
+        ],
+    })]);
+    let mut review = ImportReview::new(bots, web(), &[]);
+    assert!(texts(&review, 700.0).contains(&"With 2 images".to_owned()));
+    review.update(Message::Instructions(0));
+    let drawn = texts(&review, 700.0);
+    for said in ["Like [Image 1], not [Image 2].", "Image 1", "Image 2"] {
+        assert!(drawn.contains(&said.to_owned()), "{said}: {drawn:?}");
+    }
+    let opened = review.update(Message::OpenImage(0, 1));
+    assert!(matches!(opened, Some(Step::OpenImages { images, at: 1 }) if images.len() == 2));
+    let Some(Step::Save {
+        definition, shared, ..
+    }) = review.update(Message::Import)
+    else {
+        panic!("it has a project")
+    };
+    // Named as it was in the file until this computer keeps its images.
+    assert_eq!(definition.prompt, "Like [Image 8], not [Image 3].");
+    assert_eq!(definition.bot.images, None);
+    assert_eq!(shared.images.len(), 2);
 }
 
 #[test]

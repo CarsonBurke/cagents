@@ -109,6 +109,9 @@ impl ControlClient {
             {
                 return Err(service_too_old("combine these triggers on one bot"));
             }
+            if !self.supports(Capability::BotImages) && has_images(&operation) {
+                return Err(service_too_old(KEEP_IMAGES));
+            }
             let request = self.for_device_with(
                 ClientRequest::Automation {
                     authority,
@@ -137,6 +140,9 @@ impl ControlClient {
                     expected: "named automation reply",
                     actual: "no negotiated capability",
                 });
+        }
+        if has_images(&operation) {
+            return Err(service_too_old(KEEP_IMAGES));
         }
         if let Some(feature) = baseline_lacks(&operation) {
             return Err(service_too_old(&format!("use {feature}")));
@@ -308,6 +314,19 @@ fn service_too_old(to: &str) -> ControlError {
             "The running background service is too old to {to}. Update cagents there first."
         ),
         retryable: false,
+    }
+}
+
+const KEEP_IMAGES: &str = "keep the images in a bot's instructions";
+
+/// Whether `operation` says anything of the images in a bot's instructions,
+/// which a daemon without [`Capability::BotImages`] would save the bot without.
+fn has_images(operation: &Request) -> bool {
+    match operation {
+        Request::Create { definition, .. }
+        | Request::Edit { definition, .. }
+        | Request::Propose { definition, .. } => definition.bot.images.is_some(),
+        _ => false,
     }
 }
 
@@ -656,6 +675,7 @@ mod tests {
                     id,
                     revision: 1,
                     approved: false,
+                    shown_images: false,
                 },
             );
         peer.join().unwrap();

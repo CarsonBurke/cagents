@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub(in crate::control) mod devices;
 mod facts;
+mod images;
 mod named;
 mod proposals;
 mod share;
@@ -26,7 +27,7 @@ pub(super) fn execute_with_context(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut bots = named::Bots::new(context);
-    let command = match command {
+    let mut command = match command {
         AutomationCommand::Proposals { id: None } => return proposals::list(context),
         AutomationCommand::Proposals { id: Some(id) } => return proposals::show(id, context),
         AutomationCommand::Approve { id, revision } => {
@@ -110,6 +111,12 @@ pub(super) fn execute_with_context(
         | AutomationCommand::Audit { limit, .. } => *limit,
         _ => None,
     };
+    let images = match &mut command {
+        AutomationCommand::Propose { images, .. }
+        | AutomationCommand::Create { images, .. }
+        | AutomationCommand::Edit { images, .. } => std::mem::take(images),
+        _ => Vec::new(),
+    };
     // Saved as it is, a bot is read first for the definition to send.
     let unchanged = match &command {
         AutomationCommand::Edit {
@@ -119,7 +126,7 @@ pub(super) fn execute_with_context(
         } => Some(*revision),
         _ => None,
     };
-    let (name, request) = request(command, &mut |bot| bots.id(bot))?;
+    let (name, mut request) = request(command, &mut |bot| bots.id(bot))?;
     let (again, page) = again(&request, limit, &super::format::program());
     let starts = match &request {
         Request::SetEnabled {
@@ -161,7 +168,28 @@ pub(super) fn execute_with_context(
             },
         )?;
     }
+    let images = images::keep(&images)?;
     let mut client = context.connect()?;
+    if unchanged.is_none() && !images.is_empty() {
+        let saved = match &request {
+            Request::Edit { id, definition, .. } if definition.bot.images.is_none() => match client
+                .automation_with_visibility(authority.clone(), Request::Show { id: *id })
+                .map_err(protocol_error)?
+            {
+                Response::Automation(saved) => saved.definition.bot.images,
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Request::Propose { definition, .. }
+        | Request::Create { definition, .. }
+        | Request::Edit { definition, .. } = &mut request
+        {
+            let of = &mut definition.bot.images;
+            of.get_or_insert_with(|| saved.unwrap_or_default())
+                .extend(images.iter().cloned());
+        }
+    }
     let mut reply = match client.automation_with_visibility(authority.clone(), request) {
         Ok(reply) => reply,
         Err(error) => {
@@ -178,12 +206,16 @@ pub(super) fn execute_with_context(
         }
     };
     if let Some(revision) = unchanged {
-        let Response::Automation(saved) = reply else {
+        let Response::Automation(mut saved) = reply else {
             return Err(AppError::new(
                 "protocol",
                 "The background service did not return the saved bot",
             ));
         };
+        if !images.is_empty() {
+            let of = &mut saved.definition.bot.images;
+            of.get_or_insert_default().extend(images);
+        }
         reply = client
             .automation_with_visibility(
                 authority.clone(),
@@ -567,6 +599,13 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         runs.push_str(&indented(&automation.definition.prompt));
         lines.push(runs);
     }
+    lines.extend(
+        automation
+            .definition
+            .images()
+            .iter()
+            .map(|image| format!("{}: {}", image.label(), images::shown(image))),
+    );
     let active: Vec<String> = automation.held().map(|id| id.to_string()).collect();
     match active.as_slice() {
         [] => {}
@@ -1327,7 +1366,7 @@ fn request(
         | AutomationCommand::Decline { .. } => {
             unreachable!("answering requests to schedule work has its own path")
         }
-        AutomationCommand::Create { definition } => (
+        AutomationCommand::Create { definition, .. } => (
             "automation.create",
             Request::Create {
                 id: None,
@@ -1346,6 +1385,7 @@ fn request(
             id,
             revision,
             definition,
+            ..
         } => (
             "automation.edit",
             match definition {
@@ -1551,6 +1591,7 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
             "command",
             "pinned",
             "project_agnostic",
+            "images",
             "extra_triggers",
             "trigger_ids",
             "last_trigger_id",
@@ -2595,6 +2636,27 @@ mod tests {
     }
 
     #[test]
+    fn images_are_named_by_file_and_may_be_several() {
+        let id = Uuid::nil().to_string();
+        for arguments in [
+            vec!["create", "--definition", "bot.json"],
+            vec!["edit", &id, "--revision", "1"],
+            vec!["propose", "--request-id", &id, "--definition", "-"],
+        ] {
+            let images = ["--image", "a.png", "--image", "b.jpg"];
+            let program = vec!["cagents", "bot"];
+            let command = parse(&[program, arguments, images.to_vec()].concat()).unwrap();
+            let (AutomationCommand::Create { images, .. }
+            | AutomationCommand::Edit { images, .. }
+            | AutomationCommand::Propose { images, .. }) = command
+            else {
+                panic!("these take images")
+            };
+            assert_eq!(images, [PathBuf::from("a.png"), PathBuf::from("b.jpg")]);
+        }
+    }
+
+    #[test]
     fn an_edit_must_name_every_field() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), definition_in_help(&["automation", "create"])).unwrap();
@@ -2671,7 +2733,8 @@ mod tests {
             !Request::ResolveProposal {
                 id: id.parse().unwrap(),
                 revision: 1,
-                approved: true
+                approved: true,
+                shown_images: false,
             }
             .allowed_from_hosted_conversation()
         );

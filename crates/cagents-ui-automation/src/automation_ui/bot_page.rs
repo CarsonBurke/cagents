@@ -672,17 +672,17 @@ impl State {
     /// long one is cut short until it is wanted.
     fn instructions<'a>(&'a self, selected: &'a Automation) -> Element<'a, Action> {
         let definition = &selected.definition;
+        let (prompt, pictured) = images::numbered(&definition.prompt, definition.images());
         // An agent may have written them.
-        let shown = crate::hidden_text::reveal(&definition.prompt)
-            .map_or(Cow::Borrowed(definition.prompt.as_str()), Cow::Owned);
+        let shown = crate::hidden_text::reveal(&prompt).unwrap_or(prompt);
         let start = first_part(&shown).map(str::to_owned);
         let folds = start.is_some() && selected.enabled && definition.command.is_none();
         let open = self.instructions_open == Some(selected.id);
         let text = match start.filter(|_| folds && !open) {
-            Some(start) => Cow::Owned(format!("{}…", start.trim_end())),
+            Some(start) => format!("{}…", start.trim_end()),
             None => shown,
         };
-        let mut content = widget::column::with_capacity(2)
+        let mut content = widget::column::with_capacity(3)
             .spacing(space::S)
             .width(Length::Fill)
             .push(
@@ -697,6 +697,7 @@ impl State {
                     .on_press(Action::ToggleInstructions),
             );
         }
+        content = content.push_maybe(images::read_pictures("page", pictured, &self.pictures));
         titled("Instructions", card(vec![content.into()]))
     }
 

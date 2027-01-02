@@ -1806,6 +1806,17 @@ or an issue, or whose instructions name `{{repo}}`, can't run this way. If the
 command is removed or starts asking for something the automation doesn't give it,
 the next run doesn't start, and the automation pauses and says why.
 
+Instructions you write can have images, such as a screenshot of what a page should
+look like or a mockup with your notes on it. Paste or drop one in them, or choose
+**Attach images**. The text shows where each belongs, and the images are beneath it, to
+open or remove. Every run gives the agent the images with the text. cagents keeps its
+own copies on the computer the bot runs on, so you can move or delete the file, as with
+[images in a chat](#image-references-and-local-image-storage). Instructions can have up
+to 32 images, PNG, JPEG, GIF or WebP, of up to 32 MiB each. An agent or model that
+can't be sent images is told where each file is instead. If one is missing when a run
+starts, the run fails and says which. A bot that answers permission prompts can't have
+images, and neither can a saved command.
+
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
 answer it, and later scheduled runs are skipped until then.
@@ -1854,8 +1865,8 @@ one, under a name of its own, and makes nothing until you save.
 To give bots to someone, press **Export** at the top of the bot list and choose a
 file. It writes every bot, or only those shown while you search, up to 100 in a file.
 **Export** in a bot's menu writes that one. The file names your projects and their
-Git remotes, and has the instructions and commands as you wrote them, so read it
-before you share it.
+Git remotes, and has the instructions with their images, and the commands, as you
+wrote them, so read it before you share it.
 
 **Import** beside it reads such a file and shows, for each bot in it, what starts it,
 every command it would run, what its agent may do, and the project it goes in. Clear
@@ -2033,12 +2044,12 @@ keeps the automation on. If the chat's agent stops by itself after a run, the ne
 opens the same chat again. If it can't after five tries, that run fails without
 sending anything, and the one after it starts a new chat.
 
-The chat gets the instructions once. Each later run sends it a short message that
+The chat gets the instructions, and their images, once. Each later run sends it a short message that
 starts a new run of them, with what came with the trigger, which is what you see of
 the message until you choose **Show more**. The instructions go to the chat whole
 again when:
 
-- you changed them; the message says that they replace the earlier ones
+- you changed them or their images; the message says that they replace the earlier ones
 - the agent summarized its conversation to make room, or went back to before it was
   given them
 - the agent was stopped before it did anything with them
@@ -2219,8 +2230,8 @@ you can read. It says what each automation does: its name, project, triggers,
 instructions, first command, agent, model, effort and permissions. It leaves out
 accounts, history and the folders of your computer. The names and Git remotes of
 your projects are in it, with the path of one on a server of your own, and so are
-your instructions and commands as you wrote them, so read it before you give it to
-someone. If one can't be exported, the others are, and `export` says which it was
+your instructions with their images, and your commands, as you wrote them, so read it
+before you give it to someone. A file holds up to 96 MiB. If one can't be exported, the others are, and `export` says which it was
 and exits 4.
 
 `import` adds every automation in the file, paused, and shows all that each would
@@ -2239,6 +2250,12 @@ folder: with another, its `--request-id` is refused. Importing a file anew adds 
 automations a second time. An agent can export the automations it can list,
 but it can't import or duplicate any.
 
+`create`, `edit` and `propose` take `--image FILE`, once for each image to add to the
+instructions. cagents copies the file. `show` prints each image's name and where the
+copy is. In the definition they are `"images"`: an edit that leaves that out keeps
+them, and `[]` removes them. A definition can't name a file to read, only an image
+cagents already keeps. For a bot on another computer, run these there.
+
 An agent can't create or change an automation. It can ask you to:
 
 ```sh
@@ -2253,7 +2270,8 @@ terminal for an agent in one. The sidebar marks that chat as waiting for you. If
 chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** shows the bot much as its
 page will: what starts it, its project, where its runs open, agent, account, model
-and permissions, any command it runs first, and its instructions. Hidden characters
+and permissions, any command it runs first, and its instructions with their images,
+which have to show before you can turn it on. Hidden characters
 are written out, such as `\u{200b}`. **Turn on** adds the bot,
 which then runs whenever one of its triggers starts it; **Decline** adds nothing. The agent is told which you chose.
 

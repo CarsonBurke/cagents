@@ -232,7 +232,10 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
-        if self.modal_is_open() && user_workspace_message_blocked_while_modal(&message) {
+        if self.modal_is_open()
+            && !self.shelf_image_answers(&message)
+            && user_workspace_message_blocked_while_modal(&message)
+        {
             if let Some(target) = sending {
                 let _ = self.decline_send(
                     target,
@@ -3588,6 +3591,7 @@ impl Cagents {
                 self.update_resume(action)
             }
             Message::AutomationUi(action) => self.act_on_bots_page(action),
+            Message::BotImages(brought) => self.bot_images_brought(brought),
             Message::BotsExported(result) => self.bots_exported(result),
             Message::BotsRead(result) => self.bots_read(result),
             Message::BotInspector(action) => self.handle_bot_inspector(action),

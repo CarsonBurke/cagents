@@ -665,6 +665,8 @@ pub struct Cagents {
     /// The model lists the bot and command forms were last given.
     form_models: u64,
     automation_reads_ahead: automation_ui::ReadsAhead,
+    /// A file chooser is open for the images of a bot's instructions.
+    choosing_bot_images: bool,
     commands: command_ui::Commands,
     prompt_answering: crate::prompt_answering_ui::State,
     work_ui: crate::work_ui::State,
@@ -1902,6 +1904,7 @@ impl Application for Cagents {
             automation_accounts: None,
             form_models: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
+            choosing_bot_images: false,
             commands: command_ui::Commands::default(),
             prompt_answering: crate::prompt_answering_ui::State::default(),
             work_ui: crate::work_ui::State::default(),

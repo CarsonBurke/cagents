@@ -13,6 +13,7 @@ use crate::{
 pub mod builtin;
 mod cadence;
 mod duplicate;
+pub mod images;
 pub mod merges;
 pub mod prompts;
 mod reference;
@@ -101,6 +102,10 @@ pub struct BotOptions {
     /// more: another one never gets it.
     #[serde(default, skip_serializing_if = "is_no_trigger")]
     pub last_trigger_id: TriggerId,
+    /// The images in the bot's instructions; see [`images`]. `None` on a write
+    /// from a client that says nothing of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<crate::chat::ImageReference>>,
 }
 
 /// Names one trigger of a bot, for as long as it has it: what a trigger keeps,
@@ -113,7 +118,8 @@ fn is_no_trigger(id: &TriggerId) -> bool {
 }
 
 impl BotOptions {
-    /// Whether it has none of these options. Which trigger is which isn't one.
+    /// Whether it has none of these options. Which trigger is which isn't one,
+    /// nor are the images, which are part of the instructions.
     pub fn is_default(&self) -> bool {
         !self.pinned && !self.project_agnostic && self.extra_triggers.is_empty()
     }
@@ -228,6 +234,12 @@ pub enum Request {
         id: Uuid,
         revision: u64,
         approved: bool,
+        /// Whether the person saw the images in the instructions, if there are
+        /// any. They approve those too, so the daemon refuses an approval from
+        /// a window that couldn't show them. Carried as
+        /// [`Request::shown_command`] is.
+        #[serde(skip)]
+        shown_images: bool,
     },
     /// Read bounded lifecycle receipts, independently of provider outcomes.
     Audit {
@@ -276,6 +288,23 @@ impl Request {
             Self::SetEnabled { shown_command, .. } | Self::RunNow { shown_command, .. } => {
                 Some(shown_command)
             }
+            _ => None,
+        }
+    }
+
+    pub fn shown_images(&self) -> bool {
+        matches!(
+            self,
+            Self::ResolveProposal {
+                shown_images: true,
+                ..
+            }
+        )
+    }
+
+    pub fn shown_images_mut(&mut self) -> Option<&mut bool> {
+        match self {
+            Self::ResolveProposal { shown_images, .. } => Some(shown_images),
             _ => None,
         }
     }
@@ -1254,6 +1283,10 @@ pub struct UnsentAutomation {
     /// The linked devices chosen in it, if that isn't what was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices: Option<UnsentDevices>,
+    /// The images in the instructions; none in a record from before they could
+    /// have any, whose writer left alone those that are saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<crate::chat::ImageReference>>,
 }
 
 /// The linked devices whose prompts a bot is to answer.
@@ -1651,7 +1684,7 @@ impl Definition {
             .command
             .as_ref()
             .map(|command| (command.id, &command.input, &command.question));
-        let does = serde_json::json!([
+        let mut does = serde_json::json!([
             self.prompt,
             command,
             // Reusing a chat gives later runs access to earlier messages.
@@ -1669,6 +1702,11 @@ impl Definition {
             self.bot.extra_triggers,
             self.precheck,
         ]);
+        // Left out where there are none, as every definition before them had it.
+        if let (Some(does), [_, ..]) = (does.as_array_mut(), self.images()) {
+            let images = self.images().iter().map(|image| &image.sha256);
+            does.push(images.cloned().collect());
+        }
         crate::digest::sha256_hex(does.to_string())
     }
 
@@ -1681,10 +1719,12 @@ impl Definition {
 
     /// Whether `saved` is what the daemon kept of this one: it fills in what
     /// a saved command is called and says, a daemon-assigned project-agnostic
-    /// bot workspace, which trigger is which, and a visibility left out.
+    /// bot workspace, which trigger is which, and images and a visibility left
+    /// out.
     pub fn saved_as(&self, saved: &Self) -> bool {
         let mut kept = self.clone();
         kept.visibility = kept.visibility.or(saved.visibility);
+        kept.images_as_kept(Some(saved));
         kept.bot.trigger_ids = saved.bot.trigger_ids.clone();
         kept.bot.last_trigger_id = saved.bot.last_trigger_id;
         if self.bot.project_agnostic
@@ -1711,7 +1751,7 @@ impl Definition {
     fn same_instructions_as(&self, other: &Self) -> bool {
         match (&self.command, &other.command) {
             (Some(command), Some(others)) => command.same_run_as(others),
-            (None, None) => self.prompt == other.prompt,
+            (None, None) => self.prompt == other.prompt && self.images() == other.images(),
             _ => false,
         }
     }
@@ -1795,6 +1835,7 @@ impl Definition {
             idempotency_key: "validate-automation".into(),
         }
         .validate()?;
+        self.check_images()?;
         if let Some(command) = &self.command {
             if !(self.has_schedule() || self.has_pull_request_merged())
                 || self.has_permission_prompt()

@@ -688,7 +688,9 @@ impl Figures {
                 ViewerSource::Committed(picture, _) => {
                     crate::chat_pictures::committed(&entry.key.url).as_ref() == Some(picture)
                 }
-                ViewerSource::Transcript(..) | ViewerSource::Attachment(_) => false,
+                ViewerSource::Transcript(..)
+                | ViewerSource::Attachment(_)
+                | ViewerSource::Bytes(_) => false,
             };
             same.then(|| handle.clone())
         })

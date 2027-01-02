@@ -12,10 +12,12 @@ use crate::{
         self, Found, Message as Review, Place, SavedCommand, Step, Unsaved,
     },
     automations::{
-        MAX_HISTORY_PAGE, Request, Response, Summary,
+        Definition, MAX_HISTORY_PAGE, Request, Response, Summary,
         share::{self, OpenProject, Shared},
     },
+    chat::{ImageReference, attachment_assets},
     commands,
+    device_service::image_upload::SendError,
     hidden_text::shown_line,
 };
 use cosmic::dialog::file_chooser::{self, FileFilter};
@@ -47,7 +49,7 @@ impl Exported {
             TransientNotice::success(
                 Raised::Asked,
                 format!(
-                    "{said} It has instructions and commands as written: read it before you share it."
+                    "{said} It has instructions, with their images, and commands as written: read it before you share it."
                 ),
             )
             .with_details(details)
@@ -176,6 +178,45 @@ fn every_bot(
     }
 }
 
+/// What `image` holds, in the image store of the computer the bots are on.
+fn image_in_file(image: &ImageReference) -> Result<Vec<u8>, String> {
+    if crate::device::is_remote() {
+        use crate::device_service::stored_image::{Failure, read};
+        read(image).map_err(|failure| match failure {
+            Failure::Store(why) => why.to_string(),
+            Failure::Unexpected => "Its computer couldn't send an image of it.".into(),
+            Failure::Failed(why) => why,
+        })
+    } else {
+        attachment_assets::read(image, attachment_assets::MAX_IMAGE_BYTES as usize)
+            .map_err(Into::into)
+    }
+}
+
+/// Keeps the images of `shared` in that store.
+fn keep_images(shared: &Shared) -> Result<Vec<ImageReference>, String> {
+    let keep = |image: &share::Image| {
+        let kept = if crate::device::is_remote() {
+            crate::device_service::image_upload::send(
+                &image.data,
+                &image.name,
+                shared.provider(),
+                |_| Ok(()),
+                &Default::default(),
+            )
+            .map_err(|error| match error {
+                SendError::Refused(why) | SendError::Failed(why) => why,
+            })
+        } else {
+            attachment_assets::stage_once(&image.data, &image.name)
+        };
+        kept?
+            .reference
+            .ok_or_else(|| "Its images couldn't be kept.".to_owned())
+    };
+    shared.images.iter().map(keep).collect()
+}
+
 fn write(ids: Option<Vec<Uuid>>, open: &[Open]) -> Result<Written, String> {
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
@@ -213,6 +254,7 @@ fn write(ids: Option<Vec<Uuid>>, open: &[Open]) -> Result<Written, String> {
                 remote: open.remotes().into_iter().next(),
             })
         },
+        image_in_file,
     );
     let count = gathered.shared.len();
     if count == 0 {
@@ -392,7 +434,16 @@ fn read(path: &Path, open: Vec<Open>) -> Result<Read, String> {
                 .command(request)
                 .map_err(|error| message(error, activity, scoped))
         })?;
-        found.push(Found { shared, command });
+        let images = shared.unkept_images().into_iter().zip(&shared.images);
+        let pictures = images.map(|(reference, image)| {
+            let preview = super::chat_ui::shelf::preview(&image.data);
+            (reference.id, preview)
+        });
+        found.push(Found {
+            pictures: pictures.collect(),
+            shared,
+            command,
+        });
     }
     Ok(Read {
         places: places(open),
@@ -445,7 +496,15 @@ async fn import(open: Vec<Open>) -> Result<Option<Read>, String> {
 }
 
 /// Adds one bot, saying whether nothing answered.
-fn save(request: Request) -> Result<(), Unsaved> {
+fn save(id: Uuid, definition: Definition, shared: &Shared) -> Result<(), Unsaved> {
+    let kept = keep_images(shared).map_err(|why| Unsaved {
+        why,
+        unanswered: false,
+    })?;
+    let request = Request::Create {
+        id: Some(id),
+        definition: shared.with_images(definition, kept),
+    };
     let activity = Activity::automation(&request);
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
@@ -558,8 +617,13 @@ impl Cagents {
     pub(super) fn review_import(&mut self, message: Review) -> Task<Message> {
         match self.automation_ui.update_import(message) {
             None => Task::none(),
-            Some(Step::Save { id, request }) => cosmic::task::future(async move {
-                let saved = tokio::task::spawn_blocking(move || save(*request))
+            Some(Step::OpenImages { images, at }) => self.open_unkept_images(images, at),
+            Some(Step::Save {
+                id,
+                definition,
+                shared,
+            }) => cosmic::task::future(async move {
+                let saved = tokio::task::spawn_blocking(move || save(id, *definition, &shared))
                     .await
                     .unwrap_or_else(|error| {
                         Err(Unsaved {
@@ -609,7 +673,7 @@ mod tests {
             .unwrap()
             .set_len(1 << 40)
             .unwrap();
-        assert!(read_file(&path).unwrap_err().contains("larger than 4 MiB"));
+        assert!(read_file(&path).unwrap_err().contains("larger than 96 MiB"));
         std::fs::write(&path, "{}").unwrap();
         assert!(read_file(&path).is_err());
     }

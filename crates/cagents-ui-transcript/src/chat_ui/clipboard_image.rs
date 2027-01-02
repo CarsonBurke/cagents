@@ -370,28 +370,39 @@ pub fn stage_file_active(
     progress: Progress<'_>,
     ticket: &super::attachment_draft::Ticket,
 ) -> Result<crate::chat::Attachment, StagingError> {
+    if let Some(image) = stage_image_active(&path, provider, progress, ticket)? {
+        return Ok(image);
+    }
+    if crate::device::is_remote() {
+        send_file(
+            &path,
+            provider,
+            progress,
+            &|| ticket.check(),
+            ticket.transfer(),
+        )
+    } else {
+        Ok(crate::chat::Attachment::file(path))
+    }
+}
+
+/// The same of an image alone: `None` for any other file, and for an image the
+/// store can't keep as one.
+pub fn stage_image_active(
+    path: &Path,
+    provider: crate::agent::Provider,
+    progress: Progress<'_>,
+    ticket: &super::attachment_draft::Ticket,
+) -> Result<Option<crate::chat::Attachment>, StagingError> {
     ticket.check().map_err(StagingError::Refused)?;
-    let by_path = |path: &Path, progress: Progress<'_>| {
-        if crate::device::is_remote() {
-            send_file(
-                path,
-                provider,
-                progress,
-                &|| ticket.check(),
-                ticket.transfer(),
-            )
-        } else {
-            Ok(crate::chat::Attachment::file(path.to_owned()))
-        }
-    };
-    if !crate::chat::is_image_path(&path) {
-        return by_path(&path, progress);
+    if !crate::chat::is_image_path(path) {
+        return Ok(None);
     }
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&path)
+        .open(path)
         .map_err(|e| StagingError::Failed(format!("Cannot open image {}: {e}", path.display())))?;
     ticket.check().map_err(StagingError::Refused)?;
     let metadata = file
@@ -403,8 +414,7 @@ pub fn stage_file_active(
         ));
     }
     if metadata.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-        drop(file);
-        return by_path(&path, progress);
+        return Ok(None);
     }
     ticket.check().map_err(StagingError::Refused)?;
     let bytes = read_in_parts(&mut file, MAX_CLIPBOARD_IMAGE_BYTES, || {
@@ -421,7 +431,7 @@ pub fn stage_file_active(
         }
         // It grew past the bound since its size was read, or it is no
         // image the store keeps; the agent can still open it.
-        Err(_) => return by_path(&path, progress),
+        Err(_) => return Ok(None),
     };
     let name = path
         .file_name()
@@ -437,6 +447,7 @@ pub fn stage_file_active(
         &|| ticket.check(),
         ticket.transfer(),
     )
+    .map(Some)
 }
 
 /// A device's provider can't read a file on the computer displaying its

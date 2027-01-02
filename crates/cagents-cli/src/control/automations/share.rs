@@ -10,6 +10,7 @@ use cagents::{
             Shared, gather, read, remotes_of, write,
         },
     },
+    chat::attachment_assets,
     commands,
     hidden_text::shown_line,
     model::ProjectKind,
@@ -242,13 +243,23 @@ fn export_from(
         shared,
         ids: exported,
         left_out,
-    } = gather(ids.into_iter().zip(&definitions), |repository| {
-        let open = projects.iter().find(|open| open.repository == repository)?;
-        Some(Project {
-            name: open.name.clone(),
-            remote: service.remotes(open).into_iter().next(),
-        })
-    });
+    } = gather(
+        ids.into_iter().zip(&definitions),
+        |repository| {
+            let open = projects.iter().find(|open| open.repository == repository)?;
+            Some(Project {
+                name: open.name.clone(),
+                remote: service.remotes(open).into_iter().next(),
+            })
+        },
+        |image| {
+            if cagents::device::is_remote() {
+                return Err(images::LOCAL_ONLY.into());
+            }
+            attachment_assets::read(image, attachment_assets::MAX_IMAGE_BYTES as usize)
+                .map_err(Into::into)
+        },
+    );
     let mut beside: Vec<_> = left_out
         .iter()
         .map(|(name, why)| format!("Not exported: {}", named(name, why)))
@@ -461,6 +472,9 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
         ));
     }
     let places = places(&shared, folder.as_deref(), service)?;
+    if cagents::device::is_remote() && shared.iter().any(|shared| !shared.images.is_empty()) {
+        return Err(AppError::new("automation_import", images::LOCAL_ONLY));
+    }
     let mut definitions = Vec::with_capacity(shared.len());
     // Whether there is a command of the name each one's has.
     let mut has_command = Vec::with_capacity(shared.len());
@@ -478,7 +492,19 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
         }
         has_command.push(found.is_some());
         definition.command = found.and_then(|command| shared.follows(&command));
-        definitions.push(definition);
+        let kept = shared
+            .images
+            .iter()
+            .map(|image| images::reference(&image.data, &image.name))
+            .collect::<Result<_, _>>()
+            .map_err(|why| {
+                let why = named(&shared.name, &why);
+                AppError::new(
+                    "automation_import",
+                    format!("Nothing was imported: couldn't keep the images of {why}"),
+                )
+            })?;
+        definitions.push(shared.with_images(definition, kept));
     }
     let total = definitions.len();
     let mut saved: Vec<(usize, Box<Automation>)> = Vec::new();

@@ -132,6 +132,10 @@ impl Facts {
             &definition.prompt,
             reveal(&definition.prompt),
         );
+        // Theirs are the labels the instructions call them by.
+        for image in definition.images() {
+            self.fact(&image.label(), &images::shown(image));
+        }
     }
 
     pub(super) fn finish(mut self) -> String {

@@ -264,21 +264,7 @@ impl Runtime {
                 if !scrolled {
                     self.composer_undo.seal();
                 }
-                let toward = match &other {
-                    text_editor::Action::Move(motion) | text_editor::Action::Select(motion) => {
-                        Some(draft_images::Toward::of(*motion))
-                    }
-                    text_editor::Action::Click(_) | text_editor::Action::Drag(_) => {
-                        Some(draft_images::Toward::Nearer)
-                    }
-                    text_editor::Action::SelectWord
-                    | text_editor::Action::SelectLine
-                    | text_editor::Action::SelectAll => Some(draft_images::Toward::Outward),
-                    // Scrolling and clearing a selection move no end.
-                    text_editor::Action::Scroll { .. }
-                    | text_editor::Action::ClearSelection
-                    | text_editor::Action::Edit(_) => None,
-                };
+                let toward = draft_images::Toward::after(&other);
                 self.composer.perform(other);
                 if let Some(toward) = toward {
                     self.keep_references_whole(toward);
@@ -307,10 +293,8 @@ impl Runtime {
     /// reference it landed inside, `toward` one of its sides, and the other
     /// end of a selection outward, so a selection holds references whole.
     pub(in crate::app) fn keep_references_whole(&mut self, toward: draft_images::Toward) {
-        if let Some(live) = self.live_references()
-            && let Some(whole) = draft_images::whole(&self.composer, &live, toward)
-        {
-            attachment_draft::move_to(&mut self.composer, whole);
+        if let Some(live) = self.live_references() {
+            draft_images::keep_whole(&mut self.composer, &live, toward);
         }
     }
 

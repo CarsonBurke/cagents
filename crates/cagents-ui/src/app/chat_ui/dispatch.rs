@@ -4277,6 +4277,10 @@ impl Cagents {
             Action::Figure(target, id, command) => {
                 return self.figure_command(target, id, command);
             }
+            Action::ThumbnailLoaded(target, path, loaded) if self.chat_ui.shelf.is(target) => {
+                self.chat_ui.shelf.complete(&path, loaded);
+                self.show_bot_images();
+            }
             Action::ThumbnailLoaded(target, path, loaded) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.thumbnails.complete(&path, loaded);

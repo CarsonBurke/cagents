@@ -215,8 +215,12 @@ impl Cagents {
             })
             .collect();
         let mut lacking = false;
-        for (target, _) in &panes {
-            lacking |= self.make_viewer_room(*target);
+        let shelf = self.chat_ui.shelf.viewing();
+        for target in shelf
+            .into_iter()
+            .chain(panes.iter().map(|(target, _)| *target))
+        {
+            lacking |= self.make_viewer_room(target);
         }
         for (target, figures) in &panes {
             for (id, pressure) in figures.shortages() {

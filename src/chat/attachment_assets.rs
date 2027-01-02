@@ -417,11 +417,7 @@ impl Store {
         }
         let number = registry.next_number;
         registry.next_number = number.checked_add(1).ok_or(NUMBERING_EXHAUSTED)?;
-        let name = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect::<String>();
+        let name = kept_name(name);
         let reference = ImageReference {
             id: Uuid::new_v4(),
             number,
@@ -648,6 +644,11 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     sha256_hex(bytes)
 }
 
+/// What the store calls an image given to it as `name`.
+fn kept_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
 fn now_ms() -> Result<u64, String> {
     u64::try_from(
         SystemTime::now()
@@ -687,6 +688,21 @@ pub fn retain(attachment: &Attachment) -> Result<(), String> {
     }
     store(false)?.retain(attachment)
 }
+
+/// Retains the image `reference` names, for what is saved with it, refusing one
+/// this computer's store doesn't have as it says.
+pub fn keep(reference: &ImageReference) -> Result<(), String> {
+    let path = store_path()?;
+    // A computer that never stored an image holds none of them.
+    if !path.exists() {
+        return Err(ReadError::missing(reference).into());
+    }
+    Store::at(&path, false)?.retain(&Attachment {
+        path: PathBuf::new(),
+        reference: Some(reference.clone()),
+    })
+}
+
 pub fn attachment(reference: &ImageReference) -> Result<Attachment, String> {
     store(false)?.attachment(reference)
 }
@@ -823,6 +839,58 @@ pub fn is_stored_image_path(path: &Path) -> bool {
                     && matches!(extension, "png" | "jpg" | "gif" | "webp")
             })
 }
+/// The extension of the image in `bytes`, by how its type starts. Whether the
+/// rest decodes is for whoever shows it: a provider is given one that doesn't
+/// by its path.
+pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("png"),
+        [0xff, 0xd8, 0xff, ..] => Some("jpg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("webp"),
+        _ => None,
+    }
+}
+
+/// Keeps the image in `bytes`, or returns the one kept before with the same
+/// name and bytes, so that whoever asks for the same thing twice says the same
+/// thing twice.
+pub fn stage_once(bytes: &[u8], name: &str) -> Result<Attachment, String> {
+    let extension = image_extension(bytes).ok_or(UNSTAGEABLE)?;
+    let store = store(true)?;
+    let (sha256, name) = (digest(bytes), kept_name(name));
+    // A store that was never written to has no registry to read.
+    let known = store.read_registry().ok().and_then(|registry| {
+        let mut receipts = registry.images.into_values();
+        receipts.find(|receipt| {
+            receipt.reference.sha256 == sha256
+                && receipt.reference.name == name
+                && receipt.extension == extension
+        })
+    });
+    if let Some(known) = known
+        && let Ok(attachment) = store.attachment(&known.reference)
+        && validate(&attachment).is_ok()
+    {
+        return Ok(attachment);
+    }
+    store.stage_validated(bytes, &name, extension, MAX_IMAGE_BYTES)
+}
+
 pub fn stage_validated(
     bytes: &[u8],
     name: &str,

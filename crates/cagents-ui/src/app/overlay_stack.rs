@@ -136,6 +136,8 @@ pub(super) enum ModalKind {
 /// highest render precedence to lowest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModalLayer {
+    /// An image that is in no chat, over whatever shows it.
+    ShelfImage,
     AutomationApproval,
     TransientWorkClose,
     AutomationDraft,
@@ -166,6 +168,7 @@ pub(super) enum ModalLayer {
 impl ModalLayer {
     /// Every modal layer in exact [`Cagents::modal_view`] mount precedence.
     pub(super) const ALL: &'static [Self] = &[
+        Self::ShelfImage,
         Self::AutomationApproval,
         Self::TransientWorkClose,
         Self::AutomationDraft,
@@ -198,7 +201,8 @@ impl ModalLayer {
             Self::Device | Self::Worktree | Self::Resume | Self::PullRequest => ModalKind::Form,
             Self::UpdateConfirmation => ModalKind::UpdateConfirmation,
             Self::TerminalClose => ModalKind::TerminalClose,
-            Self::AutomationApproval
+            Self::ShelfImage
+            | Self::AutomationApproval
             | Self::TransientWorkClose
             | Self::AutomationDraft
             | Self::TerminalPaste
@@ -224,6 +228,7 @@ impl ModalLayer {
 impl Cagents {
     pub(super) fn is_modal_layer_open(&self, layer: ModalLayer) -> bool {
         match layer {
+            ModalLayer::ShelfImage => self.shelf_image_open(),
             ModalLayer::AutomationApproval => self.automation_approval_open(),
             ModalLayer::TransientWorkClose => self.dialogs.transient_work_close.is_some(),
             ModalLayer::AutomationDraft => self.automation_ui.draft_dialog_open(),
@@ -347,6 +352,7 @@ impl Cagents {
             });
         }
         let task = match layer {
+            ModalLayer::ShelfImage => self.shelf_image_key(event, captured),
             ModalLayer::AutomationApproval => self.automation_approval_key(event, captured),
             ModalLayer::SessionRecovery => self.session_recovery_key_event(event, captured),
             ModalLayer::DaemonHealth => self.daemon_health_key_event(event, captured),
@@ -384,6 +390,7 @@ impl Cagents {
         // One left open beneath the dialog must not have the next key.
         self.close_account_popups();
         match layer {
+            ModalLayer::ShelfImage => self.close_shelf_image(),
             ModalLayer::AutomationApproval => self.cancel_automation_approval(),
             ModalLayer::TransientWorkClose => self.dispatch(Message::CancelTransientWorkClose),
             ModalLayer::AutomationDraft => match self.automation_ui.keep_draft_action() {
@@ -545,6 +552,7 @@ impl Cagents {
             // The restart question moves its own focus: see
             // `focus_daemon_health_after_cover`.
             ModalLayer::DaemonHealth => None,
+            ModalLayer::ShelfImage => Some(self.shelf_image_focus()),
             ModalLayer::AutomationApproval => self.automation_approval_focus(),
             ModalLayer::TransientWorkClose => {
                 Some(dialog_ui::Question::CloseWithUnsavedWork.initial_focus(
@@ -661,6 +669,7 @@ impl Cagents {
 
     fn render_modal_layer(&self, layer: ModalLayer) -> Option<Element<'_, Message>> {
         match layer {
+            ModalLayer::ShelfImage => self.shelf_image_dialog(),
             ModalLayer::AutomationApproval => self.automation_approval_dialog(),
             ModalLayer::TransientWorkClose => self.transient_work_close_dialog_view(),
             ModalLayer::AutomationDraft => self.automation_ui.draft_dialog().map(|dialog| {

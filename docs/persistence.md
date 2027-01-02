@@ -653,6 +653,12 @@ physical-device store is bounded to 4096 images and 2 GiB; accepted images and
 persisted drafts are not silently removed to admit new images. Preview memory
 and provider-specific input limits still apply.
 
+The images in a bot's instructions are kept here too. The bot's saved definition has
+the receipt of each, its ID, number, device, name, SHA-256 and extension, and no path
+or bytes. Saving a bot checks each receipt against the store and refuses one that
+doesn't match, so a definition from elsewhere can't have a file read. Nothing removes
+the images when the bot is changed or removed, since its chats show them.
+
 Inspect the receipts of these images from the user's CLI on the device holding
 them. These commands work without a daemon and reject hosted-agent or
 remote-device authority:

@@ -210,10 +210,24 @@ fn resolve_with(
     approved: bool,
     daemon: &mut impl Daemon,
 ) -> Result<CommandOutput, AppError> {
+    if approved {
+        let current = match daemon.send(Request::Proposal { id }) {
+            Ok(Response::Proposal(current)) => current,
+            Ok(_) => return Err(unexpected()),
+            Err(error) => return Err(protocol_error(error)),
+        };
+        if current.revision != revision {
+            return Err(changed(&current, revision));
+        }
+        if current.state.is_pending() {
+            images::at_hand(current.definition.images())?;
+        }
+    }
     let proposal = match daemon.send(Request::ResolveProposal {
         id,
         revision,
         approved,
+        shown_images: approved,
     }) {
         Ok(Response::Proposal(proposal)) => proposal,
         Ok(_) => return Err(unexpected()),

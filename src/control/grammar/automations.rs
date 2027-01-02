@@ -42,7 +42,8 @@ Its agent works in the current folder, in a new chat for each run, unless you sa
 - "session_mode" is "fresh" or "reuse", which keeps to one chat.
 - "pattern" is also {"hourly": {"minute": 0}}, {"weekdays": {"hour": 9, "minute": 0}}, {"weekly": {"weekday": 1, "hour": 9, "minute": 0}} or {"cron": {"expression": "0 9 * * 1-5"}}.
 - Replace "schedule" with "external": {"label": "source"} (for `cagents bot trigger`) or "shell_command": {"command": "...", "interval_seconds": 60, "timeout_seconds": 30}.
-- Bot options: "pinned": true, "project_agnostic": true (runs in its own workspace without a project), and "extra_triggers": [...] for additional triggers, of any kinds, up to 16. On a saved bot, `cagents bot add-trigger` adds one."#
+- Bot options: "pinned": true, "project_agnostic": true (runs in its own workspace without a project), and "extra_triggers": [...] for additional triggers, of any kinds, up to 16. On a saved bot, `cagents bot add-trigger` adds one.
+- Attach images to the instructions with --image, which adds them after the text. cagents keeps copies and gives them to the agent with the instructions. They are "images" in what `show` prints."#
     };
 }
 
@@ -61,6 +62,9 @@ pub enum AutomationCommand {
         #[arg(long)]
         #[arg(help = "JSON definition file; use - for standard input.")]
         definition: PathBuf,
+        /// Attach a PNG, JPEG, GIF or WebP image to the instructions. Repeat for more.
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
         /// Wait for the decision. Exit: 0 approved, 3 timeout, 4 declined.
         #[arg(long)]
         wait: bool,
@@ -109,6 +113,9 @@ pub enum AutomationCommand {
         #[arg(long)]
         #[arg(help = "JSON definition file; use - for standard input.")]
         definition: PathBuf,
+        /// Attach a PNG, JPEG, GIF or WebP image to the instructions. Repeat for more.
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
     },
     /// Copy a bot as a new, paused one.
     #[command(
@@ -163,7 +170,7 @@ pub enum AutomationCommand {
     },
     /// Replace a definition at the exact revision shown by `show`, or save it unchanged.
     #[command(
-        after_help = "Without --definition, saves the bot as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the bot is paused until you turn it on.\n\nA definition replaces the saved one: start from the one `show` prints with --json."
+        after_help = "Without --definition, saves the bot as it is with the folder now at its path, which confirms that folder. If the folder is not the one saved before, the bot is paused until you turn it on.\n\nA definition replaces the saved one: start from the one `show` prints with --json. Its \"images\" are those of the instructions: leave them out to keep the saved ones, or make them [] to remove them."
     )]
     Edit {
         /// The bot: its name, or its ID or the start of it.
@@ -177,6 +184,9 @@ pub enum AutomationCommand {
             help = "JSON definition file; use - for standard input. Omit to keep the saved one."
         )]
         definition: Option<PathBuf>,
+        /// Add a PNG, JPEG, GIF or WebP image to those of the instructions. Repeat for more.
+        #[arg(long = "image", value_name = "FILE")]
+        images: Vec<PathBuf>,
     },
     /// List a bot's triggers with their IDs.
     #[command(
@@ -414,7 +424,7 @@ impl AutomationCommand {
     pub fn reads_stdin(&self) -> bool {
         match self {
             Self::Propose { definition, .. }
-            | Self::Create { definition }
+            | Self::Create { definition, .. }
             | Self::AddTrigger { definition, .. }
             | Self::EditTrigger { definition, .. }
             | Self::Edit {

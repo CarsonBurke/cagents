@@ -3562,9 +3562,14 @@ fn dispatch_with_claim(
     } else {
         None
     };
-    let request = if carry_on.is_none() && framed_prompt.is_none() && attachments.is_empty() {
+    let request = if carry_on.is_none() && framed_prompt.is_none() {
+        let sent = prompt_for_chat(host, &registry, accepted, request.prompt, &session);
+        if !sent.whole {
+            // The chat has the images too.
+            attachments.clear();
+        }
         Submit {
-            prompt: prompt_for_chat(host, &registry, accepted, request.prompt, &session),
+            prompt: sent.prompt,
             ..request
         }
     } else {
@@ -3673,9 +3678,11 @@ fn dispatch_with_claim(
     } else if let Some(prompt) = framed_prompt {
         mailbox::deliver_run_once(host, session.id, run, &handle, prompt, again, once_name)
     } else {
-        if asks_again {
+        if asks_again && !matches!(accepted.agent.origin, Origin::Automation { .. }) {
             // One that was only in memory went with the power. The provider
-            // would refuse the prompt for it, and the run would be over.
+            // would refuse the prompt for it, and the run would be over. A
+            // bot's are kept with it, so one of those that is gone should end
+            // the run, as at any other start.
             attachments.retain(|attachment| {
                 chat::attachment_assets::resolve(attachment).is_ok_and(|found| found.path.exists())
             });
@@ -4023,6 +4030,13 @@ fn lost_its_prompt(
     })
 }
 
+/// See [`prompt_for_chat`].
+struct Sent {
+    prompt: String,
+    /// Whether it has the run's instructions, and so goes with their images.
+    whole: bool,
+}
+
 /// What `chat` is sent for the run of `accepted`, whose whole prompt is
 /// `prompt`. A chat that an automation goes on in and that has its instructions
 /// is told only what is new. One that may not have them, whatever the reason,
@@ -4033,9 +4047,13 @@ fn prompt_for_chat(
     accepted: &Accepted,
     prompt: String,
     chat: &chat::Session,
-) -> String {
+) -> Sent {
+    let whole = |prompt| Sent {
+        prompt,
+        whole: true,
+    };
     let Origin::Automation { id } = accepted.agent.origin else {
-        return prompt;
+        return whole(prompt);
     };
     let run = accepted.run.id;
     let told = registry
@@ -4044,10 +4062,10 @@ fn prompt_for_chat(
         .told_before(&accepted.agent, &accepted.run);
     let told = match told {
         Ok(Some(told)) => told,
-        Ok(None) => return prompt,
+        Ok(None) => return whole(prompt),
         Err(error) => {
             tracing::warn!(%run, %error, "cannot tell what an automation's chat was told before");
-            return prompt;
+            return whole(prompt);
         }
     };
     // Read outside the registry, as a long conversation takes a while.
@@ -4059,7 +4077,10 @@ fn prompt_for_chat(
         });
     let replaces = match has {
         transcript::Instructions::Same if !told.changed => {
-            return chat::run_again::of(id, told.input.as_deref());
+            return Sent {
+                prompt: chat::run_again::of(id, told.input.as_deref()),
+                whole: false,
+            };
         }
         transcript::Instructions::Others => true,
         _ => told.changed,
@@ -4067,10 +4088,10 @@ fn prompt_for_chat(
     if replaces {
         let replacing = chat::run_again::replacing(&prompt);
         if replacing.len() <= crate::agent_execution::MAX_PROMPT_BYTES {
-            return replacing;
+            return whole(replacing);
         }
     }
-    prompt
+    whole(prompt)
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed

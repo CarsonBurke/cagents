@@ -479,12 +479,7 @@ impl Registry {
             params![run.id.to_string(), agent.id.to_string(), origin_json, request.idempotency_key, encode(request)?, encode(&run)?],
         ).map_err(|error| error.to_string())?;
         if !selection.attachments.is_empty() {
-            tx.execute(
-                "UPDATE agent_runs SET request = json_set(request, '$.attachments', json(?2))
-                 WHERE id = ?1",
-                params![run.id.to_string(), encode(&selection.attachments)?],
-            )
-            .map_err(|error| error.to_string())?;
+            attach_to_run(tx, run.id, selection.attachments)?;
         } else if let Some(first) = request
             .idempotency_key
             .strip_prefix(super::RESUMED_SIGN_IN_KEY)
@@ -906,6 +901,22 @@ impl Registry {
         }
         Ok(Some(DropWaitingOutcome { cross_device_reply }))
     }
+}
+
+/// Keeps `attachments` beside the request of `run`, which was just accepted; see
+/// [`Registry::agent_request_attachments`].
+pub(in crate::host::model) fn attach_to_run(
+    tx: &Transaction<'_>,
+    run: RunId,
+    attachments: &[chat::Attachment],
+) -> Result<(), String> {
+    tx.execute(
+        "UPDATE agent_runs SET request = json_set(request, '$.attachments', json(?2))
+         WHERE id = ?1",
+        params![run.to_string(), encode(&attachments)?],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 /// Moves the agent's prompts and messages that wait unsent behind `run`, in

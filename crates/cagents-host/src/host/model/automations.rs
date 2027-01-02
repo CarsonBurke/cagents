@@ -2990,6 +2990,7 @@ impl Registry {
         let mut automation = read_automation(&tx, id)?;
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
+        definition.images_as_kept(Some(&automation.definition));
         definition.settle_account(Some(&automation.definition));
         definition.settle_triggers(Some(&automation.definition));
         settle_question(&tx, &mut definition, Some(&automation.definition));
@@ -3641,6 +3642,7 @@ pub(super) fn create_automation_with_id(
     let target_identity = target_identity.into();
     definition.validate()?;
     crate::automations::builtin::check(&definition)?;
+    definition.images_as_kept(None);
     definition.settle_triggers(None);
     settle_question(tx, &mut definition, None);
     fill_in_command(tx, &mut definition, None)?;
@@ -3745,7 +3747,15 @@ fn find_automation(db: &Connection, id: Uuid) -> Result<Option<Automation>, Stri
     )
     .optional()
     .map_err(|error| error.to_string())?
-    .map(|record| decode(&record))
+    .map(|record| {
+        let mut automation: Automation = decode(&record)?;
+        // A version from before images leaves them where it has the bot follow
+        // a saved command, which can't have any.
+        if automation.definition.command.is_some() {
+            automation.definition.bot.images = None;
+        }
+        Ok(automation)
+    })
     .transpose()
 }
 
@@ -5071,6 +5081,19 @@ fn accept_firing(
         },
         None => Cow::Borrowed(definition.prompt.as_str()),
     };
+    // From what is saved now, which is what the revision claimed says but for
+    // one an older version wrote: that has no place for them.
+    let attachments = match followed {
+        Some(_) => Vec::new(),
+        None => automation.definition.attachments(),
+    };
+    let instructions = match attachments.as_slice() {
+        [] => instructions,
+        images => Cow::Owned(crate::chat::naming_images(
+            instructions.into_owned(),
+            images,
+        )),
+    };
     // What the firing's event said follows the automation's own prompt.
     let input: Option<String> = tx
         .query_row(
@@ -5157,6 +5180,9 @@ fn accept_firing(
             now_ms,
             slots,
         )?;
+        if !attachments.is_empty() && accepted.created {
+            super::execution::attach_to_run(tx, accepted.run.id, &attachments)?;
+        }
         if let Some(text) = standing.filter(|_| stands && creates_agent) {
             standing::keep(tx, accepted.agent.id, text)?;
         }

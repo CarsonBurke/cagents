@@ -2326,6 +2326,14 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                     devices: vec!["laptop".into()],
                     by_hand: vec!["laptop".into()],
                 }),
+                images: Some(vec![cagents::chat::ImageReference {
+                    id: uuid::Uuid::from_u128(8),
+                    number: 3,
+                    device: uuid::Uuid::from_u128(9),
+                    name: "page.png".into(),
+                    sha256: "0".repeat(64),
+                    extension: "png".into(),
+                }]),
             },
             crate::automations::UnsentAutomation {
                 base: None,
@@ -2379,6 +2387,7 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
                 trigger_interval: "60".into(),
                 trigger_timeout: "15".into(),
                 devices: None,
+                images: None,
             },
         ],
         commands: vec![crate::commands::UnsentCommand {

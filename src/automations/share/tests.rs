@@ -427,7 +427,7 @@ fn a_hostile_file_is_refused_in_one_short_plain_line() {
     plain(&read(&vec![b'['; 100_000]).unwrap_err());
     assert_eq!(
         read(&vec![b' '; MAX_FILE_BYTES + 1]).unwrap_err(),
-        "The file is larger than 4 MiB"
+        "The file is larger than 96 MiB"
     );
     let refused = [
         file(|file| file["automations"] = json!([])),
@@ -545,4 +545,87 @@ fn a_project_is_found_by_its_remote_then_by_a_name_only_it_has() {
     assert_eq!(unnamed.find_by_remote(&[open("web", &[])]), None);
     assert_eq!(web().find_by_remote(&[open("web", &[])]), None);
     assert_eq!(web().find_by_remote(&[open("site", &[ours])]), Some(0));
+}
+
+#[test]
+fn images_go_along_whole_and_are_called_what_they_are_called_there() {
+    use crate::chat::attachment_assets as assets;
+    assets::with_test_image(|page| {
+        let annotated = assets::test_image("annotated");
+        let of = |image: &crate::chat::Attachment| image.reference.clone().unwrap();
+        let (page, annotated) = (of(&page), of(&annotated));
+        let mut definition = definition();
+        definition.prompt = format!("{} as in {}", annotated.token(), page.token());
+        definition.bot.images = Some(vec![page.clone(), annotated.clone()]);
+        let gathered = gather(
+            [(Uuid::nil(), &definition)],
+            |_| Some(web()),
+            |image| assets::read(image, usize::MAX >> 1).map_err(Into::into),
+        );
+        assert!(gathered.left_out.is_empty(), "{:?}", gathered.left_out);
+        let file = write(gathered.shared).unwrap();
+        // Nothing of where or as what this computer keeps them.
+        for private in [&page, &annotated] {
+            assert!(!file.contains(&private.id.to_string()));
+            assert!(!file.contains(&private.device.to_string()));
+        }
+
+        // Another computer's numbers, one of them that of the other image.
+        let shared = read(file.as_bytes()).unwrap().remove(0);
+        let kept = |image: &ImageReference, number| ImageReference {
+            id: Uuid::new_v4(),
+            number,
+            ..image.clone()
+        };
+        let there = vec![kept(&page, annotated.number), kept(&annotated, 9)];
+        let imported = shared.with_images(shared.definition(folder()), there.clone());
+        assert_eq!(
+            imported.prompt,
+            format!("[Image 9] as in [Image {}]", annotated.number)
+        );
+        assert_eq!(imported.images(), there);
+        assert_eq!(imported.validate(), Ok(()));
+
+        // One picture pasted twice, which a store that has it gives once.
+        let twice = vec![page.clone(), page.clone()];
+        let imported = shared.with_images(shared.definition(folder()), twice);
+        assert_eq!(imported.prompt, format!("{0} as in {0}", page.token()));
+        assert_eq!(imported.images(), std::slice::from_ref(&page));
+        assert_eq!(imported.validate(), Ok(()));
+    });
+}
+
+#[test]
+fn a_bot_whose_image_cannot_be_read_is_left_out_and_says_why() {
+    crate::chat::attachment_assets::with_test_image(|page| {
+        let mut definition = definition();
+        definition.bot.images = Some(vec![page.reference.unwrap()]);
+        let gathered = gather(
+            [(Uuid::nil(), &definition)],
+            |_| Some(web()),
+            |_| Err("Image 1 is missing".into()),
+        );
+        assert!(gathered.shared.is_empty());
+        assert_eq!(gathered.left_out.len(), 1);
+        assert_eq!(gathered.left_out[0].1, "Image 1 is missing");
+    });
+}
+
+#[test]
+fn a_file_cannot_name_an_image_it_does_not_hold() {
+    let png = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        crate::chat::attachment_assets::fixture_bytes("page"),
+    );
+    let with = |image: Value| {
+        read(&file(|file| {
+            file["automations"][0]["images"] = image;
+        }))
+    };
+    let image = json!({ "number": 1, "name": "page.png", "data": png });
+    assert!(with(json!([image])).is_ok());
+    assert!(with(json!([{ "number": 1, "name": "x", "path": "/etc/passwd" }])).is_err());
+    assert!(with(json!([{ "number": 1, "name": "x", "data": "L2V0Yy9wYXNzd2Q=" }])).is_err());
+    assert!(with(json!([image, image])).is_err());
+    assert!(with(json!(vec![image; 33])).is_err());
 }

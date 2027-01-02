@@ -10,7 +10,7 @@ pub(super) mod widening;
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{
-    awaits_slot, limit_reached, rehome_automation_agent, slot_occupancy_in,
+    attach_to_run, awaits_slot, limit_reached, rehome_automation_agent, slot_occupancy_in,
 };
 pub(super) use limits::choose_mode;
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun, PromptAtRisk};

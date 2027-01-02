@@ -32,7 +32,7 @@ pub(in crate::host) enum Holds {
 /// What a run finds in the chat it goes on in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host) struct Told {
-    /// The instructions of the run.
+    /// The instructions of the run, which name the images in them.
     wanted: String,
     /// By the digest of each of the latest runs' prompts.
     prompts: HashMap<blake3::Hash, Holds>,
@@ -77,6 +77,16 @@ fn instructions<'a>(prompt: &'a str, input: Option<&str>) -> Option<&'a str> {
         None => Some(prompt),
     }
     .map(str::trim)
+}
+
+/// The images a run was given, from its request's attachments.
+fn images(attachments: Option<&str>) -> Result<Vec<uuid::Uuid>, String> {
+    let attachments: Vec<crate::chat::Attachment> =
+        attachments.map_or_else(|| Ok(Vec::new()), decode)?;
+    Ok(attachments
+        .into_iter()
+        .filter_map(|attachment| Some(attachment.reference?.id))
+        .collect())
 }
 
 /// Whether `prompt` is the instructions `wanted`, by itself or with what came
@@ -127,7 +137,9 @@ impl Registry {
         let own = self
             .db
             .query_row(
-                "SELECT json_extract(r.request,'$.prompt'), f.input, json_extract(f.record,'$.trigger')
+                "SELECT json_extract(r.request,'$.prompt'), f.input,
+                        json_extract(f.record,'$.trigger'),
+                        json_extract(r.request,'$.attachments')
                  FROM agent_runs r JOIN automation_firings f ON f.run_id=r.id
                  WHERE r.id=?1 AND r.agent=?2",
                 params![run.id.to_string(), agent.id.to_string()],
@@ -136,12 +148,13 @@ impl Registry {
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        let Some((prompt, input, trigger)) = own else {
+        let Some((prompt, input, trigger, attachments)) = own else {
             return Ok(None);
         };
         // Those have their own ways of being told.
@@ -157,13 +170,15 @@ impl Registry {
         else {
             return Ok(None);
         };
+        let wanted_images = images(attachments.as_deref())?;
         let mut earlier = self
             .db
             .prepare_cached(
                 "SELECT json_extract(r.request,'$.prompt'), f.input,
                         json_extract(f.record,'$.trigger'),
                         json_extract(r.record,'$.started_ms') IS NOT NULL,
-                        r.state='succeeded'
+                        r.state='succeeded',
+                        json_extract(r.request,'$.attachments')
                  FROM agent_runs r LEFT JOIN automation_firings f ON f.run_id=r.id
                  WHERE r.agent=?1 AND r.origin=?2 AND r.id<>?3
                  ORDER BY r.rowid DESC LIMIT ?4",
@@ -192,9 +207,10 @@ impl Registry {
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, bool>(3)?,
                     row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             };
-            let (prompt, input, trigger, started, succeeded) =
+            let (prompt, input, trigger, started, succeeded, attachments) =
                 read().map_err(|error| error.to_string())?;
             let same = match trigger {
                 // What came with a trigger that is forgotten is told from the
@@ -203,6 +219,8 @@ impl Registry {
                 Some(trigger) if tells_itself(&trigger)? => return Ok(None),
                 Some(_) => instructions(&prompt, input.as_deref()) == Some(wanted),
             };
+            // An older version sent the words alone.
+            let same = same && images(attachments.as_deref())? == wanted_images;
             let holds = if same { Holds::Same } else { Holds::Others };
             if started && !settled {
                 told.changed = !same;
