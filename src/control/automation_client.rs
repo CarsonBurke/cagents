@@ -189,7 +189,7 @@ impl ControlClient {
             });
         }
         if visibility == Some(Visibility::Headfull) {
-            return Err(service_too_old("save headfull automations"));
+            return Err(service_too_old("show a bot's runs in cagents"));
         }
         let resolved = match &operation {
             Request::ResolveProposal { id, approved, .. }
@@ -245,7 +245,7 @@ impl ControlClient {
         if authority.token().is_some() || !self.supports(Capability::AutomationJson) {
             return Err(ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,
-                message: "Not every automation that runs a saved command can be listed here".into(),
+                message: "Not every bot that runs a saved command can be listed here".into(),
                 retryable: false,
             });
         }
