@@ -5457,7 +5457,7 @@ impl ContextMeter {
     }
 
     /// The same, for what was used when the chat last ran.
-    fn from_last_run(self) -> Self {
+    fn when_last_run(self) -> Self {
         Self {
             detail: format!("When this chat last ran here: {}", self.detail),
             past: true,

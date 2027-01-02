@@ -4646,7 +4646,7 @@ impl Runtime {
             .then(|| {
                 ContextMeter::of(usage, context_display).or_else(|| {
                     let last = self.last_run()?.usage();
-                    ContextMeter::of(&last, context_display).map(ContextMeter::from_last_run)
+                    ContextMeter::of(&last, context_display).map(ContextMeter::when_last_run)
                 })
             })
             .flatten();
