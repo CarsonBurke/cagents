@@ -312,6 +312,28 @@ class Runner(unittest.TestCase):
             self.assertEqual(rehearsal.choose(), (SHA, "1"))
         self.assertEqual(list((self.state / "asked").iterdir()), [])
 
+    def test_a_failure_stands_until_the_checks_change_and_somebody_asks(self):
+        failed = {"0.2.19": [{"kind": "bot_left_behind", "area": "windows", "detail": "1 of 2"}], "0.2.22": []}
+        asked, verdict = self.state / "asked" / SHA, self.state / "reports" / SHA / "verdict.json"
+        with patch.object(rehearsal, "checks", lambda: "before"):
+            self.rehearse(failed)
+            self.answers[SHA] = answer("FAILURE", COVERS)
+            asked.write_text(BUNDLE)
+            self.assertIsNone(rehearsal.choose())
+            self.assertFalse(asked.exists())
+        self.assertIsNone(rehearsal.choose())  # nobody asked
+        asked.write_text(BUNDLE)
+        self.assertEqual(rehearsal.choose(), (SHA, "1"))
+        self.answers[SHA] = answer("SUCCESS", COVERS)
+        self.assertIsNone(rehearsal.choose())
+        self.rehearse(failed)  # by the changed ones
+        self.answers[SHA] = answer("FAILURE", COVERS)
+        asked.write_text(BUNDLE)
+        self.assertIsNone(rehearsal.choose())
+        verdict.unlink()
+        asked.write_text(BUNDLE)
+        self.assertIsNone(rehearsal.choose())
+
     def test_another_bundle_of_a_rehearsed_commit_is_rehearsed_too(self):
         self.answers[SHA] = answer("SUCCESS", COVERS)
         for named, chosen in ((BUNDLE, None), ("d" * 64, (SHA, "1"))):
