@@ -326,6 +326,7 @@ enum EntryIdentity {
     NewWorktree(ProjectId),
     RenameChannel(crate::model::ChannelId),
     DeleteChannel(crate::model::ChannelId),
+    NewBot,
     NewBrowser,
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
@@ -374,6 +375,7 @@ impl EntryIdentity {
             Message::Sidebar(SidebarAction::DeleteChannel { channel_id }) => {
                 Self::DeleteChannel(*channel_id)
             }
+            Message::Sidebar(SidebarAction::NewBot { .. }) => Self::NewBot,
             Message::NewBrowser => Self::NewBrowser,
             #[cfg(target_os = "linux")]
             Message::BrowserImport(browser_import_ui::Action::Open) => Self::ImportBrowserLogins,
@@ -436,7 +438,8 @@ impl EntryIdentity {
                 Self::DeleteChannel(expected),
                 Message::Sidebar(SidebarAction::DeleteChannel { channel_id }),
             ) => expected == channel_id,
-            (Self::NewBrowser, Message::NewBrowser) => true,
+            (Self::NewBot, Message::Sidebar(SidebarAction::NewBot { .. }))
+            | (Self::NewBrowser, Message::NewBrowser) => true,
             #[cfg(target_os = "linux")]
             (
                 Self::ImportBrowserLogins,
@@ -654,6 +657,7 @@ enum RecentKey {
     MarkAllRead,
     NewWorktree,
     RenameChannel,
+    NewBot,
     NewBrowser,
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
@@ -686,6 +690,7 @@ impl RecentKey {
             Self::MarkAllRead => "command:mark_all_read".into(),
             Self::NewWorktree => "command:new_worktree".into(),
             Self::RenameChannel => "command:rename_channel".into(),
+            Self::NewBot => "command:new_bot".into(),
             Self::NewBrowser => "command:new_browser".into(),
             #[cfg(target_os = "linux")]
             Self::ImportBrowserLogins => "command:import_browser_logins".into(),
@@ -718,6 +723,7 @@ impl RecentKey {
             Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
             Message::Sidebar(SidebarAction::NewWorktree { .. }) => Some(Self::NewWorktree),
             Message::Sidebar(SidebarAction::RenameChannel(_)) => Some(Self::RenameChannel),
+            Message::Sidebar(SidebarAction::NewBot { .. }) => Some(Self::NewBot),
             Message::NewBrowser => Some(Self::NewBrowser),
             #[cfg(target_os = "linux")]
             Message::BrowserImport(browser_import_ui::Action::Open) => {
@@ -753,6 +759,7 @@ impl RecentKey {
                 "mark_all_read" => Some(Self::MarkAllRead),
                 "new_worktree" => Some(Self::NewWorktree),
                 "rename_channel" => Some(Self::RenameChannel),
+                "new_bot" => Some(Self::NewBot),
                 "new_browser" => Some(Self::NewBrowser),
                 #[cfg(target_os = "linux")]
                 "import_browser_logins" => Some(Self::ImportBrowserLogins),
@@ -2418,7 +2425,7 @@ impl Cagents {
     fn palette_pane_rows(
         &self,
         live_status: bool,
-    ) -> Vec<(CardId, String, Cow<'static, str>, Detail)> {
+    ) -> Vec<(CardId, String, Option<String>, Detail)> {
         // All lookups live for this immutable entry build. Preserve each
         // resolver's first match without scanning memberships for every pane.
         let mut cards = HashMap::new();
@@ -2518,36 +2525,29 @@ impl Cagents {
                     .to_owned();
                 let place = pane_channels
                     .get(&card.id)
-                    .map(|((channel_title, project_name), _)| {
+                    .and_then(|((channel_title, project_name), _)| {
                         let show_channel = !channel_title.is_empty() && *channel_title != title;
                         match (show_channel, *project_name) {
-                            (true, Some(project)) => {
-                                Cow::Owned(format!("{channel_title} · {project}"))
+                            (true, Some(project)) => Some(format!("{channel_title} · {project}")),
+                            (false, Some(project)) => Some(project.to_owned()),
+                            (_, None) => {
+                                (!channel_title.is_empty()).then(|| (*channel_title).to_owned())
                             }
-                            (true, None) => Cow::Owned((*channel_title).to_owned()),
-                            (false, Some(project)) => Cow::Owned(project.to_owned()),
-                            (false, None) if !channel_title.is_empty() => {
-                                Cow::Owned((*channel_title).to_owned())
-                            }
-                            (false, None) => Cow::Borrowed("Global"),
                         }
                     })
                     .or_else(|| {
                         checkout.map(|path| {
                             path_labels.get(path).copied().flatten().map_or_else(
                                 || {
-                                    Cow::Owned(
-                                        path.file_name()
-                                            .unwrap_or(path.as_os_str())
-                                            .to_string_lossy()
-                                            .into_owned(),
-                                    )
+                                    path.file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy()
+                                        .into_owned()
                                 },
-                                |label| Cow::Owned(label.to_owned()),
+                                str::to_owned,
                             )
                         })
                     });
-                let place = place.unwrap_or(Cow::Borrowed("Global"));
                 let detail = if live_status {
                     Detail::PaneStatus(card.id)
                 } else {
@@ -2563,7 +2563,10 @@ impl Cagents {
             .into_iter()
             .map(|(id, title, place, detail)| {
                 (
-                    format!("Focus pane: {title} · {place}"),
+                    match place {
+                        Some(place) => format!("Focus pane: {title} · {place}"),
+                        None => format!("Focus pane: {title}"),
+                    },
                     detail,
                     Message::Palette(Action::FocusPane(id)),
                 )
@@ -2751,6 +2754,18 @@ impl Cagents {
                 }),
             ));
         }
+        let project = self
+            .project_in_front()
+            .and_then(|project| self.sidebar_model.project(project));
+        entries.push((
+            "New bot".into(),
+            project
+                .map_or_else(String::new, |project| format!("In {}", project.name))
+                .into(),
+            Message::Sidebar(SidebarAction::NewBot {
+                project: project.map(|project| project.id),
+            }),
+        ));
         if let Some((channel_id, channel_title)) = self.active_palette_channel() {
             entries.push((
                 "Rename channel".into(),
@@ -3585,6 +3600,7 @@ impl Cagents {
             Message::Sidebar(SidebarAction::NewWorktree { .. }) => Icon::WorktreeAdd,
             Message::Sidebar(SidebarAction::RenameChannel(_)) => Icon::Rename,
             Message::Sidebar(SidebarAction::DeleteChannel { .. }) => Icon::Delete,
+            Message::Sidebar(SidebarAction::NewBot { .. }) => Icon::Alarm,
             Message::NewBrowser => Icon::Browser,
             #[cfg(target_os = "linux")]
             Message::BrowserImport(browser_import_ui::Action::Open) => Icon::Import,
