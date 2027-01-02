@@ -1183,10 +1183,17 @@ impl Cagents {
             && !self.window_exit.update_prepared
         {
             let mut earliest: Option<Instant> = None;
-            for (&card, runtime) in &mut self.cards {
-                if self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-                    && let CardRuntime::PullRequests(pane) = runtime
-                    && pane.shows_review()
+            let visible_pr_cards: Vec<CardId> = self
+                .workspace
+                .mounted_visibility()
+                .filter_map(|(card, visibility)| {
+                    (visibility == VisibilityClass::Visible
+                        && matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane)) if pane.shows_review()))
+                    .then_some(card)
+                })
+                .collect();
+            for card in visible_pr_cards {
+                if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card)
                     && let Some(due) = pane.review.next_refresh_at(now, wall_now)
                 {
                     earliest = Some(earliest.map_or(due, |current| current.min(due)));
@@ -1440,9 +1447,9 @@ impl Cagents {
         }
         let mut shown = 0;
         let mut newly = Vec::new();
-        for (&card, runtime) in &self.cards {
-            if matches!(runtime, CardRuntime::PullRequests(pane) if pane.shows_review())
-                && self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+        for (card, visibility) in self.workspace.mounted_visibility() {
+            if visibility == VisibilityClass::Visible
+                && matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane)) if pane.shows_review())
             {
                 shown += 1;
                 if !self.refresh_ui.shown_reviews.contains(&card) {
@@ -1500,13 +1507,15 @@ impl Cagents {
                     if !runtime.file_list_read_outstanding())
         });
         let source = self.refresh_ui.source_missed && self.source_control_on_screen();
-        let diffs: Vec<CardId> = (self.cards.iter())
-            .filter(|(card, runtime)| {
-                matches!(runtime, CardRuntime::Repository(runtime) if runtime.shows_diff())
-                    && visible(**card)
-            })
-            .map(|(&card, _)| card)
-            .collect();
+        let mut diffs = Vec::new();
+        for (card, visibility) in self.workspace.mounted_visibility() {
+            if visibility == VisibilityClass::Visible
+                && !self.workspace.is_passing(card)
+                && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.shows_diff())
+            {
+                diffs.push(card);
+            }
+        }
         if source {
             self.refresh_ui.source_missed = false;
             self.refresh_ui.source_reload.owe(Instant::now(), false);
@@ -1515,6 +1524,9 @@ impl Cagents {
             self.refresh_ui
                 .source_reload
                 .owe_others(Instant::now(), false);
+        }
+        if diffs.is_empty() && self.refresh_ui.shown_diffs.is_empty() {
+            return None;
         }
         let shown = std::mem::replace(&mut self.refresh_ui.shown_diffs, diffs);
         (self.refresh_ui.shown_diffs.iter())

@@ -24,6 +24,10 @@ pub(in crate::app) struct Unfinished {
 }
 
 impl Unfinished {
+    pub(in crate::app) fn is_empty(&self) -> bool {
+        self.chats.is_empty()
+    }
+
     fn new(reply: Reply) -> Self {
         let Reply {
             chats,
@@ -199,6 +203,14 @@ impl Cagents {
 
     /// Gives the sidebar the failures its marks and rows show.
     pub(in crate::app) fn sync_failures(&mut self) {
+        if self.notification_ui.unfinished.is_empty()
+            && self.notification_ui.refused_starts.is_empty()
+        {
+            if self.sidebar_state.has_any_failures() {
+                self.sidebar_state.set_failures(BTreeMap::new());
+            }
+            return;
+        }
         let failures = self.failures().collect();
         self.sidebar_state.set_failures(failures);
     }
@@ -339,9 +351,15 @@ impl Cagents {
     /// The open chats that left something, by pane and session, each with
     /// the record of it, which can be an earlier session's.
     fn open_chats_left(&self) -> impl Iterator<Item = (CardId, TerminalId, &Chat)> {
+        let limit = if self.notification_ui.unfinished.is_empty() {
+            0
+        } else {
+            usize::MAX
+        };
         self.durable
             .cards
             .iter()
+            .take(limit)
             .filter(|card| card.existence.is_open())
             .filter_map(|card| match &card.kind {
                 CardKind::Chat(session) => Some((
@@ -417,6 +435,21 @@ impl Cagents {
             .collect()
     }
 
+    /// Single-card equivalent of [`Self::window_facts`] with identical
+    /// precedence: `refused_starts` overrides runtime `limit_fact`, which
+    /// overrides daemon `waiting_facts`.
+    pub(in crate::app) fn window_fact_for_card(&self, card: CardId, now: u64) -> Option<Fact> {
+        if let Some(fact) = self.notification_ui.refused_starts.get(&card) {
+            return Some(fact.clone());
+        }
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && let Some(fact) = runtime.limit_fact()
+        {
+            return Some(fact);
+        }
+        self.waiting_fact_for_card(card, now)
+    }
+
     /// Every row that speaks for a chat whose usage limit changed says so, and
     /// the count of failed agents leaves out one its limit stopped.
     pub(in crate::app) fn refresh_limit_rows(&mut self) {
@@ -427,9 +460,15 @@ impl Cagents {
 
     /// Every open chat that left something unfinished, by its pane.
     fn unfinished_cards(&self) -> impl Iterator<Item = (CardId, &Fact)> {
+        let limit = if self.notification_ui.unfinished.is_empty() {
+            0
+        } else {
+            usize::MAX
+        };
         self.durable
             .cards
             .iter()
+            .take(limit)
             .filter(|card| card.existence.is_open())
             .filter_map(|card| Some((card.id, self.notification_ui.unfinished.fact(card)?)))
     }
@@ -441,9 +480,11 @@ impl Cagents {
         window: &'a BTreeMap<CardId, Fact>,
     ) -> impl Iterator<Item = (CardId, &'a Fact)> {
         let unfinished = &self.notification_ui.unfinished;
+        let limit = if unfinished.is_empty() { 0 } else { usize::MAX };
         self.durable
             .cards
             .iter()
+            .take(limit)
             .filter(|card| card.existence.is_open())
             .filter_map(|card| {
                 let fact = unfinished.fact_beside(card, window.get(&card.id))?;

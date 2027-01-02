@@ -4170,6 +4170,17 @@ struct AttentionProjection {
     /// The checkouts the fold placed cards in. Other attention folds over the
     /// same ones, so the next fold keeps them.
     roots: ListedRoots,
+    /// Specific cards whose attention changed since the last fold, or `None`
+    /// when a global invalidation requires a full refold.
+    dirty_cards: Option<Vec<CardId>>,
+    /// The previous [`ProjectedAttention`] preserved across single-card
+    /// invalidations so [`SidebarState::refresh_attention_projection`] can
+    /// patch channeled cards in O(1) without refolding the entire workspace.
+    stale_projected: Option<ProjectedAttention>,
+    /// Open cards that live in exactly one listed project's channel and whose
+    /// conversation appears in no other open card. Changes to only these cards
+    /// can be patched into `owners` and `ProjectedAttention` without refolding.
+    channeled_unique: HashMap<CardId, (attention_inputs::Conversation, ProjectId, ChannelId)>,
 }
 impl PartialEq for AttentionProjection {
     fn eq(&self, other: &Self) -> bool {

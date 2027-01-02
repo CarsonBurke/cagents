@@ -62,7 +62,7 @@ pub(super) struct State {
     poll_again: bool,
     poll_retry: bool,
     listening_for_progress: Option<String>,
-    review_deferred: bool,
+    pub(super) review_deferred: bool,
     /// Why the update waits for this window, as its notice last said.
     awaits_window: Option<Cow<'static, str>>,
     /// Whether this window runs from an installation tree, the only place an

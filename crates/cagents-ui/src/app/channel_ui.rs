@@ -1029,6 +1029,39 @@ pub struct State {
     /// Held channels whose banner shows why sharing failed, in technical
     /// terms.
     pub(in crate::app) checkout_details_open: HashSet<ChannelId>,
+    /// Structural cache populated by full sidebar channel refreshes so
+    /// single-card status changes (`Projection::SidebarStatus`) can patch only
+    /// the affected channel and project row in O(1) without scanning all cards.
+    sidebar_cache: SidebarChannelsCache,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChannelSlot {
+    project_index: usize,
+    row_index: usize,
+    durable_index: usize,
+}
+
+#[derive(Debug, Default)]
+struct SidebarChannelsCache {
+    durable_source: std::sync::Weak<WorkspaceState>,
+    projects_revision: u64,
+    project_worktrees_revs: Vec<(ProjectId, u64, usize)>,
+    registry: uuid::Uuid,
+    allow_previews: bool,
+    among_bots: bool,
+    active_channel: Option<ChannelId>,
+    strip_generation: u64,
+    has_bots: bool,
+    has_unlisted_channels: bool,
+    card_channels: HashMap<CardId, Vec<ChannelSlot>>,
+    open_chats: Vec<CardId>,
+    conversation_channel_project: HashMap<TerminalId, Option<ProjectId>>,
+    shared_session_cards: HashSet<CardId>,
+    channel_schedule_changes_at: HashMap<ChannelId, u64>,
+    row_schedule_changes_at_by_row: BTreeMap<sidebar::ChatRow, u64>,
+    rows_populated: bool,
+    project_chat_cards: Option<HashMap<ProjectId, Vec<CardId>>>,
 }
 
 /// The startup sweep waits for this window's restore to verify what it saved,
@@ -4691,6 +4724,441 @@ impl Cagents {
         self.refresh_chat_rows_with(now, Some(&window_facts));
     }
 
+    /// Refreshes sidebar status incrementally for `cards` alone when workspace
+    /// structure, channels, projects, and time-sensitive schedule/background
+    /// thresholds are unchanged; falls back transparently to
+    /// [`Self::refresh_sidebar_status_at`] whenever any invariant could differ.
+    pub(super) fn refresh_sidebar_status_for_cards(&mut self, cards: &[CardId], now: u64) {
+        if !self.try_refresh_sidebar_status_for_cards(cards, now) {
+            self.note_chat_readings();
+            self.refresh_sidebar_status_at(now);
+        }
+    }
+
+    fn try_refresh_sidebar_status_for_cards(&mut self, cards: &[CardId], now: u64) -> bool {
+        if cards.is_empty() || cards.len() > 8 {
+            return false;
+        }
+        let among_bots = self.shown_bot_place().is_some();
+        let has_bots =
+            !self.automation_ui.summaries().is_empty() || !self.sidebar_model.bots.is_empty();
+        let projects_revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
+        let cache = &self.channel_ui.sidebar_cache;
+        if !cache.rows_populated
+            || cache.durable_source.strong_count() == 0
+            || cache.durable_source.as_ptr() != Arc::as_ptr(&self.durable)
+            || cache.projects_revision != projects_revision
+            || cache.registry != self.workspace_model.identity
+            || cache.allow_previews != self.settings.notifications.message_previews
+            || cache.among_bots != among_bots
+            || cache.active_channel != self.durable.active_channel
+            || cache.strip_generation != self.workspace_view_generation
+            || cache.has_bots
+            || has_bots
+            || cache.has_unlisted_channels
+            || !self.channel_ui.failed.is_empty()
+            || !self.channel_ui.deleting.is_empty()
+            || !self.card_indices.is_current(&self.durable.cards)
+            || !self.notification_ui.unfinished.is_empty()
+            || !self.notification_ui.refused_starts.is_empty()
+            || self.has_usage_waits()
+            || self.sidebar_state.has_any_failures()
+            || self.sidebar_state.has_any_usage_waits()
+            || self.sidebar_state.has_any_backgrounds()
+            || self.sidebar_state.has_any_retained_attention()
+            || self
+                .channel_ui
+                .schedule_changes_at
+                .is_some_and(|at| now >= at)
+            || self
+                .channel_ui
+                .row_schedule_changes_at
+                .is_some_and(|at| now >= at)
+        {
+            return false;
+        }
+        // Every changed card must be an open chat held by listed channel(s)
+        // whose conversation is not aliased across multiple open cards.
+        let mut slots = Vec::<ChannelSlot>::new();
+        for &card_id in cards {
+            if cache.shared_session_cards.contains(&card_id) {
+                return false;
+            }
+            let Some(state) = self.card_state(card_id) else {
+                return false;
+            };
+            if !state.existence.is_open() || !matches!(state.kind, CardKind::Chat(_)) {
+                return false;
+            }
+            let Some(card_slots) = cache.card_channels.get(&card_id) else {
+                return false;
+            };
+            if card_slots.is_empty() {
+                return false;
+            }
+            for &slot in card_slots {
+                if !slots.iter().any(|existing| {
+                    existing.project_index == slot.project_index
+                        && existing.row_index == slot.row_index
+                }) {
+                    slots.push(slot);
+                }
+            }
+        }
+        // Verify slot bounds before mutating anything.
+        for &slot in &slots {
+            let Some(channel) = self.durable.channels.get(slot.durable_index) else {
+                return false;
+            };
+            let Some(project) = self.sidebar_model.projects.get(slot.project_index) else {
+                return false;
+            };
+            let Some(row) = project.channels.get(slot.row_index) else {
+                return false;
+            };
+            if row.id != channel.id {
+                return false;
+            }
+        }
+
+        #[cfg(test)]
+        super::terminal_output_tests::record_sidebar_refresh();
+        #[cfg(test)]
+        super::terminal_output_tests::record_incremental_sidebar_refresh();
+
+        self.sidebar_state
+            .set_channel_selected(self.durable.active_channel.is_some() || among_bots);
+        self.sidebar_state.set_among_bots(among_bots);
+        self.note_chat_readings_for_cards(cards);
+        self.mark_stopping_for_cards(cards);
+        let panes_changed = self
+            .sidebar_state
+            .refresh_attention_projection_returning_panes_changed(
+                &self.durable,
+                &self.sidebar_model.projects,
+            );
+        if panes_changed {
+            self.refresh_attention_card_rows();
+            self.channel_ui.sidebar_cache.projects_revision =
+                sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
+        }
+
+        let active_order = slots
+            .iter()
+            .any(|slot| {
+                self.durable
+                    .channels
+                    .get(slot.durable_index)
+                    .is_some_and(|channel| self.durable.active_channel == Some(channel.id))
+            })
+            .then(|| self.active_channel_order())
+            .flatten();
+        let allow_previews = self.settings.notifications.message_previews;
+        let previews = &self.notification_ui.previews;
+        let state = &self.sidebar_state;
+        let mut changed_rows = Vec::new();
+        let mut schedule_updates = Vec::<(ChannelId, Option<u64>)>::new();
+        let mut affected_projects = Vec::<ProjectId>::new();
+
+        for &slot in &slots {
+            let channel = &self.durable.channels[slot.durable_index];
+            let project = &self.sidebar_model.projects[slot.project_index];
+            let existing = &project.channels[slot.row_index];
+            if !affected_projects.contains(&project.id) {
+                affected_projects.push(project.id);
+            }
+            let panes = match &active_order {
+                Some((active, order)) if *active == channel.id => order.as_slice(),
+                _ => channel.cards.as_slice(),
+            };
+            let mut conversations = BTreeMap::<_, sidebar::AttentionSummary>::new();
+            let mut chats = 0;
+            let mut without_a_tab = 0;
+            let mut has_panes = false;
+            let mut members = sidebar::ChannelMembers::default();
+            let mut schedules = Vec::new();
+            let mut last_active = Vec::new();
+            let mut notification_preview: Option<&super::notification_ui::Preview> = None;
+            let mut owned_window_facts = Vec::new();
+
+            for id in panes {
+                let Some(card) = self
+                    .card_state(*id)
+                    .filter(|card| card.existence.is_open() && !card.kind.is_utility())
+                else {
+                    continue;
+                };
+                has_panes = true;
+                if allow_previews && state.has_card_update(*id) {
+                    let session = match &card.kind {
+                        CardKind::Chat(session) => Some(session.id),
+                        CardKind::Terminal(session) => Some(session.id),
+                        _ => None,
+                    };
+                    if let Some(preview) = session.and_then(|session| previews.get(&session))
+                        && notification_preview.is_none_or(|known| preview.rank < known.rank)
+                    {
+                        notification_preview = Some(preview);
+                    }
+                }
+                let counted = self.row_counts(channel, *id);
+                if matches!(&card.kind, CardKind::Chat(_))
+                    || matches!(&card.kind, CardKind::Terminal(session)
+                        if crate::agent::Provider::recognize_launch(&session.launch).is_some())
+                    || state.card_activity(*id).is_some()
+                {
+                    if counted {
+                        chats += 1;
+                    } else if self.is_put_away(*id) {
+                        without_a_tab += 1;
+                    }
+                }
+                if let Some(fact) = self.window_fact_for_card(card.id, now) {
+                    owned_window_facts.push(fact);
+                }
+                last_active.extend(self.last_active(card));
+                let attention = state.card_attention(*id);
+                if matches!(&card.kind, CardKind::Chat(_))
+                    && let Some(schedule) = state.card_schedule(*id)
+                {
+                    schedules.push(schedule);
+                }
+                let member = counted.then(|| self.channel_member(card)).flatten();
+                match member {
+                    Some(member @ sidebar::ChannelMember::Agent(..)) if members.agents() == 0 => {
+                        members.add_lead(member);
+                    }
+                    Some(member) => members.add(member),
+                    None => {}
+                }
+                if attention != sidebar::AttentionSummary::default() {
+                    let resource = match &card.kind {
+                        CardKind::Chat(session) => (0, session.id.as_uuid()),
+                        CardKind::Terminal(session) => (0, session.id.as_uuid()),
+                        _ => (1, card.id.as_uuid()),
+                    };
+                    conversations.entry(resource).or_default().union(attention);
+                }
+            }
+            let mut attention = sidebar::AttentionSummary::default();
+            for conversation in conversations.into_values() {
+                attention.add(conversation);
+            }
+            let activity = attention.activity();
+            let unread = attention.unread != 0;
+            let unfinished = sidebar::Unfinished::of(owned_window_facts.iter());
+            let last_active = latest_of(last_active);
+            let scheduled = super::chat_ui::schedule_row_headline(schedules.iter().copied(), now);
+            let channel_at = schedules
+                .iter()
+                .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
+                .min();
+            schedule_updates.push((channel.id, channel_at));
+            let notification_preview = notification_preview
+                .filter(|_| unread)
+                .map(|preview| &preview.text);
+            let unchanged = existing.activity == activity
+                && existing.unread == unread
+                && existing.attention == attention
+                && existing.chats == chats
+                && existing.without_a_tab == without_a_tab
+                && existing.has_panes == has_panes
+                && existing.members == members
+                && existing.notification_preview.as_ref() == notification_preview
+                && existing.scheduled == scheduled
+                && existing.unfinished == unfinished
+                && existing.background.is_none()
+                && existing.last_active == last_active;
+            if !unchanged {
+                let mut updated = existing.clone();
+                updated.activity = activity;
+                updated.unread = unread;
+                updated.attention = attention;
+                updated.chats = chats;
+                updated.without_a_tab = without_a_tab;
+                updated.has_panes = has_panes;
+                updated.members = members;
+                updated.notification_preview = notification_preview.cloned();
+                updated.scheduled = scheduled;
+                updated.unfinished = unfinished;
+                updated.background = None;
+                updated.last_active = last_active;
+                changed_rows.push((slot.project_index, slot.row_index, updated));
+            }
+        }
+
+        if !changed_rows.is_empty() {
+            let projects = &mut *self.sidebar_model.projects;
+            for (project_index, row_index, row) in changed_rows {
+                projects[project_index].channels[row_index] = row;
+            }
+            self.channel_ui.sidebar_cache.projects_revision =
+                sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
+        }
+
+        let mut schedule_map_changed = false;
+        for (channel_id, at) in schedule_updates {
+            let current = self
+                .channel_ui
+                .sidebar_cache
+                .channel_schedule_changes_at
+                .get(&channel_id)
+                .copied();
+            if current != at {
+                schedule_map_changed = true;
+                match at {
+                    Some(at) => {
+                        self.channel_ui
+                            .sidebar_cache
+                            .channel_schedule_changes_at
+                            .insert(channel_id, at);
+                    }
+                    None => {
+                        self.channel_ui
+                            .sidebar_cache
+                            .channel_schedule_changes_at
+                            .remove(&channel_id);
+                    }
+                }
+            }
+        }
+        if schedule_map_changed {
+            self.channel_ui.schedule_changes_at = self
+                .channel_ui
+                .sidebar_cache
+                .channel_schedule_changes_at
+                .values()
+                .copied()
+                .min();
+        }
+
+        // Lazily populate `project_chat_cards` once per structural revision so
+        // full projections pay nothing until a single-card status update runs.
+        if self.channel_ui.sidebar_cache.project_chat_cards.is_none() {
+            let mut by_project = HashMap::<ProjectId, Vec<CardId>>::new();
+            let cache = &self.channel_ui.sidebar_cache;
+            for &card_id in &cache.open_chats {
+                let Some(CardKind::Chat(session)) =
+                    self.card_state(card_id).map(|state| &state.kind)
+                else {
+                    continue;
+                };
+                if let Some(holder) = cache.conversation_channel_project.get(&session.id) {
+                    if let Some(project_id) = holder {
+                        by_project.entry(*project_id).or_default().push(card_id);
+                    }
+                } else if let Some(project_id) = self.sidebar_state.loose_chat_project(
+                    card_id,
+                    &self.durable,
+                    &self.sidebar_model.projects,
+                ) {
+                    by_project.entry(project_id).or_default().push(card_id);
+                }
+            }
+            for cards in by_project.values_mut() {
+                cards.sort_unstable();
+            }
+            self.channel_ui.sidebar_cache.project_chat_cards = Some(by_project);
+        }
+
+        // Patch only the affected `ChatRow::Project(project_id)` entries.
+        let project_chat_cards = self.channel_ui.sidebar_cache.project_chat_cards.take();
+        let has_schedules = self.sidebar_state.has_any_schedules();
+        let has_last_active = self.has_last_active();
+        let mut row_schedule_map_changed = false;
+        for project_id in affected_projects {
+            let row = sidebar::ChatRow::Project(project_id);
+            let project_cards: &[CardId] = project_chat_cards
+                .as_ref()
+                .and_then(|map| map.get(&project_id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let (row_schedule, row_schedule_at) = if has_schedules {
+                let mut schedules = Vec::new();
+                for &card_id in project_cards {
+                    if let Some(schedule) = self.sidebar_state.card_schedule(card_id) {
+                        schedules.push(schedule);
+                    }
+                }
+                let at = schedules
+                    .iter()
+                    .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
+                    .min();
+                let headline =
+                    super::chat_ui::schedule_row_headline(schedules, now).map(Arc::<str>::from);
+                (headline, at)
+            } else {
+                (None, None)
+            };
+            self.sidebar_state.set_row_schedule_entry(row, row_schedule);
+            let prev_at = self
+                .channel_ui
+                .sidebar_cache
+                .row_schedule_changes_at_by_row
+                .get(&row)
+                .copied();
+            if prev_at != row_schedule_at {
+                row_schedule_map_changed = true;
+                match row_schedule_at {
+                    Some(at) => {
+                        self.channel_ui
+                            .sidebar_cache
+                            .row_schedule_changes_at_by_row
+                            .insert(row, at);
+                    }
+                    None => {
+                        self.channel_ui
+                            .sidebar_cache
+                            .row_schedule_changes_at_by_row
+                            .remove(&row);
+                    }
+                }
+            }
+
+            let mut facts = Vec::new();
+            for &card_id in project_cards {
+                if let Some(fact) = self.window_fact_for_card(card_id, now) {
+                    facts.push(fact);
+                }
+            }
+            let row_unfinished = sidebar::Unfinished::of(facts.iter());
+            self.sidebar_state
+                .set_row_unfinished_entry(row, row_unfinished);
+
+            let row_last_active = if has_last_active {
+                let mut times = Vec::new();
+                for &card_id in project_cards {
+                    if let Some(card) = self.card_state(card_id)
+                        && let Some(time) = self.last_active(card)
+                    {
+                        times.push(time);
+                    }
+                }
+                if times.is_empty() {
+                    None
+                } else {
+                    latest_of(times)
+                }
+            } else {
+                None
+            };
+            self.sidebar_state
+                .set_row_last_active_entry(row, row_last_active);
+        }
+        self.channel_ui.sidebar_cache.project_chat_cards = project_chat_cards;
+        if row_schedule_map_changed {
+            self.channel_ui.row_schedule_changes_at = self
+                .channel_ui
+                .sidebar_cache
+                .row_schedule_changes_at_by_row
+                .values()
+                .copied()
+                .min();
+        }
+        true
+    }
+
     fn refresh_sidebar_channels_inner(
         &mut self,
         now: Option<u64>,
@@ -4712,12 +5180,28 @@ impl Cagents {
         let registry = self.workspace_model.identity;
         let durable = &self.durable;
         let mut cards = HashMap::new();
+        let mut open_chats = Vec::new();
+        let mut session_owners = HashMap::<TerminalId, CardId>::new();
+        let mut shared_session_cards = HashSet::new();
         for card in durable
             .cards
             .iter()
             .filter(|card| card.existence.is_open() && !card.kind.is_utility())
         {
             cards.entry(card.id).or_insert(card);
+            if matches!(card.kind, CardKind::Chat(_)) {
+                open_chats.push(card.id);
+            }
+            if let Some(session) = super::notification_ui::card_session(card) {
+                if let Some(&first) = session_owners.get(&session) {
+                    if first != card.id {
+                        shared_session_cards.insert(first);
+                        shared_session_cards.insert(card.id);
+                    }
+                } else {
+                    session_owners.insert(session, card.id);
+                }
+            }
         }
         let previews = &self.notification_ui.previews;
         let allow_previews = self.settings.notifications.message_previews;
@@ -4725,16 +5209,29 @@ impl Cagents {
         // order, so the refresh stays linear in channels and cards. An
         // internal channel gets no row.
         let internal = self.unlisted_channels();
+        let has_unlisted_channels = !internal.is_empty();
         let mut project_channels = HashMap::<_, Vec<_>>::new();
-        for channel in durable
-            .channels
-            .iter()
-            .filter(|channel| !internal.contains(&channel.id))
-        {
-            project_channels
-                .entry(channel.project_id)
-                .or_default()
-                .push(channel);
+        let mut conversation_channel_project = HashMap::<TerminalId, Option<ProjectId>>::new();
+        for (durable_index, channel) in durable.channels.iter().enumerate() {
+            for id in &channel.cards {
+                if let Some(session) = cards
+                    .get(id)
+                    .and_then(|card| super::notification_ui::card_session(card))
+                {
+                    let holder = conversation_channel_project
+                        .entry(session)
+                        .or_insert(Some(channel.project_id));
+                    if *holder != Some(channel.project_id) {
+                        *holder = None;
+                    }
+                }
+            }
+            if !internal.contains(&channel.id) {
+                project_channels
+                    .entry(channel.project_id)
+                    .or_default()
+                    .push((durable_index, channel));
+            }
         }
         // A failure outlives nothing: a channel that has gone since, however
         // it went, has nothing left to retry.
@@ -4756,6 +5253,7 @@ impl Cagents {
             project_channels
                 .values()
                 .flatten()
+                .map(|(_, channel)| *channel)
                 .filter(|channel| !channel.title.is_empty() && !channel.title_source.is_given())
                 .map(|channel| (channel.id, (channel.project_id, channel.title.clone())))
                 .collect(),
@@ -4773,6 +5271,8 @@ impl Cagents {
         // projected again when what one says would change by itself.
         let now = now.unwrap_or_else(|| crate::chat::now_ms().unwrap_or_default());
         let mut schedule_changes_at = None::<u64>;
+        let mut channel_schedule_changes_at = HashMap::new();
+        let mut card_channels = HashMap::<CardId, Vec<ChannelSlot>>::new();
         // The rows are compared through a shared borrow and written only
         // where they differ: a mutable borrow takes a new revision, and the
         // navigation list deep-compares every project on a frame after one.
@@ -4795,12 +5295,17 @@ impl Cagents {
             // ascending creation ranks. Display order is not decided here:
             // `sidebar::channels_in_display_order` owns it, one named ordering
             // helper per row kind beside the one the worktree rows use.
-            for channel in project_channels
+            for (durable_index, channel) in project_channels
                 .get(&project.id)
                 .into_iter()
                 .flatten()
                 .copied()
             {
+                let slot = ChannelSlot {
+                    project_index: position,
+                    row_index: index,
+                    durable_index,
+                };
                 let title = if channel.title.is_empty() {
                     Cow::Borrowed(unnamed.as_ref())
                 } else {
@@ -4828,6 +5333,7 @@ impl Cagents {
                     let Some(card) = cards.get(id) else {
                         continue;
                     };
+                    card_channels.entry(*id).or_default().push(slot);
                     has_panes = true;
                     // Focus also takes the first channel in durable order.
                     if let Some(session) = super::notification_ui::card_session(card) {
@@ -4917,6 +5423,7 @@ impl Cagents {
                     .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
                     .min()
                 {
+                    channel_schedule_changes_at.insert(channel.id, at);
                     schedule_changes_at =
                         Some(schedule_changes_at.map_or(at, |known| known.min(at)));
                 }
@@ -5003,24 +5510,56 @@ impl Cagents {
         }
         self.work_ui.place_sessions(places);
         self.channel_ui.schedule_changes_at = schedule_changes_at;
-        if refresh_rows {
-            self.refresh_chat_rows_with(now, Some(&window_facts));
-        }
-        if changed_rows.is_empty() && row_counts.is_empty() {
-            return window_facts;
-        }
-        let projects = &mut *self.sidebar_model.projects;
-        // Ascending per project, so a row past the end is always the next one.
-        for (position, index, row) in changed_rows {
-            let channels = &mut projects[position].channels;
-            if index < channels.len() {
-                channels[index] = row;
-            } else {
-                channels.push(row);
+        if !changed_rows.is_empty() || !row_counts.is_empty() {
+            let projects = &mut *self.sidebar_model.projects;
+            // Ascending per project, so a row past the end is always the next one.
+            for (position, index, row) in changed_rows {
+                let channels = &mut projects[position].channels;
+                if index < channels.len() {
+                    channels[index] = row;
+                } else {
+                    channels.push(row);
+                }
+            }
+            for (position, count) in row_counts {
+                projects[position].channels.truncate(count);
             }
         }
-        for (position, count) in row_counts {
-            projects[position].channels.truncate(count);
+        let project_worktrees_revs = self
+            .sidebar_model
+            .projects
+            .iter()
+            .map(|project| {
+                (
+                    project.id,
+                    sidebar::SharedRevisioned::revision(&project.worktrees),
+                    project.channels.len(),
+                )
+            })
+            .collect();
+        self.channel_ui.sidebar_cache = SidebarChannelsCache {
+            durable_source: Arc::downgrade(&self.durable),
+            projects_revision: sidebar::SharedRevisioned::revision(&self.sidebar_model.projects),
+            project_worktrees_revs,
+            registry,
+            allow_previews,
+            among_bots,
+            active_channel: self.durable.active_channel,
+            strip_generation: self.workspace_view_generation,
+            has_bots: !self.automation_ui.summaries().is_empty()
+                || !self.sidebar_model.bots.is_empty(),
+            has_unlisted_channels,
+            card_channels,
+            open_chats,
+            conversation_channel_project,
+            shared_session_cards,
+            channel_schedule_changes_at,
+            row_schedule_changes_at_by_row: BTreeMap::new(),
+            rows_populated: false,
+            project_chat_cards: None,
+        };
+        if refresh_rows {
+            self.refresh_chat_rows_with(now, Some(&window_facts));
         }
         window_facts
     }
@@ -5045,6 +5584,7 @@ impl Cagents {
     ) {
         let mut changes_at = None::<u64>;
         let mut row_schedules = BTreeMap::new();
+        let mut row_schedule_changes_at_by_row = BTreeMap::new();
         let places = sidebar::ChatPlaces::new(&self.durable, &self.sidebar_model.projects);
         for (row, schedules) in self.sidebar_state.scheduled_rows(&places) {
             if let Some(at) = schedules
@@ -5052,6 +5592,7 @@ impl Cagents {
                 .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
                 .min()
             {
+                row_schedule_changes_at_by_row.insert(row, at);
                 changes_at = Some(changes_at.map_or(at, |known| known.min(at)));
             }
             if let Some(headline) = super::chat_ui::schedule_row_headline(schedules, now) {
@@ -5104,6 +5645,31 @@ impl Cagents {
                 .collect()
         };
         self.sidebar_state.set_row_last_active(last_active);
+        if self.channel_ui.sidebar_cache.durable_source.strong_count() > 0
+            && self.channel_ui.sidebar_cache.durable_source.as_ptr() == Arc::as_ptr(&self.durable)
+        {
+            let projects_match = self.channel_ui.sidebar_cache.project_worktrees_revs.len()
+                == self.sidebar_model.projects.len()
+                && self
+                    .channel_ui
+                    .sidebar_cache
+                    .project_worktrees_revs
+                    .iter()
+                    .zip(self.sidebar_model.projects.iter())
+                    .all(|(&(id, wt_rev, ch_len), project)| {
+                        id == project.id
+                            && sidebar::SharedRevisioned::revision(&project.worktrees) == wt_rev
+                            && ch_len == project.channels.len()
+                    });
+            if projects_match {
+                self.channel_ui.sidebar_cache.projects_revision =
+                    sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
+                self.channel_ui.sidebar_cache.row_schedule_changes_at_by_row =
+                    row_schedule_changes_at_by_row;
+                self.channel_ui.sidebar_cache.rows_populated = true;
+                self.channel_ui.sidebar_cache.project_chat_cards = None;
+            }
+        }
     }
 
     /// Folds attention into the rows the sidebar draws: counts first, then

@@ -3670,20 +3670,34 @@ impl Cagents {
             }
             Message::NativeWindowAction(action) => self.native_window_action(action),
             Message::ChatUi(action) => {
-                let history_wake = match &action {
+                let mut history_wake = None;
+                let mut history_wakes = Vec::new();
+                match &action {
                     chat_ui::Action::Wake(target, crate::chat::client::Wake::Changed) => {
-                        Some(target.card)
+                        history_wake = Some(target.card);
                     }
-                    _ => None,
-                };
+                    chat_ui::Action::Wakes(wakes) => {
+                        for (target, wake) in wakes {
+                            if matches!(wake, crate::chat::client::Wake::Changed)
+                                && !history_wakes.contains(&target.card)
+                            {
+                                history_wakes.push(target.card);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 let (task, chat_projection) = self.update_chat_ui(action);
                 if let Some(chat_projection) = chat_projection {
                     projection = chat_projection;
                 }
-                if let Some(card) = history_wake
-                    && projection != Projection::Full
-                {
-                    self.reconcile_startup_card_notice(card);
+                if projection != Projection::Full {
+                    if let Some(card) = history_wake {
+                        self.reconcile_startup_card_notice(card);
+                    }
+                    for card in history_wakes {
+                        self.reconcile_startup_card_notice(card);
+                    }
                 }
                 task
             }
@@ -4263,9 +4277,25 @@ impl Cagents {
             shares_projection,
             timed,
             settled_projection,
+            hot_unchanged,
             #[cfg(any(test, feature = "development"))]
             oracle_message,
         } = entry;
+        if hot_unchanged.is_some() {
+            let _owed = self.owed_projection.take();
+            let _projection_trace = crate::ui_trace::projection("Unchanged");
+            let notices = self.reconcile_notice_popup();
+            #[cfg(any(test, feature = "development"))]
+            let verified = self.verify_projection(
+                oracle_message.as_deref(),
+                &Projection::Unchanged,
+                false,
+                false,
+            );
+            #[cfg(not(any(test, feature = "development")))]
+            let verified = Task::none();
+            return Task::batch([settled_projection, task, notices, verified]);
+        }
         #[rustfmt::skip]
         let task = (|| {
         let Some(OwedProjection { mut projection, mut camera_only, reconcile_row_selection, model_update, save_view }) = self.owed_projection.take() else {
@@ -4380,15 +4410,45 @@ impl Cagents {
             Projection::SourceControl => {
                 Task::batch([self.reconcile_notice_popup(), self.project_source_control()])
             }
-            Projection::SidebarStatus => {
+            Projection::SidebarStatus(scope) => {
                 let notices = projection_stage!("notice_popup", self.reconcile_notice_popup());
                 let now = crate::chat::now_ms().unwrap_or_default();
-                self.note_chat_readings();
-                projection_stage!("sidebar_status", self.refresh_sidebar_status_at(now));
-                if reconcile_row_selection {
-                    projection_stage!("row_selection", self.prune_sidebar_row_selection());
+                match scope {
+                    SidebarStatusScope::Card(card) => {
+                        projection_stage!(
+                            "sidebar_status",
+                            self.refresh_sidebar_status_for_cards(&[*card], now)
+                        );
+                        if reconcile_row_selection {
+                            projection_stage!("row_selection", self.prune_sidebar_row_selection());
+                        }
+                        projection_stage!(
+                            "candidate_halts",
+                            self.refresh_candidate_halts_for_cards(&[*card])
+                        );
+                    }
+                    SidebarStatusScope::Cards(cards) => {
+                        projection_stage!(
+                            "sidebar_status",
+                            self.refresh_sidebar_status_for_cards(cards, now)
+                        );
+                        if reconcile_row_selection {
+                            projection_stage!("row_selection", self.prune_sidebar_row_selection());
+                        }
+                        projection_stage!(
+                            "candidate_halts",
+                            self.refresh_candidate_halts_for_cards(cards)
+                        );
+                    }
+                    SidebarStatusScope::All => {
+                        self.note_chat_readings();
+                        projection_stage!("sidebar_status", self.refresh_sidebar_status_at(now));
+                        if reconcile_row_selection {
+                            projection_stage!("row_selection", self.prune_sidebar_row_selection());
+                        }
+                        projection_stage!("candidate_halts", self.refresh_candidate_halts());
+                    }
                 }
-                projection_stage!("candidate_halts", self.refresh_candidate_halts());
                 // An open palette shows each pane's standing from `card_agent`.
                 projection_stage!("palette", self.refresh_palette());
                 notices
@@ -4460,10 +4520,14 @@ impl Cagents {
         let activation = self.retry_notification_activation();
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
-        let reattaching = projection_stage!(
-            "chat_shown_reattach",
-            self.reattach_shown_chats(Instant::now())
-        );
+        let reattaching = if !self.chat_ui.has_reattach_chats() {
+            Task::none()
+        } else {
+            projection_stage!(
+                "chat_shown_reattach",
+                self.reattach_shown_chats(Instant::now())
+            )
+        };
         // Ahead of the keyboard, which a page's message box can take.
         let restoring = projection_stage!("chat_restoring_pages", self.show_restoring_pages());
         let keyboard = Task::batch([

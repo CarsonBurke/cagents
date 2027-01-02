@@ -5,6 +5,19 @@ mod ready;
 
 impl Cagents {
     pub(super) fn apply_chat_ui_action(&mut self, action: Action) -> Task<Message> {
+        if matches!(
+            action,
+            Action::Wake(
+                _,
+                Wake::Observed
+                    | Wake::Activity
+                    | Wake::Schedule
+                    | Wake::AgentAddresses
+                    | Wake::HiddenBodyGrew
+            )
+        ) {
+            return self.handle_chat_ui_inner(action);
+        }
         // A refusal said since the last update answers the draft as it is.
         self.settle_composer_notes();
         if let Some(target) = action.writes_or_answers()
@@ -1578,6 +1591,13 @@ impl Cagents {
                 }
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
+            Action::Wakes(wakes) => {
+                return Task::batch(
+                    wakes
+                        .into_iter()
+                        .map(|(target, wake)| self.handle_chat_wake(target, wake)),
+                );
+            }
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
             Action::PageWaited(start) => return self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),

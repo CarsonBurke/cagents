@@ -284,6 +284,9 @@ impl Cagents {
                 _ => None,
             })
             .collect();
+        if failed.is_empty() {
+            return Task::none();
+        }
         let mut tasks = Vec::new();
         for (target, now) in failed {
             let enabled = self.chat_auth_resume_enabled(target);

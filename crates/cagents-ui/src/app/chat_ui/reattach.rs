@@ -301,6 +301,10 @@ pub(super) struct Reattach {
 }
 
 impl Reattach {
+    pub(super) fn is_empty(&self) -> bool {
+        self.chats.is_empty()
+    }
+
     /// Whether any conversation is on its way back, or was given up on in a
     /// way another attempt could answer.
     pub(in crate::app) fn follows_any(&self) -> bool {

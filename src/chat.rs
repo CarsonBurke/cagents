@@ -1069,16 +1069,22 @@ impl Session {
         }
     }
 
+    /// Whether `self` and `other` name the exact same allocation, daemon
+    /// epoch, account/recipe, paired terminal, and Codex listener so native
+    /// continuity learned on `other` may be imported onto `self`.
+    pub fn same_continuity_identity(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.proof == other.proof
+            && self.launch.provider == other.launch.provider
+            && self.launch.recipe == other.launch.recipe
+            && self.terminal == other.terminal
+            && self.owned_codex_listener == other.owned_codex_listener
+    }
+
     /// Runtime projections may learn provider identity/capability, but may
     /// never borrow it from another allocation, account or daemon epoch.
     pub fn learn_native_continuity_from(&mut self, observed: &Self) {
-        if self.id == observed.id
-            && self.proof == observed.proof
-            && self.launch.provider == observed.launch.provider
-            && self.launch.recipe == observed.launch.recipe
-            && self.terminal == observed.terminal
-            && self.owned_codex_listener == observed.owned_codex_listener
-        {
+        if self.same_continuity_identity(observed) {
             self.learn_native_continuity(&observed.native_continuity);
         }
     }
