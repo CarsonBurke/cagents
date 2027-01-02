@@ -5912,6 +5912,91 @@ fn an_image_is_sent_inline_only_to_an_agent_that_reads_them() {
     });
 }
 
+/// A screenshot a tool took is an image beneath its step, as it is for the
+/// other providers, also when the chat is read again. One that the transcript
+/// can't keep is left out, as is a subagent's, whose transcript is only so long.
+#[test]
+fn an_image_a_tool_returns_is_shown_beneath_its_step() {
+    let content = json!([
+        {"type": "content", "content": {"type": "text", "text": "Took a screenshot"}},
+        {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}},
+        {"type": "content", "content": {"type": "image", "mimeType": "image/x-icon", "data": "AAABAA=="}},
+        {"type": "content", "content": {"type": "image", "mimeType": "text/html", "data": "PGI+"}},
+    ]);
+    let call = |id: &str| {
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": "Screenshot",
+            "kind": "other", "status": "completed", "content": content})
+    };
+    let shows = |items: &[&Item], id: &str| {
+        let [step, image] = items else {
+            panic!("{items:?}");
+        };
+        assert_eq!(step.id, format!("tool:{id}"));
+        assert!(
+            matches!(&step.content, ItemContent::Tool { output, .. } if output == "Took a screenshot")
+        );
+        assert_eq!(image.id, format!("tool:{id}/image/0"));
+        assert_eq!(image.role, Role::Assistant);
+        assert!(
+            matches!(&image.content, ItemContent::Image { path, .. } if path == "data:image/png;base64,iVBORw0KGgo=")
+        );
+    };
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "look");
+    let step = acp.receive(update(&session, call("shot"))).unwrap();
+    shows(&items(&step), "shot");
+
+    let child = "7a0e2f4c-93a5-4b1e-8d0a-3c1f0e5b6a77:shot";
+    let step = acp.receive(update(&session, call(child))).unwrap();
+    let own: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::SubagentItem { item, .. } => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(&own[..], [step] if step.id == format!("tool:{child}")),
+        "{own:?}"
+    );
+
+    let mut reopened = adapter(&[], Some("s"));
+    reopened.session = Some("s".into());
+    reopened.replay = Some(history::Replay::default());
+    reopened.receive(update("s", call("shot"))).unwrap();
+    let (replayed, _, _) = reopened.replay.take().unwrap().finish();
+    shows(&replayed.iter().collect::<Vec<_>>(), "shot");
+}
+
+/// Screenshots too large to keep together don't cost a reopened chat the words
+/// before them: the oldest go instead.
+#[test]
+fn a_tools_images_are_left_out_of_a_replay_before_what_was_said() {
+    let mut replay = history::Replay::default();
+    let said = replay.absorb(Event::TextDelta {
+        id: "first".into(),
+        role: Role::User,
+        thinking: false,
+        delta: "Look at the page".into(),
+    });
+    assert!(said.is_none());
+    for shot in 0..3 {
+        let image = ItemContent::Image {
+            path: format!("data:image/png;base64,{}", "A".repeat(10 * 1024 * 1024)),
+            description: "Tool image".into(),
+            reference: None,
+            steered: false,
+        };
+        let item = tool_item(format!("tool:{shot}/image/0"), image);
+        assert!(replay.absorb(Event::Item(item)).is_none());
+    }
+    let (items, _, _) = replay.finish();
+    let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["first", "tool:1/image/0", "tool:2/image/0"]);
+}
+
 /// A file no agent takes inline, such as a spreadsheet, and an image larger
 /// than the agent takes inline, both go as `resource_link`s to their
 /// absolute paths, and the transcript shows each as the file it is.

@@ -2997,6 +2997,13 @@ fn tool_item(id: String, content: ItemContent) -> Item {
     }
 }
 
+/// The step a call shows, then the images `update` says it produced.
+fn call_items(id: String, content: ItemContent, update: &Value) -> impl Iterator<Item = Item> {
+    std::iter::once((id, content))
+        .chain(tools::images(update))
+        .map(|(id, content)| tool_item(id, content))
+}
+
 /// What the reader calls Antigravity's mode `meaning`, as its picker says.
 fn restart_mode_label(meaning: &str) -> &str {
     match meaning {

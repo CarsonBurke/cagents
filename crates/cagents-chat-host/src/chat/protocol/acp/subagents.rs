@@ -479,6 +479,8 @@ impl Subagents {
                 detail: None,
             });
         }
+        // Only the step: a child's transcript has room for little more than text,
+        // and an image would push out what it says.
         if let Some((item, content)) = item {
             events.push(Event::SubagentItem {
                 id: known.subagent.clone(),

@@ -265,7 +265,8 @@ impl Acp {
                 }
                 if let Some((id, content)) = self.calls.merge(true, call, None) {
                     self.segment = None;
-                    step.events.push(Event::Item(tool_item(id, content)));
+                    step.events
+                        .extend(call_items(id, content, call).map(Event::Item));
                 }
                 self.at_work(&mut step.events);
                 None
@@ -919,7 +920,7 @@ impl Acp {
                             self.subagents
                                 .address(self.session.as_deref(), &mut content);
                         }
-                        events.push(Event::Item(tool_item(id, content)));
+                        events.extend(call_items(id, content, update).map(Event::Item));
                     }
                     // Antigravity runs the calls a model response made once
                     // the response has ended, and begins the next response
@@ -1105,15 +1106,9 @@ impl Acp {
                 }
             }
             Some("image") => {
-                let (Some(mime), Some(data)) =
-                    (content["mimeType"].as_str(), content["data"].as_str())
-                else {
+                let Some(path) = tools::block_image(content) else {
                     return;
                 };
-                let path = format!("data:{mime};base64,{data}");
-                if path.len() > chat::MAX_INLINE_IMAGE_URL_BYTES || !mime.starts_with("image/") {
-                    return;
-                }
                 // An image interrupts an agent's text, but belongs to the
                 // reader's message it came with.
                 if role != Role::User {

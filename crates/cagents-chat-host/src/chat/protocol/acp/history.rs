@@ -172,6 +172,9 @@ impl Replay {
     pub fn finish(mut self) -> (Vec<Item>, Option<OpeningTitle>, Option<Vec<PlanStep>>) {
         self.close_user_unless(false);
         self.trim();
+        self.items.retain(
+            |item| !matches!(&item.content, ItemContent::Image { path, .. } if path.is_empty()),
+        );
         let mut items = Vec::from(self.items);
         if self.dropped {
             items.insert(
@@ -207,6 +210,19 @@ impl Replay {
     }
 
     fn trim(&mut self) {
+        // The oldest images of tools go before any of the conversation does,
+        // as a few screenshots take as much room as all that was said.
+        for item in &mut self.items {
+            if self.bytes <= MAX_BYTES {
+                break;
+            }
+            if item.id.starts_with("tool:")
+                && let ItemContent::Image { path, .. } = &mut item.content
+            {
+                self.bytes = self.bytes.saturating_sub(path.len());
+                *path = String::new();
+            }
+        }
         while self.items.len() > MAX_ITEMS || (self.bytes > MAX_BYTES && self.items.len() > 1) {
             let Some(item) = self.items.pop_front() else {
                 break;
