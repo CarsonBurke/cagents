@@ -504,6 +504,10 @@ pub struct SctkState {
     pub(crate) preedit: Option<Preedit>,
     pub(crate) pending_delete: Option<(usize, usize)>,
     pub(crate) pending_commit: Option<String>,
+
+    /// The shell and its surfaces let go of this thread, so nothing is asked of
+    /// it any more.
+    pub(crate) shell_gone: bool,
 }
 
 /// An error that occurred while running an application.
