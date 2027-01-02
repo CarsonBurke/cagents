@@ -388,6 +388,8 @@ impl Cagents {
             .settle_project_bots(&self.sidebar_model, &bots, compact);
         self.sidebar_state.set_project_bots(&bots);
         self.sidebar_model.set_bots(bots);
+        self.sidebar_state
+            .prune_retained_attention(&self.sidebar_model);
         self.automation_ui
             .set_listed_in_projects(projects.into_keys().collect());
     }
