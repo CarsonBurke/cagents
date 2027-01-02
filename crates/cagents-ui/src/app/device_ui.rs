@@ -1009,13 +1009,8 @@ impl Cagents {
                 })
                 .collect::<HashMap<_, _>>()
         });
-        let checkouts: Vec<_> = result
-            .iter()
-            .flat_map(|navigation| &navigation.worktrees)
-            .map(|row| row.path.clone())
-            .collect();
         let settled = self.device_project_read_settled(project_id, result);
-        let commits = self.place_saved_commits(&checkouts);
+        let commits = self.place_saved_commits();
         let recreations = locked.map_or_else(Task::none, |locked| {
             self.settle_unanswered_recreations(project_id, &locked, Instant::now())
         });
@@ -1046,15 +1041,30 @@ impl Cagents {
     }
 
     /// Puts the messages once typed in Browse device files where Source
-    /// control has the one of their checkout, now that the device has listed
-    /// `checkouts`. The latest goes first, and one waits while another is
-    /// written there.
-    fn place_saved_commits(&mut self, checkouts: &[PathBuf]) -> Task<Message> {
-        if checkouts.is_empty() || self.device_ui.saved_commits.is_empty() {
+    /// control has the one of their checkout. That is the innermost one around
+    /// their folder, so they wait until the device has answered for every
+    /// project. The latest goes first, and one waits while another is written
+    /// there.
+    fn place_saved_commits(&mut self) -> Task<Message> {
+        if self.device_ui.saved_commits.is_empty() {
             return Task::none();
         }
+        let mut checkouts = Vec::new();
+        for project in &self.sidebar_model.projects {
+            // A plain folder has nowhere to write one.
+            if project.kind != ProjectKind::Git || self.project_elsewhere(project.id) {
+                continue;
+            }
+            // Until a project is read, its rows are only what was saved.
+            if project.primary.is_none() {
+                if project.unreachable.is_none() {
+                    return Task::none();
+                }
+                continue;
+            }
+            checkouts.extend(project.worktrees.iter().map(|row| row.path.clone()));
+        }
         let device = selected_device();
-        let written = self.sidebar_state.unsent_commits();
         let mut placed = BTreeMap::new();
         let mut waiting = Vec::new();
         for saved in std::mem::take(&mut self.device_ui.saved_commits)
@@ -1066,7 +1076,7 @@ impl Cagents {
                 .filter(|checkout| saved.device == device && saved.directory.starts_with(checkout))
                 .max_by_key(|checkout| checkout.components().count())
                 .filter(|checkout| {
-                    !written.contains_key(*checkout) && !placed.contains_key(*checkout)
+                    self.sidebar_state.commit_is_blank(checkout) && !placed.contains_key(*checkout)
                 });
             if let Some(checkout) = checkout {
                 placed.insert(
@@ -1473,18 +1483,13 @@ impl Cagents {
         }) else {
             return Task::none();
         };
-        let project_id = project.id;
-        let checkout = project
-            .worktrees
-            .iter()
-            .find(|worktree| {
-                if entry.kind.is_worktree() {
-                    worktree.path == entry.path
-                } else {
-                    entry.path.starts_with(&worktree.path)
-                }
-            })
-            .map(|worktree| worktree.id);
+        let listed = project.worktrees.iter().any(|worktree| {
+            if entry.kind.is_worktree() {
+                worktree.path == entry.path
+            } else {
+                entry.path.starts_with(&worktree.path)
+            }
+        });
         if entry.kind != ProjectEntryKind::Browse && self.navigation_completion_blocked() {
             // The checkouts are listed already. Only the entry waits, so a
             // dialog opened since the choice keeps the window, and the
@@ -1509,7 +1514,7 @@ impl Cagents {
         if entry.kind == ProjectEntryKind::Browse {
             return Task::none();
         }
-        let Some(checkout) = checkout else {
+        if !listed {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 match entry.kind {
@@ -1522,7 +1527,7 @@ impl Cagents {
                 },
             ));
             return Task::none();
-        };
+        }
         if self.refuse_in_deleting_worktree(&entry.path) {
             return Task::none();
         }

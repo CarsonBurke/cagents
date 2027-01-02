@@ -3978,6 +3978,8 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
 /// where another is begun, is neither put there nor lost.
 #[test]
 fn a_commit_message_from_the_old_dialog_moves_to_source_control() {
+    use crate::device_service::{Navigation, NavigationWorktree};
+
     let typed =
         |device: Option<&str>, directory: &str, message: &str| crate::model::UnsentDeviceCommit {
             device: device.map(str::to_owned),
@@ -4003,13 +4005,55 @@ fn a_commit_message_from_the_old_dialog_moves_to_source_control() {
         ],
         ..Default::default()
     });
-    drop(app.place_saved_commits(&["/remote/unrelated".into()]));
+    let open = |app: &mut Cagents, path: &str, kind| {
+        let id = ProjectId::new();
+        let mut project = SidebarProject::new(
+            id,
+            RepositoryId(id.as_uuid()),
+            path.into(),
+            Path::new(path).join(".git"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(kind);
+        if kind == ProjectKind::Folder {
+            project.repository = path.into();
+        }
+        app.sidebar_model.projects.push(project);
+        app.repository_load.generations.insert(id, 1);
+        id
+    };
+    let read = |app: &mut Cagents, id, path: &str| {
+        let repository = app.sidebar_model.project(id).unwrap().repository.clone();
+        let worktrees = vec![NavigationWorktree {
+            path: path.into(),
+            ..Default::default()
+        }];
+        drop(app.device_project_loaded(
+            id,
+            1,
+            Ok(Navigation {
+                repository,
+                worktrees,
+            }),
+        ));
+    };
+    app.sidebar_model.projects.clear();
+    // A plain folder around them all has nowhere to write one.
+    let folder = open(&mut app, "/remote", ProjectKind::Folder);
+    read(&mut app, folder, "/remote");
     assert_eq!(app.unsent_text().device_commits.len(), 5);
-    drop(app.place_saved_commits(&[
-        "/remote/project".into(),
-        "/remote/project/nested".into(),
-        "/remote/begun".into(),
-    ]));
+    let outer = open(&mut app, "/remote/project", ProjectKind::Git);
+    let nested = open(&mut app, "/remote/project/nested", ProjectKind::Git);
+    let other = open(&mut app, "/remote/begun", ProjectKind::Git);
+    read(&mut app, outer, "/remote/project");
+    read(&mut app, other, "/remote/begun");
+    assert_eq!(
+        app.unsent_text().device_commits.len(),
+        5,
+        "one may be for the project that wasn't read yet"
+    );
+    read(&mut app, nested, "/remote/project/nested");
     let back = app.unsent_text();
     let waiting = [
         elsewhere,
