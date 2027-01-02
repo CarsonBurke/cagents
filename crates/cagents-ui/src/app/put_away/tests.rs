@@ -357,6 +357,9 @@ fn ending_another_chats_agent_says_who_may_wait_for_it() {
         let lines = texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0)).join("\n");
         assert!(lines.contains("It is waiting for your answer"), "{lines}");
         assert!(lines.contains("Keep open"), "{lines}");
+        // One verb for the one thing it does, in the question and its answer.
+        assert!(lines.contains("End chat"), "{lines}");
+        assert!(!lines.contains("Stop"), "{lines}");
         assert_eq!(lines.contains(HANDED_OUT), says, "{lines}");
     }
 }
