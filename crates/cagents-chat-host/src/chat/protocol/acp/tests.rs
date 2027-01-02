@@ -3,6 +3,7 @@ use crate::chat::{ChangeKind, CommandAction, Phase, ToolStatus};
 use std::path::Path;
 
 mod detached_children;
+mod forks;
 
 /// Antigravity 1.5.12's `initialize` reply, as captured.
 fn agy_initialize() -> Value {

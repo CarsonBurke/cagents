@@ -2381,7 +2381,10 @@ It keeps sessions as JSON lines under `FAKE_ACP_STATE`, so `session/load`
 replays a conversation from an earlier process and `session/list` lists
 it, newest first, with its directory, title and last activity. Point it at
 the fixture's own directory; without it, sessions go to a directory in the
-system's temporary directory.
+system's temporary directory. It also answers
+`session/fork`, which the Antigravity, OpenCode and Mistral Vibe shapes
+advertise and which copies a whole conversation into a new one. Create
+`no-fork` under `FAKE_ACP_STATE` to have it refuse.
 
 With `FAKE_ACP_PRESENCE=1`, it locks a conversation while it has one open,
 where the real agent does under `$HOME`: Antigravity's

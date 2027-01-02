@@ -485,8 +485,11 @@ impl Acp {
                 }
                 Ok(step)
             }
-            Command::ListBranches | Command::Branch { .. } => {
-                Err(format!("{label} cannot branch a conversation."))
+            // It copies whole conversations only.
+            Command::ListBranches => Ok(Step::default()),
+            Command::Branch { id: None } => self.fork(),
+            Command::Branch { id: Some(_) } => {
+                Err(format!("{label} can only fork the whole chat here."))
             }
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => {
                 Err("Permission rule settings are available for Claude sessions".into())
@@ -760,10 +763,15 @@ impl Adapter for Acp {
                 Some(UnshownAnswer::TellAt(at)) => Some(at),
                 _ => None,
             });
-        [self.subagents.next_look(), tell, self.queue_goes_at()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.subagents.next_look(),
+            tell,
+            self.queue_goes_at(),
+            self.fork_until,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn observe(&mut self, now: Instant) -> Option<Step> {
@@ -787,6 +795,7 @@ impl Adapter for Acp {
             turn.unshown_answer = Some(UnshownAnswer::Told);
             step.events.push(Event::Waiting(true));
         }
+        self.fork_overdue(now, &mut step);
         (!step.events.is_empty()).then_some(step)
     }
 

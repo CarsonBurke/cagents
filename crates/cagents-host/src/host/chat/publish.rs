@@ -722,7 +722,7 @@ fn start_publishing_inner(
             && launch.provider != Provider::Codex
         {
             let provider = launch.provider;
-            super::super::agent_execution::settings::apply_recorded_model_settings(
+            crate::chat::apply_model_settings(
                 &mut launch.recipe,
                 provider,
                 settings.model.as_deref(),
@@ -933,7 +933,9 @@ fn start_publishing_inner(
         &process_launch.recipe.unset_environment,
         false,
     )?;
-    if process_launch.provider == Provider::Codex && !saved_history_only {
+    let forks_told =
+        process_launch.provider == Provider::Codex || process_launch.provider.speaks_acp();
+    if forks_told && !saved_history_only {
         super::super::agent_execution::continuation::opens_fork(host, &requested_source);
     }
     // A person used an automation's chat, and what they set there isn't for the
@@ -992,7 +994,7 @@ fn start_publishing_inner(
             // One that never got ready reported no model, so its launch's own
             // stays.
             if settings.model.is_some() {
-                super::super::agent_execution::settings::apply_recorded_model_settings(
+                crate::chat::apply_model_settings(
                     &mut process_launch.recipe,
                     Provider::Antigravity,
                     settings.model.as_deref(),
@@ -1044,7 +1046,7 @@ fn start_publishing_inner(
         // process left. One nothing was chosen for goes on with the latter.
         && (!keeps_model || model.is_some() || effort.is_some())
     {
-        super::super::agent_execution::settings::apply_recorded_model_settings(
+        crate::chat::apply_model_settings(
             &mut process_launch.recipe,
             process_launch.provider,
             model.as_deref(),

@@ -29,6 +29,8 @@ impl Acp {
                     self.fail(message, step);
                 }
             },
+            Pending::Fork => self.forked(outcome, step),
+            Pending::ForkClosed(made) => self.open_fork(made, step),
             Pending::ListTitle { pages_left } => self.listed_title(outcome, pages_left, step),
             Pending::Setting {
                 setting,
@@ -130,6 +132,7 @@ impl Acp {
         let capabilities = &result["agentCapabilities"];
         self.images = capabilities["promptCapabilities"]["image"].as_bool();
         self.list_titles = capabilities["sessionCapabilities"]["list"].is_object();
+        self.learn_forks(&capabilities["sessionCapabilities"]);
         self.load_session = capabilities["loadSession"].as_bool() == Some(true);
         self.stage = Stage::Opening;
         let cwd = self.cwd.clone();

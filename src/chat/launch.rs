@@ -261,6 +261,82 @@ impl Launch {
     }
 }
 
+/// Has `recipe`, which resumes a conversation, go on with the model and effort
+/// chosen for it since it was launched, stripping any stale model/effort flags
+/// first while preserving all other arguments (such as permission mode,
+/// sandbox flags, value-taking options, and anything after `--`).
+pub fn apply_model_settings(
+    recipe: &mut LaunchRecipe,
+    provider: Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+) {
+    if provider == Provider::Codex {
+        return;
+    }
+    let acp = provider.acp();
+    let canonical_effort = match provider {
+        Provider::Claude => "--effort",
+        Provider::Omp => "--thinking",
+        provider if provider.is_acp() => acp.map_or("--reasoning-effort", |acp| acp.effort_option),
+        _ => return,
+    };
+    let is_stripped_flag = |flag: &str| match provider {
+        Provider::Claude => matches!(flag, "--model" | "--effort"),
+        Provider::Omp => matches!(flag, "--model" | "--thinking"),
+        provider if provider.is_acp() => {
+            flag == "--model"
+                || (provider == Provider::OpenCode && flag == "-m")
+                || flag == canonical_effort
+                || matches!(flag, "--reasoning-effort" | "--effort" | "--thinking")
+        }
+        _ => false,
+    };
+    let takes_separate_value = |flag: &str| {
+        provider.is_value_option(flag)
+            || provider.is_identity_option(flag)
+            || acp.is_some_and(|acp| flag == acp.mode_option)
+            || (provider == Provider::Claude
+                && super::fresh::claude_arity(flag) == Some(super::fresh::ArgumentArity::Value))
+            || (provider == Provider::Omp && flag == "--mode")
+    };
+
+    let mut stripped = Vec::with_capacity(recipe.arguments.len() + 4);
+    let mut tail = Vec::new();
+    let mut iter = std::mem::take(&mut recipe.arguments).into_iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            tail.push(arg);
+            tail.extend(iter);
+            break;
+        }
+        if is_stripped_flag(&arg) {
+            if iter.peek().is_some_and(|next| !next.starts_with('-')) {
+                let _ = iter.next();
+            }
+            continue;
+        }
+        if let Some((flag, _)) = arg.split_once('=')
+            && is_stripped_flag(flag)
+        {
+            continue;
+        }
+        let preserve_value = takes_separate_value(&arg);
+        stripped.push(arg);
+        if preserve_value && let Some(value) = iter.next() {
+            stripped.push(value);
+        }
+    }
+    if let Some(model) = model {
+        stripped.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    if let Some(effort) = effort {
+        stripped.extend([canonical_effort.to_owned(), effort.to_owned()]);
+    }
+    stripped.extend(tail);
+    recipe.arguments = stripped;
+}
+
 pub fn apply_claude_permission_mode(recipe: &mut LaunchRecipe, mode: &str) -> bool {
     if !matches!(
         mode,
@@ -645,6 +721,115 @@ pub(super) fn named_acp_permission_modes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resumed_launch_takes_the_model_and_effort_chosen_since() {
+        let mut recipe = LaunchRecipe {
+            program: "claude".into(),
+            arguments: vec![
+                "--permission-mode".into(),
+                "default".into(),
+                "--system-prompt".into(),
+                "--model".into(),
+                "--model".into(),
+                "opus".into(),
+                "--effort=xhigh".into(),
+                "--".into(),
+                "--model".into(),
+                "keep-after-double-dash".into(),
+            ],
+            working_directory: "/tmp".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        apply_model_settings(&mut recipe, Provider::Claude, Some("haiku"), None);
+        assert_eq!(
+            recipe.arguments,
+            vec![
+                "--permission-mode",
+                "default",
+                "--system-prompt",
+                "--model",
+                "--model",
+                "haiku",
+                "--",
+                "--model",
+                "keep-after-double-dash",
+            ]
+        );
+        // Resetting Claude to default (`None`) strips `--model` cleanly.
+        apply_model_settings(&mut recipe, Provider::Claude, None, None);
+        assert_eq!(
+            recipe.arguments,
+            vec![
+                "--permission-mode",
+                "default",
+                "--system-prompt",
+                "--model",
+                "--",
+                "--model",
+                "keep-after-double-dash",
+            ]
+        );
+
+        // Antigravity's `--sandbox` is a boolean switch (no value) and must
+        // never swallow a following `--model` or `--effort` flag.
+        let mut agy_sandbox = LaunchRecipe {
+            program: "agy".into(),
+            arguments: vec![
+                "--sandbox".into(),
+                "--model".into(),
+                "gemini-4-neon".into(),
+                "--effort".into(),
+                "xhigh".into(),
+            ],
+            working_directory: "/tmp".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        apply_model_settings(
+            &mut agy_sandbox,
+            Provider::Antigravity,
+            Some("gemini-3.8-flash"),
+            None,
+        );
+        assert_eq!(
+            agy_sandbox.arguments,
+            vec!["--sandbox", "--model", "gemini-3.8-flash"]
+        );
+
+        let mut agy = LaunchRecipe {
+            program: "agy".into(),
+            arguments: vec![
+                "--model=gemini-3.8-flash".into(),
+                "--effort".into(),
+                "high".into(),
+                "--model".into(),
+                "--sandbox".into(),
+            ],
+            working_directory: "/tmp".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        apply_model_settings(
+            &mut agy,
+            Provider::Antigravity,
+            Some("gemini-4-neon"),
+            Some("low"),
+        );
+        assert_eq!(
+            agy.arguments,
+            vec![
+                "--sandbox",
+                "--model",
+                "gemini-4-neon",
+                Provider::Antigravity
+                    .acp()
+                    .map_or("--reasoning-effort", |acp| acp.effort_option),
+                "low",
+            ]
+        );
+    }
 
     #[test]
     fn a_claude_launch_takes_the_model_and_effort_chosen_since() {

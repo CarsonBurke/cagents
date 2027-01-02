@@ -382,6 +382,7 @@ SHAPES = {
         "auto_approve_modes": set(),
         "own_commands": OWN_COMMANDS["agy"],
         "session_meta": {"antigravity": {"tier": {"name": "Google AI Pro", "id": "g1-pro-tier"}}},
+        "session_capabilities": {"close": {}, "fork": {}, "list": {}, "resume": {}},
         "usage": {"used": 1200, "size": 200000},
         "prompt_usage": USAGE,
         "picks_names": False,
@@ -1190,6 +1191,24 @@ class Agent:
         reply(id, session.setup(session_id=False))
         session.update({"sessionUpdate": "available_commands_update",
                         "availableCommands": COMMANDS}, record=False)
+
+    def on_session_fork(self, id, params):
+        """Copies the whole conversation, which stays open here as well."""
+        source = self.sessions.get(params.get("sessionId"))
+        if source is None:
+            return fail(id, -32002, "Unknown session")
+        if marked("no-fork"):
+            return fail(id, -32603, "Fork refused by fixture")
+        session = Session(str(uuid.uuid4()), params.get("cwd", ""))
+        session.mode, session.model, session.level = source.mode, source.model, source.level
+        session.title = source.title
+        self.sessions[session.id] = session
+        session.hold_presence()
+        if source.path().exists():
+            for line in source.path().read_text().splitlines():
+                session.update(json.loads(line), live=False)
+        self.remember(session)
+        reply(id, session.setup())
 
     def on_session_list(self, id, params):
         if AUTH == "list":

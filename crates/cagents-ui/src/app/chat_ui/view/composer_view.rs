@@ -849,7 +849,11 @@ impl Runtime {
                     };
                     let mut parts: Vec<Element<'_, Message>> = Vec::new();
                     let mut choices: Vec<Element<'_, Message>> = Vec::new();
-                    let codex = self.session.launch.provider == Provider::Codex;
+                    let provider = self.session.launch.provider;
+                    // Oh My Pi goes back to before a message. Others copy the
+                    // whole chat, and Codex also up to a turn.
+                    let entire = provider != Provider::Omp;
+                    let points = !provider.speaks_acp();
                     choices
                         .push(crate::ui_controls::among_rows(design::heading("Fork chat")).into());
                     if waiting_for_workspace {
@@ -859,7 +863,9 @@ impl Runtime {
                         );
                     }
                     choices.push(
-                        crate::ui_controls::among_rows(design::caption(if codex {
+                        crate::ui_controls::among_rows(design::caption(if !points {
+                            "Copy the whole chat into a new one. This one stays as it is."
+                        } else if entire {
                             "Start a new chat after a completed turn, or copy the whole chat."
                         } else {
                             "Start a new chat before a prompt, then edit or resend its draft."
@@ -867,8 +873,8 @@ impl Runtime {
                         .into(),
                     );
                     let mut fork_rows: Vec<Element<'_, Message>> =
-                        Vec::with_capacity(snapshot.branch_points.len() + usize::from(codex));
-                    if codex {
+                        Vec::with_capacity(snapshot.branch_points.len() + usize::from(entire));
+                    if entire {
                         fork_rows.push(crate::ui_controls::listbox::option(
                             menu_row(
                                 Some(Icon::Branch),
@@ -924,10 +930,10 @@ impl Runtime {
                             PICKER_INSET,
                         ));
                     }
-                    if snapshot.branch_points.is_empty() && self.goes_by_returning() {
+                    if points && snapshot.branch_points.is_empty() && self.goes_by_returning() {
                         // Only the agent can list them, and opening this starts
                         // none.
-                        let provider = self.session.launch.provider.label();
+                        let provider = provider.label();
                         let listing = matches!(
                             &self.idle_resume,
                             Some((_, IdleResumeAction::Command(Command::ListBranches)))

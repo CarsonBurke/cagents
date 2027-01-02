@@ -6752,7 +6752,7 @@ pub(in crate::host) fn left_to_do_changed(
     }
 }
 
-/// Codex made `fork` of a chat. What it is to have is saved before it can be
+/// A provider made `fork` of a chat. What it is to have is saved before it can be
 /// opened.
 pub(in crate::host) fn fork_made(host: &SharedHost, fork: &chat::ForkMade) {
     if host.services().owed_modes().forked(fork)
@@ -6774,7 +6774,7 @@ pub(in crate::host) fn opens_fork(host: &SharedHost, session: &chat::Session) {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let chats = state.chats.values();
         chats
-            .filter(|record| record.session().launch.provider == Provider::Codex)
+            .filter(|record| record.session().launch.provider == session.launch.provider)
             .map(|record| record.handle())
             .collect()
     };

@@ -447,7 +447,8 @@ impl Cagents {
                 let goes_again = runtime.commands.awaits_chat()
                     && (takes_commands || (runtime.snapshot.exited && runtime.connected()));
                 let parked = runtime.silently_parked();
-                let fork = if runtime.names_new_fork() {
+                let names_fork = runtime.names_new_fork();
+                let fork = if names_fork {
                     runtime.fork_requested = false;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
                     let forked = runtime.snapshot.forked.as_ref();
@@ -508,6 +509,9 @@ impl Cagents {
                     Task::none()
                 };
                 drop(rest_part);
+                if names_fork && fork.is_none() {
+                    self.say_in_chat(target.card, edit_in_new_chat::COPY_NOT_OPENED);
+                }
                 let _tasks_part =
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake tasks");
                 Task::batch([

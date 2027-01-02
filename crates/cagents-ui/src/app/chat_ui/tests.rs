@@ -26340,6 +26340,61 @@ fn an_edited_codex_copy_opens_once_and_is_not_taken_for_a_later_fork() {
     assert_eq!((opened_copies(&app).len(), forks(&app)), (1, 1));
 }
 
+/// Antigravity opens a conversation in what its launch names, or else in its own
+/// defaults. So a copy is launched with what was chosen in the chat since.
+#[test]
+fn a_copied_antigravity_chat_keeps_the_model_and_mode_chosen_in_it() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.capabilities.branch = true;
+        snapshot.selected_model = Some("gemini-3.8-flash".into());
+        snapshot.reasoning = Some("low".into());
+        snapshot.permission_mode = Some("plan".into());
+    });
+    drop(app.handle_chat_ui(Action::Command(target, Command::Branch { id: None })));
+    settle(&mut app, card, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.forked = Some(COPIED.into());
+    });
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    let [(_, session)] = opened_copies(&app)[..] else {
+        panic!("the copy opens beside the chat");
+    };
+    let arguments = session.launch.recipe.arguments.join(" ");
+    let effort = Provider::Antigravity.acp().unwrap().effort_option;
+    for chosen in [
+        "--model gemini-3.8-flash".to_owned(),
+        format!("{effort} low"),
+        "--mode plan".to_owned(),
+    ] {
+        assert!(arguments.contains(&chosen), "{chosen}: {arguments}");
+    }
+    assert!(!chat_runtime(&app, card).fork_requested);
+}
+
+/// It would open in the mode this chat was launched in, which can allow more.
+#[test]
+fn a_copy_in_a_mode_that_cannot_be_launched_stays_closed() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.capabilities.branch = true;
+        snapshot.permission_mode = Some("a-later-mode".into());
+    });
+    drop(app.handle_chat_ui(Action::Command(target, Command::Branch { id: None })));
+    settle(&mut app, card, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.forked = Some(COPIED.into());
+    });
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert!(opened_copies(&app).is_empty());
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(edit_in_new_chat::COPY_NOT_OPENED)
+    );
+}
+
 /// The chat names only the copy it made last, so while one is on its way
 /// another would be taken for it: an edited message in a whole copy.
 #[test]

@@ -953,9 +953,9 @@ impl OwedModes {
             || state.forks.keys().any(|fork| state.forks_with_less(fork))
     }
 
-    /// Codex made `fork`. Its process is to have the mode of the chat it was
-    /// made from, also where Codex took that already, and to finish what is
-    /// left. Where no mode stands for what that chat may do, and Codex didn't
+    /// A provider made `fork`. Its process is to have the mode of the chat it was
+    /// made from, also where it took that already, and to finish what is
+    /// left. Where no mode stands for what that chat may do, and it didn't
     /// give the fork the same, it gets the one that allows least. Returns
     /// whether that is new: the fork can have been opened since.
     pub(super) fn forked(&self, fork: &ForkMade) -> bool {

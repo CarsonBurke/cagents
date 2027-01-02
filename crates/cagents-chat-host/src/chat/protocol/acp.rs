@@ -53,6 +53,7 @@ mod adapter;
 pub mod antigravity;
 mod config;
 mod events;
+mod fork;
 use super::elicitation;
 mod antigravity_records;
 mod antigravity_rules;
@@ -599,6 +600,9 @@ enum Pending {
         prior_mode: Option<String>,
     },
     Prompt,
+    Fork,
+    /// The agent lets go of the copy it made.
+    ForkClosed(chat::ForkMade),
 }
 
 /// The prompt in flight, from its request until its reply.
@@ -865,6 +869,12 @@ struct Acp {
     pending: HashMap<u64, Pending>,
     session: Option<String>,
     list_titles: bool,
+    /// Whether the agent copies a conversation (`session/fork`), and whether
+    /// it lets go of one on request (`session/close`).
+    forks: bool,
+    closes: bool,
+    /// Until when the agent's answer to a request for a copy is waited for.
+    fork_until: Option<Instant>,
     load_session: bool,
     title: Option<String>,
     /// Where the agent keeps its conversations' logs, for one that
@@ -984,6 +994,9 @@ impl Acp {
             pending: HashMap::new(),
             session: None,
             list_titles: false,
+            forks: false,
+            closes: false,
+            fork_until: None,
             load_session: false,
             title: None,
             logs: None,
@@ -1209,6 +1222,7 @@ impl Acp {
             attachments: true,
             refuses_images: false,
             compact: self.compacts(),
+            branch: self.offers_fork(),
             model_selection: self.config.model_selection(),
             reasoning_selection: self.config.reasoning_selection(),
             permission_modes: self.permission_modes(),
