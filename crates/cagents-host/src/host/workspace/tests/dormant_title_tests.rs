@@ -614,6 +614,70 @@ fn a_channels_given_name_is_its_first_chats() {
     );
 }
 
+/// The session of an open agent asked `prompt`, which the bot called `bot`
+/// runs or else the person started as `name`.
+fn agent_chat(
+    workspace: &Workspace,
+    bot: Option<&str>,
+    name: Option<&str>,
+    prompt: &str,
+) -> TerminalId {
+    use crate::{
+        agent_execution::{Agent, HostedSession, Origin, Placement, Surface},
+        automations::{Definition, DirectoryIdentity, Schedule, SchedulePattern, When},
+    };
+    let channel = workspace.channel("Landing", Manual, Vec::new());
+    let spec = agent_spec(workspace, channel, Surface::Chat);
+    let origin = bot.map_or(Origin::User, |bot| {
+        let mut agent = spec.clone();
+        agent.target.placement = None;
+        let definition = Definition {
+            name: bot.into(),
+            prompt: prompt.into(),
+            agent,
+            when: When::Schedule(Schedule {
+                pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+                timezone: "America/Vancouver".into(),
+            }),
+            builtin: None,
+            bot: Default::default(),
+            visibility: None,
+            session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: None,
+            account_chosen: false,
+            command: None,
+            precheck: None,
+        };
+        let identity = DirectoryIdentity {
+            device: 1,
+            inode: 1,
+        };
+        let registry = writer(&workspace.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let automation = registry.create_automation(definition, 1, identity).unwrap();
+        Origin::Automation { id: automation.id }
+    });
+    let chat = dormant_chat(&workspace.host, &workspace.home, &workspace.root);
+    let session = chat.id;
+    insert_live_agent(
+        workspace,
+        &Agent {
+            name: name.map(str::to_owned),
+            id: crate::model::AgentId::new(),
+            origin,
+            spec,
+            placement: Placement::Channel(channel),
+            session: Some(HostedSession::Chat(chat)),
+            console: None,
+            created_ms: 0,
+            closed: false,
+        },
+        session,
+        Some(prompt),
+    );
+    session
+}
+
 #[test]
 fn saved_names_batch_matches_single_session_lookups() {
     let workspace = Workspace::new();
@@ -632,8 +696,20 @@ fn saved_names_batch_matches_single_session_lookups() {
         CardKind::Chat(session) => session.id,
         other => panic!("expected chat pane: {other:?}"),
     };
+    let briefed = "You are the release reviewer. Read docs/release.md first.";
+    let agent = agent_chat(&workspace, None, Some("gate-47"), briefed);
+    let bot = agent_chat(&workspace, Some("Release notes"), None, briefed);
+    let asked_bot = agent_chat(
+        &workspace,
+        Some("Morning round"),
+        None,
+        "Review the open pull requests",
+    );
     let unknown = crate::model::TerminalId::new();
     let ids = vec![
+        agent,
+        bot,
+        asked_bot,
         session_id(&first),
         session_id(&second),
         session_id(&renamed),
@@ -644,13 +720,21 @@ fn saved_names_batch_matches_single_session_lookups() {
     let registry = writer(&workspace.host).unwrap();
     let registry = registry.lock().unwrap();
     let batched = registry.saved_names_batch(&ids).unwrap();
-    assert_eq!(batched.len(), 5);
+    assert_eq!(batched.len(), 8);
     for id in &ids {
         assert_eq!(
             batched.get(id).cloned().unwrap(),
             registry.saved_names(*id).unwrap(),
             "batch mismatch for {id}"
         );
+    }
+    for (id, name) in [
+        (agent, "gate-47"),
+        // Its prompt says only who it is, so its bot names it.
+        (bot, "Release notes"),
+        (asked_bot, "Review the open pull requests"),
+    ] {
+        assert_eq!(batched[&id].name(None).as_deref(), Some(name));
     }
     assert!(registry.saved_names_batch(&[]).unwrap().is_empty());
 }
@@ -1278,36 +1362,55 @@ fn insert_live_console_agent(
     name: Option<&str>,
     prompt: Option<&str>,
 ) {
-    use crate::agent_execution::{
-        Agent, Destination, Origin, Placement, Spec, Submit, Surface, Target as AgentTarget,
-    };
+    use crate::agent_execution::{Agent, Origin, Placement, Surface};
 
-    let spec = Spec {
+    insert_live_agent(
+        workspace,
+        &Agent {
+            name: name.map(str::to_owned),
+            id: agent_id,
+            origin: Origin::User,
+            spec: agent_spec(workspace, channel, Surface::Terminal),
+            placement: Placement::Channel(channel),
+            session: None,
+            console: Some(console.clone()),
+            created_ms: 0,
+            closed: false,
+        },
+        console.id,
+        prompt,
+    );
+}
+
+fn agent_spec(
+    workspace: &Workspace,
+    channel: ChannelId,
+    surface: crate::agent_execution::Surface,
+) -> crate::agent_execution::Spec {
+    crate::agent_execution::Spec {
         provider: crate::agent::Provider::Claude,
         account: None,
-        target: AgentTarget {
+        target: crate::agent_execution::Target {
             repository: workspace.root.clone(),
             directory: workspace.root.clone(),
-            placement: Some(Placement::Channel(channel)),
+            placement: Some(crate::agent_execution::Placement::Channel(channel)),
         },
-        surface: Surface::Terminal,
+        surface,
         model: None,
         permission_mode: None,
         reasoning_effort: None,
-    };
-    let agent = Agent {
-        name: name.map(str::to_owned),
-        id: agent_id,
-        origin: Origin::User,
-        spec: spec.clone(),
-        placement: Placement::Channel(channel),
-        session: None,
-        console: Some(console.clone()),
-        created_ms: 0,
-        closed: false,
-    };
-    let origin = serde_json::to_string(&Origin::User).unwrap();
-    let record = serde_json::to_string(&agent).unwrap();
+    }
+}
+
+/// Records `agent`, which runs in `session`, and its optional first run.
+fn insert_live_agent(
+    workspace: &Workspace,
+    agent: &crate::agent_execution::Agent,
+    session: TerminalId,
+    prompt: Option<&str>,
+) {
+    let origin = serde_json::to_string(&agent.origin).unwrap();
+    let record = serde_json::to_string(agent).unwrap();
     let registry = writer(&workspace.host).unwrap();
     let registry = registry.lock().unwrap();
     registry
@@ -1315,14 +1418,14 @@ fn insert_live_console_agent(
         .execute(
             "INSERT INTO agents(id, origin, record, session_id, closed, workspace_visible)
              VALUES (?1, ?2, ?3, ?4, 0, 1)",
-            rusqlite::params![agent_id.to_string(), origin, record, console.id.to_string()],
+            rusqlite::params![agent.id.to_string(), origin, record, session.to_string()],
         )
         .unwrap();
     if let Some(prompt) = prompt {
         let key = uuid::Uuid::new_v4().to_string();
-        let submit = Submit {
-            name: name.map(str::to_owned),
-            destination: Destination::New(spec),
+        let submit = crate::agent_execution::Submit {
+            name: agent.name.clone(),
+            destination: crate::agent_execution::Destination::New(agent.spec.clone()),
             prompt: prompt.to_owned(),
             idempotency_key: key.clone(),
         };
@@ -1334,7 +1437,7 @@ fn insert_live_console_agent(
                  VALUES (?1, ?2, ?3, ?4, ?5, 'Running', 1, '{}')",
                 rusqlite::params![
                     crate::model::RunId::new().to_string(),
-                    agent_id.to_string(),
+                    agent.id.to_string(),
                     origin,
                     key,
                     request

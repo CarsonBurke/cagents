@@ -49,6 +49,13 @@ impl SavedNames {
 /// `workspace_model::request_title` looks at.
 const TASK_CHARS: usize = 32 * 1024;
 
+/// Whether neither a bot's agent's own `name` nor its `task` says what to call
+/// it, so that it is called as its bot is.
+fn goes_by_its_bot(name: &str, task: Option<&str>) -> bool {
+    let says = |task| request_title(task).is_some_and(|title| !names_nothing(&title));
+    name.trim().is_empty() && !task.is_some_and(says)
+}
+
 /// What the agent of the bot `id` is called where neither its own `name` nor
 /// its `task` says: as its bot is.
 pub(super) fn bot_named(
@@ -57,8 +64,7 @@ pub(super) fn bot_named(
     name: &str,
     task: Option<&str>,
 ) -> rusqlite::Result<Option<String>> {
-    let says = |task| request_title(task).is_some_and(|title| !names_nothing(&title));
-    if !name.trim().is_empty() || task.is_some_and(says) {
+    if !goes_by_its_bot(name, task) {
         return Ok(None);
     }
     let name = db
@@ -362,8 +368,7 @@ impl Registry {
                     .as_deref()
                     .and_then(|bot| uuid::Uuid::parse_str(bot).ok())
                     .filter(|_| {
-                        name.as_deref().unwrap_or_default().trim().is_empty()
-                            && task.as_deref().and_then(request_title).is_none()
+                        goes_by_its_bot(name.as_deref().unwrap_or_default(), task.as_deref())
                     });
                 if let Some(bot_id) = bot_uuid {
                     bots_needed.insert(bot_id);
