@@ -136,9 +136,23 @@ fn text(
     };
     let (groups, _) = budget::page(report.groups.iter().collect(), limit);
     let omitted = omitted_groups(&report.groups[groups.len()..]);
+    let names: Vec<String> = groups
+        .iter()
+        .map(|group| group_name(group, query.by, models))
+        .collect();
     let mut rows: Vec<[String; 8]> = groups
         .iter()
-        .map(|group| row(group_name(group, query.by, models), &group.figures))
+        .zip(&names)
+        .map(|(group, name)| {
+            // Two releases of one model can be called the same.
+            let alike = names.iter().filter(|other| *other == name).count() > 1;
+            let name = if alike && query.by == Breakdown::Model && !group.name.is_empty() {
+                visible(&group.name)
+            } else {
+                name.clone()
+            };
+            row(name, &group.figures)
+        })
         .collect();
     if report.groups.len() > 1 {
         rows.push(row("Total".into(), &report.total));
@@ -460,8 +474,6 @@ fn share(figures: &Figures) -> String {
         percent(figures.share)
     } else if figures.unpriced_tokens > 0 {
         "unknown".into()
-    } else if figures.tokens.total() > 0 {
-        "<1%".into()
     } else {
         percent(0.0)
     }
@@ -759,14 +771,21 @@ mod tests {
             shown.contains("No price is known for Gemini Neon, gemini-unnamed, so"),
             "{shown}"
         );
+
+        // Two releases that are called the same go by their IDs.
+        report.groups = ["claude-opus-5-6", "claude-opus-5-6-20261101"]
+            .map(|id| group(Provider::Claude, id, figures(0.5)))
+            .into();
+        let shown = text(&report, &query, None, &names, None, NOW, 120);
+        assert!(shown.contains("claude-opus-5-6 "), "{shown}");
+        assert!(shown.contains("claude-opus-5-6-20261101 "), "{shown}");
     }
 
     #[test]
-    fn no_use_and_too_little_to_measure_are_told_apart() {
+    fn free_use_and_use_without_a_price_are_told_apart() {
         let mut figures = figures(0.0);
-        assert_eq!(share(&figures), "0%");
         figures.tokens.output = 72_100;
-        assert_eq!(share(&figures), "<1%");
+        assert_eq!(share(&figures), "0%");
         figures.unpriced_tokens = 12;
         assert_eq!(share(&figures), "unknown");
         figures.share = 0.25;

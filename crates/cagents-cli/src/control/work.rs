@@ -2079,10 +2079,11 @@ fn row(
     // A detached worktree is called by its folder, as in the app. Its path,
     // which names it to other commands, is in its WORKTREE cell.
     let mut card = match &item.key {
-        ItemKey::Worktree(_) => item.git_name().map_or_else(
-            || "(detached)".to_owned(),
-            |folder| format!("{folder} (detached)"),
-        ),
+        ItemKey::Worktree(_) => match (&item.branch, item.git_name()) {
+            (Some(branch), _) => branch.clone(),
+            (None, Some(folder)) => format!("{folder} (detached)"),
+            (None, None) => "(detached)".to_owned(),
+        },
         ItemKey::Branch(_) => item.label(),
     };
     if item.pinned {
