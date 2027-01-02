@@ -4198,6 +4198,15 @@ impl Runtime {
         )
     }
 
+    /// When [`Self::limit_fact`] next says something else, on this computer's
+    /// clock, which reads `now`.
+    pub(in crate::app) fn limit_fact_changes_at(&self, now: u64) -> Option<u64> {
+        let resets_at = u64::try_from(self.usage_limit.as_ref()?.resets_at?).ok()?;
+        let there = self.source_now_ms()?;
+        let changes = crate::usage_limit::changes_at(resets_at.saturating_mul(1_000), there)?;
+        Some(now.saturating_add(changes - there))
+    }
+
     pub(in crate::app) fn reported_account_limit(&self) -> bool {
         let now = self.source_now_ms().unwrap_or_default();
         self.usage_limit.as_ref().is_some_and(|limit| {

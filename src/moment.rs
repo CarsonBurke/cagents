@@ -109,6 +109,31 @@ impl Calendar {
         })
     }
 
+    /// When [`Calendar::until`] next says something else of `at`: as `at`
+    /// passes, and until it is hours away, also at each midnight, which moves
+    /// `tomorrow` and the day names on. None once it has passed.
+    pub fn until_changes(&self, at: Timestamp) -> Option<Timestamp> {
+        let seconds = at.as_second() - self.now.as_second();
+        if seconds <= 0 {
+            return None;
+        }
+        if seconds < RECENT_HOURS {
+            return Some(at);
+        }
+        let midnight = self
+            .now
+            .to_zoned(self.zone.clone())
+            .tomorrow()
+            .and_then(|day| day.start_of_day())
+            .ok()
+            .map(|midnight| midnight.timestamp());
+        // The first second in which it is hours away.
+        let soon = at
+            .checked_sub(jiff::SignedDuration::from_secs(RECENT_HOURS - 1))
+            .ok();
+        midnight.into_iter().chain(soon).min()
+    }
+
     /// [`Calendar::moment`], followed by the same instant in `other`'s zone
     /// when that zone's clock differs then, as `Today at 14:30 (08:30
     /// America/New_York)`. A schedule saved in another zone is still read in
@@ -500,6 +525,24 @@ mod tests {
         assert_eq!(until("2027-01-04T08:00:00Z"), named("Jan 4, 2027"));
         assert_eq!(until("2026-11-30T19:00:00Z"), None);
         assert_eq!(until("2026-11-30T18:00:00Z"), None);
+    }
+
+    #[test]
+    fn what_ends_later_is_named_anew_at_midnight_and_once_it_is_hours_away() {
+        let changes = |now, end| calendar(now, "Europe/Berlin").until_changes(at(end));
+        let end = "2026-12-02T15:00:00Z";
+        // Monday evening's "Wednesday" is Tuesday's "tomorrow", and a time
+        // from Wednesday 04:00 on.
+        let midnight = Some(at("2026-11-30T23:00:00Z"));
+        assert_eq!(changes("2026-11-30T19:00:00Z", end), midnight);
+        let midnight = Some(at("2026-12-01T23:00:00Z"));
+        assert_eq!(changes("2026-12-01T09:00:00Z", end), midnight);
+        let soon = at("2026-12-02T03:00:01Z");
+        assert_eq!(changes("2026-12-02T00:00:00Z", end), Some(soon));
+        // A time stays what it is, over midnight too, until it has passed.
+        let end = "2026-12-01T00:00:00Z";
+        assert_eq!(changes("2026-11-30T19:00:00Z", end), Some(at(end)));
+        assert_eq!(changes(end, end), None);
     }
 
     #[test]

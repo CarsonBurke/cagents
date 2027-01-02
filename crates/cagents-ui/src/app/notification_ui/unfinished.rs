@@ -435,6 +435,19 @@ impl Cagents {
             .collect()
     }
 
+    /// When one of [`Self::window_facts`] next says something else by itself: a
+    /// limit's "until tomorrow" is true for a day at most.
+    pub(in crate::app) fn window_facts_change_at(&self, now: u64) -> Option<u64> {
+        self.cards
+            .values()
+            .filter_map(|runtime| match runtime {
+                CardRuntime::Chat(runtime) => runtime.limit_fact_changes_at(now),
+                _ => None,
+            })
+            .chain(self.waiting_facts_change_at(now))
+            .min()
+    }
+
     /// Single-card equivalent of [`Self::window_facts`] with identical
     /// precedence: `refused_starts` overrides runtime `limit_fact`, which
     /// overrides daemon `waiting_facts`.

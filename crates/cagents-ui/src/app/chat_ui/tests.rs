@@ -13595,6 +13595,16 @@ pub(in crate::app) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
     }
 }
 
+/// The chat's own process says that its account is out of usage until
+/// `resets_at`, in Unix seconds.
+pub(in crate::app) fn tell_usage_limit(app: &mut Cagents, card: CardId, resets_at: u64) {
+    chat_runtime_mut(app, card).usage_limit = Some(crate::agent_execution::directory::UsageLimit {
+        resets_at: i64::try_from(resets_at).ok(),
+        ..codex_limit()
+    });
+    app.refresh_limit_rows();
+}
+
 /// [`chat_runtime`], mutably.
 pub(in crate::app) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut Runtime {
     match app.cards.get_mut(&card) {
