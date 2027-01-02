@@ -15,8 +15,8 @@ use super::{
 use crate::{
     agent_execution::Lineage,
     candidates::{
-        Author, CommentOutcome, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        FeedbackReceipt, StewardMode, TimelinePage,
+        Author, AuthorIdentity, CommentOutcome, Event, EventKind, Feedback, FeedbackDelivery,
+        FeedbackDestination, FeedbackReceipt, StewardMode, TimelinePage,
     },
     model::TerminalId,
     work::{self, Checks, Column, Item, Size},
@@ -1385,17 +1385,82 @@ fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
     state
 }
 
+/// The list alone says what an agent was called as it filed something, which
+/// its page goes on to say once the agent's session is gone.
+#[test]
+fn a_page_names_an_author_whose_session_is_gone() {
+    let named = |title: Option<&str>| {
+        let mut listed = candidate(1, "Filed", 100);
+        listed.author.as_mut().unwrap().identity = Some(AuthorIdentity {
+            title: title.map(str::to_owned),
+            provider: Some(Provider::Codex),
+        });
+        listed
+    };
+    let plain = candidate(1, "Filed", 100);
+    let on_page = |state: &State| {
+        let candidate = state.page().unwrap().candidate().unwrap();
+        author_name(candidate, &[])
+    };
+    for (title, name) in [(Some("Cache keys"), "Cache keys"), (None, "Codex")] {
+        let mut state = listed(vec![named(title)]);
+        show(&mut state, plain.clone(), Vec::new());
+        assert_eq!(on_page(&state).as_deref(), Some(name));
+        // The row it came from still has the name too.
+        let row = &state.candidates()[0];
+        assert_eq!(author_name(row, &[]).as_deref(), Some(name));
+    }
+
+    // A page opened before the list was read hears it from the list.
+    let mut state = State::default();
+    show(&mut state, plain.clone(), Vec::new());
+    assert_eq!(on_page(&state), None);
+    read(&mut state, Ok(vec![named(Some("Cache keys"))]));
+    assert_eq!(on_page(&state).as_deref(), Some("Cache keys"));
+
+    // So does one whose own answer comes after the list's.
+    let mut state = State::default();
+    let ticket = ask_for(&mut state, plain.id);
+    read(&mut state, Ok(vec![named(Some("Cache keys"))]));
+    answer(&mut state, ticket, plain.clone(), Vec::new());
+    assert_eq!(on_page(&state).as_deref(), Some("Cache keys"));
+
+    // What a session still there is called now comes first.
+    let now = Session {
+        id: session(1),
+        lineage: session(1),
+        title: Some("Cache keys, again".into()),
+        provider: Some(Provider::Codex),
+        state: ActivityState::Idle,
+        worktree: None,
+        channel: None,
+    };
+    assert_eq!(
+        author_name(&named(Some("Cache keys")), &[now]).as_deref(),
+        Some("Cache keys, again")
+    );
+}
+
 /// Opens `candidate`'s page in `state` and answers its read.
 fn show(state: &mut State, candidate: Candidate, events: Vec<Event>) {
-    let id = candidate.id;
-    let ticket = state
+    let ticket = ask_for(state, candidate.id);
+    answer(state, ticket, candidate, events);
+}
+
+/// Opens a candidate's page, and names the read it asks for.
+fn ask_for(state: &mut State, id: CandidateId) -> Ticket {
+    state
         .open_page(id)
         .into_iter()
         .find_map(|effect| match effect {
             Effect::Page(page::Effect::Show { ticket, .. }) => Some(ticket),
             _ => None,
         })
-        .expect("the page reads its candidate");
+        .expect("the page reads its candidate")
+}
+
+/// Answers the read of a page.
+fn answer(state: &mut State, ticket: Ticket, candidate: Candidate, events: Vec<Event>) {
     state.update(Action::Page(page::Action::Shown(
         ticket,
         Ok(Some(Box::new(page::Shown {
@@ -1832,7 +1897,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     state.update(Action::Answer(
         left,
         page::Action::Shown(
-            crate::live_read::Ticket::outdated(),
+            Ticket::outdated(),
             Ok(Some(Box::new(page::Shown {
                 candidate: first.clone(),
                 timeline: TimelinePage {

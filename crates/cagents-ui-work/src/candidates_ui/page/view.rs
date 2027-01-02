@@ -773,6 +773,12 @@ impl Page {
                                 .or_else(|| known.provider.map(|p| p.label().to_owned()))
                         })
                 })
+                .or_else(|| {
+                    // The agent that filed this is named as it is above.
+                    (candidate.author.as_ref())
+                        .filter(|author| session == Some(author.session))
+                        .and_then(|_| super::super::author_name(candidate, &self.sessions))
+                })
                 .unwrap_or_else(|| "An agent".to_owned())
         };
         Some(match &event.kind {
