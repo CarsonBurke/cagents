@@ -94,7 +94,6 @@ pub enum SettingsField {
     UiScale,
     TerminalLineHeight,
     TerminalPadding,
-    TerminalScrollSize,
     TerminalScrollSpeed,
     TerminalScrollOnInput,
     TerminalClipboardWrite,
@@ -391,7 +390,6 @@ impl SettingsField {
             Self::UiScale => "Interface size",
             Self::TerminalLineHeight => "Line height",
             Self::TerminalPadding => "Space around the text",
-            Self::TerminalScrollSize => "Lines per wheel step",
             Self::TerminalScrollSpeed => "Scroll speed",
             Self::TerminalCursorStyle => "Cursor shape",
             Self::TerminalTheme => "Color theme",
@@ -561,7 +559,6 @@ impl SettingsField {
             | Self::FocusFollowsMouse => SettingsCategory::Appearance,
             Self::TerminalLineHeight
             | Self::TerminalPadding
-            | Self::TerminalScrollSize
             | Self::TerminalScrollSpeed
             | Self::TerminalScrollOnInput
             | Self::TerminalClipboardWrite
@@ -864,7 +861,6 @@ pub struct SettingsDraft {
     pub(crate) ui_scale: String,
     pub(crate) terminal_line_height: String,
     pub(crate) terminal_padding: String,
-    pub(crate) terminal_scroll_size: String,
     pub(crate) terminal_scroll_speed: String,
     pub(crate) terminal_scroll_on_input: bool,
     pub(crate) terminal_clipboard_write: bool,
@@ -951,7 +947,6 @@ impl SettingsDraft {
             SettingsField::UiScale => &typed.ui_scale,
             SettingsField::TerminalLineHeight => &typed.terminal_line_height,
             SettingsField::TerminalPadding => &typed.terminal_padding,
-            SettingsField::TerminalScrollSize => &typed.terminal_scroll_size,
             SettingsField::TerminalScrollSpeed => &typed.terminal_scroll_speed,
             SettingsField::WorkStaleAfterDays => &typed.work_stale_after_days,
             SettingsField::TerminalFontSize => &typed.terminal_font_size,
@@ -1062,7 +1057,6 @@ impl SettingsDraft {
             ui_scale: settings.ui_scale.to_string(),
             terminal_line_height: settings.terminal_line_height.to_string(),
             terminal_padding: settings.terminal_padding.to_string(),
-            terminal_scroll_size: settings.terminal_scroll_size.to_string(),
             terminal_scroll_speed: settings.terminal_scroll_speed.to_string(),
             terminal_scroll_on_input: settings.terminal_scroll_on_input,
             terminal_clipboard_write: settings.terminal_clipboard_write,
@@ -1170,7 +1164,6 @@ impl SettingsDraft {
             SettingsField::UiScale => self.ui_scale = value,
             SettingsField::TerminalLineHeight => self.terminal_line_height = value,
             SettingsField::TerminalPadding => self.terminal_padding = value,
-            SettingsField::TerminalScrollSize => self.terminal_scroll_size = value,
             SettingsField::TerminalScrollSpeed => self.terminal_scroll_speed = value,
             SettingsField::TerminalScrollOnInput => {
                 self.terminal_scroll_on_input = value == "true";
@@ -2004,10 +1997,6 @@ pub fn settings_update(
             .parse::<f32>()
             .map(|value| next.terminal_padding = value)
             .map_err(|_| format!("{} must be a number.", field.label())),
-        SettingsField::TerminalScrollSize => value
-            .parse::<usize>()
-            .map(|value| next.terminal_scroll_size = value)
-            .map_err(|_| format!("{} must be a whole number.", field.label())),
         SettingsField::TerminalScrollSpeed => value
             .parse::<f32>()
             .map(|value| next.terminal_scroll_speed = value)
@@ -2181,10 +2170,6 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
         SettingsField::TerminalFontSize => format!("{label} must be 8–40 px."),
         SettingsField::TerminalLineHeight => format!("{label} must be 100%–200%."),
         SettingsField::TerminalPadding => format!("{label} must be 0–24 px."),
-        SettingsField::TerminalScrollSize => format!(
-            "{label} must be 1–{} lines.",
-            settings::MAX_TERMINAL_SCROLL_SIZE
-        ),
         SettingsField::TerminalScrollSpeed => format!("{label} must be 25%–400%."),
         SettingsField::TerminalScrollbackMib => format!(
             "{label} must be 0–{} MB.",

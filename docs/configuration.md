@@ -241,7 +241,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `terminal_scroll_on_input` | boolean | `true` | Typing in a terminal scrolled into its history returns it to the prompt |
 | `terminal_clipboard_write` | boolean | `true` | A program in the focused terminal may put text on the clipboard with OSC 52, up to 1 MiB at a time. No program can read or clear it |
 | `terminal_padding` | float | `8.0` | `0.0` through `24.0` logical pixels |
-| `terminal_scroll_size` | integer | `2` | `1` through `10` lines per mouse-wheel notch. Trackpad scrolling stays proportional |
+| `terminal_scroll_size` | integer | `2` | `1` through `10` lines per mouse-wheel notch, before `terminal_scroll_speed`. Trackpad scrolling doesn't use it. Only this file sets it: Settings has **Scroll speed**, which changes both |
 | `terminal_cursor_style` | string | `"beam"` | `"application"` uses the cursor shape the program requests. `"block"`, `"beam"`, and `"underline"` override that request |
 | `terminal_theme` | string or table | `"auto"` | `"auto"` follows the application theme: a named app theme such as `"dracula"` uses its own palette, and `"system"`, `"dark"` or `"light"` use the Dark or Light preset to match. Otherwise choose one of the 25 terminal presets (see [Terminal themes](#terminal-themes)). When **Custom** is selected, the file stores the palette here as a `[terminal_theme.custom]` table |
 | `terminal_minimum_contrast` | string | `"standard"` | The least contrast terminal text keeps with its background: `"off"` shows the program's own colors, `"standard"` lifts them to 3:1 and `"high"` to 4.5:1 |

@@ -2117,19 +2117,6 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("application terminal_cursor_style"),
                     setting_stepper(
                         "",
-                        &draft.terminal_scroll_size,
-                        SettingsField::TerminalScrollSize,
-                        Steps {
-                            min: 1.0,
-                            max: settings::MAX_TERMINAL_SCROLL_SIZE as f32,
-                            step: 1.0,
-                            default: settings::AppSettings::default().terminal_scroll_size as f32,
-                        },
-                        step_value,
-                    )
-                    .keywords("scroll size mouse terminal_scroll_size"),
-                    setting_stepper(
-                        "",
                         &draft.terminal_scroll_speed,
                         SettingsField::TerminalScrollSpeed,
                         Steps {
@@ -2140,7 +2127,9 @@ vec![settings_group("", "", fields),            settings_group(
                         },
                         percent,
                     )
-                    .keywords("wheel trackpad terminal_scroll_speed"),
+                    .keywords(
+                        "mouse wheel trackpad scroll size lines per wheel step terminal_scroll_speed",
+                    ),
                     toggle(
                         SettingsField::TerminalScrollOnInput,
                         "",
@@ -5120,7 +5109,8 @@ mod keyboard_table_tests {
                 SettingsField::TerminalFontFamily,
             ),
             ("Inner padding", SettingsField::TerminalPadding),
-            ("Scroll size", SettingsField::TerminalScrollSize),
+            ("Scroll size", SettingsField::TerminalScrollSpeed),
+            ("Lines per wheel step", SettingsField::TerminalScrollSpeed),
             (
                 "Minimum text contrast",
                 SettingsField::TerminalMinimumContrast,
