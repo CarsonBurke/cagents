@@ -2465,12 +2465,13 @@ cagents work steward remove fix/login
 ### Built-in automations
 
 cagents ships ready-made automations you can add and adjust. Each starts off;
-turn it on, edit it, run it or remove it like any automation you wrote. Both run on
-Codex, which has to be installed and signed in.
+turn it on, edit it, run it or remove it like any automation you wrote. They are added on
+a provider you have: the one your new agents start with, or else another that is on
+and installed.
 
 - **Permission reviewer** answers permission prompts for you, in every project. It
   denies what's plainly harmful and leaves to you resetting a project's main checkout
-  and what runs a linked device's files, such as a script, which it can't read. It runs on Codex with full access; edit it to choose another permission mode.
+  and what runs a linked device's files, such as a script, which it can't read. It runs with full access; edit it to choose another permission mode.
   It's told not to run what it judges, but nothing blocks it from doing so.
 - **PR merger** works through the
   [steward queue](#automations-that-work-through-the-steward-queue), in every project.
@@ -2482,7 +2483,7 @@ Codex, which has to be installed and signed in.
   past a check, a review or a reviewer's objection, and to stop and say why when it
   needs you. Such a run may say **Finished**, so hover over it or open its chat to see
   how it ended. It runs with full access, since it pushes, merges and runs the
-  project's scripts, on the model and reasoning effort Codex is set to use; edit it to
+  project's scripts, on the model and reasoning effort its provider is set to use; edit it to
   choose others.
 
 A built-in you haven't edited is improved by later versions of cagents, also with
