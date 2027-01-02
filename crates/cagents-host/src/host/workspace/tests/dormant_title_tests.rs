@@ -614,6 +614,47 @@ fn a_channels_given_name_is_its_first_chats() {
     );
 }
 
+#[test]
+fn saved_names_batch_matches_single_session_lookups() {
+    let workspace = Workspace::new();
+    let [first, second] = ["", ""].map(|title| workspace.chat(title));
+    let mut renamed = workspace.chat("");
+    renamed.user_title = Some("Notes".into());
+    workspace.channel(
+        "Release prep",
+        Manual,
+        vec![first.clone(), second.clone(), renamed.clone()],
+    );
+    let prompted = workspace.chat("");
+    workspace.channel("Fix history paging", Prompt, vec![prompted.clone()]);
+
+    let session_id = |pane: &Pane| match &pane.kind {
+        CardKind::Chat(session) => session.id,
+        other => panic!("expected chat pane: {other:?}"),
+    };
+    let unknown = crate::model::TerminalId::new();
+    let ids = vec![
+        session_id(&first),
+        session_id(&second),
+        session_id(&renamed),
+        session_id(&prompted),
+        session_id(&first), // duplicate should be deduplicated cleanly
+        unknown,
+    ];
+    let registry = writer(&workspace.host).unwrap();
+    let registry = registry.lock().unwrap();
+    let batched = registry.saved_names_batch(&ids).unwrap();
+    assert_eq!(batched.len(), 5);
+    for id in &ids {
+        assert_eq!(
+            batched.get(id).cloned().unwrap(),
+            registry.saved_names(*id).unwrap(),
+            "batch mismatch for {id}"
+        );
+    }
+    assert!(registry.saved_names_batch(&[]).unwrap().is_empty());
+}
+
 /// A chat whose title only its channel remembers is called that. A new chat
 /// in a channel an earlier one named is not: nothing was asked in it.
 #[test]

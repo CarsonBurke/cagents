@@ -1117,7 +1117,7 @@ struct Publication {
     /// The last board sent and when. A successful pin write clears it so the
     /// next board confirms the write by revision, and so does news of who
     /// holds the cards, which windows then ask for.
-    sent: Option<(Board, Instant)>,
+    sent: Option<(Arc<Board>, Instant)>,
     /// Which holders the last board was sent with.
     holders: u64,
 }
@@ -1127,17 +1127,17 @@ impl Publication {
     /// it says something new or a pin write needs confirmation. One that only
     /// read the same facts again waits until [`CONFIRMED_AGAIN`] after the
     /// last board; the time left is returned while it does.
-    fn offer(
+    fn offer_arc(
         &mut self,
         host: &SharedHost,
-        board: &Board,
+        board: Arc<Board>,
         except: Option<ClientId>,
         now: Instant,
     ) -> Option<Duration> {
         if let Some((sent, at)) = &self.sent
-            && sent.same_without_read_times(board)
+            && sent.same_without_read_times(&board)
         {
-            let read_again = !sent.same_except_generated_at(board);
+            let read_again = !sent.same_except_generated_at(&board);
             let wait = (*at + CONFIRMED_AGAIN).saturating_duration_since(now);
             if !read_again {
                 return None;
@@ -1146,19 +1146,34 @@ impl Publication {
                 return Some(wait);
             }
         }
-        self.sent = Some((board.clone(), now));
+        self.sent = Some((Arc::clone(&board), now));
         self.revision += 1;
         let proof = host.proof_arc();
         let revision = self.revision;
         super::delivery::publish_retaining(&proof, &mut self.watchers, except.as_ref(), || {
             ServerMessage::WorkBoard {
                 revision,
-                board: Box::new(board.clone()),
+                board: Box::new((*board).clone()),
             }
         });
         None
     }
+
+    fn offer(
+        &mut self,
+        host: &SharedHost,
+        board: &Board,
+        except: Option<ClientId>,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.offer_arc(host, Arc::new(board.clone()), except, now)
+    }
 }
+
+/// Cached canonicalized working directories for live sessions, keyed by
+/// session ID and raw path so repeated board assemblies skip redundant
+/// `canonicalize` syscalls.
+type CanonicalSessionDirs = Mutex<HashMap<crate::model::TerminalId, (PathBuf, PathBuf)>>;
 
 struct Inner {
     host: Weak<HostLock>,
@@ -1175,6 +1190,7 @@ struct Inner {
     /// Held while a board is assembled and sent, so watchers receive boards
     /// in the order their facts were read.
     publication: Mutex<Publication>,
+    session_dirs: CanonicalSessionDirs,
     jobs: Jobs<Job>,
     /// The cards the last board assembled had no size for.
     unmeasured: Jobs<sizes::Unmeasured>,
@@ -1549,7 +1565,16 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 /// automations that answer permission prompts are left out: they decide for
 /// the person, and are not their work. Only a `shown` one is named and says
 /// what it is doing by everything known of it, which costs far more to read.
+#[cfg(test)]
 fn live_sessions(host: &SharedHost, shown: bool) -> Vec<board::LiveSession> {
+    live_sessions_with_cache(host, shown, None)
+}
+
+fn live_sessions_with_cache(
+    host: &SharedHost,
+    shown: bool,
+    dir_cache: Option<&CanonicalSessionDirs>,
+) -> Vec<board::LiveSession> {
     let live = agent_execution::live_sessions(host);
     let standings: HashMap<_, _> = if shown {
         agent_execution::standings_of(host, &live)
@@ -1562,9 +1587,23 @@ fn live_sessions(host: &SharedHost, shown: bool) -> Vec<board::LiveSession> {
         .and_then(|registry| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let names: HashMap<_, _> = if shown {
-                live.iter()
-                    .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
-                    .collect()
+                let ids: Vec<_> = live.iter().map(|live| live.id).collect();
+                match registry.saved_names_batch(&ids) {
+                    Ok(saved) => live
+                        .iter()
+                        .filter_map(|live| {
+                            let name = saved
+                                .get(&live.id)
+                                .and_then(|saved| live.name(saved))
+                                .or_else(|| live.terminal_title.clone())?;
+                            Some((live.id, name))
+                        })
+                        .collect(),
+                    Err(_) => live
+                        .iter()
+                        .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
+                        .collect(),
+                }
             } else {
                 HashMap::new()
             };
@@ -1583,16 +1622,40 @@ fn live_sessions(host: &SharedHost, shown: bool) -> Vec<board::LiveSession> {
             Ok((reviewers, names))
         })
         .unwrap_or_default();
+    let mut dirs = dir_cache.map(|cache| cache.lock().unwrap_or_else(|p| p.into_inner()));
+    if let Some(cache) = dirs.as_mut() {
+        let live_ids: HashSet<_> = live.iter().map(|session| session.id).collect();
+        cache.retain(|id, _| live_ids.contains(id));
+    }
     live.into_iter()
         .filter(|live| !reviewers.contains(&live.id))
-        .map(|live| board::LiveSession {
-            id: live.id,
-            provider: live.provider,
-            title: names.remove(&live.id),
-            state: live.state,
-            background: live.background,
-            standing: standings.get(&live.id).copied(),
-            directory: std::fs::canonicalize(&live.directory).unwrap_or(live.directory),
+        .map(|live| {
+            let directory = if let Some(cache) = dirs.as_mut() {
+                if let Some((raw, canonical)) = cache.get(&live.id)
+                    && *raw == live.directory
+                {
+                    canonical.clone()
+                } else {
+                    match std::fs::canonicalize(&live.directory) {
+                        Ok(canonical) => {
+                            cache.insert(live.id, (live.directory, canonical.clone()));
+                            canonical
+                        }
+                        Err(_) => live.directory,
+                    }
+                }
+            } else {
+                std::fs::canonicalize(&live.directory).unwrap_or(live.directory)
+            };
+            board::LiveSession {
+                id: live.id,
+                provider: live.provider,
+                title: names.remove(&live.id),
+                state: live.state,
+                background: live.background,
+                standing: standings.get(&live.id).copied(),
+                directory,
+            }
         })
         .collect()
 }
@@ -1792,6 +1855,7 @@ impl Handle {
             forge: Signal::default(),
             publisher: Signal::default(),
             publication: Mutex::new(Publication::default()),
+            session_dirs: Mutex::new(HashMap::new()),
             jobs: Jobs::default(),
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
@@ -2217,7 +2281,7 @@ impl Handle {
         let linear_unavailable = shared.linear_unavailable.clone();
         let stale_after_days = shared.stale_after_days;
         drop(shared);
-        let sessions = live_sessions(host, true);
+        let sessions = live_sessions_with_cache(host, true, Some(&self.0.session_dirs));
         let views = projects
             .iter()
             .map(
@@ -2362,8 +2426,8 @@ impl Handle {
             publication.holders = holders;
             publication.sent = None;
         }
-        let board = self.assemble(host, &selected);
-        let held = publication.offer(host, &board, None, Instant::now());
+        let board = Arc::new(self.assemble(host, &selected));
+        let held = publication.offer_arc(host, Arc::clone(&board), None, Instant::now());
         let watched = !publication.watchers.is_empty();
         self.shared().set_watching(watched);
         if !watched {
@@ -3218,7 +3282,7 @@ impl Scanner {
     /// the sessions changed.
     fn sample(&mut self, handle: &Handle, host: &SharedHost) {
         let watched = handle.shared().watching;
-        let sessions = live_sessions(host, watched);
+        let sessions = live_sessions_with_cache(host, watched, Some(&handle.0.session_dirs));
         let now = now_unix_ms();
         let mut shared = handle.shared();
         let Shared {
