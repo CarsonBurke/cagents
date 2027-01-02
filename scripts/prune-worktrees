@@ -13,11 +13,12 @@ and never one that is locked: whoever locked it still needs it.
 A linked worktree is eligible for removal only when ALL of the following hold:
 - it is not the primary checkout, the current working tree, or listed with
   --keep;
-- no live process of yours has its working directory or a file open inside the
-  worktree, runs a program from it or names it among its arguments, as an editor
-  started on it does, also by a relative path, through a link or as a file://
-  URL. A worktree that only a window of cagents shows, with no process at work
-  there, is not seen, and neither is anything on a Mac, which has no /proc;
+- no live process of yours has its working directory or a file open or mapped
+  inside the worktree, runs a program from it or names it among its arguments,
+  as an editor started on it does, also by a relative path, through a link or as
+  a file:// URL. A worktree that only a window of cagents shows, with no process
+  at work there, is not seen, and neither is anything on a Mac, which has no
+  /proc;
 - nothing was committed, checked out or created at its root for
   --min-age-seconds (default: 3 hours), so freshly created worktrees are never
   raced;
@@ -716,8 +717,8 @@ def branch_last_activity(common_dir: Path, branch: str) -> float | None:
 class ProcessUse:
     """What the other live processes use, as far as this user may see."""
 
-    # Their working directories, programs, open files and the paths they were
-    # given, and every directory those are in.
+    # Their working directories, programs, open or mapped files and the paths
+    # they were given, and every directory those are in.
     paths: frozenset[Path] = frozenset()
     # Their arguments, each ended by a NUL.
     arguments: str = ""
@@ -734,7 +735,10 @@ def argument_paths(arguments: list[str], directory: str) -> Iterator[Path]:
     for argument in arguments:
         for path in {argument, argument.partition("=")[2]}:
             if path.startswith("file://"):
-                path = unquote(path.removeprefix("file://"), errors="surrogateescape")
+                rest = path.removeprefix("file://")
+                if rest.startswith("localhost/"):
+                    rest = rest.removeprefix("localhost")
+                path = unquote(rest, errors="surrogateescape")
             if 0 < len(path) < PATH_LIMIT and "\0" not in path:
                 yield Path(os.path.realpath(os.path.join(directory, path)))
 
@@ -743,9 +747,14 @@ def process_use(proc_root: Path = Path("/proc"), self_pid: int | None = None) ->
     """Look at what the other live processes use now."""
     own_pid = os.getpid() if self_pid is None else self_pid
     paths: set[Path] = set()
+    raw_paths: set[str] = set()
     arguments: list[str] = []
     try:
-        entries = [entry for entry in proc_root.iterdir() if entry.name.isdigit() and int(entry.name) != own_pid]
+        entries = [
+            entry
+            for entry in proc_root.iterdir()
+            if entry.name.isascii() and entry.name.isdigit() and int(entry.name) != own_pid
+        ]
     except OSError:
         return ProcessUse()
     for entry in entries:
@@ -755,17 +764,23 @@ def process_use(proc_root: Path = Path("/proc"), self_pid: int | None = None) ->
             directory = os.path.realpath(os.readlink(entry / "cwd"))
             paths.add(Path(directory))
         with suppress(OSError):
-            paths.add(Path(os.readlink(entry / "exe")))
+            raw_paths.add(os.readlink(entry / "exe"))
         with suppress(OSError):
             for descriptor in os.listdir(entry / "fd"):
                 with suppress(OSError):
                     target = os.readlink(entry / "fd" / descriptor)
                     if target.startswith("/"):  # not a pipe or socket
-                        paths.add(Path(target))
+                        raw_paths.add(target)
+        with suppress(OSError):
+            for line in os.fsdecode((entry / "maps").read_bytes()).split("\n"):
+                parts = line.split(None, 5)
+                if len(parts) == 6 and parts[5].startswith("/"):
+                    raw_paths.add(parts[5])
         with suppress(OSError):
             command = os.fsdecode((entry / "cmdline").read_bytes()) + "\0"
             arguments.append(command)
             paths.update(argument_paths(command.split("\0"), directory))
+    paths.update(Path(os.path.realpath(target)) for target in raw_paths)
     return ProcessUse(frozenset(paths.union(*(path.parents for path in paths))), "".join(arguments))
 
 
@@ -840,6 +855,8 @@ def plan_prune(
     records = parse_worktrees(repo)
     if not records:
         return [], []
+    cwd = Path(os.path.realpath(cwd))
+    keep_paths = {Path(os.path.realpath(p)) for p in keep_paths}
     primary = records[0].path
     common_dir = resolve_common_dir(repo)
     branches = local_branch_tracks(repo)

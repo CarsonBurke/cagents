@@ -764,7 +764,7 @@ class PruneWorktreesTest(unittest.TestCase):
         if not Path("/proc").is_dir():
             self.skipTest("/proc is required for live process detection")
         made = {name: self.merged_worktree(name) for name in (
-            "edited", "linked", "reading", "running", "run", "gone", "relative", "through", "encodé", "told")}
+            "edited", "linked", "localhost", "reading", "running", "run", "gone", "relative", "through", "encodé", "told")}
         (self.tmp / "link").symlink_to(made["through"].parent)
         (made["running"] / "target").mkdir()
         program = made["running"] / "target/program"
@@ -777,7 +777,8 @@ class PruneWorktreesTest(unittest.TestCase):
             # Neither names "run", whose name only begins another's.
             subprocess.Popen([sys.executable, "-c", wait, str(made["edited"])], cwd="/",
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE),
-            subprocess.Popen([sys.executable, "-c", wait, f"--folder-uri=file://{made['linked']}/src"], cwd="/",
+            subprocess.Popen([sys.executable, "-c", wait, f"--folder-uri=file://{made['linked']}/src",
+                              f"--folder-uri=file://localhost{made['localhost']}"], cwd="/",
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE),
             # One that was given other spellings of a path, and one told of it in words.
             subprocess.Popen([sys.executable, "-c", wait, os.path.relpath(made["relative"] / "README.md", self.tmp),
@@ -804,6 +805,66 @@ class PruneWorktreesTest(unittest.TestCase):
                 else:
                     self.assertEqual(decided[str(path)], ("keep", "in-use"))
                     self.assertTrue(path.exists())
+
+    def test_process_use_resolves_symlinks_maps_and_tolerates_proc_races(self) -> None:
+        mod = self.script()
+        via_link = self.tmp / "via-link"
+        via_link.symlink_to(self.repo)
+        wt_exe = self.merged_worktree("exe-link")
+        wt_fd = self.merged_worktree("fd-link")
+        wt_map = self.merged_worktree("mapped")
+        wt_kept = self.merged_worktree("kept-via-link")
+        wt_cur = self.merged_worktree("cur-via-link")
+
+        proc = self.tmp / "proc"
+        proc.mkdir()
+        # Self pid and non-ASCII digit directory must not trigger or crash.
+        (proc / "999").mkdir()
+        (proc / "999" / "cmdline").write_bytes(b"ignored-self\0")
+        (proc / "\u00b2").mkdir()
+
+        # Process 100: broken cwd symlink, symlinked exe, symlinked fd, mapped file (deleted).
+        p100 = proc / "100"
+        (p100 / "fd").mkdir(parents=True)
+        (p100 / "cwd").symlink_to(self.tmp / "vanished-cwd")
+        (p100 / "exe").symlink_to(via_link / ".worktrees" / "exe-link" / "tool")
+        (p100 / "fd" / "3").symlink_to(via_link / ".worktrees" / "fd-link" / "README.md")
+        (p100 / "fd" / "4").symlink_to("pipe:[12345]")
+        (p100 / "fd" / "5").symlink_to(self.tmp / "raced-fd")
+        (p100 / "maps").write_text(
+            f"7f00-7f01 r-xp 00000000 08:01 123   {via_link / '.worktrees' / 'mapped' / 'lib.so'} (deleted)\n"
+            "7f01-7f02 rw-p 00000000 00:00 0     [heap]\n"
+        )
+        # Process 101: unreadable fd directory / missing cmdline (e.g. another user / exited mid-scan).
+        p101 = proc / "101"
+        (p101 / "fd").mkdir(parents=True)
+        (p101 / "fd").chmod(0o000)
+        proc_link = self.tmp / "proc-link"
+        proc_link.symlink_to(proc)
+        try:
+            use = mod.process_use(proc_link, self_pid=999)
+        finally:
+            (p101 / "fd").chmod(0o755)
+        for wt in (wt_exe, wt_fd, wt_map):
+            self.assertTrue(mod.path_is_in_use(wt, use), wt)
+
+        # Symlinked cwd and keep_paths passed directly to plan_prune still match realpaths.
+        worktrees, _ = mod.plan_prune(
+            repo=self.repo,
+            base_ref="origin/main",
+            cwd=via_link / ".worktrees" / "cur-via-link",
+            keep_paths={via_link / ".worktrees" / "kept-via-link"},
+            keep_branches=set(),
+            include_gone=False,
+            min_age_seconds=0,
+            use=use,
+        )
+        decided = {item.path: (item.action, item.reason) for item in worktrees}
+        self.assertEqual(decided[str(wt_cur)], ("keep", "current"))
+        self.assertEqual(decided[str(wt_kept)], ("keep", "kept"))
+        self.assertEqual(decided[str(wt_exe)], ("keep", "in-use"))
+        self.assertEqual(decided[str(wt_fd)], ("keep", "in-use"))
+        self.assertEqual(decided[str(wt_map)], ("keep", "in-use"))
 
     def test_include_gone_prunes_squash_merged_but_preserves_unpushed_commits(self) -> None:
         # Branch A: genuinely squash-merged into main, then remote branch deleted
