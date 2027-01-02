@@ -923,9 +923,9 @@ impl Runtime {
                     }
                     if at_messages && snapshot.has_earlier {
                         choices.push(
-                            design::caption(
+                            crate::ui_controls::among_rows(design::caption(
                                 "Scroll up in the chat to load earlier prompts to fork from.",
-                            )
+                            ))
                             .into(),
                         );
                     }
