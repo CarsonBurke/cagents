@@ -1344,6 +1344,30 @@ fn an_older_mode_noted_late_does_not_drop_the_picked_one() {
     assert!(!handle.has_pick(&chat));
 }
 
+/// The chat can be closed right after its first message, before the daemon
+/// looked at its mode again, and another one goes on with the conversation.
+#[test]
+fn a_mode_picked_before_the_conversation_has_its_name_is_known_to_the_next_chat() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, writer) = Handle::at(&path).unwrap();
+    let chat = session(None);
+    let reopened = session(Some("conversation"));
+    handle.pick_mode(chat.id, &chat.id.to_string(), "acceptEdits");
+    assert!(!handle.has_pick(&reopened));
+    handle.conversation_named(chat.id, "conversation");
+    assert!(handle.is_picked(&reopened, "acceptEdits"));
+    assert!(!handle.has_pick(&chat));
+
+    // Told again, as with each new title, it leaves a later one.
+    handle.pick_mode(reopened.id, "conversation", "auto");
+    handle.conversation_named(chat.id, "conversation");
+    assert!(handle.is_picked(&reopened, "auto"));
+    drop(writer);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    assert!(handle.is_picked(&reopened, "auto"));
+}
+
 /// A mode can be picked before a chat's provider has named its conversation,
 /// and another one right after.
 #[test]

@@ -1610,9 +1610,13 @@ pub(super) fn commands(host: &HostLock, session: &Session, commands: &[String]) 
 
 /// The provider named the chat's conversation.
 pub(super) fn named(host: &HostLock, id: TerminalId, conversation: Option<String>) {
-    if let Some(unfinished) = host.services().unfinished()
-        && unfinished.change(|record| record.named(id, conversation))
-    {
+    let Some(unfinished) = host.services().unfinished() else {
+        return;
+    };
+    if let Some(conversation) = &conversation {
+        unfinished.conversation_named(id, conversation);
+    }
+    if unfinished.change(|record| record.named(id, conversation)) {
         host.watchers().notifications_changed();
     }
 }

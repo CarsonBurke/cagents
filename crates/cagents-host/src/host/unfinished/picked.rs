@@ -194,6 +194,13 @@ impl super::Handle {
         changed
     }
 
+    /// The provider named the conversation of `chat`. What was picked before
+    /// goes on under that name at once: reopened or moved to another account,
+    /// the conversation has another chat's ID.
+    pub(super) fn conversation_named(&self, chat: TerminalId, conversation: &str) {
+        self.change_modes(|modes| modes.named(chat, conversation));
+    }
+
     /// Somebody picks `mode` for `conversation`, which `chat` shows. Returns
     /// what to [put back](Self::unpick_mode) where its process doesn't take it.
     pub(in crate::host) fn pick_mode(
