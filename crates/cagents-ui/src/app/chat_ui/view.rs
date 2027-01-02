@@ -4999,11 +4999,6 @@ impl SelectionDocument {
     }
 }
 
-/// What heads an Antigravity subagent's transcript: Antigravity reports only
-/// some of a subagent's steps, so the reader knows the rest are not lost here.
-pub(super) const ANTIGRAVITY_CHILD_STEPS: &str =
-    "Antigravity shows only some of a subagent's steps, such as those that need your approval.";
-
 /// What a subagent's transcript says in place of rows it has none of yet.
 /// Thoughts with nothing to read draw no row, so a subagent with only those
 /// has shown nothing yet and says so as one with no items does. The line

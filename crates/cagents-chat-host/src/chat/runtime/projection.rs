@@ -555,8 +555,8 @@ pub(super) fn apply_projected_event(
             if let Some(index) = state.subagents.iter().position(|agent| agent.id == from) {
                 let provisional = state.subagents.remove(index);
                 let agent = subagent(state, &into);
-                // An unresolved invocation has no child transcript yet.
-                agent.items = provisional.items;
+                // Either may have been read from the child's own conversation.
+                join_history(&mut agent.items, provisional.items);
             }
         }
         Event::SubagentItem { id, mut item } => {
@@ -572,15 +572,7 @@ pub(super) fn apply_projected_event(
         }
         Event::SubagentHistory { id, items } => {
             let agent = subagent(state, &id);
-            for mut item in items {
-                let old = agent.items.iter_mut().find(|old| old.id == item.id);
-                item.read_back(old.as_deref().map(|old| &**old));
-                if let Some(old) = old {
-                    *old = Arc::new(item);
-                } else {
-                    agent.items.push(Arc::new(item));
-                }
-            }
+            join_history(&mut agent.items, items.into_iter().map(Arc::new));
             trim_subagent(agent, &mut child_copy_update);
         }
         Event::ToolSettlement {
@@ -983,6 +975,24 @@ pub(super) fn subagent<'a>(state: &'a mut Snapshot, id: &str) -> &'a mut Subagen
         items: Vec::new(),
     });
     state.subagents.last_mut().expect("subagent was inserted")
+}
+
+/// Takes up what was read back of a subagent's transcript, in order: a row
+/// already there is brought up to date, and those read before it go before it.
+fn join_history(items: &mut Vec<Arc<Item>>, read: impl IntoIterator<Item = Arc<Item>>) {
+    let mut run = Vec::new();
+    for mut item in read {
+        let at = items.iter().position(|old| old.id == item.id);
+        Arc::make_mut(&mut item).read_back(at.map(|at| &*items[at]));
+        match at {
+            Some(at) => {
+                items[at] = item;
+                items.splice(at..at, run.drain(..));
+            }
+            None => run.push(item),
+        }
+    }
+    items.append(&mut run);
 }
 
 pub(super) const MAX_SUBAGENT_HISTORY_BYTES: usize = 64 * 1024;

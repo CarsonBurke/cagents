@@ -2,13 +2,16 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
-use rusqlite::{Connection, OpenFlags, config::DbConfig, params};
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 
-use super::super::protobuf::{field, fields, number};
+use super::super::{
+    protobuf::{field, fields, number},
+    saved_database::{self, Change},
+};
 use crate::{agent::Provider, chat::ToolStatus, fs_safety, model::LaunchRecipe};
 
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
@@ -30,7 +33,14 @@ const ERROR: i64 = 7;
 const INTERRUPTED: i64 = 12;
 const KILLED: &str = "SUBAGENT_STATE_KILLED";
 
-pub(super) struct Records(PathBuf);
+/// The `CortexStepStatus` values of a step that is waiting or under way.
+pub(super) const LIVE: [i64; 5] = [1, 2, 8, 9, 11];
+
+pub(super) struct Records {
+    home: PathBuf,
+    /// Where the conversations work.
+    pub folder: PathBuf,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,7 +60,10 @@ impl Records {
         if recipe.unset_environment.contains("HOME") {
             return None;
         }
-        Some(Self(Provider::Antigravity.session_root(recipe)?))
+        Some(Self {
+            home: Provider::Antigravity.session_root(recipe)?,
+            folder: recipe.working_directory.clone(),
+        })
     }
 
     /// Antigravity 1.5.22 records a spawn step index on the child. That
@@ -65,8 +78,8 @@ impl Records {
         // agy's steps.idx is an INTEGER PRIMARY KEY and aliases rowid.
         // Require the rowid lookup to keep incompatible schemas from
         // scanning the conversation.
-        self.conversation(parent)?
-            .query_row(
+        self.read(parent, |connection| {
+            connection.query_row(
                 "SELECT step_payload FROM steps NOT INDEXED
                  WHERE rowid = ?1 AND idx = ?1 AND step_type = 132 AND step_format = 0
                  AND typeof(step_payload) = 'blob' AND length(step_payload) <= ?2",
@@ -78,34 +91,28 @@ impl Records {
                         .map(|(call, _)| call.to_owned()))
                 },
             )
-            .ok()?
+        })?
     }
 
     /// The latest step of the conversation `id`, or 0 before it has one.
     pub fn latest_step(&self, id: &str) -> Option<i64> {
-        let Some(connection) = self.conversation(id) else {
+        self.read(id, latest)
             // A new conversation has no database until its first step.
-            return self.missing(id).then_some(0);
-        };
-        connection
-            .query_row("SELECT ifnull(max(rowid), 0) FROM steps", [], |row| {
-                row.get(0)
-            })
-            .ok()
+            .or_else(|| self.missing(id).then_some(0))
     }
 
     /// When the latest step of the conversation `id` ended, or began where
     /// its end isn't recorded, in Unix milliseconds.
     pub fn last_active(&self, id: &str) -> Option<u64> {
-        self.conversation(id)?
-            .query_row(
+        self.read(id, |connection| {
+            connection.query_row(
                 "SELECT metadata FROM steps
                  WHERE rowid = (SELECT max(rowid) FROM steps) AND idx = rowid
                  AND typeof(metadata) = 'blob' AND length(metadata) <= ?1",
                 params![MAX_STEP_BYTES],
                 |row| Ok(step_time(row.get_ref(0)?.as_blob()?)),
             )
-            .ok()?
+        })?
     }
 
     /// The `invoke_subagent` steps among the parent's next [`SCAN_STEPS`]
@@ -114,76 +121,65 @@ impl Records {
     /// how far it read, whatever it found, so that a long stretch of other
     /// tools is read past rather than again.
     pub fn spawns(&self, parent: &str, after: i64) -> Option<Scan> {
-        let connection = self.conversation(parent)?;
-        let latest: i64 = connection
-            .query_row("SELECT ifnull(max(rowid), 0) FROM steps", [], |row| {
-                row.get(0)
-            })
-            .ok()?;
-        let through = latest.min(after.saturating_add(SCAN_STEPS));
-        let mut statement = connection
-            .prepare(
+        self.read(parent, |connection| {
+            let latest = latest(connection)?;
+            let through = latest.min(after.saturating_add(SCAN_STEPS));
+            let mut statement = connection.prepare(
                 "SELECT idx, step_payload FROM steps
                  WHERE rowid > ?1 AND rowid <= ?2 AND step_type = ?3 AND idx = rowid
                  AND step_format = 0 AND typeof(step_payload) = 'blob'
                  AND length(step_payload) <= ?4 AND instr(step_payload, ?5) > 0
                  ORDER BY rowid",
-            )
-            .ok()?;
-        let rows = statement
-            .query_map(
+            )?;
+            let rows = statement.query_map(
                 params![after, through, GENERIC, MAX_STEP_BYTES, INVOKE_SUBAGENT],
                 |row| Ok(spawn_row(row.get(0)?, row.get_ref(1)?.as_blob()?)),
-            )
-            .ok()?;
-        let mut spawns = Vec::new();
-        for row in rows {
-            spawns.extend(row.ok()?);
-        }
-        Some(Scan {
-            spawns,
-            through,
-            complete: through == latest,
+            )?;
+            let mut spawns = Vec::new();
+            for row in rows {
+                spawns.extend(row?);
+            }
+            Ok(Scan {
+                spawns,
+                through,
+                complete: through == latest,
+            })
         })
     }
 
     /// The `invoke_subagent` step `step` of the parent, read again for the
     /// child it had not yet named.
     pub fn spawn_at(&self, parent: &str, step: i64) -> Option<Spawned> {
-        self.conversation(parent)?
-            .query_row(
+        self.read(parent, |connection| {
+            connection.query_row(
                 "SELECT idx, step_payload FROM steps NOT INDEXED
                  WHERE rowid = ?1 AND idx = ?1 AND step_type = ?2 AND step_format = 0
                  AND typeof(step_payload) = 'blob' AND length(step_payload) <= ?3",
                 params![step, GENERIC, MAX_STEP_BYTES],
                 |row| Ok(spawn_row(row.get(0)?, row.get_ref(1)?.as_blob()?)),
             )
-            .ok()
-            .flatten()
+        })
+        .flatten()
     }
 
     /// What the child conversation `child` is doing, by its latest step and
     /// whether any step is still live.
     pub fn child(&self, child: &str) -> Option<ChildState> {
-        let mut connection = self.conversation(child)?;
-        // One read, so that both answers are of the same moment.
-        let connection = connection.transaction().ok()?;
-        let live = connection
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM steps WHERE status IN (1, 2, 8, 9, 11))",
-                [],
+        let (live, (step, kind, status)) = self.read(child, |connection| {
+            let live = connection.query_row(
+                "SELECT EXISTS (SELECT 1 FROM steps WHERE status IN (?1, ?2, ?3, ?4, ?5))",
+                LIVE,
                 |row| row.get::<_, bool>(0),
-            )
-            .ok()?;
-        let (step, kind, status) = connection
-            .query_row(
+            )?;
+            let latest = connection.query_row(
                 "SELECT idx, step_type, status FROM steps
                  WHERE rowid = (SELECT max(rowid) FROM steps) AND idx = rowid
                  AND typeof(step_type) = 'integer' AND typeof(status) = 'integer'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .ok()?;
+            )?;
+            Ok((live, latest))
+        })?;
         let status = if live {
             None
         } else {
@@ -211,7 +207,7 @@ impl Records {
     /// while it has no database, or its files cannot be read.
     pub fn stamp(&self, id: &str) -> Option<Stamp> {
         uuid::Uuid::try_parse(id).ok()?;
-        let directory = self.0.join("conversations");
+        let directory = self.home.join("conversations");
         let mut stamp = Stamp::default();
         for (slot, suffix) in stamp.0.iter_mut().zip(["", "-wal"]) {
             match fs::symlink_metadata(directory.join(format!("{id}.db{suffix}"))) {
@@ -225,7 +221,7 @@ impl Records {
 
     fn missing(&self, id: &str) -> bool {
         uuid::Uuid::try_parse(id).is_ok()
-            && fs::symlink_metadata(self.0.join("conversations").join(format!("{id}.db")))
+            && fs::symlink_metadata(self.home.join("conversations").join(format!("{id}.db")))
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
@@ -233,7 +229,7 @@ impl Records {
     fn record(&self, parent: &str, child: &str) -> Option<Spawn> {
         uuid::Uuid::try_parse(parent).ok()?;
         uuid::Uuid::try_parse(child).ok()?;
-        let root = fs_safety::Root::open(&self.0.canonicalize().ok()?).ok()?;
+        let root = fs_safety::Root::open(&self.home.canonicalize().ok()?).ok()?;
         let record = Path::new("brain")
             .join(parent)
             .join(".system_generated/subagents")
@@ -250,39 +246,32 @@ impl Records {
         (spawn.conversation_id == child).then_some(spawn)
     }
 
-    /// A read-only connection to the conversation `id` that never waits.
-    fn conversation(&self, id: &str) -> Option<Connection> {
+    /// What `read` finds in the conversation `id` as it was last saved. agy
+    /// may have it open, and neither waits for this nor finds anything beside
+    /// it that it didn't put there. `None` as well when agy changed what was
+    /// being read: looking again later does.
+    pub fn read<T>(
+        &self,
+        id: &str,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Option<T> {
         uuid::Uuid::try_parse(id).ok()?;
-        let directory = self.0.canonicalize().ok()?.join("conversations");
+        let directory = self.home.canonicalize().ok()?.join("conversations");
         let database = directory.join(format!("{id}.db"));
-        if !fs::symlink_metadata(&database).ok()?.is_file() {
-            return None;
-        }
-        // SQLite can open these even on a read-only connection. A FIFO in
-        // one of these slots would block outside SQLite's busy handler.
-        for suffix in ["-journal", "-wal", "-shm"] {
-            match fs::symlink_metadata(directory.join(format!("{id}.db{suffix}"))) {
-                Ok(metadata) if metadata.is_file() => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                _ => return None,
-            }
-        }
-        let connection = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(&database),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .ok()?;
-        connection
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
-            .ok()?;
-        connection
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)
-            .ok()?;
-        // A concurrent provider write may still be publishing the record.
-        // Prefer looking again later to blocking the conversation actor.
-        connection.busy_timeout(Duration::ZERO).ok()?;
-        Some(connection)
+        let stamp = saved_database::Stamp::of(&database).ok()?;
+        let connection = saved_database::open(&database, &stamp).ok()?;
+        // One transaction, so that all of it is of the same moment.
+        let transaction = connection.unchecked_transaction().ok()?;
+        let found = read(&transaction).ok()?;
+        (stamp.change(&database) != Change::Replaced).then_some(found)
     }
+}
+
+/// The latest step of a conversation, or 0 before it has one.
+fn latest(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row("SELECT ifnull(max(rowid), 0) FROM steps", [], |row| {
+        row.get(0)
+    })
 }
 
 /// When a step ended by its CortexStepMetadata, or was created: its fields 8

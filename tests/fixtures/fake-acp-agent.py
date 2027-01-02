@@ -736,6 +736,12 @@ class Steps:
         self.db = open_steps(conversation)
         self.said = None  # the kind of the text being streamed, and it
         self.calls = {}
+        self.under_way = {}  # the row of each call saved before it ended
+
+    def wait(self, call):
+        """Saves a call that waits for approval, which agy does before it asks."""
+        self.flush()
+        self.under_way[call["toolCallId"]] = self.insert(132, 9, self.call(call))
 
     def add(self, update):
         kind = update["sessionUpdate"]
@@ -751,7 +757,11 @@ class Steps:
             call.update(update)
             if call.get("status") in ("completed", "failed"):
                 self.insert(132, 3 if call["status"] == "completed" else 7,
-                            self.call(self.calls.pop(update["toolCallId"])))
+                            self.call(self.calls.pop(update["toolCallId"])),
+                            self.under_way.pop(update["toolCallId"], None))
+
+    def write(self, text):
+        self.add({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
 
     def flush(self):
         if self.said is None:
@@ -762,10 +772,12 @@ class Steps:
         else:
             self.insert(15, 3, field(20, field(3 if kind == "agent_thought_chunk" else 1, text)))
 
-    def insert(self, kind, status, payload):
+    def insert(self, kind, status, payload, row=None):
+        """Saves a step, over the one in `row` if it was saved before."""
         with self.db:
-            self.db.execute("INSERT INTO steps (step_type, status, step_payload) VALUES (?, ?, ?)",
-                            (kind, status, field(4, status) + payload))
+            return self.db.execute(
+                "INSERT OR REPLACE INTO steps (idx, step_type, status, step_payload) "
+                "VALUES (?, ?, ?, ?)", (row, kind, status, field(4, status) + payload)).lastrowid
 
     @staticmethod
     def call(call):
@@ -2008,8 +2020,19 @@ class Agent:
                 "Run `make check` in the project and report whether it passes.")
         invoke = self.invoke_subagent(session, "Release Checker", task)
         child = str(uuid.uuid4())
-        if recorded_identity:
+        own = None
+        if recorded_identity or not two_agents:
             self.record_subagent(session, child, invoke)
+        if not two_agents:
+            # What it does without asking is only in its own conversation.
+            own = Steps(child)
+            own.add({"sessionUpdate": "agent_thought_chunk", "content": {
+                "type": "text", "text": "I'll see what the checks run before I run them."}})
+            own.add({"sessionUpdate": "tool_call", "toolCallId": "call_read",
+                     "status": "completed", "rawInput": {"CommandLine": "cat Makefile"},
+                     "rawOutput": {"output": "check:\n\tcargo test --workspace\n"}})
+            own.write("`make check` runs the whole workspace's tests.")
+            own.flush()
         self.say(session, "I asked two subagents to work." if two_agents else
                  "I asked a subagent to run the checks. Waiting for its report.")
         self.usage(session)
@@ -2018,7 +2041,11 @@ class Agent:
             if review == "cancelled":
                 return review
         checks = self.subagent_command(session, "make check", "All 214 checks passed.\n",
-                                       sparse=late_identity, child=child)
+                                       sparse=late_identity, child=child, own=own)
+        if own is not None:
+            if checks == "allowed":
+                own.write("`make check` passes: all 214 checks.")
+            own.close()
         if checks == "cancelled":
             return checks
         if checks == "allowed":
@@ -2170,11 +2197,23 @@ class Agent:
         self.say(session, "Every track has reported back.")
         return "end_turn"
 
-    def subagent_command(self, session, line, output, sparse=False, child=None):
-        command = {"toolCallId": f"{child or uuid.uuid4()}:call_{str(uuid.uuid4().int)[:19]}",
+    def subagent_command(self, session, line, output, sparse=False, child=None, own=None):
+        """`own` is the child's conversation, which has the command as well."""
+        call = f"call_{str(uuid.uuid4().int)[:19]}"
+        command = {"toolCallId": f"{child or uuid.uuid4()}:{call}",
                    "name": "run_command", "kind": "execute", "title": line,
                    "rawInput": {"CommandLine": line, "Cwd": session.cwd,
                                 "WaitMsBeforeAsync": 5000}}
+
+        def ended(status, **result):
+            session.update({"sessionUpdate": "tool_call_update", **command, "status": status,
+                            **result}, record=False)
+            if own is not None:
+                own.add({"sessionUpdate": "tool_call", **command, "toolCallId": call,
+                         "status": status, **result})
+
+        if own is not None:
+            own.wait({**command, "toolCallId": call})
         if sparse:
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": command["toolCallId"],
                             "status": "pending"}, record=False)
@@ -2189,21 +2228,17 @@ class Agent:
         answer = self.wait_response(asked, session)
         outcome = ((answer or {}).get("result") or {}).get("outcome") or {}
         if session.id in self.cancelled or outcome.get("outcome") == "cancelled":
-            session.update({"sessionUpdate": "tool_call_update", **command, "status": "failed"},
-                           record=False)
+            ended("failed")
             return "cancelled"
         if outcome.get("optionId") != "allow":
-            session.update({"sessionUpdate": "tool_call_update", **command, "status": "failed",
-                            "rawOutput": {"output": "Refused by the user"}}, record=False)
+            ended("failed", rawOutput={"output": "Refused by the user"})
             return "denied"
         session.update({"sessionUpdate": "tool_call_update", **command, "status": "in_progress"},
                        record=False)
         if self.pause(child_command_seconds(), session):
-            session.update({"sessionUpdate": "tool_call_update", **command, "status": "failed"},
-                           record=False)
+            ended("failed")
             return "cancelled"
-        session.update({"sessionUpdate": "tool_call_update", **command, "status": "completed",
-                        "rawOutput": {"output": output, "exit_code": 0}}, record=False)
+        ended("completed", rawOutput={"output": output, "exit_code": 0})
         return "allowed"
 
     def index(self):

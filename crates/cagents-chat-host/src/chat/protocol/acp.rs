@@ -56,6 +56,7 @@ mod events;
 use super::elicitation;
 mod antigravity_records;
 mod antigravity_rules;
+mod child_steps;
 pub use antigravity_records::AntigravityTranscriptHome;
 mod history;
 pub mod muse;
@@ -526,7 +527,10 @@ fn prepare_startup(
             prefer_loaded_model: profile.prefer_loaded_model,
             logs: profile.logs.and_then(|logs| logs(&launch.recipe)),
             antigravity_records,
-            subagents: subagents::Subagents::new(subagent_records),
+            subagents: subagents::Subagents::new(
+                subagent_records,
+                launch.provider == crate::agent::Provider::Antigravity,
+            ),
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
                 && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
             bypass,

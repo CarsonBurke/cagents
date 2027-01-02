@@ -2163,6 +2163,29 @@ fn the_start_of_a_trimmed_task_leaves_no_marker_open() {
     assert!(newest.description.starts_with("Run `cargo test"));
 }
 
+/// A subagent's own conversation says where a step the stream told first
+/// belongs.
+#[test]
+fn a_subagents_history_goes_around_what_was_already_shown() {
+    let mut state = Snapshot::default();
+    let told = |ids: &[&str]| Event::SubagentHistory {
+        id: "child".into(),
+        items: ids.iter().map(|id| text(id, id)).collect(),
+    };
+    project_events_for_test(
+        &mut state,
+        vec![
+            child_step("asked", ""),
+            told(&["first", "second", "asked", "last"]),
+            told(&["later"]),
+        ],
+    );
+    assert_eq!(
+        child_rows(&state),
+        ["first", "second", "asked", "last", "later"]
+    );
+}
+
 /// A fleet's finished subagents stay listed, and counted, though only the
 /// newest keep their transcripts. Past that, a provider can still say more
 /// of one it trimmed: a late step, its final status, a late merge. Each
