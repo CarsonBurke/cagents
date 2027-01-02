@@ -10485,6 +10485,56 @@ fn seed_receipt_during_reopening_publishes_its_difference_once_writable() {
     assert!(requests.try_recv().is_err());
 }
 
+/// The shared workspace puts the tab back where it was, which must not be where
+/// it stays, unless another window went on with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_that_went_somewhere_while_writes_were_held_takes_its_tab_along() {
+    for another_went_on in [false, true] {
+        let (mut app, source, _, pane) = channel_move_fixture();
+        super::super::browser_agents::tests::run_page(&mut app, pane.id, None);
+        let proof = observe_reopening(&mut app);
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let next: url::Url = "https://example.com/next".parse().unwrap();
+        drop(app.handle_browser_event(
+            pane.id,
+            crate::browser::BrowserEvent::UrlChanged(next.clone()),
+        ));
+        assert!(requests.try_recv().is_err(), "the window can't write yet");
+
+        let mut model = app.workspace_model.clone();
+        if another_went_on {
+            let CardKind::Browser(browser) = &mut model.views[0].panes[0].kind else {
+                unreachable!()
+            };
+            browser.current_url = "https://example.com/theirs".parse().unwrap();
+            advance_views(&mut model, &[Scope::Channel(source)]);
+        }
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                model,
+                closed: Vec::new(),
+                proof: Some(proof),
+            }),
+        );
+        let sent = std::iter::from_fn(|| requests.try_recv().ok()).any(|edit| {
+            matches!(
+                edit,
+                ModelEdit::ChangeView {
+                    change: Change::Update { pane, .. },
+                    ..
+                } if matches!(&pane.kind, CardKind::Browser(browser) if browser.current_url == next)
+            )
+        });
+        assert_eq!(sent, !another_went_on);
+        let named = &app.card_state(pane.id).unwrap().title;
+        assert_eq!(named == "example.com", !another_went_on, "{named}");
+        // Either way the page itself stays.
+        assert_eq!(app.browser_session(pane.id).unwrap().current_url, next);
+    }
+}
+
 #[test]
 fn a_deferred_seed_does_not_publish_against_a_pane_moved_before_resume() {
     let (mut app, source, destination, pane) = channel_move_fixture();

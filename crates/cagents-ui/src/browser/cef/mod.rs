@@ -907,6 +907,7 @@ impl Client {
         let pane = PaneId(self.panes);
         let card = &mut self.cards[index];
         let host = self.host.as_mut().ok_or("no browser host")?;
+        let covered = card.covered();
         let scroll = card.history.open(&mut card.restore);
         // A saved address too long for a message still opens.
         let (url, fds) = match address(&card.restore.url) {
@@ -923,6 +924,7 @@ impl Client {
                 size: size(card.restore.viewport),
                 scale: card.restore.scale_factor,
                 hidden: !card.visible,
+                covered,
                 focused: card.focused,
                 profile: card.profile.clone(),
                 // Another device's daemon knows its agents' panes, and no
@@ -935,8 +937,8 @@ impl Client {
             fds,
         );
         card.software = self.software;
-        let covered = card.covered();
         self.opened(index, pane, surface);
+        // For a host that started before `Open` said so.
         if covered {
             self.send(index, |pane| Request::SetHidden {
                 pane,

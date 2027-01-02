@@ -329,6 +329,7 @@ impl Host {
             size: Size::new(400, 300),
             scale: 1.0,
             hidden: false,
+            covered: false,
             focused: false,
             profile,
             browser: None,
@@ -351,12 +352,26 @@ impl Host {
         browser: BrowserId,
         shown: bool,
     ) {
+        self.open_agents_behind(url, profile, browser, shown, false);
+    }
+
+    /// As [`Host::open_agents`], where the window may have the page on screen
+    /// behind something of its own.
+    pub fn open_agents_behind(
+        &self,
+        url: String,
+        profile: agent::Profile,
+        browser: BrowserId,
+        shown: bool,
+        covered: bool,
+    ) {
         self.send(Request::Open {
             pane: PANE,
             url,
             size: Size::new(400, 300),
             scale: 1.0,
             hidden: !shown,
+            covered,
             focused: false,
             profile: Some(profile),
             browser: Some(browser),

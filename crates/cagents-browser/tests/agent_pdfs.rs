@@ -179,6 +179,7 @@ impl Host {
             size: Size::new(400, 300),
             scale: 1.0,
             hidden: true,
+            covered: false,
             focused: false,
             profile: profile.map(|key| Profile::new(key).unwrap()),
             browser: None,

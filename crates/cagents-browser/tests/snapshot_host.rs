@@ -177,6 +177,7 @@ impl Host {
                     size: wire::Size::new(320, 240),
                     scale: 1.0,
                     hidden: false,
+                    covered: false,
                     focused: true,
                     profile: None,
                     browser: None,

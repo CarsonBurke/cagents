@@ -122,6 +122,10 @@ pub(super) struct State {
     /// workspace isn't saved.
     #[cfg(target_os = "linux")]
     owners_file: Option<Arc<owners::Writer>>,
+    /// Where the tabs of pages that went somewhere were before they did, while
+    /// the window couldn't say so to the others.
+    #[cfg(target_os = "linux")]
+    held_pages: HashMap<CardId, crate::model::BrowserSession>,
     /// The address a browser pane's address bar offers when it next starts,
     /// in place of the page it opens blank instead of: a copy of a page that
     /// may be an agent's, or a waiting pane the person opened blank.
@@ -940,6 +944,53 @@ impl Cagents {
                 self.card_state_mut(card).map(|state| &mut state.kind)
         {
             *session = *kept;
+        }
+    }
+
+    /// The page of browser pane `card` is going somewhere. If the window can't
+    /// write to the shared workspace yet, notes where the tab was, as the shared
+    /// workspace puts it back there first: see [`Self::send_held_pages`].
+    #[cfg(target_os = "linux")]
+    pub(super) fn note_held_page(&mut self, card: CardId) {
+        if !self.workspace_write_held() || self.browser_stand_in(card).is_some() {
+            return;
+        }
+        if let Some(CardKind::Browser(saved)) = self.card_state(card).map(|state| &state.kind) {
+            let saved = saved.clone();
+            let held = &mut self.browser_agents.held_pages;
+            held.entry(card).or_insert(saved);
+        }
+    }
+
+    /// Once the window can write to the shared workspace again, takes the tabs
+    /// along to where their pages went meanwhile, but for one that another
+    /// window went on with.
+    #[cfg(target_os = "linux")]
+    pub(super) fn send_held_pages(&mut self) {
+        let mut sent = false;
+        for (card, was) in std::mem::take(&mut self.browser_agents.held_pages) {
+            let stayed = matches!(
+                self.card_state(card).map(|state| &state.kind),
+                Some(CardKind::Browser(saved))
+                    if saved.id == was.id
+                        && saved.current_url == was.current_url
+                        && saved.history == was.history
+                        && saved.history_index == was.history_index
+            );
+            if stayed {
+                self.save_kept_page(card);
+                // A tab is named after its site, which couldn't change either.
+                if let Some(CardKind::Browser(session)) =
+                    self.card_state(card).map(|state| &state.kind)
+                {
+                    let site = session.site().to_owned();
+                    self.apply_reported_title(card, site);
+                }
+                sent = true;
+            }
+        }
+        if sent {
+            self.persist();
         }
     }
 
@@ -2311,4 +2362,4 @@ fn browser_agent_label(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
