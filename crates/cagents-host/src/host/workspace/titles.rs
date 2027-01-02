@@ -565,13 +565,8 @@ impl Dormant {
 /// names nothing.
 fn stored_title(title: &str, provider: crate::agent::Provider) -> Option<String> {
     crate::workspace_model::channel_title(title).filter(|title| {
-        ![
-            provider.chat_title(),
-            provider.label(),
-            "Agent",
-            "Automation",
-        ]
-        .contains(&title.as_str())
+        ![provider.chat_title(), provider.label()].contains(&title.as_str())
+            && !crate::workspace_model::UNLABELLED_AGENTS.contains(&title.as_str())
             && !crate::update::source_inspection::is_untitled(title, true)
             && !crate::workspace_model::image_placeholder_prompt(title)
             && !crate::agent_execution::mailbox::opens_with_heading(title)

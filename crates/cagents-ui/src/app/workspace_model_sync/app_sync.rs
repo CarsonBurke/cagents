@@ -3218,7 +3218,7 @@ impl Cagents {
                 _ => None,
             })
             .unwrap_or_else(|| {
-                let [agent, bot] = crate::app::card_chrome::UNLABELLED_AGENTS;
+                let [agent, bot] = crate::workspace_model::UNLABELLED_AGENTS;
                 if automation { bot } else { agent }.into()
             });
         let card = CardState {

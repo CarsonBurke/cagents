@@ -91,6 +91,11 @@ pub fn is_unnamed_chat(title: &str, provider: crate::agent::Provider) -> bool {
 /// called.
 pub const UNNAMED_CONVERSATION: &str = "Conversation";
 
+/// What a managed pane is titled before the daemon says what to call its
+/// agent, and its bot's. Panes older builds saved can still hold one, which
+/// is no title of their conversation.
+pub const UNLABELLED_AGENTS: [&str; 2] = ["Agent", "Automation"];
+
 pub fn channel_title(text: &str) -> Option<String> {
     let title = crate::names::normalize_card_name(text)?;
     // Provider names can be numeric or emoji-only. Task meaningfulness belongs

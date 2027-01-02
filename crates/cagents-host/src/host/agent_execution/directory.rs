@@ -29,7 +29,7 @@ use crate::{
     },
     model::{ChannelId, TerminalId},
     project_location::{Placement, place_among},
-    workspace_model::{ModelProject, NEW_CHAT, is_unnamed_chat},
+    workspace_model::{ModelProject, NEW_CHAT, UNLABELLED_AGENTS, is_unnamed_chat},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -907,7 +907,8 @@ fn saved_chats(
                 surface: Surface::Chat,
                 provider: Some(session.launch.provider),
                 title: Some(pane.title.clone()).filter(|title| {
-                    !title.trim().is_empty() && !is_unnamed_chat(title, session.launch.provider)
+                    !is_unnamed_chat(title, session.launch.provider)
+                        && !UNLABELLED_AGENTS.contains(&title.trim())
                 }),
                 terminal_title: None,
                 state: ActivityState::Idle,
