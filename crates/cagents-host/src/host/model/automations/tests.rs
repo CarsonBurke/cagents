@@ -2306,6 +2306,8 @@ fn a_bots_chat_that_opens_with_a_permission_request_goes_by_its_bot() {
         [(agent.id, "Permission reviewer".to_owned())]
     );
     let session = agent.session.as_ref().unwrap().id();
+    // So its provider needs no title for it.
+    assert!(registry.has_given_name(session).unwrap());
     for conversation in [None, Some(heading.as_str())] {
         let saved = registry.saved_names(session).unwrap();
         assert_eq!(

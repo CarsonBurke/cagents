@@ -509,6 +509,7 @@ impl Claude {
             self.attached_files.pop_front();
         }
         self.suggestion_turn = None;
+        self.naming.observe(&text);
         step.events.push(Event::PromptSuggestionCleared);
         if mode == PromptMode::Queue && route != PromptRoute::WireQueue {
             let held_before = self.holds_for_reader();
