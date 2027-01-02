@@ -349,7 +349,6 @@ pub(super) fn suppress_precheck(
         || recovered.actor != LifecycleActor::System
         || recovered.firing != Some(firing)
         || recovered.blocked
-        || recovered.enabled
     {
         return Err("The exact precheck recovery receipt is unavailable".into());
     }
