@@ -1916,9 +1916,9 @@ impl Runtime {
             (!episode.is_empty()).then_some(episode)
         } else if provider.speaks_acp() {
             let attention = self.failure_ui.active_account_attention();
-            // Antigravity's chip reads its quota too, which a reached limit
-            // has just changed.
-            if crate::account::limits_expected(provider) {
+            // A chip that shows the provider's limits reads them too, as a
+            // reached one has just changed them.
+            if crate::account::reports_usage_limits(provider) {
                 let episode: LimitEpisode = self
                     .failure_ui
                     .active_limit_episode()

@@ -68,7 +68,8 @@ impl ReportedLimits {
         resets_at: Option<u64>,
         model: impl FnOnce() -> Option<String>,
     ) -> bool {
-        // The others give no readings that could end what they report.
+        // Muse's limits are read again once a chat reaches one. The others give
+        // no readings that could end what they report.
         if !matches!(
             provider,
             Provider::Claude | Provider::Codex | Provider::Antigravity

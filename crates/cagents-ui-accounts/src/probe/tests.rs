@@ -195,6 +195,50 @@ fn quota_free_cached_usage_restores_muse_sign_in() {
     assert!(!owner.has_fresh_cached_usage(NOW));
 }
 
+#[test]
+fn cached_muse_limits_are_shown_though_they_name_no_login() {
+    let entry = |observed_at, used| {
+        let mut snapshot = ok(observed_at);
+        snapshot.windows = vec![cagents::account::UsageWindow {
+            key: "muse:weekly".into(),
+            kind: cagents::account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used,
+            resets_at: None,
+            span_secs: None,
+            binding: false,
+        }];
+        Entry {
+            identity: None,
+            snapshot,
+            inventory_observed_at: Some(observed_at),
+        }
+    };
+    let used = |owner: &ProbeOwner| {
+        let windows = owner.snapshot().map(|snapshot| &snapshot.windows);
+        windows
+            .and_then(|windows| windows.first())
+            .map(|window| window.used)
+    };
+    let mut owner = ProbeOwner::new(Account::system(Provider::Muse));
+    owner.restore(true, Some(entry(NOW, 0.2)), NOW);
+    assert_eq!(used(&owner), Some(0.2));
+    // What its sign-in is called, where that is known, only names the account.
+    let name = SignInName::Address("me@example.test".into());
+    let mut named = entry(NOW, 0.3);
+    named.identity = Some(Identity {
+        sign_in_name: Some(name.clone()),
+        ..Identity::default()
+    });
+    let mut owner = ProbeOwner::new(Account::system(Provider::Muse));
+    owner.restore(true, Some(named), NOW);
+    assert_eq!(used(&owner), Some(0.3));
+    assert_eq!(owner.usage().sign_in_name, Some(name));
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    owner.restore(true, Some(entry(NOW, 0.2)), NOW);
+    assert_eq!(used(&owner), None, "another login's, for all that is known");
+}
+
 /// A reset used from a terminal or in another window changes only its row in
 /// the cache, dated by the request. A window takes that on, and doesn't let a
 /// report that repeats older resets bring it back.

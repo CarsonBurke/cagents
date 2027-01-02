@@ -1995,18 +1995,18 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
             .store_observed(&key, entry, Some(fingerprint.clone()))
             .unwrap();
     };
-    store(UsageStatus::Ok);
-    assert_eq!(reused(Reuse::Reading), Some(UsageStatus::Ok));
-    assert_eq!(reused(Reuse::Never), None);
-    assert_eq!(reused(Reuse::Refresh), None);
     store(UsageStatus::NeedsLogin);
     assert_eq!(reused(Reuse::Reading), Some(UsageStatus::NeedsLogin));
+    assert_eq!(reused(Reuse::Never), None);
+    assert_eq!(reused(Reuse::Refresh), None);
     // Someone may have signed in since, so work asks before it goes elsewhere.
     assert_eq!(reused(Reuse::Routing), None);
-    // No allowance changes with a subscription bought elsewhere.
-    store(UsageStatus::Limited);
-    assert_eq!(reused(Reuse::Reading), None);
-    store(UsageStatus::Ok);
+    // What is used changes with no change to what it is read from.
+    for status in [UsageStatus::Ok, UsageStatus::Limited] {
+        store(status);
+        assert_eq!(reused(Reuse::Reading), None);
+    }
+    store(UsageStatus::NeedsLogin);
     std::fs::write(&sign_in, b"{\"signed\": \"again\"}").unwrap();
     assert_eq!(reused(Reuse::Reading), None);
 

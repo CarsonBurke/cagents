@@ -157,7 +157,7 @@ impl Cagents {
                                 design::caption(reason)
                                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                                     .into()
-                            } else if account::reports_usage_limits(account.account.provider) {
+                            } else if account.shows_limits() {
                                 design::caption("No usage limits are reported for this account.")
                                     .into()
                             } else {

@@ -39,10 +39,6 @@ schema = ["schema", "generate-json-schema", "--experimental", "--out", "DIR"]
 checked = "1.5.5"
 
 [[muse.gaps]]
-what = "An account's limits, which `usage --json` and its schema's SubscriptionUsage have"
-where = "src/account/probe/muse.rs"
-
-[[muse.gaps]]
 what = "Forking a chat over ACP (its schema has SessionForkParams, for clients of `serve`)"
 where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, Branch"
 

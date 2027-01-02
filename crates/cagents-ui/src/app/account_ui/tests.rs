@@ -2212,6 +2212,74 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
         .detail(),
         "Signed in to the same login as Work. Both share one usage limit. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
     );
+    // One whose limits it hasn't reported yet is not one without any.
+    let mut unknown = snapshot(Vec::new(), NOW);
+    unknown.detail = Some(account::MUSE_LIMITS_NOT_REPORTED_YET.into());
+    muse.usage_for_test().snapshot = Some(unknown.clone());
+    assert!(!muse.shows_limits());
+    let summary = chip(&muse, "Muse", NOW, AccountUsageDisplay::Left);
+    assert_eq!(summary.text, "Limits not reported yet");
+    assert_eq!(
+        summary.tooltip.plain(),
+        format!(
+            "Muse is signed in. {}",
+            account::MUSE_LIMITS_NOT_REPORTED_YET
+        )
+    );
+    assert_eq!(
+        unread_usage(&muse, NOW),
+        account::MUSE_LIMITS_NOT_REPORTED_YET
+    );
+    let mut state = State {
+        now_ms: NOW,
+        ..State::default()
+    };
+    let muse_id = Account::system(Provider::Muse).id();
+    let muse_state = state.account_mut(&muse_id).unwrap();
+    muse_state.usage_for_test().present = true;
+    muse_state.usage_for_test().snapshot = Some(unknown.clone());
+    let choices = ProviderChoices::of(&state, Provider::Muse, AccountUsageDisplay::Left);
+    let muse_choice = choices
+        .accounts
+        .iter()
+        .find(|choice| choice.id == muse_id)
+        .unwrap();
+    assert_eq!(
+        muse_choice.unread.as_deref(),
+        Some(account::MUSE_LIMITS_NOT_REPORTED_YET)
+    );
+    unknown.detail = Some("It printed something else.".into());
+    muse.usage_for_test().snapshot = Some(unknown.clone());
+    let summary = chip(&muse, "Muse", NOW, AccountUsageDisplay::Left);
+    assert_eq!(summary.text, "Limits unavailable");
+    assert_eq!(unread_usage(&muse, NOW), "It printed something else.");
+    unknown.detail = None;
+    muse.usage_for_test().snapshot = Some(unknown);
+    assert_eq!(
+        unread_usage(&muse, NOW),
+        "Muse hasn't said how much is used."
+    );
+    // Claude Code without windows reports no usage limits, whereas an unreported
+    // provider explains that it doesn't report them.
+    assert_eq!(
+        unread_usage(&state_with(Some(snapshot(Vec::new(), NOW))), NOW),
+        "Claude Code reports no usage limits for this account"
+    );
+    let mut opencode = AccountState::new(Account::system(Provider::OpenCode));
+    opencode.usage_for_test().present = true;
+    opencode.usage_for_test().snapshot = Some(snapshot(Vec::new(), NOW));
+    assert_eq!(
+        unread_usage(&opencode, NOW),
+        "OpenCode has usage limits but doesn't report them, so cagents can't show how much is left."
+    );
+    // With figures it is out as any other account is.
+    let mut spent = snapshot(vec![window(1.0, Some(unix_seconds(NOW) + 3_600))], NOW);
+    spent.status = UsageStatus::Limited;
+    muse.usage_for_test().snapshot = Some(spent);
+    assert_ne!(
+        chip(&muse, "Muse", NOW, AccountUsageDisplay::Left).text,
+        "No usage available"
+    );
     muse.usage_for_test().snapshot = None;
     muse.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());
     assert_eq!(

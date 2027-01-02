@@ -1050,8 +1050,7 @@ impl State {
         }
         let chip = choice_chip(account, self.now_ms, mode);
         let shorter = shorter_summary(account, self.now_ms, mode).filter(|shorter| shorter.warns);
-        let usage = (chip.known || account::reports_usage_limits(account.account.provider))
-            .then_some(chip.text);
+        let usage = (chip.known || account.shows_limits()).then_some(chip.text);
         let words: Vec<String> = account
             .plan()
             .into_iter()
@@ -1384,7 +1383,7 @@ impl State {
         if snapshot.summary_status(now) != UsageStatus::Limited {
             return None;
         }
-        if !account::reports_usage_limits(account.account.provider) {
+        if !account.shows_limits() {
             return stopped("No usage available");
         }
         Some(Stopped {
@@ -2246,6 +2245,11 @@ impl AccountState {
 
     fn usage(&self) -> &Usage {
         self.probe.usage()
+    }
+
+    /// Whether it reports how much is left; see [`account::shows_usage_limits`].
+    fn shows_limits(&self) -> bool {
+        account::shows_usage_limits(self.account.provider, &self.usage().snapshot)
     }
 
     /// Takes up a reading that said nothing of the sign-in that just worked:
@@ -3358,6 +3362,36 @@ fn shorter_summary_from(
     })
 }
 
+/// What stands in the place of figures an account's provider didn't give,
+/// after "Limits" or "Usage", and why there are none.
+fn unreported_limits(account: &AccountState) -> (&'static str, String) {
+    let provider = account.account.provider;
+    if account::reports_usage_limits(provider) {
+        let usage = account.usage();
+        let detail = usage
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.detail.as_deref())
+            .filter(|detail| !detail.is_empty());
+        let text = if detail == Some(account::MUSE_LIMITS_NOT_REPORTED_YET) {
+            "not reported yet"
+        } else {
+            "unavailable"
+        };
+        let why = detail.map_or_else(
+            || format!("{} hasn't said how much is used.", provider.label()),
+            str::to_owned,
+        );
+        (text, why)
+    } else {
+        let why = format!(
+            "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
+            provider.label()
+        );
+        ("not reported", why)
+    }
+}
+
 /// Why a working account of a provider that always reports limits has none
 /// to show, as a sentence for the reader: its last check confirmed the
 /// sign-in, plan and models, but could not read what is left.
@@ -3407,8 +3441,13 @@ fn unread_usage(account: &AccountState, now: Millis) -> String {
         _ if snapshot.limited_beyond(snapshot.summary(now).lead, now) => {
             said().unwrap_or_else(|| format!("{name} reports usage is limited"))
         }
-        _ => unread_limits(provider, snapshot)
-            .unwrap_or_else(|| format!("{name} reports no usage limits for this account")),
+        _ => unread_limits(provider, snapshot).unwrap_or_else(|| {
+            if account.shows_limits() {
+                format!("{name} reports no usage limits for this account")
+            } else {
+                unreported_limits(account).1
+            }
+        }),
     }
 }
 
@@ -3728,9 +3767,9 @@ fn chip_with_window(
             if snapshot.limited_beyond(window, now) =>
         {
             Chip {
-                // A provider that reports no limits is limited only by a
-                // login with no allowance at all, not one that will reset.
-                text: if account::reports_usage_limits(account.account.provider) {
+                // Without limits to show, it is limited only by a login with
+                // no allowance at all, not one that will reset.
+                text: if account.shows_limits() {
                     out_of_usage(snapshot, window, for_model, now)
                 } else {
                     "No usage available".into()
@@ -3773,7 +3812,7 @@ fn chip_with_window(
                         tooltip: RichTip::new(name.to_owned()).note(reason),
                     };
                 }
-                return if account::reports_usage_limits(account.account.provider) {
+                return if account.shows_limits() {
                     Chip {
                         text: "No limits".into(),
                         when: None,
@@ -3785,15 +3824,14 @@ fn chip_with_window(
                         )),
                     }
                 } else {
+                    let (text, why) = unreported_limits(account);
                     Chip {
-                        text: "Limits not reported".into(),
+                        text: format!("Limits {text}"),
                         when: None,
                         usage_fraction: None,
                         tone: ChipTone::Current,
                         known: false,
-                        tooltip: RichTip::new(format!(
-                            "{name} is signed in. It does not report its usage limits, so cagents cannot show them."
-                        )),
+                        tooltip: RichTip::new(format!("{name} is signed in. {why}")),
                     }
                 };
             };
@@ -4157,7 +4195,7 @@ fn account_gauge_for_focus(
     }
     // In the words the status bar and the pickers use.
     let out = || {
-        if account::reports_usage_limits(account.account.provider) {
+        if account.shows_limits() {
             out_of_usage(snapshot, lead, for_model, now)
         } else {
             "No usage available".to_owned()
@@ -4723,9 +4761,7 @@ impl ProviderChoices {
                 _ => [None; 2],
             };
             let left = match (snapshot, window.zip(usage.as_ref())) {
-                _ if limited && !account::reports_usage_limits(provider) => {
-                    Some("No usage available".into())
-                }
+                _ if limited && !account.shows_limits() => Some("No usage available".into()),
                 _ if out.is_some() => out,
                 // Rows of different accounts may lead with different
                 // windows, so each names its own.

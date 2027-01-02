@@ -2,8 +2,8 @@
 //! probed.
 //!
 //! Usage figures change as an account is used, so those probes follow the
-//! schedule. Muse reports whether the sign-in works, the plan and the models.
-//! Its probe runs when the CLI, sign-in or catalog changes, or after
+//! schedule. A Muse login that is signed out stays so until its CLI, sign-in
+//! or catalog changes, so its probe runs when one does, or after
 //! [`UNCHANGED_FOR`] has passed in case something changed elsewhere.
 //!
 //! The reader's own refreshes, sign-ins and a conversation's report that
@@ -95,13 +95,10 @@ pub(super) fn muse_sign_in(
 
 /// Whether an unchanged fingerprint vouches for an answer of `status`.
 ///
-/// Muse's fingerprint covers its sign-in file. A new subscription can lift
-/// a limit on its own, and a failed check says nothing, so both are asked again.
+/// Muse's fingerprint covers its sign-in file, and nothing of what is used or
+/// of a subscription. A failed check says nothing.
 pub(super) fn vouches_for(status: UsageStatus) -> bool {
-    matches!(
-        status,
-        UsageStatus::Ok | UsageStatus::Warning | UsageStatus::NeedsLogin
-    )
+    status == UsageStatus::NeedsLogin
 }
 
 #[cfg(test)]

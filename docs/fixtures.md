@@ -2369,7 +2369,7 @@ fixture can stand in for `muse-upstream` on a fixture `PATH`:
 
 | Command | The fixture |
 | --- | --- |
-| `usage --json` | prints an allowance, Muse's no-allowance report while `no-allowance` is marked, or exits 1 with `not logged in` when signed out |
+| `usage --json` | prints an allowance, 12% of five hours and 64% of a week used, Muse's no-allowance report while `no-allowance` is marked, its report that no usage was sent while `no-usage-yet` is, or exits 1 with `not logged in` when signed out |
 | `logout` | signs out: every later `session/new`, `session/load` and prompt answers Muse's `log in to Muse before opening a session` |
 | `login` | prints a made-up device code, waits `FAKE_ACP_LOGIN_SECONDS` (default 2), and signs back in |
 
