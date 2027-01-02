@@ -409,7 +409,7 @@ pub(super) fn keyboard_groups<'a>(
     // in a conflict.
     let hidden: Vec<_> = SettingsField::SHORTCUTS
         .into_iter()
-        .filter(|field| !draft.offers_shortcut(*field))
+        .filter(|field| !draft.offers(*field))
         .filter_map(SettingsField::shortcut_action)
         .collect();
     let values: Vec<_> = draft
@@ -457,7 +457,7 @@ pub(super) fn keyboard_groups<'a>(
     }
     for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
         let mut rows: Vec<_> = SettingsField::shortcuts_in_display_order()
-            .filter(|field| shortcut_group(*field) == group && draft.offers_shortcut(*field))
+            .filter(|field| shortcut_group(*field) == group && draft.offers(*field))
             .filter_map(|field| {
                 let action = field.shortcut_action().expect("shortcut field");
                 if pressed_key.is_some()

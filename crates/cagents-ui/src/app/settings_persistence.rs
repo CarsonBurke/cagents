@@ -1034,13 +1034,18 @@ impl Cagents {
     }
 
     /// Commits refused shortcut drafts the settings now allow, then shows
-    /// what the edit to `edited` and those commits changed in other rows.
-    pub(super) fn settle_shortcut_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
+    /// what the edit to `edited` and those commits changed in other rows, as
+    /// turning the sidebar's worktrees on also changes how they show.
+    pub(super) fn settle_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
         let waiting: HashSet<SettingsField> = self.settings_ui.invalid.keys().copied().collect();
         self.retry_shortcut_drafts();
         self.adopt_changed_shortcuts(previous, |field| {
             field == edited || waiting.contains(&field)
         });
+        self.settings_ui.draft.set(
+            SettingsField::SidebarWorktrees,
+            self.settings.sidebar_worktrees.key().into(),
+        );
     }
 
     pub(super) fn apply_setting_input(
@@ -1075,7 +1080,7 @@ impl Cagents {
             SettingsDecision::Unchanged => {
                 self.settings_ui.invalid.remove(&field);
                 let previous = self.settings.clone();
-                self.settle_shortcut_drafts(&previous, field);
+                self.settle_drafts(&previous, field);
                 let changed = previous != self.settings;
                 let save = if changed || self.settings_ui.save_error.is_some() {
                     self.save_settings_task(false)
@@ -1093,7 +1098,7 @@ impl Cagents {
             SettingsDecision::Persist(settings) => {
                 let previous = std::mem::replace(&mut self.settings, settings);
                 self.settings_ui.invalid.remove(&field);
-                self.settle_shortcut_drafts(&previous, field);
+                self.settle_drafts(&previous, field);
                 let mut save = self.save_settings_task(false);
                 if field == SettingsField::EarlyUpdates {
                     // The background service reads the choice from the file.

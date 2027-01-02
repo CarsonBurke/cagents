@@ -208,6 +208,7 @@ fn setting_input<'a>(
         detail,
         text_input(value, field, error, TEXT_INPUT_WIDTH).into(),
     )
+    .about(field)
     .error(error)
 }
 
@@ -228,6 +229,7 @@ fn setting_amount<'a>(
             unit,
         ),
     )
+    .about(field)
     .error(error)
 }
 
@@ -425,7 +427,7 @@ fn setting_stepper<'a>(
         reset,
         show,
     );
-    setting_field(label, detail, control)
+    setting_field(label, detail, control).about(field)
 }
 
 /// Steps of one pixel through all of `range`.
@@ -488,6 +490,7 @@ fn editor_font_size_setting<'a>(
         pixels,
     );
     setting_field(label, detail, control)
+        .about(field)
         .error(invalid.get(&field).map(String::as_str))
         .keywords("editor font size editor_font_size zoom same as the terminal")
 }
@@ -546,6 +549,7 @@ fn chat_font_size_setting<'a>(
         pixels,
     );
     setting_field(label, detail, control)
+        .about(field)
         .error(invalid.get(&field).map(String::as_str))
         .keywords("chat markdown prose font size chat_font_size follows the interface")
 }
@@ -609,6 +613,7 @@ fn pane_width_setting<'a>(value: &str) -> Setting<'a, Action> {
             value: step_value(values[index]),
         },
     )
+    .about(SettingsField::DefaultColumnFraction)
     .keywords(
         "new pane width default column terminal browser chat fraction default_column_fraction",
     )
@@ -662,6 +667,7 @@ fn toggle<'a>(
             value: on.to_string(),
         }
     })
+    .about(field)
 }
 
 /// Whether chats trust projects, and the projects answered for one by one.
@@ -871,12 +877,13 @@ fn experiment_setting<'a>(
     settings_widgets::toggle(
         experiment.title(),
         detail,
-        draft.experiment(experiment),
+        draft.shows_experiment(experiment),
         move |enabled| Action::SettingsChanged {
             field: SettingsField::Experiment(experiment),
             value: enabled.to_string(),
         },
     )
+    .about(SettingsField::Experiment(experiment))
     .keywords(format!(
         "experiment experimental beta preview {}",
         experiment.key()
@@ -902,6 +909,7 @@ fn settings_choice<'a>(
             value: values[index].to_owned(),
         }
     })
+    .about(field)
 }
 
 /// Whether usage counts up to a limit or down to it.
@@ -1031,7 +1039,29 @@ pub struct DictationSettings<'a> {
     pub confirm_remove: Option<&'static str>,
 }
 
+/// The settings of a page that can do something here and now, which its page
+/// and a search both list. [`SettingsDraft::offers`] says which those are, so
+/// a page lists every setting it has without a condition of its own. One whose
+/// value was refused stays, for the person to mend.
 fn settings_category_controls<'a>(
+    category: SettingsCategory,
+    draft: &'a SettingsDraft,
+    context: &SettingsContext<'a>,
+    conflicts_only: bool,
+) -> Vec<Group<'a, Action>> {
+    every_category_control(category, draft, context, conflicts_only)
+        .into_iter()
+        .map(|group| {
+            group.retain(|setting| {
+                setting
+                    .subject::<SettingsField>()
+                    .is_none_or(|field| draft.offers(*field) || context.invalid.contains_key(field))
+            })
+        })
+        .collect()
+}
+
+fn every_category_control<'a>(
     category: SettingsCategory,
     draft: &'a SettingsDraft,
     context: &SettingsContext<'a>,
@@ -1055,6 +1085,7 @@ fn settings_category_controls<'a>(
                         value: enabled.to_string(),
                     },
                 )
+                .about(setting)
             };
             vec![
                 settings_group(
@@ -1455,13 +1486,6 @@ vec![settings_group("", "", fields),            settings_group(
                         .map(|pane| (pane.label(), pane.key(), current == pane)),
                 )
             };
-            let sidebar_worktrees = settings_choice(
-                "A project can choose its own.",
-                SettingsField::SidebarWorktrees,
-                settings::SidebarWorktrees::ALL
-                    .map(|mode| (mode.label(), mode.key(), draft.sidebar_worktrees == mode)),
-            )
-            .keywords("checkouts in sidebar sidebar_worktrees");
             let stale_after = context.daemon_settings.setting(
                 draft,
                 SettingsField::WorkStaleAfterDays,
@@ -1490,7 +1514,7 @@ vec![settings_group("", "", fields),            settings_group(
                 settings_group(
                     "New channels and worktrees",
                     "",
-                    [
+                    vec![
                         default_pane(SettingsField::DefaultChannelPane, draft.default_channel_pane)
                             .keywords("default channel pane native chat default_channel_pane"),
                         default_pane(
@@ -1511,6 +1535,24 @@ vec![settings_group("", "", fields),            settings_group(
                                 .keywords("managed worktree directory folder location managed_worktree_directory")
                             },
                         ),
+                    ],
+                ),
+                settings_group(
+                    "Sidebar",
+                    "",
+                    vec![
+                        settings_choice(
+                            "A project can choose its own.",
+                            SettingsField::SidebarWorktrees,
+                            settings::SidebarWorktrees::ALL
+                                .into_iter()
+                                // The experiment's switch hides them.
+                                .filter(|mode| mode.shows_checkouts())
+                                .map(|mode| {
+                                    (mode.label(), mode.key(), draft.sidebar_worktrees == mode)
+                                }),
+                        )
+                        .keywords("checkouts worktrees in the sidebar sidebar_worktrees"),
                         settings_choice(
                             "",
                             SettingsField::WorktreeSort,
@@ -1525,16 +1567,13 @@ vec![settings_group("", "", fields),            settings_group(
                             ],
                         )
                         .keywords("worktree order alphabetical worktree_sort"),
-                    ]
-                    .into_iter()
-                    // The sidebar lists no worktrees while their experiment
-                    // is off, so there is no mode to choose.
-                    .chain(
-                        draft
-                            .experiment(settings::Experiment::SidebarCheckouts)
-                            .then_some(sidebar_worktrees),
-                    )
-                    .collect(),
+                        toggle(
+                            SettingsField::ShowWorktreeChangesIcons,
+                            "",
+                            draft.show_worktree_changes_icons,
+                        )
+                        .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
+                    ],
                 ),
                 settings_group(
                     "Trust",
@@ -1850,6 +1889,7 @@ vec![settings_group("", "", fields),            settings_group(
                             value: AppTheme::ALL[index].key().into(),
                         },
                     )
+                    .about(SettingsField::AppTheme)
                     .keywords("app theme colors app_theme"),
                     setting_stepper(
                         "",
@@ -1876,12 +1916,6 @@ vec![settings_group("", "", fields),            settings_group(
                         draft.show_status_bar,
                     )
                     .keywords("show the status bar usage limits accounts cpu memory phone computers show_status_bar"),
-                    toggle(
-                        SettingsField::ShowWorktreeChangesIcons,
-                        "",
-                        draft.show_worktree_changes_icons,
-                    )
-                    .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
                 ],
             ),
             settings_group(
@@ -1960,11 +1994,7 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("pane border width thickness frame pane_outline_width"),
                     toggle(
                         SettingsField::PaneHighlightActive,
-                        if draft.pane_outline_width == "0" {
-                            "Shows only while panes have an outline"
-                        } else {
-                            ""
-                        },
+                        "",
                         draft.pane_highlight_active,
                     )
                     .keywords("focused pane border focus ring outline pane_highlight_active"),
@@ -2724,6 +2754,7 @@ fn terminal_theme_choice<'a>(selected: &str, has_custom: bool) -> Setting<'a, Ac
             value: choices[index].1.to_owned(),
         },
     )
+    .about(SettingsField::TerminalTheme)
     .keywords("color theme colors terminal_theme custom_terminal_theme")
 }
 
@@ -4076,14 +4107,19 @@ mod keyboard_table_tests {
     }
 
     /// While the sidebar's checkouts experiment is off, Settings offers
-    /// neither their mode nor their shortcut, as the window offers neither.
+    /// neither their mode, their mark nor their shortcut, as the window shows
+    /// none of them.
     #[test]
     fn sidebar_checkout_settings_wait_for_their_experiment() {
         let mut settings = AppSettings::default();
         for enabled in [false, true] {
             settings.set_experiment(settings::Experiment::SidebarCheckouts, enabled);
             for (category, name) in [
-                (SettingsCategory::Projects, "Worktrees in the sidebar"),
+                (SettingsCategory::Projects, "Show worktrees"),
+                (
+                    SettingsCategory::Projects,
+                    "Mark worktrees with uncommitted changes",
+                ),
                 (SettingsCategory::Keyboard, "Show or hide worktrees"),
             ] {
                 let controls =
@@ -4099,6 +4135,80 @@ mod keyboard_table_tests {
                 );
             }
         }
+    }
+
+    /// A setting that would change nothing with what else is chosen is neither
+    /// on its page nor found, and is back as soon as it would.
+    #[test]
+    fn a_setting_that_would_change_nothing_is_neither_listed_nor_found() {
+        use settings::{Experiment, SidebarWorktrees};
+        let listed = |settings: &AppSettings, field: SettingsField, query: &str| {
+            announced_from(
+                settings,
+                field.category(),
+                query,
+                DictationSettings::default(),
+            )
+            .iter()
+            .any(|control| control.name.contains(field.label()))
+        };
+        let with = |change: fn(&mut AppSettings)| {
+            let mut settings = AppSettings::default();
+            change(&mut settings);
+            settings
+        };
+        for (field, useless, useful) in [
+            (
+                SettingsField::SidebarWorktrees,
+                with(|settings| {
+                    settings.set_experiment(Experiment::SidebarCheckouts, true);
+                    settings.set_sidebar_worktrees(SidebarWorktrees::Hidden);
+                }),
+                with(|settings| settings.set_experiment(Experiment::SidebarCheckouts, true)),
+            ),
+            (
+                SettingsField::ShowWorktreeChangesIcons,
+                AppSettings::default(),
+                with(|settings| settings.set_experiment(Experiment::SidebarCheckouts, true)),
+            ),
+            (
+                SettingsField::PaneHighlightActive,
+                with(|settings| settings.pane_outline_width = 0),
+                with(|settings| settings.pane_outline_width = 1),
+            ),
+            (
+                SettingsField::EditorWrapProse,
+                with(|settings| settings.editor_wrap_lines = true),
+                with(|settings| settings.editor_wrap_lines = false),
+            ),
+            #[cfg(target_os = "linux")]
+            (
+                SettingsField::DeleteFinishedWorktreesAfterHours,
+                with(|settings| settings.delete_finished_worktrees = false),
+                with(|settings| settings.delete_finished_worktrees = true),
+            ),
+        ] {
+            for query in ["", field.label()] {
+                assert!(!listed(&useless, field, query), "{field:?} for {query:?}");
+                assert!(listed(&useful, field, query), "{field:?} for {query:?}");
+            }
+        }
+    }
+
+    /// The sidebar has its own button for its worktrees, and the switch says
+    /// what the sidebar shows.
+    #[test]
+    fn the_worktrees_switch_says_whether_the_sidebar_shows_them() {
+        use settings::{Experiment, SidebarWorktrees};
+        let shown = |settings: &AppSettings| {
+            SettingsDraft::from_settings(settings).shows_experiment(Experiment::SidebarCheckouts)
+        };
+        let mut settings = AppSettings::default();
+        assert!(!shown(&settings));
+        settings.set_experiment(Experiment::SidebarCheckouts, true);
+        assert!(shown(&settings));
+        settings.set_sidebar_worktrees(SidebarWorktrees::Hidden);
+        assert!(!shown(&settings));
     }
 
     /// Candidates has two shortcuts, each a row whose keys can be changed or
@@ -5128,9 +5238,8 @@ mod keyboard_table_tests {
             SettingsField::ManagedWorktreeDirectory,
             #[cfg(target_os = "linux")]
             SettingsField::DeleteFinishedWorktrees,
-            #[cfg(target_os = "linux")]
-            SettingsField::DeleteFinishedWorktreesAfterHours,
             SettingsField::CreditCagentsInCommits,
+            SettingsField::WorktreeSort,
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,
             SettingsField::PanesSideBySide,
