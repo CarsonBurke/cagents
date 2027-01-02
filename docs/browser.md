@@ -215,8 +215,9 @@ Chromium's subprocesses.
   again each time a launch can't use the pinned keyring.
 - When the host exits, every open CEF pane shows that the browser stopped,
   and why when the host can tell: it couldn't start, its CEF runtime is
-  missing, or it speaks another version's protocol. The next pane to open
-  starts a new host.
+  missing, or it speaks another version's protocol. An unexpected error's own
+  text goes to the log only, and the pane says what to do. The next pane to
+  open starts a new host.
 - A pane whose software frames can't be shown, because the host can't
   allocate or fill their buffers, stops with that reason rather than
   staying blank.

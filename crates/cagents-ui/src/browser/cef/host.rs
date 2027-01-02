@@ -51,6 +51,80 @@ const HOSTED: &str =
 const HELD: &str = "another copy of cagents has it. Close your other cagents windows, then retry";
 const STOPPED: &str = "it stopped unexpectedly. Try again, or open the page in your system browser";
 const KEPT_CLOSING: &str = "it kept closing before it answered. Try again in a moment";
+const NOT_INSTALLED: &str = "it isn't installed with this copy of cagents. Reinstall cagents, or \
+    open the page in your system browser";
+
+/// What a pane says where the cause is for the log alone.
+const NOT_STARTED: &str =
+    "The browser couldn't start. Try again, or open the page in your system browser.";
+
+/// Why no browser serves a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NoBrowser {
+    /// In words for the person, to say after "The browser couldn't start: ".
+    Plain(String),
+    /// An error's own text, for the log.
+    Unexpected(String),
+}
+
+/// What an error says of itself isn't for the person.
+impl From<String> for NoBrowser {
+    fn from(error: String) -> Self {
+        Self::Unexpected(error)
+    }
+}
+
+impl From<&str> for NoBrowser {
+    fn from(error: &str) -> Self {
+        Self::Unexpected(error.to_owned())
+    }
+}
+
+impl NoBrowser {
+    fn plain(why: impl Into<String>) -> Self {
+        Self::Plain(why.into())
+    }
+
+    /// Another browser has the profile, as [`HELD`] says, or one that Chromium's
+    /// lock gives another computer's name: no window here can free that.
+    fn held() -> Self {
+        Self::other_name().unwrap_or_else(|| Self::plain(HELD))
+    }
+
+    fn other_name() -> Option<Self> {
+        let name = rendezvous::held_under_other_name(&profile_directory()?)?;
+        Some(Self::Plain(format!(
+            "it is in use under another computer name, {name}. Close cagents there, then retry, \
+             or open the page in your system browser"
+        )))
+    }
+
+    /// What a host said as it gave up before it served this window. Chromium gives
+    /// up on a profile with such a lock too, and doesn't say that it is why.
+    pub(super) fn said_by_host(message: String) -> Self {
+        if wire::REFUSALS.contains(&message.as_str()) {
+            return Self::Plain(message);
+        }
+        match Self::other_name() {
+            Some(why) => {
+                tracing::error!(message, "the browser couldn't start");
+                why
+            }
+            None => Self::Unexpected(message),
+        }
+    }
+
+    /// What the pane says, the rest going to the log.
+    pub(super) fn reason(self) -> String {
+        match self {
+            Self::Plain(why) => super::could_not_start(&why),
+            Self::Unexpected(error) => {
+                tracing::error!(error, "the browser couldn't start");
+                NOT_STARTED.to_owned()
+            }
+        }
+    }
+}
 
 type Outbox = VecDeque<(Request, Vec<OwnedFd>)>;
 
@@ -165,7 +239,7 @@ impl Host {
     /// Connects to the host this instance's windows share, or starts it if none
     /// runs, and greets it. Its answer arrives as an event. This window can hand
     /// the host a socket to the daemon if it `relays`.
-    pub(super) fn reach(display: Option<wire::Display>, relays: bool) -> Result<Self, String> {
+    pub(super) fn reach(display: Option<wire::Display>, relays: bool) -> Result<Self, NoBrowser> {
         if rendezvous::hosted().is_some() {
             return Self::attempt(display, relays, Outbox::new(), 1);
         }
@@ -192,7 +266,7 @@ impl Host {
 
     /// Looks for the host again, one having ended or sent this window to
     /// another before it took anything, with what it was asked.
-    pub(super) fn start_over(self) -> Result<Self, String> {
+    pub(super) fn start_over(self) -> Result<Self, NoBrowser> {
         let attempts = next_attempt(self.attempts, self.waits.map(|since| since.elapsed()))?;
         Self::attempt(self.display, self.relays, self.outbox, attempts)
     }
@@ -202,7 +276,7 @@ impl Host {
         relays: bool,
         outbox: Outbox,
         attempts: u32,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, NoBrowser> {
         let profile = profile()?;
         let (channel, exit) = match connect(&profile)? {
             Some(channel) => (channel, None),
@@ -427,28 +501,28 @@ impl Host {
 
 /// Which attempt comes after number `attempt`, which ended after another
 /// version's window had the browser for `waited`, if one did.
-fn next_attempt(attempt: u32, waited: Option<Duration>) -> Result<u32, String> {
+fn next_attempt(attempt: u32, waited: Option<Duration>) -> Result<u32, NoBrowser> {
     match waited {
         Some(waited) if waited >= REAL_WAIT => Ok(1),
         _ if attempt < ATTEMPTS => Ok(attempt + 1),
-        Some(_) => Err(HELD.to_owned()),
-        None => Err(KEPT_CLOSING.to_owned()),
+        Some(_) => Err(NoBrowser::held()),
+        None => Err(NoBrowser::plain(KEPT_CLOSING)),
     }
 }
 
 /// The host that serves this instance's windows, if one does. One that agents'
 /// processes answer for is none.
-fn connect(profile: &Path) -> Result<Option<Channel>, String> {
+fn connect(profile: &Path) -> Result<Option<Channel>, NoBrowser> {
     let channel = rendezvous::connect(profile).map_err(|error| match error.kind() {
-        io::ErrorKind::WouldBlock => UNANSWERED.to_owned(),
-        _ => format!("could not look for the browser host: {error}"),
+        io::ErrorKind::WouldBlock => NoBrowser::plain(UNANSWERED),
+        _ => NoBrowser::Unexpected(format!("could not look for the browser host: {error}")),
     })?;
     let Some(channel) = channel else {
         return Ok(None);
     };
     match rendezvous::admits(&channel) {
         Ok(true) => Ok(Some(channel)),
-        Ok(false) => Err(HOSTED.to_owned()),
+        Ok(false) => Err(NoBrowser::plain(HOSTED)),
         // Such as one that just ended.
         Err(error) => {
             tracing::warn!(%error, "could not tell what answers as the browser host");
@@ -459,12 +533,12 @@ fn connect(profile: &Path) -> Result<Option<Channel>, String> {
 
 /// Starts a host for `profile`, returning this window's connection to it and
 /// how it exits.
-fn spawn(profile: &Path) -> Result<(Channel, Receiver<ExitStatus>), String> {
+fn spawn(profile: &Path) -> Result<(Channel, Receiver<ExitStatus>), NoBrowser> {
     let program = Product::Browser
         .beside_current()
         .map_err(|error| format!("could not find the browser host: {error}"))?;
     if !program.exists() {
-        return Err("the CEF browser host is not installed with this copy of cagents".into());
+        return Err(NoBrowser::plain(NOT_INSTALLED));
     }
     let (ours, theirs) = Channel::pair().map_err(|error| error.to_string())?;
     // Above 3 and 4, where the DevTools pipe goes.
@@ -570,11 +644,17 @@ fn watch(mut child: Child) -> Result<Receiver<ExitStatus>, String> {
 
 /// Where the host keeps its profile: cookies, storage and caches, one per
 /// cagents instance.
+fn profile_directory() -> Option<PathBuf> {
+    Some(
+        crate::instance::project_dirs()?
+            .data_dir()
+            .join("browser-cef"),
+    )
+}
+
+/// [`profile_directory`], which is there and only the person's once this answers.
 fn profile() -> Result<PathBuf, String> {
-    let directory = crate::instance::project_dirs()
-        .ok_or("no data directory for the browser profile")?
-        .data_dir()
-        .join("browser-cef");
+    let directory = profile_directory().ok_or("no data directory for the browser profile")?;
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
     {
@@ -699,11 +779,37 @@ mod tests {
         assert_eq!(next_attempt(ATTEMPTS, Some(REAL_WAIT)), Ok(1));
         assert_eq!(next_attempt(1, None), Ok(2));
         assert_eq!(next_attempt(1, Some(Duration::ZERO)), Ok(2));
-        assert_eq!(next_attempt(ATTEMPTS, None), Err(KEPT_CLOSING.to_owned()));
+        assert_eq!(
+            next_attempt(ATTEMPTS, None),
+            Err(NoBrowser::plain(KEPT_CLOSING))
+        );
         assert_eq!(
             next_attempt(ATTEMPTS, Some(Duration::from_secs(1))),
-            Err(HELD.to_owned())
+            Err(NoBrowser::plain(HELD))
         );
+    }
+
+    /// An error's own text means nothing to the person, who is told what to do.
+    #[test]
+    fn a_pane_says_why_there_is_no_browser_only_in_plain_words() {
+        assert_eq!(
+            NoBrowser::plain(HELD).reason(),
+            format!("The browser couldn't start: {HELD}.")
+        );
+        for message in wire::REFUSALS {
+            assert_eq!(
+                NoBrowser::said_by_host(message.to_owned()).reason(),
+                format!("The browser couldn't start: {message}.")
+            );
+        }
+        for error in [
+            NoBrowser::from("no presenter"),
+            NoBrowser::said_by_host(
+                "CEF failed to initialize (code 21); see cef.log in the profile".to_owned(),
+            ),
+        ] {
+            assert_eq!(error.reason(), NOT_STARTED);
+        }
     }
 
     #[test]
