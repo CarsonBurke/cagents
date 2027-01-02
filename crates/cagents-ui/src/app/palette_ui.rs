@@ -2586,12 +2586,25 @@ impl Cagents {
                     Standing::Idle | Standing::Running | Standing::NotRunning
                 )
             });
-        match standing {
-            Some(standing) if unread => format!("{} · Unread", standing.words()),
-            Some(standing) => standing.words().to_string(),
+        let words = standing.map(|standing| match standing {
+            Standing::Background => self
+                .palette_pane_background(card)
+                .unwrap_or_else(|| standing.words().to_owned()),
+            _ => standing.words().to_owned(),
+        });
+        match words {
+            Some(words) if unread => format!("{words} · Unread"),
+            Some(words) => words,
             None if unread => "Unread".into(),
             None => String::new(),
         }
+    }
+
+    /// What `card`'s resting agent left running, by name, as its sidebar row
+    /// says it.
+    fn palette_pane_background(&self, card: CardId) -> Option<String> {
+        let (state, background) = self.sidebar_state.card_background(card)?;
+        Some(background.sentence(state, crate::chat::now_ms().unwrap_or_default()))
     }
 
     /// The results the query matches, best first, built afresh from the
@@ -3453,11 +3466,12 @@ impl Cagents {
                     |chord| crate::interaction::KeyChord::new(chord.as_str()),
                 )))
             }
-            // The one mark its tab ends in, whose tooltip says the rest; the
-            // row's description says it in words.
-            (None, Detail::PaneStatus(card)) => {
-                sidebar::pane_attention_indicator(self.sidebar_state.card_attention(*card))
-            }
+            // The one mark its tab ends in, whose tooltip says the rest and
+            // names what runs; the row's description says it in words.
+            (None, Detail::PaneStatus(card)) => sidebar::pane_attention_indicator_naming(
+                self.sidebar_state.card_attention(*card),
+                self.palette_pane_background(*card).as_deref(),
+            ),
             (None, detail) => Some(self.palette_detail(detail))
                 .filter(|text| !text.is_empty())
                 .map(|text| {

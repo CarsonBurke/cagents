@@ -4663,7 +4663,16 @@ pub fn attention_indicator<Message: Clone + 'static>(
 pub fn pane_attention_indicator<Message: Clone + 'static>(
     summary: AttentionSummary,
 ) -> Option<Element<'static, Message>> {
-    attention_status(summary, StatusTooltip::PaneMark).map(|status| status.element)
+    pane_attention_indicator_naming(summary, None)
+}
+
+/// [`pane_attention_indicator`], whose tooltip says with `running`, where it
+/// is known, what goes on in the background.
+pub fn pane_attention_indicator_naming<Message: Clone + 'static>(
+    summary: AttentionSummary,
+    running: Option<&str>,
+) -> Option<Element<'static, Message>> {
+    attention_status(summary, StatusTooltip::PaneMark(running)).map(|status| status.element)
 }
 
 /// A folded project header's state at its end: as [`attention_indicator`],
@@ -4676,10 +4685,11 @@ fn folded_project_indicator(summary: AttentionSummary) -> Option<Element<'static
 }
 
 /// Which tooltip describes the status when the pointer rests on its mark.
-pub(super) enum StatusTooltip {
+pub(super) enum StatusTooltip<'a> {
     Row,
     Mark,
-    PaneMark,
+    /// With what goes on in the pane's background, where that is known.
+    PaneMark(Option<&'a str>),
 }
 
 /// What a row draws at its end, with the most room it can take there, for a
@@ -4700,7 +4710,7 @@ impl<Message> RowStatus<Message> {
 
 pub(super) fn attention_status<Message: Clone + 'static>(
     summary: AttentionSummary,
-    tooltip: StatusTooltip,
+    tooltip: StatusTooltip<'_>,
 ) -> Option<RowStatus<Message>> {
     summary
         .state()
@@ -4712,7 +4722,7 @@ pub(super) fn attention_status<Message: Clone + 'static>(
 fn status_of<Message: Clone + 'static>(
     summary: AttentionSummary,
     state: AttentionState,
-    tooltip: StatusTooltip,
+    tooltip: StatusTooltip<'_>,
 ) -> RowStatus<Message> {
     let failure = summary
         .failure()
@@ -4735,8 +4745,8 @@ fn status_of<Message: Clone + 'static>(
                 };
                 crate::interaction::tooltip(indicator, tip)
             }
-            StatusTooltip::PaneMark => {
-                let tip = Cow::Owned(summary.pane_description());
+            StatusTooltip::PaneMark(running) => {
+                let tip = Cow::Owned(summary.pane_description_naming(running));
                 crate::interaction::tooltip(indicator, tip)
             }
         },

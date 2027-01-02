@@ -51,6 +51,41 @@ fn a_stopped_agent_is_named_by_what_stopped_it() {
     assert_eq!(palette_says(&app, card), "Out of usage");
 }
 
+/// The palette names what an agent left running, as its sidebar row does.
+#[test]
+fn the_palette_names_what_runs_in_the_background() {
+    use crate::agent::background::{Background, Task, Tasks};
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("build"));
+    let build = Background {
+        tasks: Tasks::new([Task::new(None, "cargo build", true)]),
+        ..Background::default()
+    };
+    for (state, named) in [
+        (
+            ActivityState::Background,
+            "Waiting for a background command: cargo build",
+        ),
+        (
+            ActivityState::LeftRunning,
+            "A background command is still running: cargo build",
+        ),
+    ] {
+        app.sidebar_state
+            .set_card_background(card, Some(build.clone()));
+        app.sidebar_state
+            .set_card_activity(card, Activity::new(Provider::Codex, state));
+        assert_eq!(standing(&app, card), Standing::Background);
+        assert_eq!(palette_says(&app, card), named);
+        // Not every source says what it is.
+        app.sidebar_state.set_card_background(card, None);
+        assert_eq!(
+            palette_says(&app, card),
+            "Running something in the background"
+        );
+    }
+}
+
 /// A provider reports itself idle before it is up. The row of a chat on screen
 /// says it is starting meanwhile, as `cagents ls` and the pane do.
 #[test]

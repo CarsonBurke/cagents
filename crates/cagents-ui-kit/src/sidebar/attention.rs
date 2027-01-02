@@ -723,6 +723,12 @@ impl Summary {
     /// or container nouns: `"Unread"` instead of `"1 unread chat"`, `"Working"`
     /// instead of `"1 agent working"`.
     pub fn pane_description(self) -> String {
+        self.pane_description_naming(None)
+    }
+
+    /// [`Self::pane_description`], with `running`, where it is known, saying
+    /// what goes on in the background.
+    pub(super) fn pane_description_naming(self, running: Option<&str>) -> String {
         let mut parts = Vec::new();
         if self.approval != 0 {
             parts.push(State::Approval.look().label);
@@ -775,7 +781,7 @@ impl Summary {
             parts.push(State::UsageWait.look().label);
         }
         if self.background != 0 {
-            parts.push(State::Background.look().label);
+            parts.push(running.unwrap_or(State::Background.look().label));
         }
         parts.join(", ")
     }
@@ -1422,5 +1428,29 @@ mod tests {
             ..Summary::default()
         };
         assert_eq!(page.pane_description(), "Web page waiting for your answer");
+    }
+
+    #[test]
+    fn a_pane_names_what_runs_in_its_background_where_that_is_known() {
+        let background = Summary {
+            unread: 1,
+            background: 1,
+            ..Summary::default()
+        };
+        assert_eq!(
+            background.pane_description(),
+            "Unread, Running something in the background"
+        );
+        let running = Some("A background command is still running: cargo build");
+        assert_eq!(
+            background.pane_description_naming(running),
+            "Unread, A background command is still running: cargo build"
+        );
+        // It is not what the agent does now.
+        let working = Summary {
+            working: 1,
+            ..Summary::default()
+        };
+        assert_eq!(working.pane_description_naming(running), "Working");
     }
 }
