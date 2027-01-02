@@ -169,9 +169,12 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         | Pending::Turn { .. }
         | Pending::CheckTriggers { .. }
         | Pending::EditTriggers { .. }
+        | Pending::CheckTimeLimit
+        | Pending::SaveTimeLimit
         | Pending::CheckFolder(_)
         | Pending::SaveFolder(_)
         | Pending::ResumeFolder(_) => "Updating bot…",
+        Pending::LoadForTimeLimit { .. } => "Loading bot…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading changes…",
         Pending::ViewRun(_) | Pending::RefreshRun { background: false } => "Loading run…",
@@ -364,6 +367,105 @@ pub fn draft_dialog_discard_id() -> widget::Id {
 /// The editor's first field: what the agent should do.
 pub fn draft_editor_focus_id() -> widget::Id {
     widget::Id::new("automation-draft.instructions")
+}
+/// The input of one of the form's `Stop it after … seconds` rows.
+pub(super) fn timeout_input_id(field: Field) -> widget::Id {
+    widget::Id::new(match field {
+        Field::TriggerTimeout => "automation-draft.trigger-timeout",
+        Field::Timeout => "automation-draft.timeout",
+        _ => "automation-draft.timeout-other",
+    })
+}
+/// The input of the inline time limit form offered where a command timed out.
+pub(super) fn time_limit_input_id() -> widget::Id {
+    widget::Id::new("automation.time-limit.input")
+}
+/// The button that opens the inline time limit editor for a timed-out command.
+pub(super) fn time_limit_opener_id(target: TimeLimitTarget) -> widget::Id {
+    widget::Id::new(match target {
+        TimeLimitTarget::Trigger(index) => format!("automation.time-limit.change-trigger-{index}"),
+        TimeLimitTarget::Precheck => "automation.time-limit.change-precheck".to_owned(),
+    })
+}
+
+pub(super) fn time_limit_editor<'a>(form: &'a TimeLimitForm, busy: bool) -> Element<'a, Action> {
+    let mut input = crate::ui_controls::field::text("30", &form.value)
+        .name("Stop it after, seconds")
+        .id(time_limit_input_id())
+        .on_input_maybe((!busy).then_some(Action::TimeLimitInput));
+    if !busy {
+        input = input.on_submit(|_| Action::SaveTimeLimit);
+    }
+    let row = widget::row::with_children([
+        crate::design::body("Stop it after").into(),
+        crate::settings_widgets::amount(input, "seconds"),
+        crate::ui_controls::button::primary("Save")
+            .on_press_maybe((!busy).then_some(Action::SaveTimeLimit))
+            .into(),
+        crate::ui_controls::button::secondary("Cancel")
+            .on_press_maybe((!busy).then_some(Action::CloseTimeLimit))
+            .into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center)
+    .wrap();
+    widget::column::with_capacity(2)
+        .spacing(space::XS)
+        .push(row)
+        .push_maybe(form.error.as_deref().map(crate::design::failure))
+        .into()
+}
+
+/// Whether `said` is a trigger note reporting that the command was stopped
+/// for taking too long (including notes from earlier daemons).
+pub(super) fn is_command_timeout_note(said: &str) -> bool {
+    said.starts_with("Its command was stopped because it took longer than ")
+        || said.starts_with("Its command took longer than ")
+}
+
+/// Displays a trigger command timeout note clearly, normalizing earlier
+/// daemons' wording.
+pub(super) fn normalize_command_timeout_note(said: &str) -> Cow<'_, str> {
+    if let Some(rest) = said.strip_prefix("Its command took longer than ") {
+        Cow::Owned(format!(
+            "Its command was stopped because it took longer than {rest}"
+        ))
+    } else {
+        Cow::Borrowed(said)
+    }
+}
+
+/// If `diagnostic` reports that a run's first command was stopped for taking
+/// too long, returns a clear human-facing explanation preserving any command
+/// output lines after the first line.
+pub(super) fn precheck_timeout_diagnostic(
+    diagnostic: &str,
+    timeout_seconds: u32,
+) -> Option<String> {
+    let (first, rest) = diagnostic
+        .split_once('\n')
+        .map_or((diagnostic, None), |(first, rest)| (first, Some(rest)));
+    let summary = if first.starts_with("Its first command was stopped because it took longer than ")
+    {
+        first.to_owned()
+    } else if first.starts_with("operation timed out after ")
+        || first == "Precheck exceeded its deadline"
+    {
+        let unit = if timeout_seconds == 1 {
+            "second"
+        } else {
+            "seconds"
+        };
+        format!(
+            "Its first command was stopped because it took longer than {timeout_seconds} {unit}."
+        )
+    } else {
+        return None;
+    };
+    Some(match rest {
+        Some(rest) if !rest.is_empty() => format!("{summary}\n{rest}"),
+        _ => summary,
+    })
 }
 /// When `milliseconds` falls on the reader's calendar, as `Today at 08:30`.
 pub(super) fn moment(calendar: &Calendar, milliseconds: u64) -> String {

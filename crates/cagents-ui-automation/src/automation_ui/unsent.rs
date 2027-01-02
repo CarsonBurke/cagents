@@ -184,6 +184,7 @@ impl Draft {
         self.precheck = unsent.precheck;
         self.shell = text_editor::Content::with_text(&unsent.shell);
         self.timeout = unsent.timeout;
+        self.show_timeout |= self.timeout.trim() != DEFAULT_TIMEOUT_TEXT;
         self.pinned = unsent.pinned;
         self.project_agnostic = unsent.project_agnostic;
         if self.watches_every_project() {
@@ -199,6 +200,7 @@ impl Draft {
         self.trigger_command = unsent.trigger_command;
         self.trigger_interval = unsent.trigger_interval;
         self.trigger_timeout = unsent.trigger_timeout;
+        self.show_trigger_timeout |= self.trigger_timeout.trim() != DEFAULT_TIMEOUT_TEXT;
         self.devices.put_back(unsent.devices);
     }
 }

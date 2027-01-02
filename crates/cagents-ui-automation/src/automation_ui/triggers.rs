@@ -103,13 +103,23 @@ impl TriggerRow {
             self.command.as_deref().map(Cow::Borrowed),
             self.notes.as_str().into(),
             Vec::new(),
+            None,
         )
     }
 
-    /// Its row, ending in `controls`.
+    /// Its row, ending in `controls`, with an optional `below` element on the
+    /// label column.
     pub(super) fn with<'a, Message: Clone + 'static>(
         self,
         controls: Vec<Element<'a, Message>>,
+    ) -> Setting<'a, Message> {
+        self.with_below(controls, None)
+    }
+
+    pub(super) fn with_below<'a, Message: Clone + 'static>(
+        self,
+        controls: Vec<Element<'a, Message>>,
+        below: Option<Element<'a, Message>>,
     ) -> Setting<'a, Message> {
         row(
             self.kind,
@@ -117,6 +127,7 @@ impl TriggerRow {
             self.command.map(Cow::Owned),
             self.notes.into(),
             controls,
+            below,
         )
     }
 }
@@ -137,10 +148,22 @@ pub(super) fn triggers_card<'a, Message: Clone + 'static>(
     mut controls: impl FnMut(usize) -> Vec<Element<'a, Message>>,
     last: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    triggers_card_with(title, triggers, |index| (controls(index), None), last)
+}
+
+pub(super) fn triggers_card_with<'a, Message: Clone + 'static>(
+    title: &'static str,
+    triggers: Vec<TriggerRow>,
+    mut row_extras: impl FnMut(usize) -> (Vec<Element<'a, Message>>, Option<Element<'a, Message>>),
+    last: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
     let rows = triggers
         .into_iter()
         .enumerate()
-        .map(|(index, trigger)| trigger.with(controls(index)))
+        .map(|(index, trigger)| {
+            let (controls, below) = row_extras(index);
+            trigger.with_below(controls, below)
+        })
         .chain(last.map(|last| field("Add trigger", "", last).label_in_control().stacked()))
         .collect();
     group(title, "", rows)
@@ -154,6 +177,7 @@ fn row<'a, Message: Clone + 'static>(
     command: Option<Cow<'a, str>>,
     notes: Cow<'a, str>,
     controls: Vec<Element<'a, Message>>,
+    below: Option<Element<'a, Message>>,
 ) -> Setting<'a, Message> {
     let (icon, name) = KINDS[kind];
     let named = leading(
@@ -179,6 +203,9 @@ fn row<'a, Message: Clone + 'static>(
     }
     if !notes.is_empty() {
         lines = lines.push(on_label_column(crate::design::description(notes)));
+    }
+    if let Some(below) = below {
+        lines = lines.push(on_label_column(below));
     }
     // As tall as its lines, which a narrow pane has more of.
     field(name, "", lines.into()).label_in_control().stacked()

@@ -5316,7 +5316,7 @@ fn only_a_trigger_command_that_is_clearly_broken_says_so() {
     }
     assert_eq!(
         TriggerFailure::TimedOut(30).fault().unwrap(),
-        "Its command took longer than 30 seconds."
+        "Its command was stopped because it took longer than 30 seconds."
     );
     for failure in [
         TriggerFailure::Killed,

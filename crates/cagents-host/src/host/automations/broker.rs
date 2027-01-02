@@ -580,7 +580,8 @@ impl TriggerFailure {
             // How a shell says that a signal ended what it ran.
             Self::Killed | Self::Exited(129..=192) => "Its command was ended by a signal.".into(),
             Self::TimedOut(seconds) => {
-                format!("Its command took longer than {seconds} seconds.")
+                let unit = if *seconds == 1 { "second" } else { "seconds" };
+                format!("Its command was stopped because it took longer than {seconds} {unit}.")
             }
             Self::Folder => "Its folder can't be opened, or was replaced.".into(),
             Self::NotRun => "Its command couldn't be started.".into(),

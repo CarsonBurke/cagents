@@ -293,6 +293,10 @@ impl State {
                 .as_ref()
                 .filter(|shown| shown.id == reply.id && in_same_folder(shown, reply))
                 .map(shown_command),
+            Pending::SaveTimeLimit => self
+                .time_limit_target_bot(reply.id)
+                .filter(|shown| in_same_folder(shown, reply))
+                .map(shown_command),
             Pending::Mutate
             | Pending::Turn { on: true }
             | Pending::SaveFolder(_)

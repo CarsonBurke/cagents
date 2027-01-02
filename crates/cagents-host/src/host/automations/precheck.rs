@@ -52,16 +52,32 @@ pub(super) fn run(
                 &output.stdout,
             ),
         },
-        Err(failure) => Outcome::Stopped {
-            state: if failure.kind == ProcessFailureKind::Cancelled {
-                FiringState::Cancelled
+        Err(failure) => {
+            let message = if failure.kind == ProcessFailureKind::TimedOut {
+                timeout_diagnostic(precheck.timeout_seconds)
             } else {
-                FiringState::Failed
-            },
-            skip: None,
-            diagnostic: detail(&failure.message, &failure.stderr, &failure.stdout),
-        },
+                failure.message.clone()
+            };
+            Outcome::Stopped {
+                state: if failure.kind == ProcessFailureKind::Cancelled {
+                    FiringState::Cancelled
+                } else {
+                    FiringState::Failed
+                },
+                skip: None,
+                diagnostic: detail(&message, &failure.stderr, &failure.stdout),
+            }
+        }
     }
+}
+
+pub(super) fn timeout_diagnostic(timeout_seconds: u32) -> String {
+    let unit = if timeout_seconds == 1 {
+        "second"
+    } else {
+        "seconds"
+    };
+    format!("Its first command was stopped because it took longer than {timeout_seconds} {unit}.")
 }
 
 fn detail(message: &str, stderr: &[u8], stdout: &[u8]) -> String {
@@ -161,6 +177,27 @@ mod tests {
                 skip: None,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn timeout_reports_stopped_first_command_clearly() {
+        let result = run(
+            &SystemProcessExecutor,
+            &Precheck {
+                command: "sleep 3".into(),
+                timeout_seconds: 1,
+            },
+            Path::new("/"),
+            &CancellationToken::default(),
+        );
+        assert!(matches!(
+            result,
+            Outcome::Stopped {
+                state: FiringState::Failed,
+                skip: None,
+                diagnostic,
+            } if diagnostic == "Its first command was stopped because it took longer than 1 second."
         ));
     }
 }

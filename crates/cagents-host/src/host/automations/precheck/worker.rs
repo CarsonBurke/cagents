@@ -1034,7 +1034,7 @@ fn supervisor(directory: &Path, request: &Request, _lease: File) -> io::Result<(
                 };
             }
             if Instant::now() >= deadline {
-                break failed("Precheck exceeded its deadline".into());
+                break failed(super::timeout_diagnostic(request.precheck.timeout_seconds));
             }
             let mut buffer = [0u8; 4096];
             match output.read(&mut buffer) {
