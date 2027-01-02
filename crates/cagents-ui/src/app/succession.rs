@@ -1497,9 +1497,14 @@ mod tests {
         }));
         assert!(!iced::runtime::window::is_holding_input());
 
-        // Ordered replay broadcasts the press first, then Unfocused.
-        assert!(notices(&press).is_none());
-        assert!(notices(&unfocused).is_none());
+        // Ordered replay broadcasts the press first, then Unfocused. Whether
+        // this window stands still is asked of this thread: `STANDS_STILL` is
+        // the process's, and another test's window may be let go meanwhile.
+        // No other test presses a button, so only this one writes `HANDS`.
+        let stands_still = iced::runtime::window::is_holding_input();
+        assert!(notices_with(&press, stands_still).is_none());
+        assert!(HANDS.load(Ordering::Relaxed));
+        assert!(notices_with(&unfocused, stands_still).is_none());
         assert!(!HANDS.load(Ordering::Relaxed));
     }
 
