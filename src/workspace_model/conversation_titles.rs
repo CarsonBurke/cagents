@@ -7,7 +7,9 @@
 //!
 //! 1. the name the person gave its pane, else the name an agent gave it;
 //! 2. the name the person gave the channel, for the channel's first chat;
-//! 3. the name and task it was started with, for an agent's chat;
+//! 3. for an agent's chat, the name it was given and, after it, the title its
+//!    provider wrote or until then its task; or the saved command or bot that
+//!    started it ([`crate::agent_execution::agent_title`]);
 //! 4. the title its provider wrote about the conversation. What a provider
 //!    calls every new conversation, or picks at random, is not one: see
 //!    [`crate::agent::muse::Opening`] and the ACP adapter's placeholders;
@@ -47,9 +49,9 @@ pub struct ChatNames<'a> {
     pub agent: Option<&'a str>,
     /// The person's name for the channel whose first chat this is.
     pub channel: Option<&'a str>,
-    /// The name and task of an agent's chat, as [`agent_label`] says them.
+    /// What an agent's chat is called, as [`agent_title`] says it.
     ///
-    /// [`agent_label`]: crate::agent_execution::agent_label
+    /// [`agent_title`]: crate::agent_execution::agent_title
     pub started_as: Option<&'a str>,
     /// Its conversation's own title: the provider's, or its first request's.
     pub conversation: Option<&'a str>,
