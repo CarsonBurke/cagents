@@ -415,11 +415,13 @@ pub use reader::{History, read};
 #[cfg(any(feature = "ui", feature = "host"))]
 mod reader {
     use std::path::Path;
-    use std::time::Duration;
 
-    use rusqlite::{Connection, OpenFlags, types::ValueRef};
+    use rusqlite::types::ValueRef;
 
     use super::{Brokered, Row, accounts};
+    #[cfg(feature = "host")]
+    use crate::read_only_database::exists_side;
+    use crate::read_only_database::open;
 
     /// The table cagents reads, and the only one.
     const TABLE: &str = "usage_history";
@@ -436,8 +438,6 @@ mod reader {
     /// The most series read: far more than a person has logins and limits,
     /// and a bound on what a damaged record can cost.
     const MAX_SERIES: usize = 10_000;
-    /// How long a read waits for Omp to finish a write.
-    const BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
     /// What reading Omp's usage record found.
     #[derive(Debug, Clone, PartialEq)]
@@ -565,54 +565,6 @@ mod reader {
                 row.get(0)
             })
             .map_err(|_| describe())
-    }
-
-    fn exists_side(path: &Path, suffix: &str) -> bool {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        Path::new(&name).exists()
-    }
-
-    fn open(path: &Path) -> rusqlite::Result<Connection> {
-        // A log without its index is one a crash or a hand left behind.
-        // Reading through it would take an index a read-only connection may
-        // not create, so the database is read as it stands, short of what
-        // only that log holds, which the next read after Omp's own picks up.
-        let live = exists_side(path, "-wal") && exists_side(path, "-shm");
-        let mut uri = String::from("file:");
-        uri.push_str(&encode(path));
-        // Its index is only read, never made or marked: SQLite keeps what
-        // it needs of it in memory, so a read that races Omp closing the
-        // database leaves no index behind it.
-        uri.push_str(if live {
-            "?mode=ro&readonly_shm=1"
-        } else {
-            "?mode=ro&immutable=1"
-        });
-        let connection = Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "query_only", true)?;
-        Ok(connection)
-    }
-
-    /// `path` as the path of a `file:` URI, which reserves `?`, `#` and `%`.
-    fn encode(path: &Path) -> String {
-        use std::os::unix::ffi::OsStrExt;
-        let mut encoded = String::new();
-        for byte in path.as_os_str().as_bytes() {
-            match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                    encoded.push(char::from(*byte))
-                }
-                other => encoded.push_str(&format!("%{other:02X}")),
-            }
-        }
-        encoded
     }
 
     /// cagents' own summary of a failure, without the database's words.

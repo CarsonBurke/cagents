@@ -1152,7 +1152,7 @@ impl Provider {
     /// Whether cagents can read a conversation back from where the provider
     /// saves it, without running its agent.
     pub fn conversation_can_be_read(self) -> bool {
-        !matches!(self, Self::OpenCode | Self::Vibe)
+        self != Self::Vibe
     }
 
     /// Resolve account/profile roots exclusively from the preserved launch.

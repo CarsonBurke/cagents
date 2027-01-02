@@ -39,6 +39,7 @@ mod antigravity;
 mod json_lines;
 mod last_mode;
 mod muse;
+mod opencode;
 
 pub(super) use last_mode::last_mode;
 pub(in crate::host) use last_mode::{LastModel, last_model};
@@ -257,6 +258,11 @@ fn locate_current(
 pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     let source = source(host, id, true, None).ok()?;
     if source.agent_seen == Some(false) {
+        return None;
+    }
+    // Its chat names what OpenCode says as the stream does, and its database
+    // names it otherwise, so nothing could be found by that name.
+    if source.launch.provider == Provider::OpenCode {
         return None;
     }
     let rollouts = host.rollouts();
@@ -1338,10 +1344,10 @@ fn saved_path(launch: &Launch) -> Result<PathBuf, String> {
         // An archived thread keeps its rollout outside the dated tree.
         Provider::Codex => crate::agent::codex_rollout(&root, id)
             .or_else(|error| crate::agent::codex_archived_rollout(&root, id).map_err(|_| error)),
-        Provider::Antigravity | Provider::Muse | Provider::Omp => {
+        Provider::Antigravity | Provider::Muse | Provider::Omp | Provider::OpenCode => {
             Err("This provider's history isn't read from one file".into())
         }
-        Provider::OpenCode | Provider::Vibe => Err(unreadable(launch.provider)),
+        Provider::Vibe => Err(unreadable(launch.provider)),
     }
 }
 
@@ -1645,6 +1651,10 @@ impl Source {
             let at = crate::agent::unflushed_history_path(&self.launch)
                 .and_then(|path| modified_unix_ms(&std::fs::metadata(path).ok()?));
             return Ok((at, read(&mut SavedPages::new(pages)?)?));
+        }
+        if self.launch.provider == Provider::OpenCode {
+            let mut saved = opencode::Saved::open(&self.launch)?;
+            return Ok((saved.active_at(), read(&mut saved)?));
         }
         let rollout = Rollout::open(&self.path()?)?;
         let at = modified_unix_ms(rollout.metadata());
