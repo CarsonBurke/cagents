@@ -792,17 +792,97 @@ fn is_assignment(word: &str) -> bool {
         && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
+/// One command a line opens with, as [`openings`] reads it.
+#[derive(Debug, Default)]
+pub(super) struct Opening {
+    /// The command and its arguments, after any `NAME=value` prefixes.
+    pub(super) words: Vec<String>,
+    /// Whether it sets variables, for its command or by itself.
+    pub(super) assigns: bool,
+    /// Whether a word of it runs a command of its own; see [`substitutes`].
+    pub(super) substitutes: bool,
+    /// Whether a prefix variable names a program to start, as `LD_PRELOAD`
+    /// or `LESSOPEN` does.
+    pub(super) runs_hidden: bool,
+    /// Whether a redirection writes to a file besides `/dev/null`.
+    pub(super) writes: bool,
+    /// The byte its command starts at, past its `NAME=value` prefixes.
+    /// `None` where there is none, as in a blank line or a comment.
+    pub(super) starts: Option<usize>,
+    /// What ends it, as `&&` or a newline; empty where the line ends.
+    pub(super) ends: &'static str,
+    /// The byte after what ends it.
+    pub(super) next: usize,
+}
+
+/// The commands `line` opens with, one at a time and only as far as they are
+/// asked for. What doesn't lex is a last one that starts and has no words.
+pub(super) fn openings(line: &str) -> impl Iterator<Item = Opening> {
+    let mut lexer = Lexer::new(line, 0);
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        if lexer.at >= lexer.chars.len() {
+            return None;
+        }
+        let first = lexer.at;
+        let mut opening = Opening::default();
+        let mut starts = None;
+        while let Some(character) = lexer.peek(0) {
+            let at = lexer.at;
+            lexer.tokens.clear();
+            if lexer.step(character).is_none() {
+                opening = Opening::default();
+                starts = Some(first);
+                lexer.at = lexer.chars.len();
+                break;
+            }
+            match lexer.tokens.first() {
+                Some(Token::Separator(separator)) => {
+                    opening.ends = separator;
+                    break;
+                }
+                Some(Token::Word(word)) => {
+                    opening.substitutes |= substitutes(word);
+                    if opening.words.is_empty() && is_assignment(word) {
+                        opening.assigns = true;
+                        let name = word.split_once('=').map_or("", |(name, _)| name);
+                        opening.runs_hidden |= PROGRAM_VARIABLES.contains(&name);
+                    } else {
+                        starts.get_or_insert(at);
+                        opening.words.push(word.clone());
+                    }
+                }
+                Some(&Token::Redirect { operator, .. }) => {
+                    starts.get_or_insert(at);
+                    if let Some(Token::Word(target)) = lexer.tokens.get(1) {
+                        opening.substitutes |= substitutes(target);
+                        if matches!(operator, ">" | ">>" | ">|" | "<>" | ">&")
+                            && target.as_str() != "/dev/null"
+                        {
+                            opening.writes = true;
+                        }
+                    }
+                }
+                Some(Token::Descriptor { .. }) => {
+                    starts.get_or_insert(at);
+                }
+                None => {}
+            }
+        }
+        let bytes = |from: usize, to: usize| -> usize {
+            lexer.chars[from..to].iter().map(|ch| ch.len_utf8()).sum()
+        };
+        opening.starts = starts.map(|at| from + bytes(first, at));
+        from += bytes(first, lexer.at);
+        opening.next = from;
+        Some(opening)
+    })
+}
+
 /// The tokens of `line`, and the bodies of its heredocs in the order their
 /// operators appear.
 fn lex(line: &str, depth: usize) -> Option<(Vec<Token>, Vec<String>)> {
-    let mut lexer = Lexer {
-        depth,
-        chars: line.chars().collect(),
-        at: 0,
-        tokens: Vec::new(),
-        heredocs: Vec::new(),
-        pending: Vec::new(),
-    };
+    let mut lexer = Lexer::new(line, depth);
     lexer.run()?;
     // A heredoc whose body the line never reached still has an operator.
     let missing = lexer.pending.len();
@@ -831,31 +911,49 @@ struct Heredoc {
 }
 
 impl Lexer {
+    fn new(line: &str, depth: usize) -> Self {
+        Self {
+            depth,
+            chars: line.chars().collect(),
+            at: 0,
+            tokens: Vec::new(),
+            heredocs: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
     fn peek(&self, offset: usize) -> Option<char> {
         self.chars.get(self.at + offset).copied()
     }
 
     fn run(&mut self) -> Option<()> {
         while let Some(character) = self.peek(0) {
-            match character {
-                ' ' | '\t' => self.at += 1,
-                '\\' if self.peek(1) == Some('\n') => self.at += 2,
-                '\n' => {
-                    self.at += 1;
-                    self.tokens.push(Token::Separator("\n"));
-                    self.bodies();
-                }
-                '#' => {
-                    while self.peek(0).is_some_and(|character| character != '\n') {
-                        self.at += 1;
-                    }
-                }
-                '|' | '&' | ';' | '(' | ')' => self.separator()?,
-                // `<(…)` and `>(…)` are process substitutions: words.
-                '<' | '>' if self.peek(1) == Some('(') => self.word()?,
-                '<' | '>' => self.redirect(None)?,
-                _ => self.word()?,
+            self.step(character)?;
+        }
+        Some(())
+    }
+
+    /// Reads what starts at `character`, the next one: a token, a comment or
+    /// a space.
+    fn step(&mut self, character: char) -> Option<()> {
+        match character {
+            ' ' | '\t' => self.at += 1,
+            '\\' if self.peek(1) == Some('\n') => self.at += 2,
+            '\n' => {
+                self.at += 1;
+                self.tokens.push(Token::Separator("\n"));
+                self.bodies();
             }
+            '#' => {
+                while self.peek(0).is_some_and(|character| character != '\n') {
+                    self.at += 1;
+                }
+            }
+            '|' | '&' | ';' | '(' | ')' => self.separator()?,
+            // `<(…)` and `>(…)` are process substitutions: words.
+            '<' | '>' if self.peek(1) == Some('(') => self.word()?,
+            '<' | '>' => self.redirect(None)?,
+            _ => self.word()?,
         }
         Some(())
     }

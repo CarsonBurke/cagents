@@ -31,15 +31,19 @@ pub fn step_label(content: &ItemContent) -> Cow<'_, str> {
             ..
         } => {
             if *action == CommandAction::Run {
-                // What ran is the command. A provider's description of it
-                // ("Run tests for module 295") reads as a second verb after
-                // "Ran", and it is not what a reader scanning for the command
-                // that failed is looking for; the open step shows it.
+                // What ran is the command, past what only sets it up. A
+                // provider's description of it ("Run tests for module 295")
+                // reads as a second verb after "Ran", and it is not what a
+                // reader scanning for the command that failed is looking for;
+                // the open step shows it.
                 //
                 // Until either arrives, as while the model writes the call,
                 // it is a command all the same.
                 match (command.trim().is_empty(), label.trim().is_empty()) {
-                    (false, _) => first_line(command),
+                    (false, _) => {
+                        let shown = command_reading::read(command).shown;
+                        return Cow::Owned(first_line(&shown).to_owned());
+                    }
                     (true, false) => first_line(label),
                     (true, true) => "a command",
                 }
@@ -560,6 +564,8 @@ pub fn said_command(
         None => Some(ran_in.join(path)),
     };
     let directory = match reading.directory.as_deref() {
+        // Nothing here knows what it stands for.
+        Some(directory) if command_reading::expands(directory) => None,
         Some(directory) => at(directory),
         None => Some(ran_in.clone()),
     };
@@ -860,6 +866,43 @@ mod tests {
         };
         assert_eq!(step_label(&content), "git add -A \\");
         assert_eq!(step_verb(&content), "Ran");
+    }
+
+    /// Every place that names a command names the same one, and where it ran
+    /// is said as it was written when the line doesn't show its value.
+    #[test]
+    fn a_running_command_is_named_past_what_sets_it_up() {
+        let named = |line: &str| {
+            let mut content = command(ToolStatus::Running);
+            if let ItemContent::Command { label, command, .. } = &mut content {
+                line.clone_into(command);
+                "Run the tests".clone_into(label);
+            }
+            let reading = command_reading::read(line);
+            let row = step_row(&content, None, Some(&reading), Path::new("/work"), None);
+            (row.line(), step_label(&content).into_owned())
+        };
+        for (line, row, label) in [
+            (
+                "export PYTHONPATH=$PWD/src\npytest -q tests",
+                "Running pytest -q tests",
+                "pytest -q tests",
+            ),
+            (
+                "cd \"$WORK\" && make check",
+                "Running make check in $WORK",
+                "make check",
+            ),
+            ("cd \"$WORK\" && ls", "Listing $WORK", "ls"),
+            ("cd \"$WORK\" && cat a.rs", "Reading a.rs", "cat a.rs"),
+            (
+                "export PYTHONPATH=$PWD/src",
+                "Running export PYTHONPATH=$PWD/src",
+                "export PYTHONPATH=$PWD/src",
+            ),
+        ] {
+            assert_eq!(named(line), (row.to_owned(), label.to_owned()), "{line}");
+        }
     }
 
     #[test]
