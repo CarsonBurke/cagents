@@ -780,8 +780,9 @@ impl Blocks {
             } else {
                 inner.trim_end()
             };
+            // Nor is math in TeX's delimiters, wherever in it that is.
             let mut dollars = Dollars {
-                open: true,
+                open_display: true,
                 ..Dollars::default()
             };
             if let Some(at) = block_marker(inner) {

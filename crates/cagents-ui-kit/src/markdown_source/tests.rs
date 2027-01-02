@@ -642,6 +642,14 @@ fn open_tex_delimiters_show_as_written_until_they_close() {
         }
     );
 
+    // Nor is anything in it typeset by itself until then.
+    let mut given = String::new();
+    take(
+        Source::default().advance("\\[\n\\(b\\) c\n", true),
+        &mut given,
+    );
+    assert_eq!(given, "\\\\\\[\n\\(b\\) c\n");
+
     // A blank line ends it as text.
     let mut source = Source::default();
     let mut given = String::new();
