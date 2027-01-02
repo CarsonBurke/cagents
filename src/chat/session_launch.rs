@@ -207,6 +207,24 @@ pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
     })
 }
 
+/// Whether something other than the account's settings may choose the mode a
+/// Claude conversation of `recipe` starts in, which is then Claude Code's to
+/// read: the environment, or a file of the project's.
+pub fn claude_mode_is_chosen_elsewhere(recipe: &LaunchRecipe) -> bool {
+    if launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some() {
+        return true;
+    }
+    claude_launch_homes(recipe).is_none_or(|(user_home, root)| {
+        claude_project_setting(
+            recipe,
+            user_home.as_deref(),
+            &root,
+            &["settings.local.json", "settings.json"],
+            |path| !matches!(claude_mode_setting(path), Ok(None)),
+        )
+    })
+}
+
 /// The mode a Claude conversation of `recipe` starts in without the files of a
 /// project the person turned off, whose own choice
 /// [`claude_configured_default_mode`] leaves to Claude Code.

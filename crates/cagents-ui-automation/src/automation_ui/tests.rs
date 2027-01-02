@@ -3959,6 +3959,152 @@ fn an_agent_only_looked_at_is_new_again() {
     assert_eq!(permission(&state), "plan");
 }
 
+/// A bot a person makes starts with the permissions of their new chats of the
+/// agent it has, and is saved with them by name.
+#[test]
+fn a_new_bot_has_the_permissions_of_new_chats() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.set_new_chat_permissions(
+        [
+            (Provider::Codex, "yolo"),
+            (Provider::Claude, "acceptEdits"),
+            (Provider::Antigravity, "bypassPermissions"),
+        ]
+        .map(|(provider, mode)| (provider, mode.to_owned()))
+        .into(),
+    );
+    let to = |state: &mut State, agent| state.update(Action::Agent(provider_index(agent).unwrap()));
+    let saved = |state: &State| {
+        let agent = state
+            .draft
+            .as_ref()
+            .unwrap()
+            .definition(&state.models, &[])
+            .unwrap()
+            .agent;
+        (agent.provider, agent.permission_mode.unwrap_or_default())
+    };
+    let pick = |state: &mut State, mode: &str| {
+        let choices = state.draft.as_ref().unwrap().permission_choices();
+        let index = choices.iter().position(|choice| choice == mode).unwrap();
+        state.update(Action::Permission(index));
+    };
+
+    for first in [Provider::Codex, Provider::Claude, Provider::Antigravity] {
+        state.turned_off = AUTOMATION_PROVIDERS
+            .into_iter()
+            .filter(|provider| *provider != first)
+            .collect();
+        state.update(Action::New);
+        assert!(!state.draft_dirty(), "{first:?}");
+        state.update(Action::Prompt(text_editor::Action::Edit(
+            text_editor::Edit::Insert('x'),
+        )));
+        let mode = match first {
+            Provider::Codex => "never/danger-full-access",
+            Provider::Claude => "acceptEdits",
+            _ => "bypassPermissions",
+        };
+        assert_eq!(saved(&state), (first, mode.into()));
+        state.draft = None;
+    }
+
+    state.turned_off = BTreeSet::new();
+    state.start_new_bot_draft(None);
+    assert!(!state.draft_dirty());
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    to(&mut state, Provider::Antigravity);
+    assert_eq!(saved(&state).1, "bypassPermissions");
+    to(&mut state, Provider::Claude);
+    assert_eq!(saved(&state).1, "acceptEdits");
+    to(&mut state, Provider::Vibe);
+    assert_eq!(saved(&state).1, "", "its new chats have none chosen");
+
+    // What the person picks goes along instead.
+    to(&mut state, Provider::Claude);
+    pick(&mut state, "manual");
+    to(&mut state, Provider::Antigravity);
+    let asks = saved(&state).1;
+    assert_eq!(
+        permission_label(Provider::Antigravity, Some(&asks)),
+        permission_label(Provider::Claude, Some("manual"))
+    );
+    to(&mut state, Provider::Codex);
+    assert_ne!(saved(&state).1, "never/danger-full-access");
+}
+
+/// Where policy forbids the mode new chats start in, a new bot has the stricter
+/// one they then have, and never more than was chosen.
+#[test]
+fn a_new_bot_has_what_policy_leaves_of_that() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.set_new_chat_permissions([(Provider::Claude, "bypassPermissions".to_owned())].into());
+    state.turned_off = AUTOMATION_PROVIDERS
+        .into_iter()
+        .filter(|provider| *provider != Provider::Claude)
+        .collect();
+    let permission = |state: &State| state.draft.as_ref().unwrap().permission.clone();
+
+    // Nothing comes back also where policy couldn't be read.
+    for (left, has) in [(Some("acceptEdits"), "acceptEdits"), (None, "manual")] {
+        state.update(Action::New);
+        let of = state.start_to_read().expect("its policy is read");
+        assert_eq!(of.chosen.as_deref(), Some("bypassPermissions"));
+        assert_eq!(state.start_to_read(), None);
+        let checks = |state: &State| state.draft.as_ref().unwrap().starts.checks_policy();
+        assert!(checks(&state), "it can't be saved yet");
+        state.update(Action::StartsIn(of, left.map(Into::into)));
+        assert!(!checks(&state));
+        assert_eq!(permission(&state), has);
+        assert!(!state.draft_dirty());
+        state.draft = None;
+    }
+
+    // An answer that comes after the person picked changes nothing.
+    state.update(Action::New);
+    let of = state.start_to_read().unwrap();
+    let plan = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .permission_choices()
+        .iter()
+        .position(|mode| mode == "plan")
+        .unwrap();
+    state.update(Action::Permission(plan));
+    state.update(Action::StartsIn(of, Some("acceptEdits".into())));
+    assert_eq!(permission(&state), "plan");
+}
+
+/// A bot saved without permissions keeps none, however new chats start, and its
+/// page and form say what it runs with.
+#[test]
+fn a_bot_saved_without_permissions_says_what_it_has() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.set_new_chat_permissions([(Provider::Codex, "yolo".to_owned())].into());
+    assert!(!state.facts(&existing).is_empty());
+    let of = state.start_to_read().expect("the bot shown is read");
+    assert_eq!((of.provider, &of.chosen), (Provider::Codex, &None));
+    state.update(Action::StartsIn(of, Some("readOnly".into())));
+    Outline::of(&state, 900.0, 1600.0).text("Default (Read only)");
+
+    state.update(Action::Edit);
+    let of = state.start_to_read().expect("its form is read");
+    assert_eq!(of.chosen, None);
+    state.update(Action::StartsIn(of, Some("readOnly".into())));
+    let draft = state.draft.as_ref().unwrap();
+    assert!(draft.permission.is_empty() && !draft.dirty());
+    assert_eq!(
+        permission_name(Provider::Codex, None, draft.starts.own(Provider::Codex)),
+        "Default (Read only)"
+    );
+}
+
 /// The account menu says what each account has left now, rather than when the
 /// form opened.
 #[test]

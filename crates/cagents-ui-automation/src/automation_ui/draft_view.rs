@@ -852,16 +852,17 @@ impl Draft {
             rows.push(field("Reasoning effort", "", select.into()));
         }
         let choices = self.permission_choices();
+        let own = self.starts.own(provider);
         rows.push(select_row(
             "Permissions",
             permission_effect(
                 provider,
-                optional(&self.permission).as_deref(),
+                optional(&self.permission).as_deref().or(own),
                 self.while_asking(),
             ),
             choices
                 .iter()
-                .map(|mode| permission_label(provider, optional(mode).as_deref()).to_owned())
+                .map(|mode| permission_name(provider, optional(mode).as_deref(), own).into_owned())
                 .collect(),
             choices.iter().position(|mode| *mode == self.permission),
             Action::Permission,

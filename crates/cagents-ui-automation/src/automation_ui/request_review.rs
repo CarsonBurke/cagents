@@ -73,7 +73,7 @@ impl RequestReview {
         if definition.session_mode == SessionMode::Reuse {
             facts.push(Fact::new("Each run", definition.each_run(), ""));
         }
-        facts.push(permissions_fact(definition));
+        facts.push(permissions_fact(definition, None));
         facts.extend(first_runs_fact(definition));
         if let Some(command) = &definition.command {
             let input = command.input.as_ref();

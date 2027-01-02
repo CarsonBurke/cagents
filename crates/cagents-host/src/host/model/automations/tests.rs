@@ -4327,6 +4327,58 @@ fn changing_launch_or_removing_definition_cannot_orphan_an_idle_reused_provider(
     assert_eq!(historical.definition, automation.definition);
 }
 
+/// A bot that goes on in one chat leaves it once its permissions change, whatever
+/// agent it has: the next run starts with the new ones.
+#[test]
+fn a_kept_chat_is_left_once_the_permissions_change() {
+    for (provider, mode) in [
+        (Provider::Antigravity, "bypassPermissions"),
+        (Provider::Claude, "bypassPermissions"),
+        (Provider::Codex, "never/danger-full-access"),
+    ] {
+        let (mut registry, _directory, mut definition) = fixture();
+        definition.agent.provider = provider;
+        let bot = registry
+            .create_automation(definition, 100, test_identity())
+            .unwrap();
+        let run = |registry: &mut Registry, revision, now| {
+            let trigger = crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            };
+            registry
+                .claim_automation(bot.id, revision, None, trigger, None, true, None, now)
+                .unwrap()
+                .accepted
+                .unwrap()
+        };
+        let first = run(&mut registry, 1, 200);
+        assert_eq!(first.agent.spec.permission_mode, None);
+        let firing = finish_run(&mut registry, &first.run, 205);
+        registry
+            .finish_automation_release(firing.id, &first.agent, 230)
+            .unwrap();
+        let second = run(&mut registry, 1, 240);
+        assert_eq!(second.agent.id, first.agent.id, "{provider:?}");
+        let firing = finish_run(&mut registry, &second.run, 245);
+        registry
+            .finish_automation_release(firing.id, &second.agent, 270)
+            .unwrap();
+
+        // Saving closes the chat's process first.
+        registry
+            .close_agent(&second.agent.origin, second.agent.id)
+            .unwrap();
+        let mut changed = registry.automation(bot.id).unwrap().definition;
+        changed.agent.permission_mode = Some(mode.into());
+        let edited = registry
+            .edit_automation(bot.id, 1, changed, 280, test_identity())
+            .unwrap();
+        let next = run(&mut registry, edited.revision, 300);
+        assert_ne!(next.agent.id, first.agent.id, "{provider:?}");
+        assert_eq!(next.agent.spec.permission_mode.as_deref(), Some(mode));
+    }
+}
+
 #[test]
 fn interrupted_execution_pauses_and_cannot_be_cleared_by_definition_edit() {
     use crate::agent_execution::{State, Update};

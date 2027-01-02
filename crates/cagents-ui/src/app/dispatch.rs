@@ -4558,6 +4558,7 @@ impl Cagents {
         let settled_sign_ins = self.tidy_settled_sign_ins();
         projection_stage!("automation_accounts", self.sync_automation_accounts());
         let form_models = projection_stage!("form_models", self.sync_form_models());
+        let bot_permissions = projection_stage!("bot_permissions", self.sync_bot_permissions());
         let installs = projection_stage!("installs", self.sync_installs());
         let github_sign_in = projection_stage!("github_sign_in", self.sync_github_sign_in());
         let bot_place = projection_stage!("bot_place", self.sync_bot_place());
@@ -4599,6 +4600,7 @@ impl Cagents {
             saved_views,
             arrived,
             form_models,
+            bot_permissions,
             installs,
             github_sign_in,
             bot_place,

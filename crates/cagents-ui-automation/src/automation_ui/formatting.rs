@@ -49,6 +49,24 @@ pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     })
 }
 
+/// As [`permission_label`], with the mode that an agent started with none has
+/// by its `own` settings, where that is known.
+pub(super) fn permission_name<'a>(
+    provider: Provider,
+    mode: Option<&'a str>,
+    own: Option<&str>,
+) -> Cow<'a, str> {
+    match (mode, own) {
+        (None, Some(own)) => format!(
+            "{} ({})",
+            crate::launch_form::DEFAULT,
+            permission_mode::spec_label(provider, own)
+        )
+        .into(),
+        _ => permission_label(provider, mode).into(),
+    }
+}
+
 /// How a recorded change is named in the UI, mapping internal "Precheck" terms
 /// to "First command" without changing `LifecycleCause::label` on the wire.
 pub(super) fn change_cause_label(cause: crate::automations::LifecycleCause) -> &'static str {

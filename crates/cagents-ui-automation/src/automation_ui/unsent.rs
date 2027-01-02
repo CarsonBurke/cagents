@@ -144,6 +144,9 @@ impl Draft {
                 unsent.agent.effort,
             );
             self.permission = unsent.agent.permission;
+            self.permission_picked = self.base.is_some()
+                || self.builtin.is_some()
+                || self.permission != self.starting_permission();
             self.account = unsent
                 .account
                 .as_ref()

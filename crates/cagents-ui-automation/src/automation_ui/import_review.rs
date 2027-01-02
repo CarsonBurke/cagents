@@ -619,7 +619,7 @@ fn facts(shared: &Shared, saved: &SavedCommand, definition: &Definition) -> Vec<
         let effort = crate::launch_form::effort_label(effort);
         Fact::new("Effort", revealed_line(&effort), "")
     }));
-    facts.push(permissions_fact(definition));
+    facts.push(permissions_fact(definition, None));
     facts.push(Fact::new("Each run", definition.each_run(), ""));
     if let Some(command) = &shared.command {
         let name = revealed_line(&command.name);

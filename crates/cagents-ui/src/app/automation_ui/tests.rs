@@ -112,6 +112,26 @@ fn open_automations() -> Cagents {
     app
 }
 
+/// A new bot starts with what the person's new chats of its agent do, also where
+/// that was only used last: they see it in the form before it is saved.
+#[test]
+fn a_new_bot_starts_with_the_permissions_last_used_in_a_chat() {
+    let mut app = open_automations();
+    app.settings
+        .chat_permission_modes
+        .insert("agy".into(), "bypassPermissions".into());
+    drop(app.update(Message::AutomationUi(Action::New)));
+    let antigravity = crate::launch_form::PROVIDERS
+        .iter()
+        .position(|provider| *provider == Provider::Antigravity)
+        .unwrap();
+    drop(app.update(Message::AutomationUi(Action::Agent(antigravity))));
+    assert_eq!(
+        app.automation_ui.permission_for_test(),
+        Some("bypassPermissions")
+    );
+}
+
 /// A form reads the models of the account its bot would run on as it opens,
 /// without a chat having been opened, and offers them once they arrive.
 #[test]

@@ -286,10 +286,14 @@ pub(crate) fn agent_line(
 }
 
 /// What the agent of `definition` may do.
-pub(super) fn permissions_fact(definition: &Definition) -> Fact {
+pub(super) fn permissions_fact(definition: &Definition, own: Option<&str>) -> Fact {
     let agent = &definition.agent;
-    let label = permission_label(agent.provider, agent.permission_mode.as_deref());
-    Fact::new("Permissions", crate::hidden_text::shown_line(label), "")
+    let name = permission_name(agent.provider, agent.permission_mode.as_deref(), own);
+    Fact::new(
+        "Permissions",
+        crate::hidden_text::shown_line(&name).into_owned(),
+        "",
+    )
 }
 
 /// Where the runs of `definition` work, in the project whose main checkout is
@@ -320,10 +324,12 @@ pub(super) fn place_fact(definition: &Definition, checkout: &std::path::Path) ->
 }
 
 /// Who the runs of `definition` are, named as `accounts` and `models` have it.
+/// `own` is the mode its agent has where it names none.
 pub(super) fn agent_facts<'a>(
     definition: &Definition,
     accounts: impl IntoIterator<Item = &'a AccountChoice>,
     models: &Models,
+    own: Option<&str>,
 ) -> Vec<Fact> {
     let agent = &definition.agent;
     let account = agent.account.as_ref().map_or(AUTO, |saved| {
@@ -348,7 +354,7 @@ pub(super) fn agent_facts<'a>(
             .as_deref()
             .map(|effort| Fact::new("Effort", crate::launch_form::effort_label(effort), "")),
     );
-    facts.push(permissions_fact(definition));
+    facts.push(permissions_fact(definition, own));
     facts
 }
 
@@ -384,7 +390,12 @@ impl State {
         let checkout = self.main_checkout(&definition.agent.target.repository);
         facts.extend(place_fact(definition, checkout));
         let accounts = self.accounts.iter().chain(&self.archived_accounts);
-        facts.extend(agent_facts(definition, accounts, &self.models));
+        facts.extend(agent_facts(
+            definition,
+            accounts,
+            &self.models,
+            self.starts.own(definition.agent.provider),
+        ));
         if definition.session_mode == SessionMode::Reuse {
             facts.push(Fact::new(
                 "Chat",

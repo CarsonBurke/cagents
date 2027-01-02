@@ -113,6 +113,7 @@ pub use session_launch::{
 };
 pub use session_launch::{
     antigravity_bypasses, antigravity_names_permissions, claude_configured_default_mode,
+    claude_mode_is_chosen_elsewhere,
 };
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use session_launch::{antigravity_configured_bypass, fresh_draft_session, fresh_session};

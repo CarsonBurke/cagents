@@ -45,6 +45,7 @@ mod run_page;
 mod run_result;
 mod run_work;
 mod shown;
+mod start_permission;
 mod trigger_form;
 mod triggers;
 mod unsent;
@@ -70,6 +71,8 @@ pub use request_review::{RequestReview, starts_by};
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};
+use start_permission::Starts;
+pub use start_permission::StartsAs;
 pub use trigger_form::TriggerEdit;
 use trigger_form::TriggerForm;
 pub use triggers::Glance;
@@ -258,6 +261,8 @@ pub enum Action {
     },
     /// Reads that again after it couldn't be read.
     ReadCommand,
+    /// The mode an agent starts in; see [`State::start_to_read`].
+    StartsIn(StartsAs, Option<String>),
     /// The linked devices, and which of them the bot in the form answers; see
     /// [`State::devices_to_read`].
     DevicesRead {
@@ -437,6 +442,7 @@ impl Action {
             self,
             Self::Received { .. }
                 | Self::CommandRead { .. }
+                | Self::StartsIn(..)
                 | Self::DevicesRead { .. }
                 | Self::AnswersRead { .. }
                 | Self::DevicesChosen { .. }
@@ -888,6 +894,7 @@ struct AgentSettings {
     account_chosen: bool,
     launch: ModelSelection,
     permission: String,
+    permission_picked: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -967,6 +974,13 @@ pub struct Draft {
     /// The model and reasoning effort, for the chosen provider.
     launch: ModelSelection,
     permission: String,
+    /// Whether that was picked for it or saved with it, rather than filled in
+    /// from what new chats start in.
+    permission_picked: bool,
+    /// The mode new chats of each agent start in, for a new bot.
+    new_chats: BTreeMap<Provider, String>,
+    /// What was read of the permissions its agent starts with.
+    starts: Starts,
     timezone: String,
     /// The saved automation's timezone exactly as stored. The daemon treats
     /// any change in its spelling as a material edit, so the same zone typed
@@ -1081,6 +1095,9 @@ impl Draft {
             name: String::new(),
             launch: ModelSelection::default(),
             permission: String::new(),
+            permission_picked: false,
+            new_chats: BTreeMap::new(),
+            starts: Starts::default(),
             timezone: own_timezone(),
             loaded_timezone: None,
             time: clock_time(9, 0),
@@ -1151,6 +1168,7 @@ impl Draft {
             definition.agent.reasoning_effort.as_deref(),
         );
         self.permission = definition.agent.permission_mode.clone().unwrap_or_default();
+        self.permission_picked = true;
         self.provider = provider_index(definition.agent.provider).unwrap_or_default();
         self.account = match &definition.agent.account {
             None => DraftAccount::Auto,
@@ -1333,14 +1351,6 @@ impl Draft {
                 self.cron = expression.clone();
             }
         }
-    }
-
-    /// Starts a new draft on the provider at `index` rather than the first,
-    /// as though it had opened there: nothing is yet changed.
-    fn start_on(&mut self, index: usize) {
-        self.provider = index;
-        self.launch = ModelSelection::default();
-        self.baseline = Some(self.values());
     }
 
     /// The indices of the providers the editor offers. One turned off stays
@@ -1944,6 +1954,7 @@ impl Draft {
             account_chosen: self.account_chosen,
             launch: self.launch.clone(),
             permission: self.permission.clone(),
+            permission_picked: self.permission_picked,
         }
     }
 
@@ -1955,6 +1966,7 @@ impl Draft {
         self.account_chosen = settings.account_chosen;
         self.launch = settings.launch;
         self.permission = settings.permission;
+        self.permission_picked = settings.permission_picked;
     }
 
     /// Sets aside what is chosen for the agent it has, before another takes
@@ -1968,8 +1980,9 @@ impl Draft {
     }
 
     /// Someone picks the agent at `index`. What was chosen for it here before
-    /// comes back. Another starts on Auto, and keeps the model, effort and
-    /// permissions of the last one where it has the same.
+    /// comes back. Another starts on Auto, and keeps the model and effort of
+    /// the last one where it has the same, and the permissions picked for it.
+    /// Where none were, it has those of its own new chats.
     fn choose_agent(&mut self, index: usize, models: &Models) {
         if index == self.provider {
             return;
@@ -1978,10 +1991,12 @@ impl Draft {
         let left = self.leave_agent();
         if let Some(settings) = self.left_agents.remove(&index) {
             self.set_agent(index, settings);
+            if left.permission_picked && !self.permission_picked {
+                self.keep_permission(before, &left.permission);
+            }
             return;
         }
         self.set_agent(index, AgentSettings::default());
-        let agent = provider(index);
         if !left.launch.custom
             && let Some(model) = left.launch.listed(self.models(models))
         {
@@ -1993,16 +2008,29 @@ impl Draft {
                     .filter(|effort| model.reasoning.contains(effort)),
             );
         }
-        if let Some(mode) = optional(&left.permission) {
-            // Each agent has its own names for them, and one name may mean
-            // another thing to another agent. What people see says which.
-            let label = permission_label(before, Some(&mode));
-            self.permission = crate::chat::permission_mode::unattended_modes(agent)
-                .into_iter()
-                .find(|offered| permission_label(agent, Some(offered)) == label)
-                .unwrap_or_default();
+        if left.permission_picked {
+            self.keep_permission(before, &left.permission);
+        } else {
+            self.permission = self.starting_permission();
         }
         self.came_with = Some(self.agent_settings());
+    }
+
+    /// Gives its agent the permissions `picked` for one of `before`, where it
+    /// has the same.
+    fn keep_permission(&mut self, before: Provider, picked: &str) {
+        let agent = provider(self.provider);
+        self.permission_picked = true;
+        // Each agent has its own names for them, and one name may mean
+        // another thing to another agent. What people see says which.
+        self.permission = optional(picked)
+            .and_then(|mode| {
+                let label = permission_label(before, Some(&mode));
+                crate::chat::permission_mode::unattended_modes(agent)
+                    .into_iter()
+                    .find(|offered| permission_label(agent, Some(offered)) == label)
+            })
+            .unwrap_or_default();
     }
 
     /// Whether the agent it has can be given `account`, which belongs to one.
@@ -2561,6 +2589,10 @@ pub struct State {
     targets: Vec<TargetChoice>,
     accounts: Vec<AccountChoice>,
     models: Models,
+    /// The mode new chats of each agent start in.
+    new_chats: BTreeMap<Provider, String>,
+    /// What was read of the permissions the bot shown starts with.
+    starts: Starts,
     /// The saved commands an automation can run, as the window last read them.
     commands: Vec<commands::Summary>,
     archived_accounts: Vec<AccountChoice>,
@@ -3073,7 +3105,7 @@ impl State {
     /// the main checkout of the project at `repository`, or without a project.
     pub fn start_new_bot_draft(&mut self, repository: Option<&std::path::Path>) {
         self.notice = None;
-        let mut draft = Draft::new(&self.targets, &self.accounts, None);
+        let mut draft = self.new_draft();
         // A project's main checkout comes before its worktrees.
         let target = repository.and_then(|repository| {
             self.targets
@@ -3086,15 +3118,7 @@ impl State {
         }
         draft.pinned = true;
         draft.reuse = true;
-        if let Some(index) = AUTOMATION_PROVIDERS
-            .iter()
-            .position(|provider| !self.turned_off.contains(provider))
-            && index != draft.provider
-        {
-            draft.start_on(index);
-        } else {
-            draft.baseline = Some(draft.values());
-        }
+        draft.baseline = Some(draft.values());
         self.open_draft(draft);
         self.run = None;
     }
@@ -4879,6 +4903,10 @@ impl State {
             return None;
         }
         // It changes nothing else, whatever is under way.
+        if let Action::StartsIn(of, mode) = action {
+            self.start_read(&of, mode);
+            return None;
+        }
         if let Action::CommandRead { id, result } = action {
             if let Some(read) = self
                 .draft
@@ -5973,16 +6001,7 @@ impl State {
             }
             Action::New => {
                 self.notice = None;
-                let mut draft = Draft::new(&self.targets, &self.accounts, None);
-                // A new automation starts on the first provider still in use.
-                if let Some(index) = AUTOMATION_PROVIDERS
-                    .iter()
-                    .position(|provider| !self.turned_off.contains(provider))
-                    && index != draft.provider
-                {
-                    draft.start_on(index);
-                }
-                self.open_draft(draft);
+                self.open_draft(self.new_draft());
                 self.run = None;
             }
             Action::AddBuiltin(key) => {
@@ -6164,6 +6183,7 @@ impl State {
                     && let Some(mode) = draft.permission_choices().into_iter().nth(index)
                 {
                     draft.permission = mode;
+                    draft.permission_picked = true;
                 }
             }
             Action::Placeholder(index) => {
@@ -6545,6 +6565,8 @@ impl State {
         let mut controls = Vec::with_capacity(4);
         controls.extend(self.header_progress(busy).map(progress_indicator));
         controls.push(button("Cancel", Action::CancelEdit, !busy));
+        // Read in a moment.
+        let busy = busy || draft.starts.checks_policy();
         if draft.offers_enable() {
             let unread = draft
                 .shown_command(&self.commands)
@@ -6948,6 +6970,11 @@ impl State {
     /// What an open draft can choose its model from.
     pub fn models_for_test(&self) -> &Models {
         &self.models
+    }
+
+    /// The permissions an open draft has, as they are saved.
+    pub fn permission_for_test(&self) -> Option<&str> {
+        self.draft.as_ref().map(|draft| draft.permission.as_str())
     }
 
     /// The sequence of the request the daemon has yet to answer.

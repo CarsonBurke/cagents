@@ -293,6 +293,83 @@ pub(super) fn launch_permission_mode(launch: chat::Launch, refresh: bool) -> Opt
     )
 }
 
+/// The mode an agent of `provider` that nobody sees start has in `directory` on
+/// `account`, by the files of the computer that runs it: what policy leaves of
+/// the mode `chosen` for new chats, or where there is none, what the agent's own
+/// settings say. Nothing where that can't be told, or policy leaves nothing as
+/// strict as `chosen`.
+pub(in crate::app) fn read_start_mode(
+    provider: Provider,
+    account: &Account,
+    directory: &Path,
+    chosen: Option<String>,
+) -> cosmic::iced::Task<Option<String>> {
+    // A bot that has no folder yet is under no project's settings.
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new("/")
+    } else {
+        directory
+    };
+    let session = fresh_chat_session(
+        provider,
+        TerminalId::new(),
+        directory.to_path_buf(),
+        account,
+        false,
+    );
+    let launch = match session {
+        Ok(session) => session.launch,
+        Err(error) => {
+            tracing::warn!(%error, "a bot's permissions could not be read");
+            return cosmic::iced::Task::done(None);
+        }
+    };
+    let account = account.id();
+    cosmic::iced::Task::future(async move {
+        tokio::task::spawn_blocking(move || start_mode(launch, &account, chosen))
+            .await
+            .unwrap_or_default()
+    })
+}
+
+/// See [`read_start_mode`]. It blocks.
+fn start_mode(launch: chat::Launch, account: &AccountId, chosen: Option<String>) -> Option<String> {
+    let provider = launch.provider;
+    let device = crate::device::is_remote();
+    let Some(chosen) = chosen else {
+        return own_start_mode(launch, account, device);
+    };
+    if device {
+        use cagents_conversation_history::remote::remembered_draft_permission;
+        return remembered_draft_permission(launch, chosen, true)
+            .inspect_err(|error| tracing::warn!(%error, "a device's policy could not be read"))
+            .ok()?
+            .mode;
+    }
+    resolve_local_draft_permission(&launch.recipe, provider, &chosen).mode
+}
+
+/// What the agent's own settings start it in, where that can be told.
+fn own_start_mode(launch: chat::Launch, account: &AccountId, device: bool) -> Option<String> {
+    let provider = launch.provider;
+    if device && provider == Provider::Antigravity {
+        use crate::device_service::{Operation, request};
+        let reply = request(Operation::AccountsRead).ok()?;
+        return Some(device_antigravity_draft_mode(account, reply).into());
+    }
+    // A chat's preview takes Claude Code to ask where something else chooses,
+    // and is corrected once the chat has started. Nothing corrects this.
+    if provider == Provider::Claude
+        && !device
+        && chat::claude_mode_is_chosen_elsewhere(&launch.recipe)
+    {
+        return None;
+    }
+    launch_permission_mode(launch, true)
+        // A device doesn't say which of the two it was.
+        .filter(|mode| !(device && provider == Provider::Claude && mode == "manual"))
+}
+
 /// The recipe last considered for a preview, including a resolved absence.
 #[derive(Default)]
 pub(super) struct DraftPermissionPreview {

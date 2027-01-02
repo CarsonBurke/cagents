@@ -184,6 +184,7 @@ pub(super) use pull_request_labels::label_inputs_revision;
 mod test_helpers;
 use configured_model::ConfiguredModel;
 pub use draft_permissions::DraftPermissionReading;
+pub(in crate::app) use draft_permissions::read_start_mode;
 use draft_permissions::*;
 #[cfg(test)]
 pub(super) use kept_draft::tests as kept_draft_tests;

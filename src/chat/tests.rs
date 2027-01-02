@@ -1384,6 +1384,39 @@ fn claude_default_permissions_use_the_launch_home_and_account_settings_layer() {
     assert_eq!(claude_configured_default_mode(&recipe), None);
 }
 
+/// Claude Code reads these itself, so what the account says of its mode may not
+/// be what a conversation there has.
+#[test]
+fn a_project_or_the_environment_may_choose_claudes_mode() {
+    let directory = tempfile::tempdir().unwrap();
+    let account = directory.path().join("account");
+    let project = directory.path().join("project");
+    let settings = project.join(".claude/settings.json");
+    for path in [&account, &project.join(".claude")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let yolo = r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#;
+    std::fs::write(account.join("settings.json"), yolo).unwrap();
+    let mut recipe = LaunchRecipe {
+        unset_environment: ["HOME".into(), "CLAUDE_CODE_PERMISSION_MODE".into()].into(),
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: project,
+        environment: [("CLAUDE_CONFIG_DIR".into(), account.display().to_string())].into(),
+    };
+    assert!(!claude_mode_is_chosen_elsewhere(&recipe));
+    std::fs::write(&settings, r#"{"permissions":{"allow":[]}}"#).unwrap();
+    assert!(!claude_mode_is_chosen_elsewhere(&recipe));
+    for chosen in [yolo, "malformed"] {
+        std::fs::write(&settings, chosen).unwrap();
+        assert!(claude_mode_is_chosen_elsewhere(&recipe), "{chosen}");
+    }
+    std::fs::remove_file(&settings).unwrap();
+    recipe.unset_environment = ["HOME".into()].into();
+    (recipe.environment).insert("CLAUDE_CODE_PERMISSION_MODE".into(), "auto".into());
+    assert!(claude_mode_is_chosen_elsewhere(&recipe));
+}
+
 /// cagents pins the system choice only on a managed account's native
 /// conversation; the account's terminal reads its own home's settings.
 #[test]

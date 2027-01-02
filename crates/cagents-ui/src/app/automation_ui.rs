@@ -946,6 +946,27 @@ impl Cagents {
         Task::batch(reads)
     }
 
+    /// Reads what the agent of the open bot, or of the form of one, may do
+    /// where that depends on the files of the computer it runs on, at the end of
+    /// an update that may have opened it or changed it.
+    pub(super) fn sync_bot_permissions(&mut self) -> Task<Message> {
+        if !self.automations_visible() && self.focused_bot_id().is_none() {
+            return Task::none();
+        }
+        let Some(of) = self.automation_ui.start_to_read() else {
+            return Task::none();
+        };
+        let account = of
+            .account
+            .as_ref()
+            .and_then(|id| self.known_account(id))
+            .unwrap_or_else(|| self.default_account_for_directory(of.provider, &of.directory));
+        super::chat_ui::read_start_mode(of.provider, &account, &of.directory, of.chosen.clone())
+            .map(move |mode| {
+                cosmic::Action::App(Message::AutomationUi(Action::StartsIn(of.clone(), mode)))
+            })
+    }
+
     /// Everything a draft about to open copies its choices from.
     pub(super) fn refresh_automation_choices(&mut self) {
         let mut targets = Vec::new();
@@ -991,6 +1012,16 @@ impl Cagents {
             targets,
             self.automation_account_choices(),
             self.automation_models(),
+        );
+        let defaults = self.new_chat_defaults();
+        self.automation_ui.set_new_chat_permissions(
+            crate::agent::Provider::ALL
+                .into_iter()
+                .filter_map(|provider| {
+                    let mode = defaults.chosen_permission_mode(provider)?;
+                    Some((provider, mode.to_owned()))
+                })
+                .collect(),
         );
     }
 
