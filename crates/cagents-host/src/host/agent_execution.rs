@@ -55,9 +55,9 @@ pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
-pub(super) use kept_chat::{is_at_work, note_answer};
 #[cfg(target_os = "linux")]
-pub(super) use kept_chat::{note_use, runs_with_now};
+pub(super) use kept_chat::runs_with_now;
+pub(super) use kept_chat::{is_at_work, note_answer, note_use};
 pub(super) use observations::{flush_observations, note_provider_ended, observed};
 pub(super) mod prompt_cache;
 mod resume;
@@ -1200,6 +1200,10 @@ fn accept_with_acknowledgment(
         };
         if previous.is_none() {
             // Refuse before handing pending messages to the provider.
+            // `validate_agent_follow_up` requires `agent.origin == origin`, and
+            // `execution_origin` only yields `Origin::User` or `Origin::Child`,
+            // so neither the CLI nor another agent can reach an automation's
+            // kept chat via `Destination::Existing` follow-ups.
             store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
         }
         (previous, acknowledge_interrupted)
