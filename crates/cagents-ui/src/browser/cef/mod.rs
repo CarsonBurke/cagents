@@ -387,8 +387,8 @@ struct Card {
     /// When the person last typed or pasted into the document it shows, which
     /// would lose that if it hibernated.
     typed: Option<Instant>,
-    /// Whether the person clicked, touched or pressed a key in the document it
-    /// shows, which may hold what they did there.
+    /// Whether the document it shows may hold something the person did: they
+    /// clicked, touched or pressed a key in it, or it answered a form.
     used: bool,
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
@@ -1465,6 +1465,7 @@ impl Client {
             Command::Import(request) => self.import(index, request),
             Command::CancelImport => self.watch_import(),
             Command::ImportOffered => {
+                self.offer = None;
                 if let Some(host) = &mut self.host {
                     host.send(Request::ImportOffered);
                 }
@@ -2522,6 +2523,7 @@ impl Client {
             Event::Document {
                 arrival,
                 unverified,
+                posted,
                 ..
             } => {
                 let arrival = match arrival {
@@ -2531,7 +2533,9 @@ impl Client {
                     wire::Arrival::Other => DocumentArrival::Other,
                 };
                 card.typed = None;
-                card.used = false;
+                // What a form was answered with is what they did in the page
+                // before.
+                card.used = posted;
                 card.with_history(|history, restore| history.document_started(restore));
                 card.events.semantic(BrowserEvent::DocumentStarted {
                     arrival,
@@ -3611,6 +3615,7 @@ mod tests {
                 pane: Self::PANE,
                 arrival: wire::Arrival::Other,
                 unverified: false,
+                posted: false,
             }
         }
 
@@ -4513,6 +4518,7 @@ mod tests {
                 pane,
                 arrival: wire::Arrival::Other,
                 unverified: false,
+                posted: false,
             },
             Vec::new(),
         );
@@ -4578,20 +4584,22 @@ mod tests {
             assert_eq!(left.iter().count(), usize::from(expected));
             assert_eq!(client.cards[0].pane.is_some(), expected);
 
-            // Another document has nothing of theirs in it.
-            if expected {
+            // What answers a form they sent is theirs too. Any other document
+            // has nothing of theirs in it.
+            for posted in [true, false].into_iter().filter(|_| expected) {
                 client.host_event(
                     Event::Document {
                         pane: PaneId(1),
                         arrival: wire::Arrival::Other,
                         unverified: false,
+                        posted,
                     },
                     Vec::new(),
                 );
                 let (kept, left) = crossbeam_channel::unbounded();
                 client.command(0, Command::OpenAnew { kept });
-                assert_eq!(left.iter().count(), 0);
-                assert_eq!(client.cards[0].pane, None);
+                assert_eq!(left.iter().count(), usize::from(posted));
+                assert_eq!(client.cards[0].pane.is_some(), posted);
             }
         }
     }

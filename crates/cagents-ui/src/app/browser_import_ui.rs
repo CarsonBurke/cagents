@@ -195,6 +195,12 @@ mod tests {
             Phase::Finished(Outcome::failed(IMPORT_FAILED, "Gone").of_choice());
         ends(&app, "dialog.browser-import.import");
         assert!(present(&app, choose) && !present(&app, scan));
+        app.browser_import.phase = Phase::Finished(Outcome {
+            again: false,
+            ..Outcome::failed(IMPORT_FAILED, "Gone").of_choice()
+        });
+        ends(&app, cancel);
+        assert!(present(&app, choose) && !present(&app, scan));
         app.browser_import.phase = Phase::Scanning;
         app.browser_import.confirm_cancel = true;
         ends(&app, "dialog.browser-import.stop");
@@ -667,9 +673,25 @@ mod tests {
         drop(app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(2)]))));
         assert_eq!(app.browser_import.found[0].selected, chosen);
 
-        // Given up, the choice goes.
+        // Once imported, the engine stays long enough for the browser to ask
+        // it about the desktop's GPU, and the choice goes with the dialog.
+        drop(app.update_browser_import(Action::Import));
+        extracted(&mut app);
+        app.browser_import.offer = Some(crate::browser::ImportOffer::New);
+        let generation = app.browser_import.generation;
+        let report = crate::browser::ImportReport {
+            cookies: 1,
+            sites: 1,
+            ..Default::default()
+        };
+        drop(app.update_browser_import(Action::Finished(generation, Ok(report))));
+        assert!(app.browser_import.offer.is_none());
+        assert!(app.browser_import.browser.is_some());
         drop(app.update_browser_import(Action::Cancel));
         assert!(app.browser_import.found.is_empty());
+        assert!(app.browser_import.browser.is_some());
+        drop(app.update_browser_import(Action::LetGo));
+        assert!(app.browser_import.browser.is_none());
     }
 
     /// Only the person's own tabs on a site just imported load again, and the
@@ -864,6 +886,8 @@ pub enum Action {
     Finished(u64, Result<crate::browser::ImportReport, String>),
     /// How many open tabs of the imported sites were left as they are.
     Reopened(u64, usize),
+    /// The engine of an import that ended is no longer needed.
+    LetGo,
     /// Back to the sites chosen for an import that failed.
     Choose,
     Cancel,
@@ -973,7 +997,7 @@ impl Outcome {
     /// An import of the chosen sites, which ended as this one says.
     fn of_choice(self) -> Self {
         Self {
-            chosen: !self.imported && self.again,
+            chosen: !self.imported,
             ..self
         }
     }
@@ -1134,10 +1158,11 @@ fn summary(report: Summary) -> Outcome {
 /// What `kept` open tabs, left as they are, need from the person.
 fn kept_tabs(kept: usize) -> String {
     if kept == 1 {
-        "1 open tab you were using wasn't reloaded. Reload it to use these logins.".to_owned()
+        "1 open tab wasn't reloaded, so nothing in it was lost. Reload it to use these logins."
+            .to_owned()
     } else {
         format!(
-            "{kept} open tabs you were using weren't reloaded. Reload them to use these logins."
+            "{kept} open tabs weren't reloaded, so nothing in them was lost. Reload them to use these logins."
         )
     }
 }
@@ -1152,6 +1177,12 @@ fn in_site(host: &str, site: &str) -> bool {
 /// How long an import waits before it looks again for an engine that is still
 /// starting.
 const ENGINE_WAIT: Duration = Duration::from_millis(200);
+
+/// How long an import's engine stays once it ended. An import that started the
+/// browser can be over before the browser has found out, within eight seconds,
+/// whether this desktop takes the frames the GPU draws. With no engine left to
+/// ask, it would draw every later page in software.
+const ENGINE_HELD: Duration = Duration::from_secs(10);
 
 /// The sites of every browser profile on this computer, telling `reading` of
 /// each profile, from 1, and how many there are, before it is read.
@@ -1507,21 +1538,25 @@ impl Cagents {
                     cancel: self.browser_import.cancel.clone(),
                     result: sender,
                 };
-                let browser = match BrowserHandle::spawn(
-                    BrowserRestoreState {
-                        url: Url::parse("about:blank").unwrap(),
-                        history: Vec::new(),
-                        history_index: 0,
-                        scroll_x: 0.0,
-                        scroll_y: 0.0,
-                        scale_factor: 1.0,
-                        viewport: PhysicalViewport::new(1280, 800),
-                    },
-                    None,
-                    None,
-                    false,
-                    Some(factory),
-                ) {
+                // One still held from the last import serves this one too.
+                let engine = self.browser_import.browser.take().map(Ok);
+                let browser = match engine.unwrap_or_else(|| {
+                    BrowserHandle::spawn(
+                        BrowserRestoreState {
+                            url: Url::parse("about:blank").unwrap(),
+                            history: Vec::new(),
+                            history_index: 0,
+                            scroll_x: 0.0,
+                            scroll_y: 0.0,
+                            scale_factor: 1.0,
+                            viewport: PhysicalViewport::new(1280, 800),
+                        },
+                        None,
+                        None,
+                        false,
+                        Some(factory),
+                    )
+                }) {
                     Ok(browser) => browser,
                     Err(error) => {
                         self.end_browser_import(
@@ -1561,8 +1596,20 @@ impl Cagents {
             Action::Finished(generation, result)
                 if generation == self.browser_import.generation =>
             {
-                self.acknowledge_browser_import_offer();
                 self.browser_import.confirm_cancel = false;
+                match &self.browser_import.browser {
+                    // Whoever imported has no use for the offer the engine
+                    // may still bring, or that one waits to be shown.
+                    Some(browser) if result.is_ok() => {
+                        self.browser_import.offer = None;
+                        let _ = browser.import_offered();
+                    }
+                    _ => self.acknowledge_browser_import_offer(),
+                }
+                let engine = result
+                    .is_ok()
+                    .then(|| self.browser_import.browser.take())
+                    .flatten();
                 let outcome = match result {
                     Ok(report) => summary(Summary {
                         cancelled: report.cancelled,
@@ -1581,15 +1628,35 @@ impl Cagents {
                 };
                 let imported = outcome.imported;
                 self.end_browser_import(outcome.of_choice());
-                if imported {
-                    return self.open_imported_tabs_anew(generation);
-                }
+                let held = engine.is_some();
+                self.browser_import.browser = engine;
+                return Task::batch([
+                    if imported {
+                        self.open_imported_tabs_anew(generation)
+                    } else {
+                        Task::none()
+                    },
+                    if held {
+                        cosmic::task::future(async {
+                            tokio::time::sleep(ENGINE_HELD).await;
+                            message(Action::LetGo)
+                        })
+                    } else {
+                        Task::none()
+                    },
+                ]);
             }
             Action::Reopened(generation, kept)
                 if generation == self.browser_import.generation && kept > 0 =>
             {
                 if let Phase::Finished(outcome) = &mut self.browser_import.phase {
                     outcome.details.push(kept_tabs(kept));
+                }
+            }
+            // An import running now lets it go itself.
+            Action::LetGo if !self.browser_import.busy() => {
+                if let Some(browser) = self.browser_import.browser.take() {
+                    self.begin_browser_teardown(browser);
                 }
             }
             Action::Choose if self.browser_import.chosen() => {
@@ -1602,10 +1669,10 @@ impl Cagents {
                     self.browser_import.confirm_cancel =
                         !self.browser_import.cancel.load(Ordering::Relaxed);
                 } else {
-                    // Opened again after one that failed, it offers the
-                    // same choice.
-                    let failed = matches!(&self.browser_import.phase, Phase::Finished(outcome) if !outcome.imported);
-                    if !failed {
+                    // Opened again before anything was imported, it offers
+                    // the same choice.
+                    if matches!(&self.browser_import.phase, Phase::Finished(outcome) if outcome.imported)
+                    {
                         self.browser_import.found.clear();
                     }
                     self.browser_import.phase = Phase::Closed;
@@ -1977,15 +2044,28 @@ impl Cagents {
                             360.0,
                         ));
                     }
-                    if outcome.chosen {
-                        dialog_ui::confirmation_actions_beside(
-                            Some(
-                                button::quiet("Change sites")
-                                    .outdent()
-                                    .id(widget::Id::new("dialog.browser-import.choose"))
-                                    .on_press(message(Action::Choose))
+                    let change =
+                        |button: button::Button<'static, Message>| -> Element<'static, Message> {
+                            button
+                                .id(widget::Id::new("dialog.browser-import.choose"))
+                                .on_press(message(Action::Choose))
+                                .into()
+                        };
+                    if outcome.chosen && !outcome.again {
+                        // The same sites would fail the same way.
+                        dialog_ui::closing_actions(
+                            None,
+                            [
+                                change(button::secondary("Change sites")),
+                                button::primary("Close")
+                                    .id(widget::Id::new("dialog.browser-import.cancel"))
+                                    .on_press(message(Action::Cancel))
                                     .into(),
-                            ),
+                            ],
+                        )
+                    } else if outcome.chosen {
+                        dialog_ui::confirmation_actions_beside(
+                            Some(change(button::quiet("Change sites").outdent())),
                             back("Close", Action::Cancel),
                             button::primary("Try again")
                                 .id(widget::Id::new("dialog.browser-import.import"))
