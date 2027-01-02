@@ -6,6 +6,7 @@ use super::{
 };
 use cagents::{
     account::info::Report as Accounts,
+    agent::Provider,
     control::grammar::UsageArgs,
     usage::{
         Account, Breakdown, Conversation, Figures, Group, Missing, MissingReason, Query, Report,
@@ -44,20 +45,53 @@ pub(super) fn execute(arguments: UsageArgs) -> Result<CommandOutput, AppError> {
             data: json_data(report, &query, arguments.limit)?,
         });
     }
-    // Only the names come from it, and the report reads without them.
+    // Only the names come from these, and the report reads without them.
     let accounts = accounts::usage_names(&mut client).ok();
+    let models = models::fetch_report(&mut client, effective_authority(), None, None, false)
+        .ok()
+        .flatten();
+    let models = ModelNames::of(models);
     Ok(CommandOutput {
         command: "usage",
         human: text(
             &report,
             &query,
             accounts.as_ref(),
+            &models,
             arguments.limit,
             cagents::chat::now_ms().unwrap_or_default(),
             budget::line_width(),
         ),
         data: Value::Null,
     })
+}
+
+/// What models are called, as the app's model picker calls them.
+#[derive(Default)]
+struct ModelNames(Vec<(Provider, Vec<cagents::model_catalog::ModelEntry>)>);
+
+impl ModelNames {
+    fn of(catalog: Option<cagents::model_catalog::Report>) -> Self {
+        Self(
+            catalog
+                .into_iter()
+                .flat_map(|catalog| catalog.providers)
+                .map(|listed| (listed.provider, listed.models))
+                .collect(),
+        )
+    }
+
+    /// What the model `id` of `provider`, or of any where that isn't known, is
+    /// called. One no longer listed is named after its ID.
+    fn name(&self, provider: Option<Provider>, id: &str) -> String {
+        self.0
+            .iter()
+            .filter(|(listed, _)| provider.is_none_or(|provider| provider == *listed))
+            .flat_map(|(_, models)| models)
+            .find(|model| model.id == id)
+            .and_then(|model| format::shown(&model.label))
+            .unwrap_or_else(|| visible(&model_name(id)))
+    }
 }
 
 fn json_data(mut report: Report, query: &Query, limit: Option<usize>) -> Result<Value, AppError> {
@@ -84,6 +118,7 @@ fn text(
     report: &Report,
     query: &Query,
     accounts: Option<&Accounts>,
+    models: &ModelNames,
     limit: Option<usize>,
     now: u64,
     width: usize,
@@ -103,7 +138,7 @@ fn text(
     let omitted = omitted_groups(&report.groups[groups.len()..]);
     let mut rows: Vec<[String; 8]> = groups
         .iter()
-        .map(|group| row(group_name(group, query.by), &group.figures))
+        .map(|group| row(group_name(group, query.by, models), &group.figures))
         .collect();
     if report.groups.len() > 1 {
         rows.push(row("Total".into(), &report.total));
@@ -131,7 +166,7 @@ fn text(
         };
         sections.extend(budget::more(omitted, what, "--limit 0 shows them all"));
     }
-    if let Some(chats) = conversations_section(report, limit, width) {
+    if let Some(chats) = conversations_section(report, models, limit, width) {
         sections.push(chats);
     }
     if !report.accounts.is_empty() {
@@ -142,7 +177,13 @@ fn text(
                 let (used, by) = account
                     .week
                     .as_ref()
-                    .map(|week| (week_used(week, now), week_split(&week.split)))
+                    .map(|week| {
+                        let named = |name: &str| match query.by {
+                            Breakdown::Model => models.name(Some(account.provider), name),
+                            Breakdown::Project => visible(name),
+                        };
+                        (week_used(week, now), week_split(&week.split, named))
+                    })
                     .unwrap_or_default();
                 let mut name = account_name(account, accounts);
                 if selected_account.is_some_and(|selected| is_selected_account(account, selected)) {
@@ -151,7 +192,7 @@ fn text(
                 [
                     account.provider.executable().to_owned(),
                     name,
-                    percent(account.figures.share),
+                    share(&account.figures),
                     used,
                     by,
                 ]
@@ -170,7 +211,7 @@ fn text(
             sections.push(table);
         }
     }
-    let notes = notes(report, at_ms, now);
+    let notes = notes(report, models, at_ms, now);
     if !notes.is_empty() {
         sections.push(notes.join("\n"));
     }
@@ -257,7 +298,12 @@ fn selected_account_label(selected: &str, report: &Report, accounts: Option<&Acc
     }
 }
 
-fn conversations_section(report: &Report, limit: Option<usize>, width: usize) -> Option<String> {
+fn conversations_section(
+    report: &Report,
+    models: &ModelNames,
+    limit: Option<usize>,
+    width: usize,
+) -> Option<String> {
     if report.conversations.is_empty() {
         return None;
     }
@@ -270,7 +316,7 @@ fn conversations_section(report: &Report, limit: Option<usize>, width: usize) ->
     let omitted = report.conversations.len() - shown;
     let rows: Vec<[String; 8]> = report.conversations[..shown]
         .iter()
-        .map(conversation_row)
+        .map(|conversation| conversation_row(conversation, models))
         .collect();
     let table = budget::fitted_table(
         [
@@ -316,7 +362,7 @@ fn conversations_section(report: &Report, limit: Option<usize>, width: usize) ->
     Some(section)
 }
 
-fn conversation_row(conversation: &Conversation) -> [String; 8] {
+fn conversation_row(conversation: &Conversation, models: &ModelNames) -> [String; 8] {
     let project = format::shown(&conversation.project).unwrap_or_else(|| "(not known)".into());
     let worktree = conversation
         .worktree
@@ -327,8 +373,8 @@ fn conversation_row(conversation: &Conversation) -> [String; 8] {
         conversation_name(conversation),
         project,
         worktree,
-        conversation_models(&conversation.models),
-        percent(conversation.figures.share),
+        conversation_models(conversation, models),
+        share(&conversation.figures),
         short(conversation.figures.tokens.total()),
         reported_cost(&conversation.figures),
         estimated_cost(&conversation.figures),
@@ -358,10 +404,12 @@ fn conversation_name(conversation: &Conversation) -> String {
     }
 }
 
-fn conversation_models(models: &[String]) -> String {
-    let mut shown = models
+fn conversation_models(conversation: &Conversation, names: &ModelNames) -> String {
+    let mut shown = conversation
+        .models
         .iter()
-        .filter_map(|model| format::shown(&model_name(model)));
+        .filter(|model| format::shown(model).is_some())
+        .map(|model| names.name(Some(conversation.provider), model));
     let Some(first) = shown.next() else {
         return String::new();
     };
@@ -373,7 +421,7 @@ fn conversation_models(models: &[String]) -> String {
     }
 }
 
-fn group_name(group: &Group, by: Breakdown) -> String {
+fn group_name(group: &Group, by: Breakdown, models: &ModelNames) -> String {
     if group.others > 0 {
         let what = match (by, group.others == 1) {
             (Breakdown::Project, true) => "project",
@@ -384,6 +432,8 @@ fn group_name(group: &Group, by: Breakdown) -> String {
         format!("{} smaller {what}", group.others)
     } else if group.name.is_empty() {
         "(not known)".into()
+    } else if by == Breakdown::Model {
+        models.name(group.provider, &group.name)
     } else {
         visible(&group.name)
     }
@@ -404,6 +454,19 @@ fn estimated_cost(figures: &Figures) -> String {
     }
 }
 
+/// The part of everything used, which nothing tells of use without a price.
+fn share(figures: &Figures) -> String {
+    if figures.share > 0.0 {
+        percent(figures.share)
+    } else if figures.unpriced_tokens > 0 {
+        "unknown".into()
+    } else if figures.tokens.total() > 0 {
+        "<1%".into()
+    } else {
+        percent(0.0)
+    }
+}
+
 fn row(name: String, figures: &Figures) -> [String; 8] {
     let count = |count: u64| {
         if count > 0 {
@@ -414,7 +477,7 @@ fn row(name: String, figures: &Figures) -> [String; 8] {
     };
     [
         name,
-        percent(figures.share),
+        share(figures),
         count(figures.conversations),
         count(figures.helpers),
         count(figures.responses),
@@ -467,15 +530,19 @@ fn week_used(week: &Week, now: u64) -> String {
     format!("{} used{resets}", percent(week.used))
 }
 
-fn week_split(split: &Split) -> String {
+fn week_split(split: &Split, named: impl Fn(&str) -> String) -> String {
     match split {
         Split::Explained { groups, elsewhere } => {
             let mut parts: Vec<String> = groups
                 .iter()
                 .take(NAMED)
                 .map(|(name, part)| {
-                    let name = if name.is_empty() { "(not known)" } else { name };
-                    format!("{} {}", clip(&visible(name), 30), percent(*part))
+                    let name = if name.is_empty() {
+                        "(not known)".into()
+                    } else {
+                        named(name)
+                    };
+                    format!("{} {}", clip(&name, 30), percent(*part))
                 })
                 .collect();
             let rest: f64 = groups.iter().skip(NAMED).map(|(_, part)| part).sum();
@@ -493,7 +560,7 @@ fn week_split(split: &Split) -> String {
 }
 
 /// What the figures leave out, and how to read them.
-fn notes(report: &Report, at_ms: i64, now: u64) -> Vec<String> {
+fn notes(report: &Report, models: &ModelNames, at_ms: i64, now: u64) -> Vec<String> {
     let mut notes = Vec::new();
     let coverage = &report.coverage;
     if coverage.left > 0 {
@@ -520,7 +587,7 @@ fn notes(report: &Report, at_ms: i64, now: u64) -> Vec<String> {
             report
                 .unpriced
                 .iter()
-                .map(|model| visible(model))
+                .map(|model| models.name(None, model))
                 .collect::<Vec<_>>()
                 .join(", "),
             short(report.total.unpriced_tokens)
@@ -577,7 +644,7 @@ fn date(at_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cagents::{agent::Provider, usage::Coverage};
+    use cagents::usage::Coverage;
 
     const NOW: u64 = 1_796_119_200_000;
 
@@ -619,7 +686,91 @@ mod tests {
     }
 
     fn shown(report: &Report, limit: Option<usize>) -> String {
-        text(report, &query(), None, limit, NOW, 120)
+        text(
+            report,
+            &query(),
+            None,
+            &ModelNames::default(),
+            limit,
+            NOW,
+            120,
+        )
+    }
+
+    fn listed(provider: Provider, models: &[(&str, &str)]) -> ModelNames {
+        let models = models
+            .iter()
+            .map(|(id, label)| cagents::model_catalog::ModelEntry {
+                id: (*id).into(),
+                label: (*label).into(),
+                reasoning: Vec::new(),
+                default: false,
+                accounts: Vec::new(),
+                available_accounts: 0,
+            })
+            .collect();
+        ModelNames(vec![(provider, models)])
+    }
+
+    #[test]
+    fn a_model_has_one_name_throughout() {
+        let names = listed(
+            Provider::Antigravity,
+            &[("gemini-4-neon", "Gemini Neon"), ("gemini-unnamed", " ")],
+        );
+        let mut report = report();
+        let unpriced = Figures {
+            share: 0.0,
+            estimated_microusd: None,
+            unpriced_tokens: 149_000_000,
+            tokens: cagents::usage::Tokens {
+                output: 149_000_000,
+                ..Default::default()
+            },
+            ..figures(0.0)
+        };
+        let group = |provider, name: &str, figures| Group {
+            name: name.into(),
+            provider: Some(provider),
+            figures,
+            ..Group::default()
+        };
+        report.groups = vec![
+            group(Provider::Claude, "claude-opus-5-6", figures(1.0)),
+            group(Provider::Antigravity, "gemini-4-neon", unpriced),
+            group(Provider::Antigravity, "gemini-unnamed", unpriced),
+        ];
+        report.unpriced = vec!["gemini-4-neon".into(), "gemini-unnamed".into()];
+        report.total.unpriced_tokens = 2 * unpriced.unpriced_tokens;
+        let query = Query {
+            by: Breakdown::Model,
+            ..query()
+        };
+        let shown = text(&report, &query, None, &names, None, NOW, 120);
+        assert!(!shown.contains("claude-opus-5-6"), "{shown}");
+        assert!(shown.contains("Opus 5.6 "), "{shown}");
+        // Its share isn't none: nothing tells it.
+        let neon = shown
+            .lines()
+            .find(|line| line.starts_with("Gemini Neon "))
+            .unwrap();
+        assert!(!neon.contains("0%") && neon.contains("unknown"), "{shown}");
+        assert!(
+            shown.contains("No price is known for Gemini Neon, gemini-unnamed, so"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn no_use_and_too_little_to_measure_are_told_apart() {
+        let mut figures = figures(0.0);
+        assert_eq!(share(&figures), "0%");
+        figures.tokens.output = 72_100;
+        assert_eq!(share(&figures), "<1%");
+        figures.unpriced_tokens = 12;
+        assert_eq!(share(&figures), "unknown");
+        figures.share = 0.25;
+        assert_eq!(share(&figures), "25%");
     }
 
     #[test]
@@ -803,7 +954,15 @@ mod tests {
             account: Some(work_id.into()),
             ..query()
         };
-        let shown = text(&report, &query, Some(&accounts), None, NOW, 120);
+        let shown = text(
+            &report,
+            &query,
+            Some(&accounts),
+            &ModelNames::default(),
+            None,
+            NOW,
+            120,
+        );
         let heading_line = shown.lines().next().unwrap();
         assert!(heading_line.contains(", on claude work"), "{shown}");
         assert!(
@@ -817,7 +976,15 @@ mod tests {
         // heading still names it and the unfiltered table stays clear.
         report.groups.clear();
         report.accounts.remove(0);
-        let empty = text(&report, &query, Some(&accounts), None, NOW, 120);
+        let empty = text(
+            &report,
+            &query,
+            Some(&accounts),
+            &ModelNames::default(),
+            None,
+            NOW,
+            120,
+        );
         assert!(
             empty.lines().next().unwrap().contains(", on claude work"),
             "{empty}"

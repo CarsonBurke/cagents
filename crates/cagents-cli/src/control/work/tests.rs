@@ -225,12 +225,20 @@ fn rows_name_every_fact_a_card_carries() {
         row(&item(), None, None, None, NOW)[9],
         "/repo/.worktrees/login"
     );
-    // A detached worktree is named by that path, in its own cell.
+    // A detached worktree is called by its folder, beside its path.
     let mut detached = item();
+    detached.branch = None;
     detached.key = ItemKey::Worktree("/repo/.worktrees/login".into());
     detached.pinned = false;
     let cells = row(&detached, None, None, Some(Path::new("/repo")), NOW);
-    assert_eq!([&cells[0], &cells[9]], ["(detached)", ".worktrees/login"]);
+    assert_eq!(
+        [&cells[0], &cells[9]],
+        ["login (detached)", ".worktrees/login"]
+    );
+    // The primary checkout's folder is only the project's name.
+    detached.worktree.as_mut().unwrap().primary = true;
+    let cells = row(&detached, None, None, Some(Path::new("/repo")), NOW);
+    assert_eq!(cells[0], "(detached)");
 }
 
 #[test]
