@@ -2414,11 +2414,10 @@ impl Cagents {
                 send,
             );
         } else if let Some(mode) = send {
-            let modes = runtime.submit_modes();
-            if let Some(mode) = modes
-                .contains(&mode)
+            if let Some(mode) = runtime
+                .can_submit(mode)
                 .then_some(mode)
-                .or_else(|| modes.first().copied())
+                .or_else(|| runtime.submit_modes().first().copied())
             {
                 tasks.push(self.handle_chat_ui(Action::Submit(target, mode)));
             }

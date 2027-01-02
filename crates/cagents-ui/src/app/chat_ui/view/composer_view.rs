@@ -146,6 +146,12 @@ impl Runtime {
         }
     }
 
+    /// Whether a message can be sent as `mode`: one of those offered, or
+    /// queued by the keyboard while the agent takes the queue at once.
+    pub(in crate::app::chat_ui) fn can_submit(&self, mode: PromptMode) -> bool {
+        self.submit_modes().contains(&mode) || mode == PromptMode::Queue && self.queue_goes_now()
+    }
+
     /// Whether the agent takes even what is queued for when it's done: it has
     /// said all it will until the commands it left running end.
     pub(super) fn queue_goes_now(&self) -> bool {

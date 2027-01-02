@@ -15179,6 +15179,10 @@ fn an_agent_waiting_on_background_work_is_sent_to_one_way() {
     );
     Arc::make_mut(&mut runtime.snapshot).detail = chat::WAITING_ON_BACKGROUND_WORK.into();
     assert_eq!(runtime.submit_modes(), [PromptMode::Steer]);
+    assert!(
+        runtime.can_submit(PromptMode::Queue),
+        "the keyboard still queues"
+    );
     runtime.resend = Some(PromptMode::Queue);
     assert_eq!(runtime.submit_modes(), [PromptMode::Steer]);
     // A permission mode chosen meanwhile begins with the next turn, which a
