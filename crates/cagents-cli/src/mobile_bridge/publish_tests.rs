@@ -1201,6 +1201,27 @@ fn a_fork_is_named_by_its_owner() {
 }
 
 #[test]
+fn a_host_that_ssh_leads_to_github_is_github() {
+    let mut desk = Desk::on_github();
+    for address in [
+        "git@github-work:acme/shop.git",
+        "ssh://git@ssh.github.com:443/acme/shop.git",
+    ] {
+        desk.origin(address);
+        let next = desk.next();
+        assert_eq!(next.blocked, None, "{address}");
+        let offer = next.pull_request.unwrap();
+        assert_eq!(offer.repository, "github.com/acme/shop");
+        assert_eq!(offer.head, "feature");
+    }
+
+    // Beside a remote that says it is on GitHub, the other may be a mirror.
+    let github = "https://github.com/acme/shop.git";
+    git(desk.root(), &["remote", "add", "github", github]);
+    assert!(desk.next().blocked.unwrap().contains("github.com can't"));
+}
+
+#[test]
 fn a_remotes_credentials_are_not_shown() {
     for (url, shown) in [
         (
