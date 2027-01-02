@@ -1196,8 +1196,8 @@ impl rule::Catalog for Theme {
 
 #[derive(Default, Clone, Copy)]
 pub enum Scrollable {
-    #[default]
     Permanent,
+    #[default]
     Minimal,
 }
 

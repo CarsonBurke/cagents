@@ -171,50 +171,166 @@ fn files<'a>(paths: &'a [String], query: &str) -> Vec<Candidate<'a>> {
 
 /// The best matching paths, in the order shown by the completion list.
 pub fn file_matches(paths: &[String], query: &str) -> Vec<usize> {
+    const LIMIT: usize = 100;
     #[cfg(any(test, feature = "test-support"))]
     FILE_MATCHES.with(|count| count.set(count.get() + 1));
+
+    struct Ranked<'a> {
+        gaps: usize,
+        index: usize,
+        path: &'a str,
+    }
+    impl PartialEq for Ranked<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other) == std::cmp::Ordering::Equal
+        }
+    }
+    impl Eq for Ranked<'_> {}
+    impl PartialOrd for Ranked<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Ranked<'_> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.gaps
+                .cmp(&other.gaps)
+                .then_with(|| self.path.len().cmp(&other.path.len()))
+                .then_with(|| self.path.cmp(other.path))
+                .then_with(|| self.index.cmp(&other.index))
+        }
+    }
+
+    let mut top = std::collections::BinaryHeap::<Ranked<'_>>::with_capacity(LIMIT);
+    if query.is_empty() {
+        for (index, path) in paths.iter().enumerate() {
+            let candidate = Ranked {
+                gaps: 0,
+                index,
+                path: path.as_str(),
+            };
+            if top.len() < LIMIT {
+                top.push(candidate);
+            } else if let Some(worst) = top.peek()
+                && candidate < *worst
+            {
+                top.pop();
+                top.push(candidate);
+            }
+        }
+        return top
+            .into_sorted_vec()
+            .into_iter()
+            .map(|entry| entry.index)
+            .collect();
+    }
+
     let query = query.to_lowercase();
-    let mut matches = paths
-        .iter()
-        .enumerate()
-        .filter_map(|(index, path)| {
-            let mut remaining = query.chars();
-            let mut next = remaining.next();
-            let mut gaps = 0usize;
-            if path.is_ascii() {
-                for byte in path.bytes() {
-                    if next == Some(char::from(byte.to_ascii_lowercase())) {
-                        next = remaining.next();
-                    } else if next.is_some() {
-                        gaps += 1;
-                    }
+    let query_ascii = query.is_ascii();
+    let query_bytes = query.as_bytes();
+
+    for (index, path) in paths.iter().enumerate() {
+        let max_gaps = if top.len() == LIMIT {
+            let worst = top.peek().expect("bounded top heap");
+            if worst.gaps == 0
+                && (path.len() > worst.path.len()
+                    || (path.len() == worst.path.len() && path.as_str() >= worst.path))
+            {
+                continue;
+            }
+            worst.gaps
+        } else {
+            usize::MAX
+        };
+        let gaps = if query_ascii {
+            match_ascii_query(path, query_bytes, max_gaps)
+        } else {
+            match_unicode_query(path, &query, max_gaps)
+        };
+        let Some(gaps) = gaps else {
+            continue;
+        };
+        let candidate = Ranked {
+            gaps,
+            index,
+            path: path.as_str(),
+        };
+        if top.len() < LIMIT {
+            top.push(candidate);
+        } else if let Some(worst) = top.peek()
+            && candidate < *worst
+        {
+            top.pop();
+            top.push(candidate);
+        }
+    }
+    top.into_sorted_vec()
+        .into_iter()
+        .map(|entry| entry.index)
+        .collect()
+}
+
+fn match_ascii_query(path: &str, query_bytes: &[u8], max_gaps: usize) -> Option<usize> {
+    let mut qi = 0usize;
+    let mut gaps = 0usize;
+    for (pos, &byte) in path.as_bytes().iter().enumerate() {
+        if byte < 0x80 {
+            if byte.to_ascii_lowercase() == query_bytes[qi] {
+                qi += 1;
+                if qi == query_bytes.len() {
+                    return Some(gaps);
                 }
             } else {
-                let lower = path.to_lowercase();
-                for character in lower.chars() {
-                    if next == Some(character) {
-                        next = remaining.next();
-                    } else if next.is_some() {
-                        gaps += 1;
+                gaps += 1;
+                if gaps > max_gaps {
+                    return None;
+                }
+            }
+        } else {
+            let lower = path[pos..].to_lowercase();
+            let mut target = char::from(query_bytes[qi]);
+            for character in lower.chars() {
+                if character == target {
+                    qi += 1;
+                    if qi == query_bytes.len() {
+                        return Some(gaps);
+                    }
+                    target = char::from(query_bytes[qi]);
+                } else {
+                    gaps += 1;
+                    if gaps > max_gaps {
+                        return None;
                     }
                 }
             }
-            next.is_none().then_some((gaps, index))
-        })
-        .collect::<Vec<_>>();
-    let cmp = |(a, index_a): &(usize, usize), (b, index_b): &(usize, usize)| {
-        let path_a = &paths[*index_a];
-        let path_b = &paths[*index_b];
-        a.cmp(b)
-            .then_with(|| path_a.len().cmp(&path_b.len()))
-            .then_with(|| path_a.cmp(path_b))
-    };
-    if matches.len() > 100 {
-        matches.select_nth_unstable_by(99, cmp);
-        matches.truncate(100);
+            return None;
+        }
     }
-    matches.sort_by(cmp);
-    matches.into_iter().map(|(_, index)| index).collect()
+    None
+}
+
+fn match_unicode_query(path: &str, query: &str, max_gaps: usize) -> Option<usize> {
+    if path.is_ascii() {
+        return None;
+    }
+    let lower = path.to_lowercase();
+    let mut remaining = query.chars();
+    let mut next = remaining.next();
+    let mut gaps = 0usize;
+    for character in lower.chars() {
+        if next == Some(character) {
+            next = remaining.next();
+            if next.is_none() {
+                return Some(gaps);
+            }
+        } else {
+            gaps += 1;
+            if gaps > max_gaps {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 pub fn file_candidates<'a>(paths: &'a [String], indices: &[usize]) -> Vec<Candidate<'a>> {
@@ -666,6 +782,34 @@ mod tests {
                 files(&paths, query),
                 reference_files(&paths, query),
                 "{query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_matches_empty_query_and_unicode_early_exit_match_reference() {
+        let mut paths: Vec<String> = (0..600)
+            .map(|i| format!("crates/module_{:03}/src/component_{:03}.rs", i % 37, i))
+            .collect();
+        paths.extend(
+            [
+                "a.rs",
+                "a.rs",
+                "z/short.rs",
+                "src/café/main.rs",
+                "docs/İstanbul/index.md",
+                "docs/ΟΣ/Kelvin\u{212A}.md",
+                "src/Straße/path_with_very_long_tail_after_match_0123456789.rs",
+            ]
+            .map(str::to_owned),
+        );
+        for query in [
+            "", "a", "s/c", "cafe", "café", "i", "k", "ος", "ss", "missing",
+        ] {
+            assert_eq!(
+                files(&paths, query),
+                reference_files(&paths, query),
+                "query={query:?}"
             );
         }
     }

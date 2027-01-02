@@ -136,6 +136,15 @@ pub(super) fn reads_history(command: &Command) -> bool {
     )
 }
 
+/// The ID under which `models` lists `model`, which a record names in full, or
+/// `model` where they don't.
+fn listed_as(models: &[chat::Model], model: String) -> String {
+    match chat::draft_model::listed(models, &model) {
+        Some(listed) => listed.id.clone(),
+        None => model,
+    }
+}
+
 impl Runtime {
     fn saved_reader(&self) -> Option<&Arc<ClientHandle>> {
         self.saved_view.as_ref().and_then(SavedView::handle)
@@ -213,6 +222,13 @@ impl Runtime {
             shown.plan_turn = read.plan_turn;
         }
         shown.session_id = read.session_id.or(shown.session_id);
+        if self.settings_unheard() {
+            shown.permission_mode = read.permission_mode;
+            shown.selected_model = read
+                .selected_model
+                .map(|model| listed_as(&shown.models, model));
+            shown.reasoning = read.reasoning;
+        }
         let shown = Arc::new(shown);
         self.saved_shown = Some((from, shown.clone()));
         shown
@@ -250,7 +266,7 @@ impl Runtime {
 
     /// Whether reading the saved conversation would show more than the page
     /// does.
-    fn wants_saved_view(&self) -> bool {
+    pub(super) fn wants_saved_view(&self) -> bool {
         let unread = match &self.saved_view {
             None => true,
             // The daemon it read from has gone.
@@ -368,6 +384,53 @@ impl Runtime {
         self.disconnected && self.handle().is_none()
     }
 
+    /// Whether no agent has told this window the chat's settings yet, so that
+    /// all there is to go by is what was saved of them.
+    pub(super) fn settings_unheard(&self) -> bool {
+        self.never_attached() && !self.is_draft() && self.session.launch.session_id.is_some()
+    }
+
+    /// Whether nothing tells which model this chat has.
+    pub(super) fn model_unheard(&self) -> bool {
+        self.settings_unheard() && self.chosen_model().id.is_none()
+    }
+
+    /// Whether nothing tells which effort this chat has, which goes for one
+    /// whose model was chosen here without it too.
+    pub(super) fn effort_unheard(&self) -> bool {
+        self.settings_unheard()
+            && self.snapshot.selected_model.is_none()
+            && !self.held_choices.names_effort()
+    }
+
+    /// Has a chat whose settings are [unheard](Self::settings_unheard) offer
+    /// what every chat of its provider does, with `models` as the provider
+    /// listed them last. One that is chosen waits for the next message, as in
+    /// any chat whose agent isn't there.
+    pub(super) fn offer_unheard_settings(&mut self, models: Option<&[chat::Model]>) {
+        let offered = self.snapshot.capabilities.model_selection;
+        if offered && models.is_none_or(|models| models == self.snapshot.models) {
+            return;
+        }
+        let provider = self.session.launch.provider;
+        let snapshot = Arc::make_mut(&mut self.snapshot);
+        if !offered {
+            let capabilities = &mut snapshot.capabilities;
+            capabilities.model_selection = true;
+            capabilities.reasoning_selection = true;
+            capabilities.permission_modes = draft_permission_modes(provider);
+            // The launch names the mode the chat began in, and it can have
+            // been given another since.
+            snapshot.permission_mode = None;
+        }
+        if let Some(models) = models {
+            snapshot.models = models.to_vec();
+            if let Some(model) = snapshot.selected_model.take() {
+                snapshot.selected_model = Some(listed_as(&snapshot.models, model));
+            }
+        }
+    }
+
     /// Whether this is a chat being connected for the first time here, with
     /// nothing on its page or under way that its saved conversation could get
     /// in the way of.
@@ -433,7 +496,13 @@ impl Cagents {
     pub(in crate::app) fn start_carries_message(&self, card: CardId) -> bool {
         let starts = match self.chat_ui.phases.get(&card) {
             Some(Phase::Starting(attempt)) => {
-                attempt.recovery.is_none() && attempt.shared_attachment.is_none()
+                // One that leaves a removed account behind takes along what
+                // waits. One for a single message holds only that.
+                attempt
+                    .recovery
+                    .as_ref()
+                    .is_none_or(|recovery| recovery.submit.is_none())
+                    && attempt.shared_attachment.is_none()
             }
             Some(Phase::SavingHistoryResume(_)) => true,
             _ => false,
@@ -470,6 +539,9 @@ impl Cagents {
     /// itself, under the start that does so. Off screen, one keeps waiting
     /// for its agent alone until it is shown.
     pub(in crate::app) fn show_restoring_pages(&mut self) -> Task<Message> {
+        if self.chat_ui.phases.is_empty() {
+            return Task::none();
+        }
         let restoring: Vec<_> = self
             .workspace
             .mounted_visibility()
@@ -537,6 +609,9 @@ impl Cagents {
     /// Begins to time each page on screen that waits for a start it didn't
     /// before.
     fn time_page_waits(&mut self) -> Task<Message> {
+        if self.chat_ui.phases.is_empty() {
+            return Task::none();
+        }
         let begun: Vec<_> = self
             .workspace
             .mounted_visibility()
@@ -810,6 +885,7 @@ impl Cagents {
     /// connected and has no page, or one that may lack what was said last.
     /// Off screen, one waits until it is shown.
     pub(in crate::app) fn open_saved_views(&mut self) -> Task<Message> {
+        self.offer_unheard_settings();
         let timed = self.time_page_waits();
         let wanted: Vec<_> = self
             .workspace
@@ -824,6 +900,9 @@ impl Cagents {
             })
             .map(|(card, _)| card)
             .collect();
+        if wanted.is_empty() {
+            return timed;
+        }
         Task::batch(
             std::iter::once(timed).chain(
                 wanted
@@ -831,6 +910,35 @@ impl Cagents {
                     .map(|card| self.open_saved_view(card, Duration::ZERO)),
             ),
         )
+    }
+
+    /// Has each chat on screen that no agent has told the settings of offer
+    /// them all the same.
+    fn offer_unheard_settings(&mut self) {
+        let unheard: Vec<_> = self
+            .workspace
+            .mounted_visibility()
+            .filter_map(|(card, _)| match self.cards.get(&card) {
+                Some(CardRuntime::Chat(runtime))
+                    if runtime.settings_unheard()
+                        && !runtime.snapshot.capabilities.model_selection =>
+                {
+                    let launch = &runtime.session.launch;
+                    Some((
+                        card,
+                        launch.provider,
+                        self.chat_account(launch.provider, &launch.recipe),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        for (card, provider, account) in unheard {
+            let catalog = self.account_ui.catalog_for(provider, account.as_ref());
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+                runtime.offer_unheard_settings(catalog.map(|catalog| &catalog.models[..]));
+            }
+        }
     }
 
     fn open_saved_view(&mut self, card: CardId, after: Duration) -> Task<Message> {
@@ -1228,6 +1336,363 @@ mod tests {
             assert!(!said.contains(REASON), "{said}");
             assert!(!said.contains("Finished with error"), "{said}");
         }
+    }
+
+    /// What the box's controls are called, in order.
+    fn controls(app: &Cagents, card: CardId) -> Vec<String> {
+        let mut element = app.chat_view(card);
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(900.0, 980.0);
+        crate::app::tests::accessible_nodes(&mut element, &renderer, size)
+            .iter()
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect()
+    }
+
+    /// The names that tell or ask for the model and the permissions.
+    fn settings(app: &Cagents, card: CardId) -> Vec<String> {
+        let mut told = controls(app, card);
+        told.retain(|name| name.starts_with("Choose "));
+        told
+    }
+
+    /// What `provider` lists, as an account's first chat reports it.
+    fn lists(app: &mut Cagents, provider: Provider, models: &[(&str, &str)]) {
+        let models = models
+            .iter()
+            .map(|(id, label)| chat::Model {
+                id: (*id).into(),
+                label: (*label).into(),
+                reasoning: vec!["low".into(), "high".into()],
+            })
+            .collect();
+        let report = Snapshot {
+            models,
+            ..Snapshot::default()
+        };
+        drop(app.observe_chat_catalog(provider, &report));
+    }
+
+    /// What was saved says which settings the next message goes on in, so the
+    /// box names them while no agent is there to ask.
+    #[test]
+    fn a_chat_that_was_never_reached_names_its_settings() {
+        for (provider, mode, recorded, effort, listed, told) in [
+            (
+                Provider::Codex,
+                "yolo",
+                "gpt-6.3-astra",
+                Some("high"),
+                ("gpt-6.3-astra", "GPT-6.3 Astra"),
+                [
+                    "Choose a model, now GPT-6.3 Astra",
+                    "Choose permissions, now YOLO",
+                ],
+            ),
+            (
+                Provider::Claude,
+                "acceptEdits",
+                "claude-sonnet-5-6",
+                None,
+                ("sonnet", "Sonnet 5.6"),
+                [
+                    "Choose a model, now Sonnet 5.6",
+                    "Choose permissions, now Auto-accept edits",
+                ],
+            ),
+        ] {
+            let (mut app, card, _) = unconnected(provider);
+            lists(&mut app, provider, &[listed, ("other", "Other")]);
+            let view = opening(&app, card);
+            let handle = saved(
+                &app,
+                card,
+                Snapshot {
+                    permission_mode: Some(mode.into()),
+                    selected_model: Some(recorded.into()),
+                    reasoning: effort.map(str::to_owned),
+                    ..page("The shed is tidy.")
+                },
+            );
+            answer(&mut app, view, Ok(handle));
+            preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+            let named = settings(&app, card);
+            for told in told {
+                assert!(
+                    named.iter().any(|name| name.starts_with(told)),
+                    "{told}: {named:?}"
+                );
+            }
+            let snapshot = &chat_runtime(&app, card).snapshot;
+            assert_eq!(snapshot.selected_model.as_deref(), Some(listed.0));
+            assert_eq!(snapshot.reasoning.as_deref(), effort);
+        }
+    }
+
+    /// Neither a page still to be read nor one that an earlier service reads,
+    /// which doesn't tell them, is given the mode the chat was begun in, or a
+    /// default, for its own.
+    #[test]
+    fn settings_that_nothing_tells_are_named_as_unknown() {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            let (mut app, card, target) = live_app_for(provider, Some(THREAD));
+            size(&mut app);
+            let recipe = &mut chat_runtime_mut(&mut app, card).session.launch.recipe;
+            recipe.arguments = match provider {
+                Provider::Claude => vec!["--permission-mode=bypassPermissions".into()],
+                Provider::Codex => vec!["--dangerously-bypass-approvals-and-sandbox".into()],
+                _ => Vec::new(),
+            };
+            let attempt = reopen(&mut app, card);
+            answer_start(&mut app, attempt, Err(chat::StartFailure::retry(REASON)));
+            let asks = |app: &Cagents, model: &[&str]| {
+                let named = settings(app, card);
+                let permissions = named.iter().any(|name| name == "Choose permissions");
+                let offers = !draft_permission_modes(provider).is_empty();
+                assert_eq!(permissions, offers, "{provider:?}: {named:?}");
+                let models: Vec<_> = named
+                    .iter()
+                    .filter(|name| name.starts_with("Choose a model"))
+                    .collect();
+                assert_eq!(models, model, "{provider:?}");
+                assert!(!named.iter().any(|name| name.contains(", now ")));
+                let said = shown(app, card);
+                assert!(
+                    said.lines().any(|line| line == "Model"),
+                    "{provider:?}: {said}"
+                );
+            };
+            asks(&app, &[]);
+            if let Some(SavedView::Opening(view)) = chat_runtime(&app, card).saved_view {
+                let handle = saved(&app, card, page("The shed is tidy."));
+                answer(&mut app, view, Ok(handle));
+                preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+                asks(&app, &[]);
+            }
+            // The list an account's other chat brings is there to choose from.
+            lists(
+                &mut app,
+                provider,
+                &[("default", "Default"), ("one", "One")],
+            );
+            asks(&app, &["Choose a model"]);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.model_preference().is_none());
+            // An effort is set with its model, which would be the default here.
+            assert!(runtime.effort_model().is_none());
+            drop(app.handle_chat_ui(Action::Reasoning(target, "default".into(), None)));
+            assert_eq!(chat_runtime(&app, card).held_model(), None);
+        }
+    }
+
+    /// What is saved can be older than the chat's settings, so a choice that
+    /// agrees with it is set all the same, before the message goes.
+    #[test]
+    fn a_choice_made_before_the_agent_is_reached_is_set_first() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        lists(
+            &mut app,
+            Provider::Claude,
+            &[("one", "One"), ("two", "Two")],
+        );
+        let view = opening(&app, card);
+        let handle = saved(
+            &app,
+            card,
+            Snapshot {
+                permission_mode: Some("plan".into()),
+                selected_model: Some("one".into()),
+                ..page("The shed is tidy.")
+            },
+        );
+        answer(&mut app, view, Ok(handle));
+        drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into(), true)));
+        drop(app.handle_chat_ui(Action::Model(target, "two".into())));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.held_permission_mode(), Some("plan"));
+        assert_eq!(runtime.held_model(), Some(("two", None)));
+        assert!(
+            app.chat_ui.attempt(card).is_none(),
+            "choosing starts nothing"
+        );
+        let named = settings(&app, card);
+        for told in ["Choose a model, now Two", "Choose permissions, now Plan"] {
+            assert!(
+                named.iter().any(|name| name.starts_with(told)),
+                "{told}: {named:?}"
+            );
+        }
+
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let attempt = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        republish(&handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.permission_mode = Some("acceptEdits".into());
+            snapshot.selected_model = Some("one".into());
+            snapshot.models = vec![];
+            snapshot.capabilities.model_selection = true;
+            snapshot.capabilities.permission_modes = draft_permission_modes(Provider::Claude);
+        });
+        answer_start(&mut app, attempt, Ok(handle));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.connected());
+        assert_eq!(
+            runtime.held_choices.being_set(),
+            Some(&Command::SetPermissionMode {
+                mode: "plan".into()
+            })
+        );
+        assert_eq!(sent(&app, card), None, "it waits for the settings");
+    }
+
+    /// Choosing a model says nothing of the effort, so the chat keeps one that
+    /// this window learns of only once the agent is there.
+    #[test]
+    fn a_model_chosen_while_the_effort_is_unknown_leaves_that_as_it_is() {
+        for (chosen_effort, has, goes_with) in [
+            (None, "high", Some("high")),
+            // The model doesn't offer it.
+            (None, "max", None),
+            (Some(None), "high", None),
+            (Some(Some("low")), "high", Some("low")),
+        ] {
+            let (mut app, card, target) = unconnected(Provider::Claude);
+            lists(
+                &mut app,
+                Provider::Claude,
+                &[("one", "One"), ("two", "Two")],
+            );
+            let view = opening(&app, card);
+            let handle = saved(&app, card, page("The shed is tidy."));
+            answer(&mut app, view, Ok(handle));
+            // The second choice knows no more of the effort than the first.
+            for model in ["one", "two"] {
+                drop(app.handle_chat_ui(Action::Model(target, model.into())));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.held_model(), Some((model, None)));
+                assert!(runtime.effort_unheard());
+                assert!(runtime.model_preference().is_none());
+            }
+            if let Some(effort) = chosen_effort {
+                let effort = effort.map(str::to_owned);
+                drop(app.handle_chat_ui(Action::Reasoning(target, "two".into(), effort)));
+                assert!(!chat_runtime(&app, card).effort_unheard());
+            }
+
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            let attempt = chat_runtime_attempt(&app, card);
+            let models = chat_runtime(&app, card).snapshot.models.clone();
+            let handle = fixture_handle(&app, card, Some(THREAD));
+            republish(&handle, |snapshot| {
+                snapshot.ready = true;
+                snapshot.selected_model = Some("one".into());
+                snapshot.reasoning = Some(has.into());
+                snapshot.models = models;
+                snapshot.capabilities.model_selection = true;
+            });
+            answer_start(&mut app, attempt, Ok(handle));
+            assert_eq!(
+                chat_runtime(&app, card).held_choices.being_set(),
+                Some(&Command::SetModel {
+                    model: "two".into(),
+                    reasoning: goes_with.map(str::to_owned),
+                }),
+                "{chosen_effort:?} {has}"
+            );
+        }
+    }
+
+    /// What was saved of the chat can be wrong. Choosing one of its model and
+    /// effort doesn't set the other to that.
+    #[test]
+    fn a_choice_leaves_what_was_saved_of_the_other_setting_alone() {
+        enum Choice {
+            Model(String),
+            Effort(String),
+        }
+        let model = |model: &str| Choice::Model(model.to_owned());
+        let effort = |effort: &str| Choice::Effort(effort.to_owned());
+        for (choices, goes_on_with) in [
+            (vec![model("three")], ("three", "high")),
+            (vec![effort("medium")], ("two", "medium")),
+            // The model the chat has lacks that, so it is set for the one shown.
+            (vec![effort("low")], ("one", "low")),
+            (vec![model("three"), effort("medium")], ("three", "medium")),
+            (vec![effort("medium"), model("three")], ("three", "medium")),
+        ] {
+            let (mut app, card, target) = unconnected(Provider::Claude);
+            let models: Vec<_> = [
+                ("one", &["low", "medium"][..]),
+                ("two", &["medium", "high"]),
+                ("three", &["medium", "high"]),
+            ]
+            .map(|(id, efforts)| chat::Model {
+                id: id.into(),
+                label: id.into(),
+                reasoning: efforts.iter().map(|effort| (*effort).into()).collect(),
+            })
+            .into();
+            let report = Snapshot {
+                models: models.clone(),
+                ..Snapshot::default()
+            };
+            drop(app.observe_chat_catalog(Provider::Claude, &report));
+            let view = opening(&app, card);
+            let handle = saved(
+                &app,
+                card,
+                Snapshot {
+                    selected_model: Some("one".into()),
+                    reasoning: Some("low".into()),
+                    ..page("The shed is tidy.")
+                },
+            );
+            answer(&mut app, view, Ok(handle));
+            for choice in choices {
+                let action = match choice {
+                    Choice::Model(model) => Action::Model(target, model),
+                    Choice::Effort(effort) => {
+                        let shown = chat_runtime(&app, card).effort_model().unwrap();
+                        Action::Reasoning(target, shown.id.clone(), Some(effort))
+                    }
+                };
+                drop(app.handle_chat_ui(action));
+            }
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            let attempt = chat_runtime_attempt(&app, card);
+            let handle = fixture_handle(&app, card, Some(THREAD));
+            republish(&handle, |snapshot| {
+                snapshot.ready = true;
+                snapshot.selected_model = Some("two".into());
+                snapshot.reasoning = Some("high".into());
+                snapshot.models = models;
+                snapshot.capabilities.model_selection = true;
+            });
+            answer_start(&mut app, attempt, Ok(handle));
+            let (model, effort) = goes_on_with;
+            assert_eq!(
+                chat_runtime(&app, card).held_choices.being_set(),
+                Some(&Command::SetModel {
+                    model: model.into(),
+                    reasoning: Some(effort.into()),
+                })
+            );
+        }
+    }
+
+    /// What a chat was last told of itself isn't replaced by what was saved.
+    #[test]
+    fn a_chat_that_was_reached_keeps_the_settings_it_was_told() {
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some(THREAD));
+        size(&mut app);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.disconnected = true;
+        Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("plan".into());
+        assert!(!runtime.settings_unheard());
+        drop(app.open_saved_views());
+        let snapshot = &chat_runtime(&app, card).snapshot;
+        assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
     }
 
     #[test]

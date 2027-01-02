@@ -164,7 +164,8 @@ fn archive_error(error: ControlError, account: &str) -> AppError {
     AppError::new(
         "timeout",
         format!(
-            "Timed out waiting for {account} to finish archiving; the background service may still be running it. Check `cagents account list` before retrying. ({error})"
+            "Timed out waiting for {account} to finish archiving; the background service may still be running it. Check `{} account list` before retrying. ({error})",
+            super::super::format::program()
         ),
     )
 }

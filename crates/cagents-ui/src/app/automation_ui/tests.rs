@@ -1122,7 +1122,6 @@ fn automation_draft_prompt_behind_higher_modal_preserves_covering_focus() {
 /// The heading counts a failed bot, so its row has to be marked too.
 #[test]
 fn a_bot_whose_last_run_failed_says_so_in_its_row() {
-    use cagents_ui_kit::bot::End;
     let mut row = automation().summary(Some(FiringState::Succeeded));
     row.enabled = true;
     assert_eq!(super::bot_warning(&row), None);
@@ -1143,25 +1142,20 @@ fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     row.last_state = Some(FiringState::Failed);
     row.enabled = false;
     assert_eq!(super::bot_warning(&row), None, "the person paused it");
-    assert_eq!(End::of(&row), Some(End::Off));
     row.paused_because = Some("Its project was closed.".into());
     let paused = super::bot_warning(&row).unwrap();
     assert_eq!(paused.reason, "Its project was closed.");
     assert!(!paused.failed);
-    // One started by hand since then is what its row tells of.
-    assert_eq!(End::of(&row), Some(End::Paused));
-    row.last_state = Some(FiringState::Waiting);
-    assert_eq!(End::of(&row), Some(End::WaitsForInput));
 }
 
-/// Usage, a slot, the model and the network come back by themselves.
+/// Usage, a slot, the model, the network and the bot's chat come back by
+/// themselves.
 #[test]
 fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
     use crate::automations::{
-        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_RETRY,
-        AWAITING_SIGN_IN, AWAITING_USAGE,
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CHAT, AWAITING_COMMAND,
+        AWAITING_CONNECTION, AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE,
     };
-    use cagents_ui_kit::bot::End;
     let mut row = automation().summary(Some(FiringState::Accepted));
     row.enabled = true;
     for waiting in [
@@ -1170,14 +1164,46 @@ fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
         AWAITING_CAPACITY,
         AWAITING_CONNECTION,
         AWAITING_RETRY,
+        AWAITING_CHAT,
+        AWAITING_COMMAND,
     ] {
         row.waiting = Some(waiting.into());
         assert_eq!(super::bot_warning(&row), None, "{waiting}");
-        assert_eq!(End::of(&row), Some(End::WaitsItsTurn), "{waiting}");
     }
     row.waiting = Some(AWAITING_SIGN_IN.into());
     let warning = super::bot_warning(&row).unwrap();
     assert_eq!(warning.reason, AWAITING_SIGN_IN);
     assert!(!warning.failed);
-    assert_eq!(End::of(&row), None, "it is marked with the warning");
+}
+
+#[test]
+fn automation_directory_labels_disambiguate_duplicate_non_main_names() {
+    let main = Path::new("/repo");
+    let wt_main_name = Path::new("/repo/.worktrees/repo-copy");
+    let wt_dup_a = Path::new("/repo/.worktrees/a/feature");
+    let wt_dup_b = Path::new("/repo/.worktrees/b/feature");
+    let wt_unique = Path::new("/repo/.worktrees/fix");
+    let directories = [
+        (main, "repo"),
+        (wt_main_name, "repo"),
+        (wt_dup_a, "feature"),
+        (wt_dup_b, "feature"),
+        (wt_unique, "fix"),
+    ];
+    let counts = super::count_non_main_directory_names(&directories, main);
+    let labels: Vec<String> = directories
+        .iter()
+        .map(|(dir, name)| super::automation_directory_label(dir, name, main, &counts))
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "Main checkout".to_owned(),
+            // Main checkout uses "Main checkout", so its raw name stays free.
+            "repo".to_owned(),
+            format!("feature ({})", display_path(wt_dup_a)),
+            format!("feature ({})", display_path(wt_dup_b)),
+            "fix".to_owned(),
+        ]
+    );
 }

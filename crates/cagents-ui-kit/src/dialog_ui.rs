@@ -23,72 +23,78 @@ pub fn surface<'a, M: 'a>(content: impl Into<Element<'a, M>>, max_width: f32) ->
     )
 }
 
+/// The corners of [`cosmic::theme::Container::Dialog`] at the theme's roundest.
+const DIALOG_RADIUS: f32 = 16.0;
+
 /// What scrolls a dialog's content or a list in it. The content lies against
 /// its sides, and it leaves the focus ring of a control there whole.
 fn scroller<'a, M: 'a>(
     content: Element<'a, M>,
+    scrollbar: iced::widget::scrollable::Scrollbar,
 ) -> iced::widget::Scrollable<'a, M, cosmic::Theme, cosmic::Renderer> {
     widget::scrollable(content)
-        .direction(iced::widget::scrollable::Direction::Vertical(
-            design::scrollbar(),
-        ))
+        .direction(iced::widget::scrollable::Direction::Vertical(scrollbar))
         .overhang(crate::ui_controls::FOCUS_RING_REACH)
         .width(Length::Fill)
 }
 
-/// The side padding of a dialog whose body scrolls. The scrollbar's rail lies
-/// inside the trailing padding, so the content ends as far from that edge as
-/// from the leading one, in line with the actions beneath it.
+/// The side padding of a dialog whose body scrolls.
 const SIDES: Padding = Padding {
     top: 0.0,
     bottom: 0.0,
     ..around_scrolling(space::L)
 };
 
-/// The padding of a surface around [`scrolling_with_actions`] that reads as
-/// `inset` on every side: the scrollbar's rail lies in the trailing one.
+/// The padding of a surface around [`scrolling_with_actions`] that holds its
+/// content `inset` from every side. What scrolls runs to the surface's trailing
+/// border, where its scrollbar lies, and each part keeps the rest of that
+/// side's inset itself.
 pub const fn around_scrolling(inset: f32) -> Padding {
     Padding {
         top: inset,
         bottom: inset,
         left: inset,
-        right: inset - design::SCROLLBAR_GUTTER,
+        right: design::BORDER_WIDTH,
     }
 }
 
-/// What stands still above or below a dialog's scrolled body, held off the
-/// trailing edge as the body's content is.
-fn beside_rail<'a, M: 'a>(content: impl Into<Element<'a, M>>, padding: Padding) -> Element<'a, M> {
-    widget::container(content)
-        .padding(design::with_vertical_rail(padding))
-        .width(Length::Fill)
-        .class(cosmic::theme::Container::custom(|_| Default::default()))
-        .into()
-}
-
-/// A dialog's scrolled content, held off the scrollbar's rail by `padding`.
+/// A part of a surface padded by [`around_scrolling`] with the same `inset`,
+/// which holds it off the trailing side too. The parts end in line, as far
+/// from that side as from the leading one, and the scrollbar's rail lies in
+/// what is left free.
+///
 /// It keeps the dialog's text color: cosmic's default container would set
 /// the window background's instead, dimming everything inside.
-fn scrolled_body<'a, M: 'a>(
+fn held_off<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
+    inset: f32,
     padding: Padding,
-) -> Element<'a, M> {
+) -> widget::Container<'a, M, cosmic::Theme> {
+    debug_assert!(inset - design::BORDER_WIDTH >= design::SCROLLBAR_GUTTER);
     widget::container(content)
-        .padding(design::with_vertical_rail(padding))
-        .class(cosmic::theme::Container::custom(|_| Default::default()))
-        .into()
+        .padding(Padding {
+            right: inset - design::BORDER_WIDTH,
+            ..padding
+        })
+        .class(design::transparent())
 }
 
 /// A list inside a dialog's body that scrolls on its own once it is taller
 /// than `max_height`, fading into the dialog at its edges. Its scrollbar runs
-/// along the body's trailing edge. Like the body
-/// around it, it keeps the dialog's text color.
+/// along the body's trailing edge. Like the body around it, it keeps the
+/// dialog's text color.
 pub fn scrolled_region<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     max_height: f32,
 ) -> Element<'a, M> {
     widget::container(crate::interaction::overflow_fade_y(
-        crate::interaction::reveal_focus(scroller(scrolled_body(content, Padding::ZERO))),
+        crate::interaction::reveal_focus(scroller(
+            widget::container(content)
+                .padding(design::with_vertical_rail(Padding::ZERO))
+                .class(design::transparent())
+                .into(),
+            design::scrollbar(),
+        )),
         design::dialog_base,
     ))
     .width(Length::Fill)
@@ -103,9 +109,9 @@ pub fn scrolled_region<'a, M: 'a>(
 ///
 /// The viewport runs to the dialog's border, so content leaves through the
 /// dialog's edge and fades into it, rather than being cut off a padding's
-/// width short of it: the vertical padding scrolls with the content. The
-/// sides keep theirs, which holds the fade clear of the rounded corners, and
-/// the scrollbar's rail lies in the trailing one (see [`SIDES`]).
+/// width short of it: the vertical padding scrolls with the content. The fade
+/// is as wide as the content, which the sides' insets hold clear of the rounded
+/// corners, and the scrollbar lies along the trailing border.
 pub fn scrolling_surface<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     max_width: f32,
@@ -114,17 +120,23 @@ pub fn scrolling_surface<'a, M: 'a>(
 ) -> Element<'a, M> {
     let edge = space::L - design::BORDER_WIDTH;
     crate::interaction::opaque(
-        widget::container(crate::interaction::overflow_fade_y(
-            scroller(scrolled_body(
-                content,
-                Padding {
-                    top: edge,
-                    bottom: edge,
-                    ..Padding::ZERO
-                },
-            ))
+        widget::container(crate::interaction::overflow_fade_y_short(
+            scroller(
+                held_off(
+                    content,
+                    space::L,
+                    Padding {
+                        top: edge,
+                        bottom: edge,
+                        ..Padding::ZERO
+                    },
+                )
+                .into(),
+                design::scrollbar_in_frame(DIALOG_RADIUS),
+            )
             .height(height),
             design::dialog_base,
+            space::L - design::BORDER_WIDTH,
         ))
         .class(cosmic::theme::Container::Dialog(true))
         .padding(Padding {
@@ -187,25 +199,38 @@ fn surface_with_actions<'a, M: 'a>(
     id: Option<widget::Id>,
 ) -> Element<'a, M> {
     let top = space::L - design::BORDER_WIDTH;
-    let body = scrolling_with_actions(
-        content,
-        actions,
-        Padding {
-            top: if head.is_some() { space::M } else { top },
-            bottom: space::M,
-            ..Padding::ZERO
-        },
-        design::dialog_base,
+    let (above, scrollbar) = if head.is_some() {
+        (space::M, design::scrollbar())
+    } else {
+        (top, design::scrollbar_in_frame(DIALOG_RADIUS))
+    };
+    let body = crate::interaction::footed(
+        fading_scroll(
+            content,
+            space::L,
+            Padding {
+                top: above,
+                bottom: space::M,
+                ..Padding::ZERO
+            },
+            design::dialog_base,
+            Length::Shrink,
+            scrollbar,
+        ),
+        held_off(actions, space::L, Padding::ZERO).width(Length::Fill),
     );
     let surface = widget::container(match head {
         Some(head) => widget::column::with_children(vec![
-            beside_rail(
+            held_off(
                 head,
+                space::L,
                 Padding {
                     top,
                     ..Padding::ZERO
                 },
-            ),
+            )
+            .width(Length::Fill)
+            .into(),
             body,
         ])
         .into(),
@@ -229,19 +254,27 @@ fn surface_with_actions<'a, M: 'a>(
 /// `content` above the `actions` that close it, which stay whole and in
 /// reach: when the space is too short for both, only the content gives up
 /// height and scrolls, fading at its edges into `fill`, the surface behind
-/// it. `padding` holds the content off the scrollbar's rail and scrolls with
-/// it. The pair is as tall as its parts, so short content leaves no gap
-/// above the actions. Both end a rail's width short of the trailing edge, which
-/// [`around_scrolling`] makes up for.
+/// it. `padding` is above and below the content and scrolls with it. The pair
+/// is as tall as its parts, so short content leaves no gap above the actions.
+/// It belongs in a surface padded by [`around_scrolling`] with the same
+/// `inset`.
 pub fn scrolling_with_actions<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     actions: impl Into<Element<'a, M>>,
+    inset: f32,
     padding: Padding,
     fill: fn(&cosmic::Theme) -> iced::Color,
 ) -> Element<'a, M> {
     crate::interaction::footed(
-        fading_scroll(content, padding, fill, Length::Shrink),
-        beside_rail(actions, Padding::ZERO),
+        fading_scroll(
+            content,
+            inset,
+            padding,
+            fill,
+            Length::Shrink,
+            design::scrollbar(),
+        ),
+        held_off(actions, inset, Padding::ZERO).width(Length::Fill),
     )
 }
 
@@ -251,14 +284,24 @@ pub fn scrolling_with_actions<'a, M: 'a>(
 pub fn scrolling_with_actions_at_bottom<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     actions: impl Into<Element<'a, M>>,
+    inset: f32,
     padding: Padding,
     fill: fn(&cosmic::Theme) -> iced::Color,
 ) -> Element<'a, M> {
     // A column measures what fills it last, so the actions have their height
     // before the content is given the rest.
     widget::column::with_children(vec![
-        fading_scroll(content, padding, fill, Length::Fill),
-        beside_rail(actions, Padding::ZERO),
+        fading_scroll(
+            content,
+            inset,
+            padding,
+            fill,
+            Length::Fill,
+            design::scrollbar(),
+        ),
+        held_off(actions, inset, Padding::ZERO)
+            .width(Length::Fill)
+            .into(),
     ])
     .width(Length::Fill)
     .height(Length::Fill)
@@ -267,14 +310,19 @@ pub fn scrolling_with_actions_at_bottom<'a, M: 'a>(
 
 fn fading_scroll<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
+    inset: f32,
     padding: Padding,
     fill: fn(&cosmic::Theme) -> iced::Color,
     height: Length,
+    scrollbar: iced::widget::scrollable::Scrollbar,
 ) -> Element<'a, M> {
-    crate::interaction::overflow_fade_y(
+    crate::interaction::overflow_fade_y_short(
         // Tab to a field below the fold brings it into view.
-        crate::interaction::reveal_focus(scroller(scrolled_body(content, padding)).height(height)),
+        crate::interaction::reveal_focus(
+            scroller(held_off(content, inset, padding).into(), scrollbar).height(height),
+        ),
         fill,
+        inset - design::BORDER_WIDTH,
     )
 }
 
@@ -443,8 +491,14 @@ mod tests {
             widget::Space::new().height(Length::Fixed(200.0)).into(),
         ]);
         let mut dialog: Element<'_, ()> = widget::container(
-            widget::container(scroller(scrolled_body(rows, Padding::ZERO)).id(list.clone()))
-                .max_height(80.0),
+            widget::container(
+                scroller(
+                    held_off(rows, INSET, Padding::ZERO).into(),
+                    design::scrollbar(),
+                )
+                .id(list.clone()),
+            )
+            .max_height(80.0),
         )
         .padding(INSET)
         .class(cosmic::theme::Container::custom(|_| Default::default()))

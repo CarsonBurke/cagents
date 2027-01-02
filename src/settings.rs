@@ -452,10 +452,6 @@ const fn default_inspector_open_by_default() -> bool {
     true
 }
 
-const fn default_inspector_toggle_every_pane() -> bool {
-    true
-}
-
 const fn default_inspector_show_activity() -> bool {
     true
 }
@@ -583,6 +579,11 @@ pub fn finished_worktrees_policy(path: &Path) -> Result<Option<FinishedWorktrees
 /// says so, and never while it can't be read.
 pub fn finished_worktrees_deleted_in(path: &Path) -> Result<Option<String>, String> {
     finished_worktrees_policy(path).map(|policy| policy.map(|policy| policy.managed_directory))
+}
+
+/// Whether `managed_worktree_directory` may be `directory`.
+pub fn valid_managed_worktree_directory(directory: &str) -> bool {
+    !directory.trim().is_empty() && !directory.chars().any(char::is_control)
 }
 
 /// Sets `resume_sessions_after_reboot` in the settings file at `path` and
@@ -970,7 +971,7 @@ impl From<EditorSyntaxTheme> for SyntaxTheme {
 /// files are not listed, so they always ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Confirmation {
-    /// Closing a chat that may still be working; its conversation stays in
+    /// Ending a chat that may still be working; its conversation stays in
     /// history.
     StopWorkingChat,
     /// Closing a terminal whose processes are still running.
@@ -1164,6 +1165,8 @@ pub struct AppSettings {
     pub terminal_clipboard_write: bool,
     #[serde(default = "default_terminal_padding")]
     pub terminal_padding: f32,
+    /// Rows a notch of a mouse wheel scrolls before `terminal_scroll_speed`.
+    /// Settings changes the speed only; a value already here keeps applying.
     #[serde(default = "default_terminal_scroll_size")]
     pub terminal_scroll_size: usize,
     #[serde(default)]
@@ -1308,8 +1311,8 @@ pub struct AppSettings {
     /// [`Self::default_column_fraction`], which now sizes every new pane.
     #[serde(default = "default_panes_side_by_side")]
     pub panes_side_by_side: u32,
-    /// The space between panes that share the workspace, and around them. A
-    /// pane alone fills the workspace, without a gap, corners or an outline.
+    /// The space between panes that share the workspace, and between them and
+    /// the window's bare edges. A pane alone fills the workspace, without a gap, corners or an outline.
     #[serde(default = "default_pane_gap")]
     pub pane_gap: u16,
     #[serde(default = "default_pane_corner_radius")]
@@ -1366,10 +1369,6 @@ pub struct AppSettings {
     /// that pane's. On: the inspector shows what the agent does and where.
     #[serde(default = "default_inspector_open_by_default")]
     pub inspector_open_by_default: bool,
-    /// Whether the inspector toggle in a pane's corner opens or closes every
-    /// pane's inspector rather than that pane's alone.
-    #[serde(default = "default_inspector_toggle_every_pane")]
-    pub inspector_toggle_every_pane: bool,
     /// Legacy preference retained for settings-file compatibility, and read
     /// by nothing: an inspector no longer leads with an activity block that
     /// it could hide. What its agent is doing shows on the pane's tab, its
@@ -1758,7 +1757,6 @@ impl Default for AppSettings {
             show_mentioned_pull_requests: false,
             pull_request_copy_format: PullRequestCopyFormat::default(),
             inspector_open_by_default: default_inspector_open_by_default(),
-            inspector_toggle_every_pane: default_inspector_toggle_every_pane(),
             inspector_show_activity: default_inspector_show_activity(),
             inspector_show_work: default_inspector_show_work(),
             relaunch_agents_on_upgrade: default_relaunch_agents_on_upgrade(),
@@ -2652,6 +2650,19 @@ fn normalize_legacy_sidebar_width(width: f32) -> f32 {
 }
 
 impl AppSettings {
+    /// Takes what the background service goes by from `other`, apart from
+    /// trusted projects and deleting finished worktrees.
+    #[cfg(feature = "ui")]
+    pub fn keep_daemon_settings(&mut self, other: &Self) {
+        self.notify_merged_worktrees = other.notify_merged_worktrees;
+        self.managed_worktree_directory
+            .clone_from(&other.managed_worktree_directory);
+        self.work_stale_after_days = other.work_stale_after_days;
+        self.credit_cagents_in_commits = other.credit_cagents_in_commits;
+        self.send_problems_back = other.send_problems_back;
+        self.resume_sessions_after_reboot = other.resume_sessions_after_reboot;
+    }
+
     /// The palette terminals draw with. `Auto` takes a named app theme's own
     /// palette. Under an app theme whose colors COSMIC supplies, it takes
     /// Dark or Light, whichever matches the tone of `app_pane`, drawn on that
@@ -2724,9 +2735,15 @@ impl AppSettings {
     ///
     /// Turning it on gives each of its shortcuts left unbound, as one is
     /// after yielding its chord while the experiment was off, its default
-    /// chords that no other action holds.
+    /// chords that no other action holds. Worktrees then show in the sidebar,
+    /// in the visible mode they last had, whatever hid them.
     pub fn set_experiment(&mut self, experiment: Experiment, enabled: bool) {
         if enabled {
+            if experiment == Experiment::SidebarCheckouts
+                && !self.sidebar_worktrees.shows_checkouts()
+            {
+                self.sidebar_worktrees = self.toggled_sidebar_worktrees();
+            }
             if !self.experiment(experiment) {
                 self.restore_unbound_shortcuts_of(experiment);
             }
@@ -3270,12 +3287,7 @@ impl AppSettings {
                 "terminal_scrollback_mib must be between 0 and 1024",
             ));
         }
-        if self.managed_worktree_directory.trim().is_empty()
-            || self
-                .managed_worktree_directory
-                .chars()
-                .any(char::is_control)
-        {
+        if !valid_managed_worktree_directory(&self.managed_worktree_directory) {
             return Err(SettingsError::Invalid(
                 "managed_worktree_directory must be a nonempty path without control characters",
             ));

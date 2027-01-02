@@ -324,8 +324,8 @@ fn composer_line_height_at(size: f32) -> f32 {
 }
 /// Where the composer's glyphs and captions start: the `+` glyph, and the
 /// suggestion hint and footer aligned beneath it.
-const COMPOSER_PADDING: f32 =
-    COMPOSER_TOOLBAR_PADDING + (design::PRIMARY_CONTROL_SIZE - design::ROW_ICON_SIZE as f32) / 2.0;
+const COMPOSER_PADDING: f32 = COMPOSER_TOOLBAR_PADDING
+    + design::list::glyph_inset(design::PRIMARY_CONTROL_SIZE, design::ROW_ICON_SIZE);
 /// The controls' inset from the composer's sides, the same as from its foot,
 /// so the hover square of `+` or send sits evenly in the composer's corner,
 /// concentric with it.
@@ -976,7 +976,6 @@ const TIGHT_MODEL_LEAST: f32 =
     2.0 * (design::COMPACT_ICON_SIZE as f32 + CONTROL_PADDING[1]) + step::GAP_XS;
 /// What it keeps for the permission mode, enough to tell it by.
 const TIGHT_PERMISSIONS_LEAST: f32 = 88.0;
-const MESSAGE_ACTION_FOOTER: f32 = 0.0;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
 /// the timeline's pitch.
@@ -988,10 +987,9 @@ pub(super) fn timeline_row() -> f32 {
 /// transcript scrolls without the rows below a mounted one jumping: one
 /// timeline row for a line of the timeline, and otherwise its prose, as
 /// many lines as its length would fill at `width`, set as answers are.
-/// Either way with the room its actions reserve beneath it.
-fn row_estimate(item: &chat::Item, rhythm: Rhythm, footer: f32, width: f32) -> f32 {
+fn row_estimate(item: &chat::Item, rhythm: Rhythm, width: f32) -> f32 {
     let transcript_size = design::text_transcript();
-    let drawn = match (rhythm, CachedItem::prose(&item.content)) {
+    match (rhythm, CachedItem::prose(&item.content)) {
         (Rhythm::Line, _) | (_, None) => timeline_row(),
         (_, Some(body)) => {
             // About half an em a character, on average, at the prose size.
@@ -1001,8 +999,7 @@ fn row_estimate(item: &chat::Item, rhythm: Rhythm, footer: f32, width: f32) -> f
                 .0;
             (body.len() as f32 / per_line).ceil().max(1.0) * line
         }
-    };
-    drawn + footer
+    }
 }
 
 /// What a transcript row is to the rows around it, which alone decides the
@@ -1017,19 +1014,15 @@ enum Rhythm {
     /// One line of the timeline: a step, the strip that folds a group of
     /// them, a thought, an agent started or messaged.
     Line,
-    /// Something read as a whole: narration, an image.
+    /// Something the agent shows as a whole: an image, the cards of what it
+    /// changed.
     Block,
-    /// An answer that ends what the agent had to say, which leaves room for
-    /// its actions beneath its last line.
-    Answer,
-    /// The next group of paragraphs in the same logical message, and whether
-    /// it is the end of an answer.
-    Continuation {
-        seam: logical_prose::Seam,
-        answer: bool,
-    },
-    /// What sets itself apart: a message of the reader's, or a part of the
-    /// transcript of its own, such as a failure or the closing line.
+    /// A message, the reader's or the agent's, whatever comes before or after
+    /// it. Beneath it is the room for its actions, and above it as much.
+    Message,
+    /// The next group of paragraphs in the same logical message.
+    Continuation { seam: logical_prose::Seam },
+    /// A part of the transcript of its own, such as a failure.
     Opening,
 }
 
@@ -1038,15 +1031,14 @@ impl Rhythm {
     /// beneath it.
     fn gap(self, next: Rhythm) -> f32 {
         match (self, next) {
-            (
-                Rhythm::Block | Rhythm::Answer | Rhythm::Continuation { .. },
-                Rhythm::Continuation { seam, .. },
-            ) => match seam {
-                logical_prose::Seam::Paragraph => space::S,
-                logical_prose::Seam::Forced => 0.0,
-            },
-            (_, Rhythm::Opening)
-            | (Rhythm::Answer | Rhythm::Continuation { answer: true, .. }, _) => step::GAP_L,
+            (Rhythm::Message | Rhythm::Continuation { .. }, Rhythm::Continuation { seam }) => {
+                match seam {
+                    logical_prose::Seam::Paragraph => space::S,
+                    logical_prose::Seam::Forced => 0.0,
+                }
+            }
+            (_, Rhythm::Opening | Rhythm::Message)
+            | (Rhythm::Message | Rhythm::Continuation { .. }, _) => step::GAP_L,
             (Rhythm::Line, Rhythm::Line) => step::GAP_XS,
             _ => step::GAP_M,
         }
@@ -1057,10 +1049,11 @@ impl Rhythm {
         match (&item.content, slot) {
             _ if card => Self::Line,
             (ItemContent::Text { .. }, turn::Slot::Thinking) => Self::Line,
-            (ItemContent::Text { .. } | ItemContent::Image { .. }, _) => Self::Block,
+            (ItemContent::Text { .. }, _) => Self::Message,
+            (ItemContent::Image { .. }, _) => Self::Block,
             // A compaction boundary divider separates the work before and after
             // compaction with full block breathing room, not tight line pitch.
-            (content, _) if step::is_compaction_notice(content) => Self::Block,
+            (content, _) if chat::is_compacted_notice(content) => Self::Block,
             // A step, or a notice the grouping placed among the prose, is
             // drawn as a step's row.
             _ => Self::Line,
@@ -1070,22 +1063,17 @@ impl Rhythm {
 
 /// The loaded transcript keeps row descriptions; only its visible rows create
 /// widget trees, and a visible row is kept between frames by retained::kept.
-///
-/// Existing action footers provide separation. Count that space toward the
-/// next semantic boundary instead of adding another gap after an invisible row.
 struct VirtualRows<'a> {
     children: Vec<virtualized::Row<'a, Message>>,
     /// The kind of the last row drawn, which the next row's gap is measured
     /// from. A row that draws nothing leaves it as it was.
     last: Option<Rhythm>,
-    trailing_footer: f32,
 }
 impl<'a> VirtualRows<'a> {
     fn new() -> Self {
         Self {
             children: vec![],
             last: None,
-            trailing_footer: 0.0,
         }
     }
     /// A part of the transcript of its own, set apart from what is above it.
@@ -1093,7 +1081,6 @@ impl<'a> VirtualRows<'a> {
         self.append(
             virtualized::Row::once(0, 0, 80.0, None, move || row),
             Some(Rhythm::Opening),
-            0.0,
         )
     }
     /// A single-line row on the timeline rhythm (e.g. a turn-state row).
@@ -1101,7 +1088,6 @@ impl<'a> VirtualRows<'a> {
         self.append(
             virtualized::Row::once(0, 0, timeline_row(), None, move || row),
             Some(Rhythm::Line),
-            0.0,
         )
     }
     /// A row built now under a key of its own, so its measured height stays
@@ -1116,7 +1102,7 @@ impl<'a> VirtualRows<'a> {
     ) -> usize {
         let mut row = virtualized::Row::once(key, revision, estimate, None, move || row);
         row.aliases = aliases;
-        self.append(row, Some(rhythm), 0.0)
+        self.append(row, Some(rhythm))
     }
     fn lazy(
         &mut self,
@@ -1125,12 +1111,11 @@ impl<'a> VirtualRows<'a> {
         estimate: f32,
         aliases: Vec<iced::advanced::widget::Id>,
         rhythm: Option<Rhythm>,
-        footer: f32,
         build: impl Fn() -> Element<'a, Message> + 'a,
     ) -> usize {
         let mut row = virtualized::Row::new(key, revision, estimate, None, build);
         row.aliases = aliases;
-        self.append(row, rhythm, footer)
+        self.append(row, rhythm)
     }
     /// Lets the newest row also stand for `id`, which draws nothing of its
     /// own.
@@ -1142,14 +1127,9 @@ impl<'a> VirtualRows<'a> {
     /// Appends `row`, after the gap its kind takes from the last row drawn.
     /// A row without a kind draws nothing: it takes no gap, and the next row
     /// is spaced from the one before it as if it were not there.
-    fn append(
-        &mut self,
-        mut row: virtualized::Row<'a, Message>,
-        rhythm: Option<Rhythm>,
-        footer: f32,
-    ) -> usize {
+    fn append(&mut self, mut row: virtualized::Row<'a, Message>, rhythm: Option<Rhythm>) -> usize {
         if let (Some(last), Some(next)) = (self.last, rhythm) {
-            let gap = (last.gap(next) - self.trailing_footer).max(0.0);
+            let gap = last.gap(next);
             if gap > 0.0 {
                 // A gap is keyed by the row it precedes, so history loaded
                 // above it does not hand it another gap's measured height.
@@ -1168,7 +1148,6 @@ impl<'a> VirtualRows<'a> {
         self.children.push(row);
         if rhythm.is_some() {
             self.last = rhythm;
-            self.trailing_footer = footer;
         }
         index
     }
@@ -1487,56 +1466,54 @@ const MESSAGE_ACTION_GAP: f32 = 2.0;
 /// How far from a message its pill reaches.
 const MESSAGE_ACTION_REACH: f32 =
     MESSAGE_ACTION_GAP + 2.0 * MESSAGE_ACTION_PADDING[0] + design::COMPACT_CONTROL_SIZE;
-// Beneath an open row's detail, the pill stays within the row's card.
+// Beneath an open row's detail, the pill stays within the row's card, and
+// beneath a message, off what follows it.
 const _: () = assert!(MESSAGE_ACTION_REACH <= step::DETAIL_FOOT);
-/// How far within the pill its first icon is drawn.
-pub(super) const MESSAGE_ACTION_INSET: f32 = MESSAGE_ACTION_PADDING[1]
-    + (design::COMPACT_CONTROL_SIZE - design::COMPACT_ICON_SIZE as f32) / 2.0;
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::GAP_L);
 
-/// Floating copy & timestamp pill revealed at `place` by a message on
-/// hover, keyboard focus, or while `pinned` (e.g. showing copy feedback) —
-/// without reserving dead vertical space that would inflate inter-row gaps.
+/// `message` with the pill of its time and Copy, shown by the pointer, the
+/// keyboard, or while `pinned`, as when it says what a copy did. Every
+/// message has it in the one place: beneath, at the right end of the column,
+/// in the gap [`Rhythm::Message`] keeps there. `message` takes the whole
+/// width, so pointing anywhere along its lines points at it.
+///
+/// A message too long to be one row has it beneath the part pointed at, over
+/// the end of the next part's first line: its last part can be far away.
 pub(super) fn message_actions<'a>(
     message: Element<'a, Message>,
     actions: Element<'a, Message>,
-    place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
     super::hover::over_under(
-        message,
+        widget::container(message).width(Length::Fill),
         action_pill(actions),
         pinned,
-        place.into(),
         MESSAGE_ACTION_GAP,
     )
 }
 
-/// Where the actions of the reader's own message go: before its bubble, or in
-/// a narrow pane over the blank middle of the "Show more" line of one that
-/// `folds`, and above any other. A step may follow the bubble closely, so with
-/// no room above it in view, they take no more than the blank between the two.
-fn prompt_actions(folds: bool) -> super::hover::Place {
-    use super::hover::{Otherwise, Place};
-    Place::Before {
-        foot: step::GAP_S,
-        otherwise: if folds {
-            Otherwise::Corner(step::GAP_M + ROW_CHEVRON_ROOM)
-        } else {
-            // The inspector toggle is above the end of a chat's first message.
-            Otherwise::Above(design::PRIMARY_CONTROL_SIZE + step::GAP_XS)
-        },
-    }
+/// [`message_actions`] for a whole open card, its line included: as far
+/// within the card's end as what it opened.
+fn card_actions<'a>(
+    card: Element<'a, Message>,
+    actions: Element<'a, Message>,
+    pinned: bool,
+) -> Element<'a, Message> {
+    super::hover::over_under(
+        widget::container(card).width(Length::Fill),
+        widget::container(action_pill(actions)).padding(iced::Padding::ZERO.right(step::GAP_M)),
+        pinned,
+        MESSAGE_ACTION_GAP,
+    )
 }
-// Above a message of the reader's, the pill stays off what precedes it.
-const _: () = assert!(MESSAGE_ACTION_REACH <= step::GAP_L);
-/// What the line box of a transcript row leaves blank above its letters.
-const LEADING_BLANK: f32 = 4.0;
-// Over its lower edge, the pill stays off the words on either side of it.
-const _: () =
-    assert!(MESSAGE_ACTION_REACH - MESSAGE_ACTION_GAP - step::GAP_S <= step::GAP_M + LEADING_BLANK);
 
-/// What the chevron at the end of a row takes, with the space around it.
-const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
+/// What the reader sent, at the end of the column, which is their side.
+fn on_reader_side(sent: Element<'_, Message>) -> Element<'_, Message> {
+    widget::container(sent)
+        .align_x(Alignment::End)
+        .width(Length::Fill)
+        .into()
+}
 
 /// [`message_actions`] for a row of the timeline, which has no room beneath
 /// it: at the end of its words, in the `room` its heading has for them. The
@@ -1613,8 +1590,10 @@ const COMPLETION_ROW: f32 = design::DENSE_ROW_HEIGHT;
 /// whole number of rows before adding the inset that scrolls with them.
 const COMPLETION_CEILING: f32 = 7.0 * COMPLETION_ROW;
 
-/// The completion list's inset from its own edge.
+/// The completion list's inset above and below its rows.
 const COMPLETION_INSET: f32 = space::XS;
+/// How far what the footer's pickers and the `+` menu hold is from their edge.
+const PICKER_INSET: f32 = crate::ui_controls::SCROLLING_FRAME;
 /// The `+` menu's width, which fits a row's name beside a few words of what
 /// it does.
 const COMPOSER_MENU_WIDTH: f32 = 360.0;
@@ -5701,7 +5680,7 @@ pub(super) fn long_runtime_for_test(
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(in crate::app) mod tests;
 
 #[cfg(test)]
 mod prepared_disclosure_tests {

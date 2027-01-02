@@ -341,8 +341,17 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
     let scope = Scope::Channel(channel);
     let pane = CardId::new();
     let second_pane = CardId::new();
-    let mut second_source = source.clone();
-    second_source.id = TerminalId::new();
+    let blocking_chat = |base: &Session| {
+        let mut session = base.clone();
+        session.id = TerminalId::new();
+        session.terminal = Some(Box::new(
+            TerminalDescriptor::relaunchable(TerminalId::new(), base.launch.recipe.clone(), None)
+                .session,
+        ));
+        session
+    };
+    let first_blocking = blocking_chat(&source);
+    let second_blocking = blocking_chat(&source);
     client.edit(ModelEdit::SeedView {
         scope: scope.clone(),
         panes: vec![
@@ -353,7 +362,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
                 agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 0.5,
-                kind: CardKind::Chat(source.clone()),
+                kind: CardKind::Chat(first_blocking),
                 scope: None,
             },
             Pane {
@@ -363,7 +372,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
                 agent_title: None,
                 pending_terminal_start: false,
                 width_fraction: 0.5,
-                kind: CardKind::Chat(second_source),
+                kind: CardKind::Chat(second_blocking),
                 scope: None,
             },
         ],

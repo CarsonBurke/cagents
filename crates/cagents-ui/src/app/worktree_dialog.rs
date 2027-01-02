@@ -884,13 +884,6 @@ impl Cagents {
         let submit = std::mem::take(&mut dialog.submit_when_loaded);
         let project = match result {
             Ok(project) => project,
-            // An older device still creates worktrees, with less to choose.
-            Err(Unanswered::Outdated(notice)) => {
-                let (project_id, draft) = (dialog.project_id, dialog.draft.clone());
-                dialog.cancel();
-                self.dialogs.worktree = None;
-                return self.open_outdated_device_worktrees(project_id, &draft, notice);
-            }
             Err(error) => {
                 return dialog.show_error(WorktreeInputError::general(error.to_string()));
             }
@@ -1040,7 +1033,7 @@ impl Cagents {
                 if prepared.skipped {
                     return Task::none();
                 }
-                if let Some(notice) = worktree_setup_notice(&prepared) {
+                if let Some(notice) = worktree_setup_notice(&worktree, &prepared) {
                     self.status = Some(notice);
                 }
                 if let Some(command) = prepared.command {
@@ -1061,8 +1054,8 @@ impl Cagents {
         }
     }
 
-    /// Opens the setup terminal under the ID reserved for it, or says how to
-    /// run the commands without it.
+    /// Opens the setup terminal under the ID reserved for it, or offers to try
+    /// again.
     pub(super) fn finish_setup_terminal_reservation(
         &mut self,
         recipe: LaunchRecipe,
@@ -1071,7 +1064,7 @@ impl Cagents {
         let error = match id {
             Ok(id) => {
                 let mut opened = false;
-                let task = self.add_terminal_recipe_as(recipe, |_| {
+                let task = self.add_terminal_recipe_as(recipe.clone(), |_| {
                     opened = true;
                     id
                 });
@@ -1085,8 +1078,12 @@ impl Cagents {
         };
         let mut notice = TransientNotice::warning(
             Raised::Asked,
-            "The worktree's setup commands didn't start. To run them, open a terminal in the worktree and enter `cagents work setup run .`",
-        );
+            format!(
+                "The setup commands of {} didn't start.",
+                chrome_ui::directory_label(&recipe.working_directory)
+            ),
+        )
+        .with_key(NoticeKey::WorktreeSetupTerminal(Box::new(recipe)));
         if let Some(error) = error {
             notice = notice.with_cause(error);
         }
@@ -1846,7 +1843,12 @@ fn load_worktree_refs_task(
 /// only under an ID it reserved itself and hasn't used, so the pool's, which
 /// can be empty or an earlier daemon's, won't do.
 pub(super) fn open_setup_terminal(worktree: PathBuf, command: String) -> Task<Message> {
-    let recipe = Box::new(crate::worktree_setup::launch_recipe(worktree, command));
+    reserve_setup(Box::new(crate::worktree_setup::launch_recipe(
+        worktree, command,
+    )))
+}
+
+pub(super) fn reserve_setup(recipe: Box<LaunchRecipe>) -> Task<Message> {
     cosmic::task::future(async move {
         let id = tokio::task::spawn_blocking(reserve_setup_terminal)
             .await
@@ -1890,9 +1892,9 @@ fn nothing_to_copy(patterns: &[String]) -> String {
 }
 
 /// What setup did besides starting its terminal, when it did anything, found
-/// nothing to copy or held its commands back. The dialog that could trust them
-/// has closed by then, so the notice names the commands that do.
+/// nothing to copy or held its commands back, which its notice offers to run.
 fn worktree_setup_notice(
+    worktree: &Path,
     prepared: &crate::worktree_setup::SetupPreparation,
 ) -> Option<TransientNotice> {
     let copied = prepared.copied.len();
@@ -1913,16 +1915,19 @@ fn worktree_setup_notice(
         message.push(nothing_to_copy(&prepared.missing_patterns));
     }
     if prepared.trust_required {
-        message.push(
-            "Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
-                .to_owned(),
-        );
+        message.push(format!(
+            "The setup commands of {} didn't run because you haven't trusted them.",
+            chrome_ui::directory_label(worktree)
+        ));
     }
     if message.is_empty() {
         return None;
     }
     let message = message.join(" ");
-    Some(if skipped > 0 || prepared.trust_required {
+    Some(if prepared.trust_required {
+        TransientNotice::warning(Raised::Asked, message)
+            .with_key(NoticeKey::WorktreeSetup(worktree.to_owned()))
+    } else if skipped > 0 {
         TransientNotice::warning(Raised::Asked, message)
     } else {
         TransientNotice::success(Raised::Asked, message)
@@ -2009,7 +2014,9 @@ fn worktree_setup_section<'a>(
                     };
                     items.push(design::caption(copy_line).into());
                 }
-                if !plan.commands.is_empty() {
+                if !plan.commands.is_empty() && !trusted {
+                    items.extend(worktree_setup_review::commands(plan));
+                } else if !plan.commands.is_empty() {
                     let shown: Vec<&str> =
                         plan.commands.iter().take(3).map(String::as_str).collect();
                     let extra = plan.commands.len().saturating_sub(shown.len());
@@ -4377,7 +4384,7 @@ mod tests {
     }
 
     /// Untrusted commands start no terminal, and the notice says they were
-    /// held back, and how to run them, beside what was copied.
+    /// held back, beside what was copied, and offers to run them.
     #[test]
     fn untrusted_setup_reports_its_copies_and_the_commands_it_held_back() {
         let mut app = fixture().app;
@@ -4395,7 +4402,11 @@ mod tests {
         let notice = &app.notices.entries.back().expect("a notice").notice;
         assert_eq!(
             notice.message,
-            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
+            "Worktree setup copied 1 file. The setup commands of worktree didn't run because you haven't trusted them."
+        );
+        assert_eq!(
+            notice.key,
+            Some(NoticeKey::WorktreeSetup("/tmp/worktree".into()))
         );
         assert_eq!(notice.severity, NoticeSeverity::Warning);
     }
@@ -4404,11 +4415,14 @@ mod tests {
     #[test]
     fn setup_names_the_patterns_it_found_nothing_for() {
         let notice = |copied: &[&str], missing: &[&str]| {
-            worktree_setup_notice(&crate::worktree_setup::SetupPreparation {
-                copied: copied.iter().map(PathBuf::from).collect(),
-                missing_patterns: missing.iter().map(|name| (*name).to_owned()).collect(),
-                ..Default::default()
-            })
+            worktree_setup_notice(
+                Path::new("/tmp/worktree"),
+                &crate::worktree_setup::SetupPreparation {
+                    copied: copied.iter().map(PathBuf::from).collect(),
+                    missing_patterns: missing.iter().map(|name| (*name).to_owned()).collect(),
+                    ..Default::default()
+                },
+            )
         };
         assert!(notice(&[], &[]).is_none());
         let only = notice(&[], &[".env"]).unwrap();
@@ -5028,9 +5042,9 @@ mod tests {
     }
 
     /// Without a daemon to reserve an ID, or a workspace to open the terminal
-    /// in, no pane opens and the notice names the command that runs them.
+    /// in, no pane opens and the notice offers to try again.
     #[test]
-    fn setup_commands_without_a_reserved_terminal_say_how_to_run_them() {
+    fn setup_commands_without_a_reserved_terminal_can_be_tried_again() {
         for (held, id) in [
             (false, Err("the device can't be reached".to_owned())),
             (true, Ok(TerminalId::new())),
@@ -5042,16 +5056,34 @@ mod tests {
                 ));
             }
             let cards = app.durable.cards.len();
+            let recipe = Box::new(crate::worktree_setup::launch_recipe(
+                "/elsewhere".into(),
+                "npm ci".into(),
+            ));
             drop(app.update(Message::SetupTerminalReserved {
-                recipe: Box::new(crate::worktree_setup::launch_recipe(
-                    "/elsewhere".into(),
-                    "npm ci".into(),
-                )),
+                recipe: recipe.clone(),
                 id,
             }));
             assert_eq!(app.durable.cards.len(), cards);
-            let notice = &app.notices.entries.back().expect("a notice").notice;
-            assert!(notice.message.contains("cagents work setup run ."));
+            let entry = app.notices.entries.back().expect("a notice");
+            assert_eq!(
+                entry.notice.message,
+                "The setup commands of elsewhere didn't start."
+            );
+            assert!(entry.notice.details.is_some());
+            let [again] = app.logged_actions(entry).try_into().expect("one way on");
+            let again = again.message.clone();
+            assert!(matches!(
+                &again,
+                Message::WorktreeSetupReview(worktree_setup_review::Action::TryAgain(tried))
+                    if *tried == recipe
+            ));
+            drop(app.update(again));
+            // Refused again while the window can't open a terminal.
+            assert_eq!(
+                app.notice_stands(NoticeKey::WorktreeSetupTerminal(recipe)),
+                held
+            );
         }
     }
 }

@@ -705,6 +705,7 @@ pub(super) fn font_setting_with_families<'a>(
     );
 
     let mut setting = setting_field(field.label(), "", control)
+        .about(field)
         .error(error)
         .warning(warning)
         .keywords(match field {

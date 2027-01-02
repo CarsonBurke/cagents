@@ -53,6 +53,8 @@ pub(super) fn fingerprint(
     paths.push(catalog);
     paths.extend(entries);
     let mut digest = Sha256::new();
+    // An answer from before cagents asked whose sign-in it is has no name.
+    digest.update(b"named");
     for path in paths {
         digest.update(path.as_os_str().as_encoded_bytes());
         digest.update([0]);

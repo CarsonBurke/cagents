@@ -11,6 +11,9 @@ const ACTIONS_BESIDE_TITLE: f32 = 520.0;
 /// The least width of a page that has its details beside what is read.
 const DETAILS_BESIDE_PAGE: f32 = 820.0;
 const DETAILS_WIDTH: f32 = 208.0;
+/// The room at either side of a page and what stands over it, which puts them
+/// on the line that the icons of the file list beside them start on.
+pub(super) const MARGIN: f32 = list::icon_x();
 
 pub(super) struct Masthead<'a> {
     pub back: Element<'a, Action>,
@@ -80,7 +83,13 @@ impl<'a> Masthead<'a> {
                     .map(|tabs| widget::container(tabs).padding(Padding::ZERO.top(space::S))),
             )
             .spacing(space::XS)
-            .padding([space::M, space::M])
+            // Its actions end where those of a file's toolbar beneath do.
+            .padding(Padding {
+                top: space::M,
+                right: design::TOOLBAR_INSET,
+                bottom: space::M,
+                left: MARGIN,
+            })
             .width(Length::Fill)
             .into()
     }
@@ -89,7 +98,7 @@ impl<'a> Masthead<'a> {
 /// How wide a page is in `width`, by whether its details are `beside` it
 /// where there is the room.
 pub(super) fn room(width: f32, beside: bool) -> f32 {
-    let inner = width - 2.0 * space::M;
+    let inner = width - 2.0 * MARGIN;
     let left = if beside && width >= DETAILS_BESIDE_PAGE {
         inner - DETAILS_WIDTH - space::XL
     } else {
@@ -114,7 +123,7 @@ pub(super) fn with_details<'a>(
             details.map(|details| widget::container(details).width(Length::Fixed(DETAILS_WIDTH))),
         )
         .spacing(space::XL)
-        .padding([space::L, space::M])
+        .padding([space::L, MARGIN])
         .into()
 }
 

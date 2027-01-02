@@ -136,6 +136,14 @@ pub fn supports_account_home(version: &str) -> bool {
         .is_ok_and(|version| version >= semver::Version::new(1, 5, 22))
 }
 
+/// Whether `agy login --status` says who is signed in, without starting a
+/// sign-in. Antigravity has had it since 1.5.28.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn reports_sign_in(version: &str) -> bool {
+    semver::Version::parse(version.trim().trim_start_matches('v'))
+        .is_ok_and(|version| version >= semver::Version::new(1, 5, 28))
+}
+
 /// Query the terminal's CLI before it can start a scoped interactive process.
 #[cfg(feature = "host")]
 pub fn check_terminal_version(

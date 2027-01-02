@@ -10,7 +10,7 @@
 use super::*;
 use crate::{
     automations::builtin,
-    bot::{BotAction, End, Query},
+    bot::{BotAction, Doing, End, Query},
 };
 use cosmic::{
     iced::{Background, Border, Color},
@@ -100,61 +100,66 @@ pub(super) fn bot_matches(bot: &SidebarBot, query: &Query) -> bool {
     )
 }
 
-/// What a bot's row says at its end: nothing while it is on and needs nobody.
+/// What a bot's row ends in: its mark, if it has one, and that it is off. The
+/// row's tip says what the mark stands for.
 fn bot_end(bot: &SidebarBot, modal_open: bool) -> Option<Element<'static, SidebarAction>> {
-    // The row's tip already says why, so nothing here has one of its own.
-    let says = |text: &'static str,
-                ink: fn(&cosmic::Theme) -> cosmic::iced::widget::text::Style| {
-        design::caption(text).class(theme::Text::Custom(ink)).into()
-    };
-    match (bot.end, bot_rail_badges(bot).news) {
-        (Some(End::WaitsForInput), _) => Some(says("Waiting", design::warning_text)),
-        (Some(End::Failed), _) => Some(says("Failed", design::destructive_text)),
-        (Some(end @ (End::Paused | End::Off)), None) => Some(paused(bot, end, modal_open)),
-        (Some(end @ (End::Paused | End::Off)), Some(news)) => Some(
-            widget::row::with_children(vec![news_mark(news), paused(bot, end, modal_open)])
-                .spacing(space::XXS)
-                .align_y(Alignment::Center)
-                .into(),
-        ),
-        (_, None) if bot.working => Some(crate::ui_controls::activity_spinner(
-            f32::from(design::ROW_ICON_SIZE),
-            design::activity_color,
-        )),
-        (_, Some(news)) => Some(news_mark(news)),
-        // Its tip says for what. Nothing is asked of the person.
-        (Some(End::WaitsItsTurn), None) => Some(says("Waiting", design::muted_text)),
-        (None, None) => None,
-    }
+    let badges = bot_rail_badges(bot);
+    let mark = badges
+        .news
+        .map(news_mark)
+        .or_else(|| badges.activity.map(activity_mark));
+    let off = bot
+        .end
+        .and_then(End::off_label)
+        .map(|label| paused(bot, label, modal_open));
+    end_of(mark, off)
 }
 
 /// Room for what [`bot_end`] says of `bot`, laid out as that is, with nothing
 /// to see or press.
 fn bot_end_room(bot: &SidebarBot) -> Option<Element<'static, SidebarAction>> {
-    let says = |text: &'static str| -> Element<'static, SidebarAction> {
-        design::caption(text)
-            .class(theme::Text::Color(Color::TRANSPARENT))
+    let mark = bot_rail_badges(bot) != rail::Badges::default();
+    let off = bot.end.and_then(End::off_label).map(|label| {
+        widget::container(design::caption(label).class(theme::Text::Color(Color::TRANSPARENT)))
+            .padding([0.0, space::XS])
             .into()
-    };
-    let mark = || widget::Space::new().width(f32::from(design::ROW_ICON_SIZE));
-    let news = bot_rail_badges(bot).news;
-    match bot.end {
-        Some(End::WaitsForInput) => Some(says("Waiting")),
-        Some(End::Failed) => Some(says("Failed")),
-        Some(end @ (End::Paused | End::Off)) => {
-            let label = widget::container(says(end.off_label().unwrap_or_default()))
-                .padding([0.0, space::XS]);
-            Some(
-                widget::row::with_capacity(2)
-                    .push_maybe(news.map(|_| mark()))
-                    .push(label)
-                    .spacing(space::XXS)
-                    .into(),
-            )
+    });
+    end_of(
+        mark.then(|| {
+            widget::Space::new()
+                .width(f32::from(design::ROW_ICON_SIZE))
+                .into()
+        }),
+        off,
+    )
+}
+
+fn end_of(
+    mark: Option<Element<'static, SidebarAction>>,
+    off: Option<Element<'static, SidebarAction>>,
+) -> Option<Element<'static, SidebarAction>> {
+    (mark.is_some() || off.is_some()).then(|| {
+        widget::row::with_capacity(2)
+            .push_maybe(mark)
+            .push_maybe(off)
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into()
+    })
+}
+
+/// `activity` as the expanded sidebar draws it.
+fn activity_mark(activity: rail::Activity) -> Element<'static, SidebarAction> {
+    match activity {
+        rail::Activity::Agent | rail::Activity::App => {
+            attention_mark(AttentionState::Working, design::ROW_ICON_SIZE)
         }
-        _ if bot.working || news.is_some() => Some(mark().into()),
-        Some(End::WaitsItsTurn) => Some(says("Waiting")),
-        None => None,
+        rail::Activity::Scheduled => {
+            crate::ui_controls::passive_icon(Icon::Repeat, design::ROW_ICON_SIZE)
+        }
+        rail::Activity::Held => {
+            crate::ui_controls::passive_icon(Icon::Pending, design::ROW_ICON_SIZE)
+        }
     }
 }
 
@@ -199,14 +204,17 @@ fn paused_focus_id(id: uuid::Uuid) -> Id {
 }
 
 /// What says a bot is off, and turns it on.
-fn paused(bot: &SidebarBot, end: End, modal_open: bool) -> Element<'static, SidebarAction> {
+fn paused(
+    bot: &SidebarBot,
+    label: &'static str,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
     let refused = bot.offers.enable_refused();
     let enable = SidebarAction::Bots(BotsAction::Do {
         id: bot.id,
         revision: bot.revision,
         action: BotAction::Enable,
     });
-    let label = end.off_label().unwrap_or_default();
     let button = button::custom(
         widget::container(design::caption(label))
             .class(design::transparent())
@@ -236,18 +244,49 @@ fn paused(bot: &SidebarBot, end: End, modal_open: bool) -> Element<'static, Side
 }
 
 /// What marks a bot: that it waits for the person, went wrong or was paused
-/// by cagents, until that is seen to, or that something about it is new. One
-/// the person paused themselves has no mark for that.
+/// by cagents, until that is seen to, or that something about it is new. Else
+/// what it does, as a chat that does the same is marked. One the person paused
+/// themselves has no mark for that.
 pub(super) fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
     let news = match (bot.end, &bot.warning) {
-        (Some(End::WaitsForInput), _) => Some(rail::News::Agent(AttentionState::Waiting)),
+        (Some(End::Asks(state)), _) => Some(rail::News::Agent(state)),
         (_, Some(warning)) if warning.failed => Some(rail::News::Agent(AttentionState::Failed)),
         (_, Some(_)) => Some(rail::News::Warning),
         // As in a chat's row, work under way comes before what is new.
-        _ => (bot.marked_for_notice() || bot.unread && !bot.working).then_some(rail::News::Unread),
+        _ => {
+            (bot.marked_for_notice() || bot.unread && !bot.working()).then_some(rail::News::Unread)
+        }
     };
-    let activity = bot.working.then_some(rail::Activity::Agent);
-    rail::Badges { news, activity }
+    match bot.doing {
+        // Work goes on beside a warning.
+        Some(Doing::Working) => rail::Badges {
+            news,
+            ..rail::Badges::state(Some(AttentionState::Working))
+        },
+        Some(doing) if news.is_none() => match doing.state() {
+            Some(state) => rail::Badges::state(Some(state)),
+            None => rail::Badges {
+                news: None,
+                activity: Some(rail::Activity::Held),
+            },
+        },
+        _ => rail::Badges {
+            news,
+            activity: None,
+        },
+    }
+}
+
+/// What `bot` is marked for that is to be looked at, rather than goes on by
+/// itself.
+fn bot_news(bot: &SidebarBot) -> Option<rail::News> {
+    bot_rail_badges(bot).news.filter(|news| urgency(*news) != 0)
+}
+
+/// Whether a bot under its project has something worth a glance in the rail:
+/// what is new or asked, or work that goes on.
+pub(super) fn worth_a_glance(bot: &SidebarBot) -> bool {
+    bot_news(bot).is_some() || matches!(bot.doing, Some(Doing::Working | Doing::Background))
 }
 
 /// How much `news` asks of the person beside other news. An agent's states
@@ -273,8 +312,7 @@ fn urgency(news: rail::News) -> u8 {
 
 /// The one mark for all of `bots`: the most pressing of their own.
 fn most_pressing<'a>(bots: impl Iterator<Item = &'a SidebarBot>) -> Option<rail::News> {
-    bots.filter_map(|bot| bot_rail_badges(bot).news)
-        .max_by_key(|news| urgency(*news))
+    bots.filter_map(bot_news).max_by_key(|news| urgency(*news))
 }
 
 /// What the rows of a folded project's `bots` are marked for, if that is more
@@ -295,8 +333,7 @@ pub(super) fn folded_need(bots: &[&SidebarBot]) -> Option<String> {
 
 /// How many of `bots` have a mark of their own.
 fn marked<'a>(bots: impl Iterator<Item = &'a SidebarBot>) -> usize {
-    bots.filter(|bot| bot_rail_badges(bot).news.is_some())
-        .count()
+    bots.filter(|bot| bot_news(bot).is_some()).count()
 }
 
 /// How many of the `noticed` things nobody has looked at none of `bots` tells.
@@ -356,14 +393,6 @@ fn bot_tooltip(bot: &SidebarBot, shown: Option<&str>) -> String {
             .split(" · ")
             .filter(|fact| !fact.is_empty() && Some(*fact) != shown),
     );
-    if bot.working {
-        parts.push("Running");
-    }
-    // The facts tell of its last run, and a chat may ask something after that.
-    let waits = crate::automations::FiringState::Waiting.label();
-    if bot.end == Some(End::WaitsForInput) && !bot.facts.contains(waits) {
-        parts.push(waits);
-    }
     parts.extend(
         bot.warning
             .as_ref()
@@ -487,7 +516,7 @@ pub(super) fn bot_row(
         )
     };
     let badges = bot_rail_badges(bot);
-    let muted = bot.end.is_some_and(|end| end.off_label().is_some()) && badges.news.is_none();
+    let muted = bot.end.and_then(End::off_label).is_some() && !worth_a_glance(bot);
     let tip = bot_tooltip(bot, None);
     if compact {
         let chip = bot_chip(&bot.name, BOT_CHIP_RAIL, muted);
@@ -506,7 +535,7 @@ pub(super) fn bot_row(
 
     let ink = if muted {
         RowInk::Muted
-    } else if bot.selected || bot.working || badges.news.is_some() {
+    } else if bot.selected || worth_a_glance(bot) {
         RowInk::Full
     } else {
         RowInk::Idle
@@ -739,7 +768,6 @@ pub(super) fn section(
                     widget::scrollable(rows)
                         .id(stable_id("bots.pinned.scroll"))
                         .direction(sidebar_scroll_direction())
-                        .class(cosmic::style::iced::Scrollable::Minimal)
                         .width(Length::Fill),
                 )
                 .max_height(220.0)
@@ -1133,7 +1161,7 @@ fn stale_list(
 }
 
 fn request_matches(request: &BotRequest, query: &Query) -> bool {
-    query.finds([&*request.name, &*request.place], ["Waiting"])
+    query.finds([&*request.name, &*request.place], ["Waiting", "Approval"])
 }
 
 /// A bot that an agent asked for.
@@ -1268,7 +1296,6 @@ pub(super) fn bot_mode_list(
         )
         .id(stable_id("bots.scroll"))
         .direction(sidebar_scroll_direction())
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
@@ -1487,7 +1514,6 @@ pub(super) fn bot_mode_list(
         )
         .id(stable_id("bots.scroll"))
         .direction(sidebar_scroll_direction())
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill),
         pane_fill,

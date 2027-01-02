@@ -1,6 +1,6 @@
 //! The screen's grid: references to its cells and rows, and what they hold.
 
-use std::marker::PhantomData;
+use std::{cell::Cell as StdCell, marker::PhantomData};
 
 use crate::{
     error::{Error, Result, from_result, from_result_with_len},
@@ -42,6 +42,16 @@ impl GridRef<'_> {
         self.inner.y
     }
 
+    /// The cell's column within its storage page.
+    pub fn page_col(&self) -> u16 {
+        self.inner.x
+    }
+
+    /// Whether `self` and `other` lie on the same storage page.
+    pub fn same_page(&self, other: &Self) -> bool {
+        self.inner.node == other.inner.node
+    }
+
     /// # Safety
     ///
     /// `inner` must be a reference the terminal borrowed for `'t` produced.
@@ -62,6 +72,22 @@ impl GridRef<'_> {
         Ok(Self {
             inner: ffi::GridRef {
                 x: column,
+                ..self.inner
+            },
+            _terminal: PhantomData,
+        })
+    }
+
+    /// The cell at `row` of the same storage page, without walking the page
+    /// list again. Only a row up to this one (`0..=self.page_row()`) is known
+    /// to lie within the page, so a later one is an invalid value.
+    pub fn at_page_row(&self, row: u16) -> Result<Self> {
+        if row > self.inner.y {
+            return Err(Error::InvalidValue);
+        }
+        Ok(Self {
+            inner: ffi::GridRef {
+                y: row,
                 ..self.inner
             },
             _terminal: PhantomData,
@@ -128,8 +154,25 @@ impl GridRef<'_> {
 }
 
 /// A row's flags, copied out of the grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Row(pub(crate) ffi::Row);
+
+/// The common row metadata flags fetched in a single call.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "row metadata flags are independent switches"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowFlags {
+    /// Whether the row's text continues on the next row.
+    pub wrapped: bool,
+    /// Whether any cell of the row has non-default styling (may have false positives).
+    pub styled: bool,
+    /// Whether any cell of the row has a multi-codepoint grapheme cluster.
+    pub grapheme: bool,
+    /// Whether any cell of the row has a hyperlink (may have false positives).
+    pub hyperlink: bool,
+}
 
 impl Row {
     fn flag(self, data: ffi::RowData::Type) -> Result<bool> {
@@ -139,9 +182,55 @@ impl Row {
         Ok(value)
     }
 
+    /// Reads the common row flags in a single FFI call.
+    pub fn flags(self) -> Result<RowFlags> {
+        const KEYS: [ffi::RowData::Type; 4] = [
+            ffi::RowData::WRAP,
+            ffi::RowData::STYLED,
+            ffi::RowData::GRAPHEME,
+            ffi::RowData::HYPERLINK,
+        ];
+        let mut wrapped = false;
+        let mut styled = false;
+        let mut grapheme = false;
+        let mut hyperlink = false;
+        let mut values: [*mut std::ffi::c_void; 4] = [
+            (&raw mut wrapped).cast(),
+            (&raw mut styled).cast(),
+            (&raw mut grapheme).cast(),
+            (&raw mut hyperlink).cast(),
+        ];
+        // SAFETY: a row is a plain value, and all four keys write a bool.
+        from_result(unsafe {
+            ffi::ghostty_row_get_multi(
+                self.0,
+                KEYS.len(),
+                KEYS.as_ptr(),
+                values.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        })?;
+        Ok(RowFlags {
+            wrapped,
+            styled,
+            grapheme,
+            hyperlink,
+        })
+    }
+
     /// Whether the row's text continues on the next row.
     pub fn is_wrapped(self) -> Result<bool> {
         self.flag(ffi::RowData::WRAP)
+    }
+
+    /// Whether any cell of the row has non-default styling (may have false positives).
+    pub fn is_styled(self) -> Result<bool> {
+        self.flag(ffi::RowData::STYLED)
+    }
+
+    /// Whether any cell of the row has a multi-codepoint grapheme cluster.
+    pub fn has_grapheme(self) -> Result<bool> {
+        self.flag(ffi::RowData::GRAPHEME)
     }
 
     /// Whether any cell of the row has a hyperlink.
@@ -151,10 +240,16 @@ impl Row {
 }
 
 /// A cell's contents, copied out of the grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Cell(pub(crate) ffi::Cell);
 
 impl Cell {
+    /// The cell's raw opaque bits, suitable for hashing or exact equality checks.
+    pub fn raw_bits(self) -> u64 {
+        self.0
+    }
+
     /// How many columns the cell's character spans.
     pub fn wide(self) -> Result<CellWide> {
         let mut value = ffi::CellWide::NARROW;
@@ -170,6 +265,53 @@ impl Cell {
         })
     }
 
+    /// Whether the cell has text to render.
+    pub fn has_text(self) -> Result<bool> {
+        let mut value = false;
+        // SAFETY: a cell is a plain value, and HAS_TEXT writes a bool.
+        from_result(unsafe {
+            ffi::ghostty_cell_get(self.0, ffi::CellData::HAS_TEXT, (&raw mut value).cast())
+        })?;
+        Ok(value)
+    }
+
+    /// Whether the cell has explicit (non-default) styling.
+    pub fn has_styling(self) -> Result<bool> {
+        let mut value = false;
+        // SAFETY: a cell is a plain value, and HAS_STYLING writes a bool.
+        from_result(unsafe {
+            ffi::ghostty_cell_get(self.0, ffi::CellData::HAS_STYLING, (&raw mut value).cast())
+        })?;
+        Ok(value)
+    }
+
+    /// The cell's primary codepoint, or `None` when empty or background-only.
+    pub fn codepoint(self) -> Result<Option<char>> {
+        let mut value = 0u32;
+        // SAFETY: a cell is a plain value, and CODEPOINT writes a u32.
+        from_result(unsafe {
+            ffi::ghostty_cell_get(self.0, ffi::CellData::CODEPOINT, (&raw mut value).cast())
+        })?;
+        if value == 0 {
+            Ok(None)
+        } else {
+            Ok(char::from_u32(value))
+        }
+    }
+
+    /// Whether the cell holds only an erased-cell background color and no text.
+    pub fn is_bg_color_only(self) -> Result<bool> {
+        let mut value = ffi::CellContentTag::CODEPOINT;
+        // SAFETY: a cell is a plain value, and CONTENT_TAG writes a GhosttyCellContentTag.
+        from_result(unsafe {
+            ffi::ghostty_cell_get(self.0, ffi::CellData::CONTENT_TAG, (&raw mut value).cast())
+        })?;
+        Ok(matches!(
+            value,
+            ffi::CellContentTag::BG_COLOR_PALETTE | ffi::CellContentTag::BG_COLOR_RGB
+        ))
+    }
+
     /// Whether the cell has an OSC 8 hyperlink.
     pub fn has_hyperlink(self) -> Result<bool> {
         let mut value = false;
@@ -182,6 +324,79 @@ impl Cell {
             )
         })?;
         Ok(value)
+    }
+}
+
+/// Index of an active screen's storage pages for O(1)-amortized row lookup
+/// without walking the page list from history's start.
+#[derive(Debug)]
+pub struct ScreenPages<'t> {
+    pages: Vec<ScreenPage<'t>>,
+    total_rows: u64,
+    hint: StdCell<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct ScreenPage<'t> {
+    start_row: u64,
+    row_count: u16,
+    last: GridRef<'t>,
+}
+
+impl<'t> ScreenPages<'t> {
+    pub(crate) fn new(pages: Vec<(u16, GridRef<'t>)>, total_rows: u64) -> Self {
+        let mut entries = Vec::with_capacity(pages.len());
+        let mut start_row = 0u64;
+        for (row_count, last) in pages {
+            entries.push(ScreenPage {
+                start_row,
+                row_count,
+                last,
+            });
+            start_row += u64::from(row_count);
+        }
+        Self {
+            pages: entries,
+            total_rows,
+            hint: StdCell::new(0),
+        }
+    }
+
+    /// The number of screen rows covered by this index.
+    pub fn total_rows(&self) -> u64 {
+        self.total_rows
+    }
+
+    /// Resolves `row` (0-indexed from the oldest scrollback row) to its
+    /// [`GridRef`] without traversing the page list.
+    pub fn row(&self, row: u64) -> Result<GridRef<'t>> {
+        if row >= self.total_rows || self.pages.is_empty() {
+            return Err(Error::InvalidValue);
+        }
+        let hint = self.hint.get();
+        let index = if let Some(page) = self.pages.get(hint)
+            && row >= page.start_row
+            && row < page.start_row + u64::from(page.row_count)
+        {
+            hint
+        } else if let Some(next) = hint.checked_add(1)
+            && let Some(page) = self.pages.get(next)
+            && row >= page.start_row
+            && row < page.start_row + u64::from(page.row_count)
+        {
+            self.hint.set(next);
+            next
+        } else {
+            let found = self
+                .pages
+                .partition_point(|page| page.start_row <= row)
+                .saturating_sub(1);
+            self.hint.set(found);
+            found
+        };
+        let page = &self.pages[index];
+        let offset = u16::try_from(row - page.start_row).map_err(|_| Error::InvalidValue)?;
+        page.last.at_page_row(offset)
     }
 }
 

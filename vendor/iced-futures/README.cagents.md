@@ -29,3 +29,13 @@ to every window's batch; see `vendor/iced-winit/README.cagents.md`.
 
 The contract tests are `subscription_events` in `crates/iced-contracts`. Remove
 this patch when the pinned upstream tracker stops dropping events.
+
+## Zero-allocation `Tracker::update`
+
+Upstream, `Tracker::update` allocated a fresh `std::collections::HashSet<u64>`
+on every update to mark surviving subscription recipe IDs. `src/subscription/tracker.rs`
+replaces that per-update set with a monotonically advancing `u64` generation
+counter on `Tracker` and `Execution` (resetting marks on `u64::MAX` wraparound),
+avoiding heap allocations in the steady state and reducing per-recipe hash
+lookups. Covered by `subscription_events::tracker_update_starts_keeps_dedups_and_drops_across_generations`
+in `crates/iced-contracts`.

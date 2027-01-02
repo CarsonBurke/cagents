@@ -55,6 +55,7 @@ pub fn parse_account(result: &Value) -> Result<Identity, UsageStatus> {
         organization: None,
         plan: text("planType").filter(|plan| plan != "unknown"),
         disputed_by: None,
+        sign_in_name: None,
     })
 }
 

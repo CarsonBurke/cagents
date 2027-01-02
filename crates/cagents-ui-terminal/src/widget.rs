@@ -34,6 +34,7 @@ use cosmic::{
         },
         keyboard,
         mouse::{Button as IcedMouseButton, ScrollDelta},
+        widget::scrollable,
         window,
     },
 };
@@ -593,7 +594,8 @@ impl TerminalGeometry {
     }
 }
 
-/// A focus-revealed scrollbar in the permanently reserved right-hand gutter.
+/// The scrollbar in the permanently reserved right-hand gutter, drawn and
+/// shown as a `Scrollable`'s is.
 #[derive(Clone, Copy, Debug)]
 struct TerminalScrollbar {
     track: Rectangle,
@@ -603,9 +605,6 @@ struct TerminalScrollbar {
 
 impl TerminalScrollbar {
     /// The rail's geometry, whenever the viewport has history to move through.
-    ///
-    /// Whether it is painted at all is a separate question: see
-    /// [`Self::visible`].
     fn new(bounds: Rectangle, scroll: ScrollSnapshot) -> Option<Self> {
         if !scroll.scrollable() || bounds.height <= 0.0 || bounds.width <= 0.0 {
             return None;
@@ -615,9 +614,10 @@ impl TerminalScrollbar {
             width: bounds.width.min(SCROLLBAR_GUTTER),
             ..bounds
         };
-        let height = (track.height * (scroll.len as f64 / scroll.total as f64) as f32)
-            .max(24.0)
-            .min(track.height);
+        let height = scrollable::scroller_length(
+            track.height,
+            (scroll.len as f64 / scroll.total as f64) as f32,
+        );
         let max_offset = scroll.max_offset();
         let thumb = Rectangle {
             x: track.x + SCROLLBAR_MARGIN.min(track.width / 2.0),
@@ -632,6 +632,12 @@ impl TerminalScrollbar {
             thumb,
             max_offset,
         })
+    }
+
+    /// Whether `point` is beside the thumb in its rail, where a press grabs it.
+    fn over_thumb(self, point: Point) -> bool {
+        self.track.contains(point)
+            && (self.thumb.y..self.thumb.y + self.thumb.height).contains(&point.y)
     }
 
     fn row_at(self, pointer_y: f32, grab_offset: f32) -> u64 {
@@ -651,15 +657,6 @@ impl TerminalScrollbar {
             row if row >= self.max_offset => ViewportScroll::Bottom,
             row => ViewportScroll::Row(row),
         }
-    }
-
-    /// Whether the rail is painted.
-    ///
-    /// The focused terminal always shows it; an unfocused one only while its
-    /// viewport sits above the live bottom, so that a card left in scrollback
-    /// says so instead of looking like it is following the child.
-    fn visible(scroll: ScrollSnapshot, focused: bool) -> bool {
-        focused || scroll.offset < scroll.max_offset()
     }
 }
 
@@ -2176,6 +2173,20 @@ impl<Message> TerminalWidget<Message> {
         )
     }
 
+    /// Asks for the keyboard, once, for a press on an unfocused terminal.
+    fn request_focus(&self, state: &mut WidgetState, shell: &mut Shell<'_, Message>)
+    where
+        Message: Clone,
+    {
+        if !self.model_focused
+            && !state.focus_requested
+            && let Some(message) = self.on_focus.clone()
+        {
+            state.focus_requested = true;
+            shell.publish(message);
+        }
+    }
+
     fn scrollbar_bounds(&self, bounds: Rectangle) -> Rectangle {
         let inset = self.top_inset.min(bounds.height);
         Rectangle {
@@ -3026,11 +3037,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             state.alternate_screen = snapshot.scroll.alternate_screen;
             state.clear_selection();
         }
-        // Only the focused terminal's rail is draggable. An unfocused card may
-        // still paint one (see [`TerminalScrollbar::visible`]), but the click
-        // that reaches it focuses the terminal instead of grabbing the thumb.
-        let scrollbar = TerminalScrollbar::new(self.scrollbar_bounds(bounds), snapshot.scroll)
-            .filter(|_| self.model_focused);
+        let scrollbar = TerminalScrollbar::new(self.scrollbar_bounds(bounds), snapshot.scroll);
         if scrollbar.is_none() {
             state.scrollbar_drag = None;
         }
@@ -3039,6 +3046,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 Event::Mouse(mouse::Event::ButtonPressed(IcedMouseButton::Left))
                     if cursor.is_over(bar.track) =>
                 {
+                    self.request_focus(state, shell);
                     let position = cursor.position().expect("cursor over scrollbar");
                     let grab = if bar.thumb.contains(position) {
                         position.y - bar.thumb.y
@@ -3346,14 +3354,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = map_iced_modifiers(*modifiers);
             }
+            // Left for the window, which goes back and forward through its
+            // places, as a press anywhere else in it does. Shift gives them
+            // to the program.
+            Event::Mouse(mouse::Event::ButtonPressed(
+                IcedMouseButton::Back | IcedMouseButton::Forward,
+            )) if !state.modifiers.shift => {}
             Event::Mouse(mouse::Event::ButtonPressed(button)) if cursor.is_over(bounds) => {
-                if !self.model_focused
-                    && !state.focus_requested
-                    && let Some(message) = self.on_focus.clone()
-                {
-                    state.focus_requested = true;
-                    shell.publish(message);
-                }
+                self.request_focus(state, shell);
                 if let Some(position) = geometry.cursor_position(cursor) {
                     state.last_cursor = Some(position);
                     let cell = Self::cell_at(&snapshot, geometry, position);
@@ -4051,27 +4059,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             });
             if let Some(bar) =
                 TerminalScrollbar::new(self.scrollbar_bounds(bounds), snapshot.scroll)
-                    .filter(|_| TerminalScrollbar::visible(snapshot.scroll, self.model_focused))
             {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: bar.thumb,
-                        border: Border {
-                            radius: (SCROLLBAR_THUMB_WIDTH / 2.0).into(),
-                            ..Border::default()
-                        },
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    // Dimmed when unfocused: the rail is there to say this card
-                    // is looking at history, not to invite a drag that only the
-                    // focused terminal services.
-                    color(snapshot.foreground).scale_alpha(if self.model_focused {
-                        0.45
-                    } else {
-                        0.2
-                    }),
-                );
+                scrollable::draw_scroller(renderer, theme, bar.thumb);
             }
             // A layer of its own: glyphs of a layer draw over its quads.
             if let Some(link) = hovered_link {
@@ -4101,11 +4090,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let snapshot = self.current_snapshot();
-        if self.model_focused
-            && TerminalScrollbar::new(self.scrollbar_bounds(layout.bounds()), snapshot.scroll)
-                .is_some_and(|bar| cursor.is_over(bar.track))
+        let over_thumb = || {
+            let bar =
+                TerminalScrollbar::new(self.scrollbar_bounds(layout.bounds()), snapshot.scroll);
+            bar.zip(cursor.position())
+                .is_some_and(|(bar, point)| bar.over_thumb(point))
+        };
+        if tree
+            .state
+            .downcast_ref::<WidgetState>()
+            .scrollbar_drag
+            .is_some()
+            || over_thumb()
         {
-            return mouse::Interaction::Pointer;
+            return mouse::Interaction::Scroller;
         }
         let geometry = self.geometry(layout.bounds());
         if let Some(position) = geometry.cursor_position(cursor) {

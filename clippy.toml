@@ -1,0 +1,13 @@
+# Every scrollbar is the one `design::scrollbar` describes, which is the default
+# of our copy of `iced_widget`.
+disallowed-methods = [
+    { path = "iced_widget::scrollable::Scrollbar::width", reason = "every scrollbar looks the same: see design::scrollbar" },
+    { path = "iced_widget::scrollable::Scrollbar::scroller_width", reason = "every scrollbar looks the same: see design::scrollbar" },
+    { path = "iced_widget::scrollable::Scrollbar::margin", reason = "every scrollbar looks the same: see design::scrollbar" },
+    { path = "iced_widget::scrollable::Scrollbar::padding", reason = "every scrollbar looks the same: see design::scrollbar" },
+    { path = "iced_widget::scrollable::Scrollable::scrollbar_width", reason = "every scrollbar looks the same: see design::scrollbar" },
+    { path = "iced_widget::scrollable::Scrollable::scroller_width", reason = "every scrollbar looks the same: see design::scrollbar" },
+    { path = "iced_widget::scrollable::Scrollable::scrollbar_padding", reason = "every scrollbar looks the same: see design::scrollbar" },
+    { path = "iced_widget::scrollable::Scrollable::class", reason = "every scrollbar looks the same: see design::scrollbar" },
+    { path = "iced_widget::scrollable::Scrollable::style", reason = "every scrollbar looks the same: see design::scrollbar" },
+]

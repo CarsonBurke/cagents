@@ -21,12 +21,12 @@ impl Draft {
             draft.targets.truncate(targets.len());
             draft.target = None;
             draft.kept_checkout = None;
+            draft.loaded_checkout = None;
             draft.gone_checkout = None;
         }
         if draft.account == DraftAccount::Gone {
             draft.unlisted_account = copy.agent.account.clone();
         }
-        draft.refresh_timezone_matches();
         draft.baseline = Some(draft.values());
         draft
     }
@@ -44,6 +44,7 @@ mod tests {
             vec![TargetChoice {
                 project: "Fixture".into(),
                 label: "Fixture".into(),
+                main: true,
                 target,
                 defaults: BTreeMap::new(),
                 own: BTreeSet::new(),
@@ -54,6 +55,7 @@ mod tests {
                 provider: of.agent.provider,
                 id: of.agent.account.clone().unwrap(),
                 new_chats: false,
+                left: None,
             }],
         )
     }

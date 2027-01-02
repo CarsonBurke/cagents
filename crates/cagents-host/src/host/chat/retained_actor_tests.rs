@@ -2010,6 +2010,8 @@ def control(request):
             with (root/'applied-permissions').open('a') as log: log.write(json.dumps(request['settings']['permissions'])+'\n')
     elif request.get('subtype')=='get_settings':
         return {'effective':flags,'sources':[{'source':'flagSettings','settings':flags}]}
+    elif request.get('subtype')=='initialize' and (root/'models.json').exists():
+        return {'models':json.loads((root/'models.json').read_text())}
     return {}
 for line in sys.stdin:
     frame=json.loads(line)

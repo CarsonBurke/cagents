@@ -85,12 +85,18 @@ impl Request {
         self.0.record_finished_login
     }
 
+    /// Whether another login may answer than the one read before, so that
+    /// nothing of an earlier answer stands.
+    pub fn after_sign_in(&self) -> bool {
+        self.0.record_finished_login || self.0.force && self.refresh_profile()
+    }
+
     /// `profile_refreshed` records that the worker invalidated the old
     /// profile or that the selected device verified its replacement.
     pub fn answered(self, outcome: Outcome, profile_refreshed: bool) -> Reply {
         Reply {
             request: self,
-            outcome,
+            outcome: Box::new(outcome),
             profile_refreshed,
         }
     }
@@ -100,7 +106,7 @@ impl Request {
 #[must_use = "deliver the reply to the account's probe owner"]
 pub struct Reply {
     request: Request,
-    outcome: Outcome,
+    outcome: Box<Outcome>,
     profile_refreshed: bool,
 }
 
@@ -478,11 +484,11 @@ impl ProbeOwner {
         let outcome = if pending.login_replaced {
             // Auth can precede a login change even when the quota arrived later.
             // Cached replies already carry a shared observation to reconcile.
-            match reply.outcome {
+            match *reply.outcome {
                 Outcome::Answered { ref snapshot, .. }
                     if snapshot.source == cagents::account::UsageSource::Cache =>
                 {
-                    reply.outcome
+                    *reply.outcome
                 }
                 _ => Outcome::Busy,
             }
@@ -498,7 +504,7 @@ impl ProbeOwner {
             if reply.profile_refreshed && read.profile_revision == Some(self.profile_revision) {
                 self.profile_pending = false;
             }
-            reply.outcome
+            *reply.outcome
         };
         Some(Reading {
             outcome,

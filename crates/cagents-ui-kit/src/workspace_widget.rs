@@ -464,7 +464,7 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::OpenWorktrees,
-        label: "Candidates, second shortcut",
+        label: "Candidates",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -2360,7 +2360,6 @@ where
             widget::scrollable::Scrollbar::hidden(),
         ))
         .id(scroll_id.clone())
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill)
         .on_scroll(move |viewport| {

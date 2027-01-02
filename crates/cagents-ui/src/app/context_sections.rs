@@ -456,6 +456,39 @@ fn spoken_state<'a>(
         .flat_map(|said| [", ", said])
 }
 
+/// What an open section shows, by how it meets the lines every section
+/// shares. The card insets it, so a body keeps no space of its own at its
+/// sides, nor above and below.
+pub(super) enum Body<'a> {
+    /// What has an edge: rows and their highlights, fields, tabs. Each keeps
+    /// [`design::list::INSET`] inside its own edge, as a
+    /// [`list_row`](crate::ui_controls::list_row) does.
+    Rows(Element<'a, Message>),
+    /// What has none: text, and controls beside it.
+    Text(Element<'a, Message>),
+}
+
+impl<'a> Body<'a> {
+    fn inset(self) -> Element<'a, Message> {
+        let (content, sides) = match self {
+            Self::Rows(content) => (content, 0.0),
+            Self::Text(content) => (content, design::list::INSET),
+        };
+        widget::container(content)
+            .padding([space::XS, sides])
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+/// `content` between the gutters that the inspector's column keeps.
+fn within_gutters<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::container(content.into())
+        .padding([0.0, super::pane_inspector::CARD_GAP])
+        .width(Length::Fill)
+        .into()
+}
+
 pub(super) struct Pane<'a> {
     pub(super) section: Section,
     pub(super) title: Cow<'a, str>,
@@ -478,7 +511,7 @@ pub(super) struct Pane<'a> {
     /// What the workspace section adds to the card's own header where it
     /// heads the card.
     pub(super) head: Option<Head<'a>>,
-    pub(super) body: Option<Element<'a, Message>>,
+    pub(super) body: Option<Body<'a>>,
 }
 
 /// What the workspace section puts in the card's header, which stays in view
@@ -515,7 +548,7 @@ const HEADER_TITLE_ROOM: f32 = 76.0;
 
 /// The width of a header's row of controls in an inspector `width` wide.
 fn header_row(width: f32) -> f32 {
-    width - 2.0 * (super::pane_inspector::CARD_GAP + design::list::GUTTER)
+    width - 2.0 * super::pane_inspector::CARD_GAP
 }
 
 /// How many controls fit beside the title of a section's header in an
@@ -548,7 +581,7 @@ fn head_row<'a>(
         .height(design::PRIMARY_CONTROL_SIZE)
         .width(Length::Fill),
     )
-    .padding(super::pane_inspector::CARD_PADDING)
+    .padding(Padding::from([space::XS, 0.0]).right(super::pane_inspector::CARD_PADDING))
     .width(Length::Fill)
     .into()
 }
@@ -1199,9 +1232,7 @@ impl Cagents {
             let mut block = widget::column::with_capacity(2)
                 .push(header)
                 .width(Length::Fill);
-            if let Some(body) = body {
-                block = block.push(widget::container(body).width(Length::Fill));
-            }
+            block = block.push_maybe(body.map(Body::inset));
             // An expanded section is set apart from the header after it;
             // collapsed headers follow one another as rows of one list.
             let gap = if open && index != last {
@@ -1227,7 +1258,7 @@ impl Cagents {
                     .width(Length::Fill);
                 if let Some(details) = details {
                     header = header.push(
-                        widget::container(details)
+                        widget::container(details.inset())
                             .padding(Padding::ZERO.bottom(SECTION_GAP))
                             .width(Length::Fill),
                     );
@@ -1239,7 +1270,7 @@ impl Cagents {
         };
         let modal_free = !self.modal_is_open();
         let sections = crate::section_reorder::scrolled(
-            header,
+            header.map(within_gutters),
             blocks,
             modal_free,
             move |section, before| {
@@ -1255,7 +1286,7 @@ impl Cagents {
                 crate::interaction::retain_row_focus(
                     crate::interaction::overflow_fade_y(
                         widget::scrollable(
-                            widget::container(sections)
+                            widget::container(within_gutters(sections))
                                 .padding(Padding::ZERO.bottom(space::XS))
                                 .width(Length::Fill),
                         )
@@ -1319,12 +1350,13 @@ impl Cagents {
             "{title}, environment, {}",
             if open { "expanded" } else { "collapsed" }
         );
-        let label = widget::row::with_children(vec![
-            crate::ui_controls::passive_icon(icon.handle(), design::COMPACT_ICON_SIZE),
-            crate::ui_controls::FadeText::heading(title).into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center);
+        let label = crate::ui_controls::leading(
+            Some(crate::ui_controls::passive_icon(
+                icon.handle(),
+                design::ROW_ICON_SIZE,
+            )),
+            crate::ui_controls::FadeText::heading(title),
+        );
         let disclosure = self.head_disclosure(
             section_header_id(card, Section::Environment),
             label.into(),
@@ -1391,12 +1423,7 @@ impl Cagents {
             .push(self.inspector_bar(card, Some(details), bar))
             .push_maybe(tabs.map(|tabs| {
                 widget::container(tabs)
-                    .padding(Padding {
-                        top: 0.0,
-                        right: design::list::GUTTER,
-                        bottom: space::XS,
-                        left: design::list::GUTTER,
-                    })
+                    .padding(Padding::ZERO.bottom(space::XS))
                     .width(Length::Fill)
             }))
             .width(Length::Fill)
@@ -1428,7 +1455,7 @@ impl Cagents {
             .name(name)
             .id(id)
             .class(crate::ui_controls::control_style(false, None))
-            .padding([0.0, space::XS])
+            .padding([0.0, design::list::INSET])
             .height(design::PRIMARY_CONTROL_SIZE)
             .on_press_maybe((!self.modal_is_open()).then_some(Message::ContextSection(press)));
         match tip {
@@ -1605,7 +1632,7 @@ impl Cagents {
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
             )
-            .padding([space::XXS, design::list::GUTTER])
+            .padding([space::XXS, 0.0])
             .width(Length::Fill),
             &region,
         )
@@ -1647,7 +1674,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             head: None,
-            body: open.then(|| self.environment_section(card, elsewhere.is_some())),
+            body: open.then(|| Body::Text(self.environment_section(card, elsewhere.is_some()))),
         }
     }
 
@@ -1702,31 +1729,21 @@ impl Cagents {
             let whole = trailing
                 .as_ref()
                 .map_or_else(|| text.clone(), |trailing| format!("{text} · {trailing}"));
-            let mut row: Vec<Element<'_, Message>> = vec![
-                widget::container(crate::ui_controls::passive_icon(
+            let row = crate::ui_controls::leading(
+                Some(crate::ui_controls::passive_icon(
                     icon.handle(),
                     design::ROW_ICON_SIZE,
-                ))
-                .center_x(Length::Fixed(design::list::ICON))
-                .into(),
-                widget::container(crate::ui_controls::fade_text(text))
-                    .width(Length::Fill)
-                    .into(),
-            ];
-            if let Some(trailing) = trailing {
-                row.push(
-                    widget::container(
-                        crate::ui_controls::FadeText::caption(trailing)
-                            .class(cosmic::theme::Text::Custom(design::muted_text)),
-                    )
-                    .max_width(trailing_room)
-                    .into(),
-                );
-            }
-            let row = widget::row::with_children(row)
-                .spacing(design::list::GAP)
-                .align_y(Alignment::Center)
-                .height(design::DENSE_ROW_HEIGHT);
+                )),
+                widget::container(crate::ui_controls::fade_text(text)).width(Length::Fill),
+            )
+            .push_maybe(trailing.map(|trailing| {
+                widget::container(
+                    crate::ui_controls::FadeText::caption(trailing)
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .max_width(trailing_room)
+            }))
+            .height(design::DENSE_ROW_HEIGHT);
             crate::interaction::tooltip(row, whole)
         };
         match place.project.clone() {
@@ -1742,11 +1759,10 @@ impl Cagents {
                 } else {
                     place.path.clone()
                 };
-                let path = widget::container(
+                let path = crate::ui_controls::on_label_column(
                     crate::ui_controls::FadeText::caption(caption.clone())
                         .class(cosmic::theme::Text::Custom(design::muted_text)),
                 )
-                .padding(Padding::ZERO.left(design::list::ICON + design::list::GAP))
                 .width(Length::Fill);
                 rows.push(crate::interaction::tooltip(path, caption));
             }
@@ -1763,7 +1779,6 @@ impl Cagents {
         }
         widget::column::with_children(rows)
             .spacing(space::XXS)
-            .padding([space::XXS, design::list::GUTTER + design::list::INSET])
             .width(Length::Fill)
             .into()
     }
@@ -1783,7 +1798,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: Some(self.work_header_controls(card)),
             head: None,
-            body: open.then(|| self.work_list(card, false)),
+            body: open.then(|| Body::Rows(self.work_list(card, false))),
         }
     }
 
@@ -1882,7 +1897,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             head: None,
-            body: open.then(|| runtime.plan_view()),
+            body: open.then(|| Body::Rows(runtime.plan_view())),
         })
     }
 
@@ -1912,7 +1927,9 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             head: None,
-            body: open.then(|| runtime.agents_view(&|agent| self.closed_agent_reopens(agent))),
+            body: open.then(|| {
+                Body::Rows(runtime.agents_view(&|agent| self.closed_agent_reopens(agent)))
+            }),
         })
     }
 
@@ -1936,7 +1953,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             head: None,
-            body: open.then(|| runtime.running_view()),
+            body: open.then(|| Body::Rows(runtime.running_view())),
         })
     }
 
@@ -1970,7 +1987,7 @@ impl Cagents {
             controls: runtime.schedule_stop_all(now).into_iter().collect(),
             revealed: None,
             head: None,
-            body: open.then(|| runtime.scheduled_view(now)),
+            body: open.then(|| Body::Rows(runtime.scheduled_view(now))),
         })
     }
 
@@ -1992,7 +2009,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             head: None,
-            body: open.then(|| self.work_list(card, true)),
+            body: open.then(|| Body::Rows(self.work_list(card, true))),
         }
     }
 
@@ -2107,12 +2124,7 @@ impl Cagents {
         let mut body = None;
         let (mut count, mut description) = (count, description);
         if shows_panel && view == WorkspaceView::Search {
-            body = Some(
-                widget::container(self.file_search_view(card))
-                    .padding([0.0, design::list::GUTTER])
-                    .width(Length::Fill)
-                    .into(),
-            );
+            body = Some(self.file_search_view(card));
         }
         let map_action = move |action| Message::InspectorSidebar(card, action);
         let mut bar = super::inspector_toolbar::Extras::default();
@@ -2177,15 +2189,10 @@ impl Cagents {
                 || iced::widget::Space::new().into(),
                 |notices| notices.map(map_action),
             );
-            let inner = widget::column::with_capacity(2)
-                .push(notices)
-                .push(panel.body.map(map_action))
-                .width(Length::Fill);
-            // Inset by the gutter the card's own rows keep, so its rows' icons
-            // and highlights line up with them.
             body = Some(
-                widget::container(inner)
-                    .padding([0.0, design::list::GUTTER])
+                widget::column::with_capacity(2)
+                    .push(notices)
+                    .push(panel.body.map(map_action))
                     .width(Length::Fill)
                     .into(),
             );
@@ -2234,10 +2241,7 @@ impl Cagents {
             if let Some(tabs) = tabs {
                 body = Some(
                     widget::column::with_children(vec![
-                        widget::container(tabs)
-                            .padding([0.0, design::list::GUTTER])
-                            .width(Length::Fill)
-                            .into(),
+                        widget::container(tabs).width(Length::Fill).into(),
                         body.unwrap_or_else(|| iced::widget::Space::new().into()),
                     ])
                     .width(Length::Fill)
@@ -2265,12 +2269,17 @@ impl Cagents {
             })
             .flatten();
         let body = match body {
-            Some(body) => Some(body),
-            None => open.then(|| match scope {
-                pull_request_ui::WorkScope::Removed(missing) => self.removed_body(card, &missing),
-                pull_request_ui::WorkScope::Focus | pull_request_ui::WorkScope::Worktree { .. } => {
-                    iced::widget::Space::new().into()
-                }
+            Some(body) => Some(Body::Rows(body)),
+            None => open.then(|| {
+                Body::Text(match scope {
+                    pull_request_ui::WorkScope::Removed(missing) => {
+                        self.removed_body(card, &missing)
+                    }
+                    pull_request_ui::WorkScope::Focus
+                    | pull_request_ui::WorkScope::Worktree { .. } => {
+                        iced::widget::Space::new().into()
+                    }
+                })
             }),
         };
         Pane {
@@ -2384,14 +2393,10 @@ impl Cagents {
                 .into(),
             );
         }
-        widget::container(
-            widget::column::with_children(body)
-                .spacing(space::S)
-                .width(Length::Fill),
-        )
-        .padding(space::L)
-        .width(Length::Fill)
-        .into()
+        widget::column::with_children(body)
+            .spacing(space::S)
+            .width(Length::Fill)
+            .into()
     }
 
     /// The source control or files of `source` for `card`'s inspector, scoped
@@ -2467,8 +2472,9 @@ impl Cagents {
                     .collect(),
                 revealed: None,
                 head: None,
-                body: open
-                    .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
+                body: open.then(|| {
+                    Body::Rows(inspector::problems_view(card, lsp).map(Message::ContextInspector))
+                }),
             });
         }
         if let Some((kind, locations)) = &lsp.attachment.results.locations {
@@ -2486,7 +2492,10 @@ impl Cagents {
                 revealed: None,
                 head: None,
                 body: open.then(|| {
-                    inspector::locations_view(card, *kind, locations).map(Message::ContextInspector)
+                    Body::Rows(
+                        inspector::locations_view(card, *kind, locations)
+                            .map(Message::ContextInspector),
+                    )
                 }),
             });
         }
@@ -3250,7 +3259,8 @@ pub(super) mod tests {
             true,
         ));
 
-        let expected_title_x = design::list::GUTTER + design::list::INSET;
+        // From the gutter the card keeps.
+        let expected_title_x = design::list::INSET;
         assert!((work_x - expected_title_x).abs() < 0.5, "{work_x}");
         assert!((agents_x - expected_title_x).abs() < 0.5, "{agents_x}");
         assert!((controls_x - expected_title_x).abs() < 0.5, "{controls_x}");
@@ -3262,6 +3272,254 @@ pub(super) mod tests {
             (work_chevron.center_x() - controls_chevron.center_x()).abs() < 0.5,
             "Work {work_chevron:?} and trailing-controls section {controls_chevron:?} chevrons share one right column"
         );
+    }
+
+    /// How far from the highlights' edge each part of a section is drawn.
+    fn leaves(mut view: Element<'_, Message>, width: f32) -> Vec<iced::Rectangle> {
+        use iced::advanced::{layout, widget::Tree};
+        fn collect(node: &layout::Node, origin: iced::Point, out: &mut Vec<iced::Rectangle>) {
+            let bounds = node.bounds() + iced::Vector::new(origin.x, origin.y);
+            if node.children().is_empty() && bounds.width > 0.0 && bounds.height > 0.0 {
+                out.push(bounds);
+            }
+            for child in node.children() {
+                collect(child, bounds.position(), out);
+            }
+        }
+        let mut tree = Tree::new(&view);
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &crate::app::tests::headless_renderer(),
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 4_000.0)),
+        );
+        let mut out = Vec::new();
+        collect(&node, iced::Point::ORIGIN, &mut out);
+        out
+    }
+
+    /// Checks that whatever begins a line of `card`'s sections stands on the
+    /// icon line, in the middle of the icon column or on the label line, and
+    /// that nothing runs past the line the headers' chevrons end on. Returns
+    /// the sections it checked.
+    fn sections_on_the_lines(app: &Cagents, card: CardId, width: f32) -> Vec<Section> {
+        use design::list;
+        let mut checked = Vec::new();
+        for pane in app.context_panes(card).0 {
+            let section = pane.section;
+            let checkout = section == Section::Workspace;
+            // With none to show, a button stands where its lists would.
+            if checkout && app.sidebar_model.source_control.is_none() {
+                continue;
+            }
+            let body = pane
+                .body
+                .unwrap_or_else(|| panic!("{section:?} is open"))
+                .inset();
+            let mut leaves = leaves(body, width);
+            let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+            if checkout {
+                // The tabs, fields and Commit above its lists have edges of
+                // their own, and take the highlights' width.
+                let lists = leaves
+                    .iter()
+                    .filter(|leaf| near(leaf.x, list::INSET))
+                    .map(|leaf| leaf.y)
+                    .fold(f32::INFINITY, f32::min);
+                leaves.retain(|leaf| leaf.y + leaf.height > lists);
+            }
+            assert!(!leaves.is_empty(), "{section:?} shows something");
+            for leaf in &leaves {
+                // A folder that its tree can pin is drawn by the tree, which
+                // lays out only the row's place.
+                if checkout
+                    && near(leaf.x, 0.0)
+                    && near(leaf.width, width)
+                    && near(leaf.height, design::DENSE_ROW_HEIGHT)
+                {
+                    continue;
+                }
+                // A row's own ground, which its parts lie on.
+                if near(leaf.x, 0.0)
+                    && leaves
+                        .iter()
+                        .any(|part| part != leaf && leaf.contains(part.center()))
+                {
+                    continue;
+                }
+                let (left, right) = (leaf.x, leaf.x + leaf.width);
+                // A file or folder stands one step further in for each folder
+                // it is in.
+                let in_icon_column = |part: &iced::Rectangle| {
+                    let inward = part.center_x() - (list::INSET + list::ICON / 2.0);
+                    let step = f32::from(list::TREE_INDENT);
+                    let steps = (inward / step).round().max(0.0);
+                    part.width <= list::ICON
+                        && near(part.width, part.height)
+                        && near(inward, if checkout { steps * step } else { 0.0 })
+                };
+                let before: Vec<_> = leaves
+                    .iter()
+                    .filter(|part| {
+                        part.x + part.width <= left
+                            && part.y < leaf.y + leaf.height
+                            && leaf.y < part.y + part.height
+                    })
+                    .collect();
+                let on_a_line = match before[..] {
+                    [] => {
+                        near(left, list::INSET)
+                            || in_icon_column(leaf)
+                            || near(left, list::label_offset())
+                    }
+                    // Text beside an icon has a line of its own.
+                    [icon] if in_icon_column(icon) => {
+                        near(left, icon.center_x() + list::ICON / 2.0 + list::GAP)
+                    }
+                    _ => true,
+                };
+                assert!(
+                    on_a_line,
+                    "{section:?} at {width} begins off its lines: {leaf:?} in {leaves:?}"
+                );
+                let trailing = width
+                    - list::INSET.min(list::glyph_inset(
+                        design::DENSE_ROW_HEIGHT,
+                        design::LEADING_ICON_SIZE,
+                    ));
+                assert!(
+                    right <= trailing + 0.5,
+                    "{section:?} at {width} ends past its line: {leaf:?} in {leaves:?}"
+                );
+            }
+            checked.push(section);
+        }
+        checked
+    }
+
+    /// Every section's icons and headings share one left line, and the text
+    /// beside icons another, whichever module draws the section.
+    #[test]
+    fn every_section_keeps_the_same_lines() {
+        let mut unchecked = Section::ALL.to_vec();
+        let (chat, chat_card) = crate::app::chat_ui::view::tests::busy_inspector();
+        let (bot, bot_card) = crate::app::bot_inspector::tests::paused_bot();
+        let (editor, editor_card) = crate::app::tests::editor_with_language_results();
+        let mut apps = vec![(chat, chat_card), (bot, bot_card), (editor, editor_card)];
+        let inspect_model = |model, view, tab, mode| {
+            let mut app = crate::app::tests::context_inspector_test_app(true);
+            app.sidebar_model = model;
+            app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+            let key = sidebar::test_support::main_key();
+            for choice in [
+                SidebarAction::SetChangesTab {
+                    key: key.clone(),
+                    tab,
+                },
+                SidebarAction::SetChangeListMode {
+                    key: key.clone(),
+                    mode,
+                },
+                SidebarAction::ToggleDirectory {
+                    key,
+                    path: sidebar::test_support::repo_path("src"),
+                },
+            ] {
+                app.sidebar_state.apply(&choice);
+            }
+            app.context_sections.workspace_view = view;
+            let card = app.workspace.focused().unwrap();
+            app.open_pane_inspector_now(card);
+            (app, card)
+        };
+        let inspect = |view, tab, mode| {
+            inspect_model(
+                sidebar::test_support::compared_panel_model(),
+                view,
+                tab,
+                mode,
+            )
+        };
+        apps.push(inspect_model(
+            sidebar::test_support::open_commit_panel_model(),
+            WorkspaceView::SourceControl,
+            sidebar::ChangesTab::History,
+            sidebar::FileListMode::Flat,
+        ));
+        for mode in [sidebar::FileListMode::Flat, sidebar::FileListMode::Tree] {
+            for tab in sidebar::ChangesTab::ALL {
+                apps.push(inspect(WorkspaceView::SourceControl, tab, mode));
+            }
+        }
+        let files = || {
+            inspect(
+                WorkspaceView::Files,
+                sidebar::ChangesTab::Changes,
+                sidebar::FileListMode::Flat,
+            )
+        };
+        apps.push(files());
+        let (mut search, search_card) = files();
+        crate::app::file_search::tests::show_found_files(&mut search, search_card);
+        apps.push((search, search_card));
+        for (mut app, card) in apps {
+            for section in Section::ALL {
+                app.context_sections.set_open(section, true);
+            }
+            for width in [
+                design::INSPECTOR_NARROW_WIDTH,
+                design::INSPECTOR_DEFAULT_WIDTH,
+            ] {
+                let checked = sections_on_the_lines(&app, card, width - 2.0 * design::list::GUTTER);
+                unchecked.retain(|section| !checked.contains(section));
+            }
+        }
+        assert_eq!(unchecked, [], "add a fixture that shows these sections");
+    }
+
+    /// The header's icon and the glyphs of its buttons stand on the sections'
+    /// icon line, and the menu's glyph ends on the line the chevrons end on.
+    #[test]
+    fn the_header_stands_on_the_sections_lines() {
+        use design::list;
+        let plain = crate::app::tests::context_inspector_test_app(true);
+        let plain_card = plain.workspace.focused().unwrap();
+        let (chat, chat_card) = crate::app::chat_ui::view::tests::busy_inspector();
+        let width = design::INSPECTOR_DEFAULT_WIDTH;
+        for (app, card) in [(plain, plain_card), (chat, chat_card)] {
+            let leaves = leaves(
+                app.context_card_view(card, app.pane_inspector_toggle(card, true)),
+                width,
+            );
+            let glyphs: Vec<_> = leaves
+                .iter()
+                .filter(|leaf| leaf.width == list::ICON && leaf.height == list::ICON)
+                .collect();
+            let begins: Vec<_> = glyphs
+                .iter()
+                .filter(|glyph| {
+                    !leaves.iter().any(|leaf| {
+                        leaf.x < glyph.x
+                            && leaf.y < glyph.center_y()
+                            && glyph.center_y() < leaf.y + leaf.height
+                    })
+                })
+                .collect();
+            assert!(!begins.is_empty(), "{leaves:?}");
+            for glyph in begins {
+                assert!(
+                    (glyph.x - list::icon_x()).abs() <= 0.5,
+                    "{glyph:?} in {glyphs:?}"
+                );
+            }
+            let last = glyphs
+                .iter()
+                .map(|glyph| glyph.x + glyph.width)
+                .fold(0.0, f32::max);
+            assert!(
+                (width - last - list::icon_x()).abs() <= 0.5,
+                "{last}: {glyphs:?}"
+            );
+        }
     }
 
     #[test]

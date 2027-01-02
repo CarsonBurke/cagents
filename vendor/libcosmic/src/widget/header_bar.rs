@@ -22,6 +22,7 @@ pub fn header_bar<'a, Message>() -> HeaderBar<'a, Message> {
         center: Vec::new(),
         end: Vec::new(),
         density: None,
+        leading_padding: None,
         focused: false,
         maximized: false,
         sharp_corners: false,
@@ -76,6 +77,10 @@ pub struct HeaderBar<'a, Message> {
     /// Controls the density of the headerbar.
     #[setters(strip_option)]
     density: Option<Density>,
+
+    /// Padding before the start region, in place of the density's.
+    #[setters(strip_option)]
+    leading_padding: Option<u16>,
 
     /// Focused state of the window
     focused: bool,
@@ -383,7 +388,7 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
         // Also packs the window controls at the very end.
         end.push(self.window_controls(space_xxs));
 
-        let padding = if is_ssd {
+        let mut padding = if is_ssd {
             [2, 8, 2, 8]
         } else {
             match (
@@ -396,6 +401,9 @@ impl<'a, Message: Clone + 'static> HeaderBar<'a, Message> {
                 (_, false) => [7, 7, 8, 7],
             }
         };
+        if let Some(leading) = self.leading_padding {
+            padding[3] = leading;
+        }
 
         let start = widget::row::with_children(start)
             .spacing(space_xxxs)

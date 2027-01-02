@@ -8,6 +8,7 @@ pub use crate::core::window::{
 };
 
 use crate::conversion;
+use crate::drag_resize::yields_to_scroller;
 use crate::core::alignment;
 use crate::core::input_method;
 use crate::core::mouse;
@@ -23,6 +24,7 @@ use crate::graphics::Compositor;
 use crate::program::{self, Program};
 use crate::runtime::window::raw_window_handle;
 
+use cursor_icon::CursorIcon;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::monitor::MonitorHandle;
 
@@ -113,7 +115,7 @@ where
                 ime_state: None,
                 #[cfg(target_os = "macos")]
                 option_is_alt: false,
-                prev_dnd_destination_rectangles_count: 0,
+                dnd_rectangles_cache: crate::dnd_cache::DndRectanglesCache::new(),
                 viewport_version: 0,
                 redraw_requested: false,
                 pending: Cause::Content,
@@ -125,6 +127,7 @@ where
                 maximize_when_shown: false,
                 restored_fullscreen: crate::visibility::X11RestoredFullscreen::None,
                 on_resize_border: false,
+                resize_cursor: CursorIcon::Default,
                 cursor_stale: false,
             },
         );
@@ -238,6 +241,7 @@ where
             dyn FnMut(
                 &dyn winit::window::Window,
                 &winit::event::WindowEvent,
+                bool,
             ) -> super::drag_resize::Border,
         >,
     >,
@@ -246,10 +250,12 @@ where
     /// still pointer, as the window is maximized, is left at the pointer's
     /// next motion.
     on_resize_border: bool,
+    /// The cursor of the part of the border the pointer was last on.
+    resize_cursor: CursorIcon,
     /// Whether the cursor shown is not the widgets' last, as after the
     /// pointer leaves the resize border.
     cursor_stale: bool,
-    pub prev_dnd_destination_rectangles_count: usize,
+    pub dnd_rectangles_cache: crate::dnd_cache::DndRectanglesCache,
     pub exit_on_close_request: bool,
     pub mouse_interaction: mouse::Interaction,
     /// `None` while its graphics device is being replaced.
@@ -615,8 +621,20 @@ where
 
     pub fn update_mouse(&mut self, interaction: mouse::Interaction) {
         if self.on_resize_border {
-            // The border's cursor shows until the pointer leaves it; the
+            // The border's cursor shows until the pointer leaves it, or
+            // comes onto a scroller, whose press its edges let through; the
             // widgets' is shown then.
+            let held = interaction == mouse::Interaction::Scroller;
+            if held != (self.mouse_interaction == mouse::Interaction::Scroller)
+            {
+                let cursor = if held && yields_to_scroller(self.resize_cursor)
+                {
+                    CursorIcon::Default
+                } else {
+                    self.resize_cursor
+                };
+                self.raw.set_cursor(cursor.into());
+            }
             self.mouse_interaction = interaction;
             return;
         }
@@ -637,10 +655,20 @@ where
         }
     }
 
-    /// Notes that the pointer moved onto the resize border, or off it.
-    pub fn cross_resize_border(&mut self, on: bool) {
-        self.on_resize_border = on;
-        self.cursor_stale |= !on;
+    /// Notes that the pointer moved onto the resize border, whose cursor
+    /// there is `on`, or off it.
+    pub fn cross_resize_border(&mut self, on: Option<CursorIcon>) {
+        self.on_resize_border = on.is_some();
+        self.cursor_stale |= on.is_none();
+        if let Some(cursor) = on {
+            self.resize_cursor = cursor;
+            // Still over the scroller it was over, along the border.
+            if self.mouse_interaction == mouse::Interaction::Scroller
+                && yields_to_scroller(cursor)
+            {
+                self.raw.set_cursor(CursorIcon::Default.into());
+            }
+        }
     }
 
     pub fn draw_preedit(&mut self) {

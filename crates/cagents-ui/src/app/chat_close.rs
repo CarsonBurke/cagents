@@ -15,9 +15,16 @@
 use super::*;
 use crate::{agent::Provider, chat};
 
+mod retry;
+pub(super) use retry::HeldClose;
+
 const CANCEL: &str = "dialog.chat-close.cancel";
 const CONFIRM: &str = "dialog.chat-close.confirm";
 const QUESTION: settings::Confirmation = settings::Confirmation::StopWorkingChat;
+
+/// What a question before ending an agent says of the chat that started it.
+pub(super) const HANDED_OUT: &str =
+    "Another chat gave it this work and may be waiting for the result.";
 const _: () = assert!(matches!(
     dialog_ui::Question::StopWorkingChat.skippable(),
     Some(QUESTION)
@@ -69,10 +76,14 @@ impl Cagents {
 
     /// A close the reader asked for, from anywhere a chat pane can be closed.
     pub(super) fn request_chat_close(&mut self, card: CardId) -> Task<Message> {
+        if self.chat_close_held(card) {
+            return Task::none();
+        }
         self.reset_shared_removal_for_new_close(card);
         // A discard confirmed for an earlier close that didn't go ahead
         // answers nothing about this one.
         self.forget_close_loss(card);
+        self.forget_held_chat_close(card);
         self.continue_chat_close(card)
     }
 
@@ -82,7 +93,7 @@ impl Cagents {
             return closed;
         }
         if !self.prepare_shared_removal(card) {
-            return Task::none();
+            return self.close_chat_again_later(card, false);
         }
         self.chat_close_question(card)
             .unwrap_or_else(|| self.begin_chat_close(card))
@@ -131,7 +142,7 @@ impl Cagents {
     pub(super) fn ask_before_chat_close(&mut self, card: CardId) -> Option<Task<Message>> {
         let (question, session) = self.chat_close_would_ask(card)?;
         if !self.prepare_shared_removal(card) {
-            return Some(Task::none());
+            return Some(self.close_chat_again_later(card, false));
         }
         let restore_keyboard_nav = self.core.keyboard_nav();
         let keeps_unsent = self.close_keeps_unsent(card, question);
@@ -284,6 +295,7 @@ impl Cagents {
         };
         self.dismiss_confirmation(QUESTION);
         self.shared_views.removals.remove(&intent.card);
+        self.forget_held_chat_close(intent.card);
         self.leave_chat_close_question(&intent)
     }
 
@@ -362,44 +374,49 @@ impl Cagents {
         // Read as the dialog is drawn, since the turn may end, or stop on a
         // question, while the person decides.
         let working = intent.and_then(|intent| self.chat_working_session(intent.card));
-        let asks_person = intent.is_some_and(|intent| self.chat_waits_on_person(intent.card));
+        let asks_person = intent.is_some_and(|intent| self.agent_waits_on_person(intent.card));
         let background = intent
             .filter(|_| question == dialog_ui::Question::StopWorkingChat)
             .and_then(|intent| self.chat_background_sentence(intent.card));
-        let settled = question == dialog_ui::Question::StopWorkingChat && working.is_none();
-        // A finished agent has nothing to stop but what it left running.
-        let finished = settled || background.as_ref().is_some_and(|(_, finished)| *finished);
-        let verb = if finished { "End" } else { "Stop" };
         let title = if discard_draft {
             "Discard this message?".to_owned()
         } else {
             name.map_or_else(
-                || format!("{verb} this chat?"),
-                |name| format!("{verb} \u{201c}{name}\u{201d}?"),
+                || "End this chat?".to_owned(),
+                |name| format!("End \u{201c}{name}\u{201d}?"),
             )
         };
         let body: Cow<'static, str> = if discard_draft {
             "Closing this tab discards your unsent message.".into()
         } else if first_message.is_some() {
-            "Its first message is still on its way. Closing it stops the chat, discards that message and closes it in every window.".into()
+            "Its first message is still on its way. Ending the chat discards that message and closes the chat in every window.".into()
         } else if let Some((sentence, _)) = background {
             format!("{sentence}. Ending this chat stops that too, and closes it in every window.")
                 .into()
         } else {
             match working {
-                Some(_) if asks_person => {
-                    "It is waiting for your answer. Closing it stops it and closes it in every window."
+                Some((_, true)) if asks_person => {
+                    "It is waiting for your answer. Ending it stops the agent and closes the chat in every window."
+                }
+                // What it was last heard to do. It may have its answer since.
+                Some((_, false)) if asks_person => {
+                    "It was waiting for your answer when cagents last heard from it. Ending it stops the agent and closes the chat in every window."
                 }
                 Some((_, true)) => {
-                    "It is still working. Closing it stops it and closes it in every window."
+                    "It is still working. Ending it stops the agent and closes the chat in every window."
                 }
                 Some((_, false)) => {
-                    "It may still be working. Closing it stops it and closes it in every window."
+                    "It may still be working. Ending it stops the agent and closes the chat in every window."
                 }
-                None => "Closing it closes it in every window.",
+                None => "Ending it closes the chat in every window.",
             }
             .into()
         };
+        let handed_out = (question == dialog_ui::Question::StopWorkingChat && working.is_some())
+            .then_some(intent)
+            .flatten()
+            .filter(|intent| self.agent_works_for_another(intent.card))
+            .map(|_| HANDED_OUT);
         // What isn't lost, the reader should know where to find.
         let kept = intent
             .filter(|intent| intent.keeps_unsent)
@@ -419,6 +436,7 @@ impl Cagents {
                     [
                         Some(crate::design::title(title).into()),
                         Some(crate::design::body(body).into()),
+                        handed_out.map(|handed_out| crate::design::body(handed_out).into()),
                         kept.map(|kept| crate::design::body(kept).into()),
                     ]
                     .into_iter()
@@ -432,19 +450,15 @@ impl Cagents {
                         .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
                     crate::ui_controls::button::secondary(if discard_draft {
                         "Cancel"
-                    } else if finished {
-                        "Keep open"
                     } else {
-                        "Keep working"
+                        "Keep open"
                     })
                     .id(widget::Id::new(CANCEL))
                     .on_press(Message::CancelChatClose),
                     crate::ui_controls::button::destructive(if discard_draft {
                         "Discard"
-                    } else if settled {
-                        "Close"
                     } else {
-                        "Stop and close"
+                        "End chat"
                     })
                     .id(widget::Id::new(CONFIRM))
                     .on_press(Message::ConfirmChatClose),
@@ -491,7 +505,7 @@ impl Cagents {
             (
                 self.chat_working_session(intent.card),
                 self.chat_background_sentence(intent.card),
-                self.chat_waits_on_person(intent.card),
+                self.agent_waits_on_person(intent.card),
             )
         };
         let finished = background.as_ref().is_some_and(|(_, finished)| *finished);

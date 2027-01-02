@@ -39,6 +39,7 @@ use cosmic::iced::advanced::{
     text::{self, Ellipsize, LineHeight, Text, Wrapping},
     widget::{self, Widget, operation},
 };
+use cosmic::iced::widget::scrollable;
 pub use cosmic::iced::widget::text_editor::{
     Action, Binding, Cursor, Edit, KeyPress, Line, LineEnding, Motion, Position, Selection,
 };
@@ -627,6 +628,97 @@ pub(crate) fn visit_matches<T: AsRef<str>>(
     true
 }
 type NativeEditor = <cosmic::Renderer as text::Renderer>::Editor;
+type NativeParagraph = <cosmic::Renderer as text::Renderer>::Paragraph;
+
+const GUTTER_CACHE_LIMIT: usize = 512;
+
+/// Cached single-line gutter number paragraphs keyed by 0-based line index,
+/// invalidated only when font, size, or line height changes so cursor blinks
+/// and edits avoid reshaping ~50 line numbers per frame.
+struct GutterNumberCache<P> {
+    font: Option<cosmic::iced::Font>,
+    size: Option<Pixels>,
+    line_height: Option<LineHeight>,
+    entries: std::collections::HashMap<usize, P>,
+    #[cfg(test)]
+    builds: usize,
+}
+
+impl<P> Default for GutterNumberCache<P> {
+    fn default() -> Self {
+        Self {
+            font: None,
+            size: None,
+            line_height: None,
+            entries: std::collections::HashMap::new(),
+            #[cfg(test)]
+            builds: 0,
+        }
+    }
+}
+
+impl<P> fmt::Debug for GutterNumberCache<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GutterNumberCache")
+            .field("font", &self.font)
+            .field("size", &self.size)
+            .field("line_height", &self.line_height)
+            .field("len", &self.entries.len())
+            .finish()
+    }
+}
+
+impl<P: text::Paragraph<Font = cosmic::iced::Font>> GutterNumberCache<P> {
+    fn prepare(&mut self, font: cosmic::iced::Font, size: Pixels, line_height: LineHeight) {
+        if self.font != Some(font)
+            || self.size != Some(size)
+            || self.line_height != Some(line_height)
+        {
+            self.entries.clear();
+            self.font = Some(font);
+            self.size = Some(size);
+            self.line_height = Some(line_height);
+        }
+    }
+
+    fn get_or_insert(
+        &mut self,
+        line_i: usize,
+        font: cosmic::iced::Font,
+        size: Pixels,
+        line_height: LineHeight,
+    ) -> &P {
+        #[cfg(test)]
+        let builds = &mut self.builds;
+        self.entries.entry(line_i).or_insert_with(|| {
+            #[cfg(test)]
+            {
+                *builds += 1;
+            }
+            let number = (line_i + 1).to_string();
+            P::with_text(Text {
+                content: number.as_str(),
+                bounds: Size::new(f32::INFINITY, f32::INFINITY),
+                size,
+                line_height,
+                font,
+                align_x: text::Alignment::Default,
+                align_y: alignment::Vertical::Top,
+                shaping: text::Shaping::Basic,
+                wrapping: Wrapping::None,
+                ellipsize: Ellipsize::None,
+            })
+        })
+    }
+
+    fn trim(&mut self, first_visible: usize, last_visible: usize) {
+        if self.entries.len() > GUTTER_CACHE_LIMIT {
+            let low = first_visible.saturating_sub(128);
+            let high = last_visible.saturating_add(128);
+            self.entries.retain(|&line, _| (low..=high).contains(&line));
+        }
+    }
+}
 
 /// Each fragment ends at one native line boundary. Recorded boundaries can
 /// intentionally separate CR and LF that a fresh parser would pair together.
@@ -1044,7 +1136,7 @@ where
 
     fn input_method<'b>(
         &self,
-        state: &'b State<Highlighter, Theme>,
+        state: &'b State<Highlighter, Theme, Renderer::Paragraph>,
         renderer: &Renderer,
         layout: Layout<'_>,
     ) -> InputMethod<&'b str> {
@@ -2347,7 +2439,8 @@ where
 
 /// The state of a [`TextEditor`].
 #[derive(Debug)]
-pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
+pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme, Paragraph = NativeParagraph>
+{
     focus: Option<Focus>,
     content_identity: u64,
     pending_paste: clipboard::PendingText,
@@ -2384,6 +2477,7 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     /// `None` for a newly mounted editor, or one handed another document,
     /// which takes [`TextEditor::assumed_focus`] as said.
     reported_focus: Option<bool>,
+    gutter_cache: RefCell<GutterNumberCache<Paragraph>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2409,7 +2503,7 @@ impl Focus {
     }
 }
 
-impl<Highlighter: text::Highlighter, Theme> State<Highlighter, Theme> {
+impl<Highlighter: text::Highlighter, Theme, Paragraph> State<Highlighter, Theme, Paragraph> {
     /// Leaves native focus without turning an outside pointer press into an
     /// editor action. External result controls still own the selected buffer.
     fn blur(&mut self) {
@@ -2426,7 +2520,9 @@ impl<Highlighter: text::Highlighter, Theme> State<Highlighter, Theme> {
     }
 }
 
-impl<Highlighter: text::Highlighter, Theme> operation::Focusable for State<Highlighter, Theme> {
+impl<Highlighter: text::Highlighter, Theme, Paragraph> operation::Focusable
+    for State<Highlighter, Theme, Paragraph>
+{
     fn is_focused(&self) -> bool {
         self.focus.is_some()
     }
@@ -2448,11 +2544,11 @@ where
     Renderer: text::Renderer<Font = cosmic::iced::Font, Editor = NativeEditor>,
 {
     fn tag(&self) -> widget::tree::Tag {
-        widget::tree::Tag::of::<State<Highlighter, Theme>>()
+        widget::tree::Tag::of::<State<Highlighter, Theme, Renderer::Paragraph>>()
     }
 
     fn state(&self) -> widget::tree::State {
-        widget::tree::State::new(State::<Highlighter, Theme> {
+        widget::tree::State::new(State::<Highlighter, Theme, Renderer::Paragraph> {
             focus: None,
             content_identity: self.content.0.borrow().identity,
             pending_paste: clipboard::PendingText::default(),
@@ -2474,6 +2570,7 @@ where
             shown_hover: None,
             popup_bounds: None,
             reported_focus: None,
+            gutter_cache: RefCell::new(GutterNumberCache::default()),
         })
     }
 
@@ -2489,7 +2586,9 @@ where
     }
 
     fn diff(&mut self, tree: &mut widget::Tree) {
-        let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+        let state = tree
+            .state
+            .downcast_mut::<State<Highlighter, Theme, Renderer::Paragraph>>();
         let identity = self.content.0.borrow().identity;
         // The named editor keeps its widget tree when a different file loads.
         if state.content_identity != identity || self.on_edit.is_none() {
@@ -2519,7 +2618,9 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         let mut internal = self.content.0.borrow_mut();
-        let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+        let state = tree
+            .state
+            .downcast_mut::<State<Highlighter, Theme, Renderer::Paragraph>>();
 
         if state.highlighter_format_address != self.highlighter_format as usize {
             state.highlighter.borrow_mut().change_line(0);
@@ -2677,7 +2778,9 @@ where
         _viewport: &Rectangle,
     ) {
         let geometry = self.scroll_geometry(layout.bounds());
-        let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+        let state = tree
+            .state
+            .downcast_mut::<State<Highlighter, Theme, Renderer::Paragraph>>();
         if let Some(on_focus) = &self.on_focus
             && *state.reported_focus.get_or_insert(self.assumed_focus) != state.focus.is_some()
         {
@@ -2766,7 +2869,7 @@ where
             } else if let Some((at, _, true)) = state.hover {
                 state.shown_hover = Some(at);
             }
-            let end_hover = |state: &mut State<Highlighter, Theme>,
+            let end_hover = |state: &mut State<Highlighter, Theme, Renderer::Paragraph>,
                              shell: &mut Shell<'_, Message>| {
                 state.shown_hover = None;
                 if let Some((_, _, sent)) = state.hover.take()
@@ -2943,7 +3046,9 @@ where
         // Focus-loss on clicks outside, and the right click that opens the
         // host's context menu.
         {
-            let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+            let state = tree
+                .state
+                .downcast_mut::<State<Highlighter, Theme, Renderer::Paragraph>>();
             let text_bounds = layout.bounds();
 
             if matches!(
@@ -2987,7 +3092,9 @@ where
         // Process pending edits from context menu
         // publishes via on_edit so the app calls content.perform().
         {
-            let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+            let state = tree
+                .state
+                .downcast_mut::<State<Highlighter, Theme, Renderer::Paragraph>>();
             if let Some(action) = state.pending_edit.take()
                 && let Some(on_edit) = self.on_edit.as_ref()
             {
@@ -2999,7 +3106,9 @@ where
             return;
         };
 
-        let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+        let state = tree
+            .state
+            .downcast_mut::<State<Highlighter, Theme, Renderer::Paragraph>>();
         let is_redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_now)),);
 
         if is_redraw {
@@ -3180,7 +3289,7 @@ where
                     >(
                         binding: Binding<Message>,
                         content: &Content<R>,
-                        state: &mut State<H, T>,
+                        state: &mut State<H, T, R::Paragraph>,
                         on_edit: &dyn Fn(Action) -> Message,
                         clipboard: &mut dyn Clipboard,
                         shell: &mut Shell<'_, Message>,
@@ -3339,7 +3448,9 @@ where
         let bounds = layout.bounds();
 
         let mut internal = self.content.0.borrow_mut();
-        let state = tree.state.downcast_ref::<State<Highlighter, Theme>>();
+        let state = tree
+            .state
+            .downcast_ref::<State<Highlighter, Theme, Renderer::Paragraph>>();
 
         let font = self.font.unwrap_or_else(|| renderer.default_font());
 
@@ -3537,6 +3648,12 @@ where
                         let left = left + text_bounds.x + horizontal.x;
                         let mut x = left.max(text_bounds.x);
                         let right = (left + width).min(text_bounds.x + text_bounds.width);
+                        if x >= right
+                            || y + 2.0 <= text_bounds.y
+                            || y >= text_bounds.y + text_bounds.height
+                        {
+                            continue;
+                        }
                         let mut raised = false;
                         while x < right {
                             let mark = Rectangle::new(
@@ -3616,6 +3733,11 @@ where
             y: text_bounds.y,
             height: text_bounds.height,
         };
+        let gutter_size = self.text_size.unwrap_or_else(|| renderer.default_size());
+        let mut gutter_cache = state.gutter_cache.borrow_mut();
+        gutter_cache.prepare(font, gutter_size, self.line_height);
+        let mut first_visible = None;
+        let mut last_visible = 0;
         let mut previous = None;
         let mut number_color = style.value;
         number_color.a *= 0.48;
@@ -3624,74 +3746,61 @@ where
                 continue;
             }
             previous = Some(run.line_i);
-            renderer.fill_text(
-                Text {
-                    content: (run.line_i + 1).to_string(),
-                    bounds: Size::new(gutter_clip.width, run.line_height),
-                    size: self.text_size.unwrap_or_else(|| renderer.default_size()),
-                    line_height: self.line_height,
-                    font,
-                    align_x: text::Alignment::Right,
-                    align_y: alignment::Vertical::Top,
-                    shaping: text::Shaping::Basic,
-                    wrapping: Wrapping::None,
-                    ellipsize: Ellipsize::None,
-                },
-                Point::new(gutter_right, text_bounds.y + run.line_top),
+            first_visible.get_or_insert(run.line_i);
+            last_visible = run.line_i;
+            let paragraph =
+                gutter_cache.get_or_insert(run.line_i, font, gutter_size, self.line_height);
+            renderer.fill_paragraph(
+                paragraph,
+                Point::new(
+                    gutter_right - text::Paragraph::min_width(paragraph),
+                    text_bounds.y + run.line_top,
+                ),
                 number_color,
                 gutter_clip,
             );
         }
+        if let Some(first) = first_visible {
+            gutter_cache.trim(first, last_visible);
+        }
+        drop(gutter_cache);
         drop(internal);
         let geometry = self.scroll_geometry(bounds);
-        if geometry.scrollable {
-            draw_scrollbar(
-                renderer,
-                geometry.track,
-                geometry.thumb,
-                style.value,
-                state.scrollbar_grab.is_some() || _cursor.is_over(geometry.track),
-            );
-        }
-        if let Some(scroll) = geometry.horizontal {
-            draw_scrollbar(
-                renderer,
-                scroll.track,
-                scroll.thumb,
-                style.value,
-                state.horizontal_grab.is_some() || _cursor.is_over(scroll.track),
-            );
+        let vertical = geometry.scrollable.then_some(geometry.thumb);
+        let horizontal = geometry.horizontal.map(|scroll| scroll.thumb);
+        if vertical.is_some() || horizontal.is_some() {
+            let theme = resolve_cosmic_theme(theme);
+            for thumb in vertical.into_iter().chain(horizontal) {
+                scrollable::draw_scroller(renderer, theme.as_ref(), thumb);
+            }
         }
     }
 
     fn mouse_interaction(
         &self,
-        _tree: &widget::Tree,
+        tree: &widget::Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let is_disabled = self.on_edit.is_none();
-        if !cursor
-            .position()
-            .is_some_and(|point| _viewport.contains(point))
-        {
-            return mouse::Interaction::default();
+        let state = tree
+            .state
+            .downcast_ref::<State<Highlighter, Theme, Renderer::Paragraph>>();
+        if state.scrollbar_grab.is_some() || state.horizontal_grab.is_some() {
+            return mouse::Interaction::Scroller;
         }
-        let geometry = self.scroll_geometry(layout.bounds());
-        let over_horizontal = geometry
-            .horizontal
-            .is_some_and(|scroll| cursor.is_over(scroll.track));
-        if cursor.is_over(geometry.track) || over_horizontal {
-            return if !is_disabled && (geometry.scrollable || over_horizontal) {
-                mouse::Interaction::Pointer
+        let Some(point) = cursor.position().filter(|point| _viewport.contains(*point)) else {
+            return mouse::Interaction::default();
+        };
+        // The rails lie in the padding around the text.
+        if !cursor.is_over(layout.bounds().shrink(self.text_padding())) {
+            return if !is_disabled && self.scroll_geometry(layout.bounds()).over_thumb(point) {
+                mouse::Interaction::Scroller
             } else {
                 mouse::Interaction::default()
             };
-        }
-        if !cursor.is_over(layout.bounds().shrink(self.text_padding())) {
-            return mouse::Interaction::default();
         }
         if cursor.is_over(layout.bounds()) {
             if is_disabled {
@@ -3711,7 +3820,9 @@ where
         _renderer: &Renderer,
         operation: &mut dyn widget::Operation,
     ) {
-        let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
+        let state = tree
+            .state
+            .downcast_mut::<State<Highlighter, Theme, Renderer::Paragraph>>();
 
         operation.focusable(self.id.as_ref(), layout.bounds(), state);
     }
@@ -3756,7 +3867,7 @@ where
             tree: &mut tree.children[0],
             bounds: &mut tree
                 .state
-                .downcast_mut::<State<Highlighter, Theme>>()
+                .downcast_mut::<State<Highlighter, Theme, Renderer::Paragraph>>()
                 .popup_bounds,
             anchor: Rectangle::new(anchor, Size::new(1.0, height)),
             translation,
@@ -3970,9 +4081,9 @@ enum Ime {
 }
 
 impl<Message> Update<Message> {
-    fn from_event<H: Highlighter, Theme>(
+    fn from_event<H: Highlighter, Theme, Paragraph>(
         event: &Event,
-        state: &State<H, Theme>,
+        state: &State<H, Theme, Paragraph>,
         bounds: Rectangle,
         padding: Padding,
         cursor: mouse::Cursor,
@@ -4122,30 +4233,8 @@ impl<Message> Update<Message> {
     }
 }
 
-/// One scrollbar's track and thumb, in the shell's scrollbar tokens.
-fn draw_scrollbar<Renderer: renderer::Renderer>(
-    renderer: &mut Renderer,
-    track: Rectangle,
-    thumb: Rectangle,
-    color: cosmic::iced::Color,
-    active: bool,
-) {
-    let quad = |bounds| renderer::Quad {
-        bounds,
-        border: Border {
-            radius: 4.0.into(),
-            ..Border::default()
-        },
-        ..renderer::Quad::default()
-    };
-    let mut track_color = color;
-    track_color.a *= 0.06;
-    renderer.fill_quad(quad(track), track_color);
-    let mut thumb_color = color;
-    thumb_color.a *= if active { 0.55 } else { 0.3 };
-    renderer.fill_quad(quad(thumb), thumb_color);
-}
-
+/// The editor's bars, as a `Scrollable`'s: each thumb lies in the middle of
+/// its rail, and the whole rail grabs it.
 #[derive(Debug, Clone, Copy)]
 struct ScrollGeometry {
     track: Rectangle,
@@ -4179,6 +4268,18 @@ impl HorizontalScroll {
 }
 
 impl ScrollGeometry {
+    /// Whether `point` is beside a thumb in its rail, where a press grabs it.
+    fn over_thumb(&self, point: Point) -> bool {
+        let vertical = self.scrollable
+            && self.track.contains(point)
+            && (self.thumb.y..self.thumb.y + self.thumb.height).contains(&point.y);
+        vertical
+            || self.horizontal.is_some_and(|scroll| {
+                scroll.track.contains(point)
+                    && (scroll.thumb.x..scroll.thumb.x + scroll.thumb.width).contains(&point.x)
+            })
+    }
+
     fn new(
         bounds: Rectangle,
         text: Rectangle,
@@ -4189,13 +4290,12 @@ impl ScrollGeometry {
         offset: f32,
     ) -> Self {
         let track = Rectangle {
-            x: bounds.x + bounds.width - crate::design::SCROLLBAR_GUTTER
-                + crate::design::SCROLLBAR_MARGIN,
+            x: bounds.x + bounds.width - crate::design::SCROLLBAR_GUTTER,
             y: text.y,
-            width: crate::design::SCROLLBAR_THUMB_WIDTH,
+            width: crate::design::SCROLLBAR_GUTTER,
             height: text.height.max(0.0),
         };
-        let height = (track.height * visible / total).max(24.0).min(track.height);
+        let height = scrollable::scroller_length(track.height, visible / total).min(track.height);
         let maximum = (total - visible).max(0.0);
         let fraction = if maximum > 0.0 {
             (first / maximum).clamp(0.0, 1.0)
@@ -4205,9 +4305,10 @@ impl ScrollGeometry {
         Self {
             track,
             thumb: Rectangle {
+                x: track.x + crate::design::SCROLLBAR_MARGIN,
                 y: track.y + (track.height - height) * fraction,
+                width: crate::design::SCROLLBAR_THUMB_WIDTH,
                 height,
-                ..track
             },
             visible,
             scrollable: maximum > 0.0,
@@ -4227,21 +4328,19 @@ impl ScrollGeometry {
         }
         let track = Rectangle {
             x: text.x,
-            y: bounds.y + bounds.height - crate::design::SCROLLBAR_GUTTER
-                + crate::design::SCROLLBAR_MARGIN,
+            y: bounds.y + bounds.height - crate::design::SCROLLBAR_GUTTER,
             width: text.width,
-            height: crate::design::SCROLLBAR_THUMB_WIDTH,
+            height: crate::design::SCROLLBAR_GUTTER,
         };
-        let width = (track.width * text.width / canvas_width)
-            .max(24.0)
-            .min(track.width);
+        let width = scrollable::scroller_length(track.width, text.width / canvas_width);
         let fraction = (offset / maximum).clamp(0.0, 1.0);
         Some(HorizontalScroll {
             track,
             thumb: Rectangle {
                 x: track.x + (track.width - width) * fraction,
+                y: track.y + crate::design::SCROLLBAR_MARGIN,
                 width,
-                ..track
+                height: crate::design::SCROLLBAR_THUMB_WIDTH,
             },
             maximum,
         })

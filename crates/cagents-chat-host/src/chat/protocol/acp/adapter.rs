@@ -51,15 +51,8 @@ impl Acp {
                             "{label} cannot take a message mid-turn; queue it for the next turn."
                         ));
                     }
-                    // Steered into a turn that answers a correlated run, it
-                    // would change the reply the run's caller waits for; it
-                    // waits for the next turn instead. So it does where the
-                    // turn waits for an answer and would refuse it.
-                    (Some(turn), PromptMode::Steer)
-                        if turn.run.is_active() || self.awaits_answer() =>
-                    {
-                        PromptMode::Queue
-                    }
+                    // A turn that waits for an answer would refuse it.
+                    (Some(_), PromptMode::Steer) if self.awaits_answer() => PromptMode::Queue,
                     (Some(_), mode) => mode,
                 };
                 if mode == PromptMode::Send {
@@ -437,9 +430,6 @@ impl Acp {
                     Some(_) if !self.profile.steers => {
                         return Err(format!("{label} cannot take a message mid-turn."));
                     }
-                    Some(turn) if turn.run.is_active() => {
-                        return Err(RUN_TURN_REFUSAL.into());
-                    }
                     Some(_) if self.awaits_answer() => {
                         return Err(format!(
                             "{label} is waiting for an answer and takes no message until it has one."
@@ -770,30 +760,46 @@ impl Adapter for Acp {
                 Some(UnshownAnswer::TellAt(at)) => Some(at),
                 _ => None,
             });
-        [self.subagents.next_look(), tell]
+        [self.subagents.next_look(), tell, self.queue_goes_at()]
             .into_iter()
             .flatten()
             .min()
     }
 
     fn observe(&mut self, now: Instant) -> Option<Step> {
-        let mut events = self.subagents.look(now, self.session.as_deref());
-        if !events.is_empty() {
+        let mut step = Step {
+            events: self.subagents.look(now, self.session.as_deref()),
+            ..Step::default()
+        };
+        if !step.events.is_empty() {
             // The last subagent at work may have finished, leaving the turn
             // waiting only on background commands.
-            self.awaits_background(&mut events);
-            self.publish_background(&mut events);
+            self.awaits_background(&mut step.events);
         }
+        if self.queue_goes_midturn(now) {
+            let queued = self.queue.take_all();
+            self.steer(queued, false, &mut step);
+        }
+        self.publish_background(&mut step.events);
         if let Some(turn) = &mut self.turn
             && matches!(turn.unshown_answer, Some(UnshownAnswer::TellAt(at)) if at <= now)
         {
             turn.unshown_answer = Some(UnshownAnswer::Told);
-            events.push(Event::Waiting(true));
+            step.events.push(Event::Waiting(true));
         }
-        (!events.is_empty()).then(|| Step {
-            events,
-            ..Step::default()
-        })
+        (!step.events.is_empty()).then_some(step)
+    }
+
+    fn queue_goes_midturn(&self, now: Instant) -> bool {
+        self.queue_goes_at().is_some_and(|at| at <= now)
+    }
+
+    fn hold_midturn_queue(&mut self) {
+        if let Some(turn) = &mut self.turn {
+            let latest = turn.requests.last().copied();
+            turn.queue_blocked_at
+                .get_or_insert((latest.unwrap_or(turn.first_request), QueueHold::Other));
+        }
     }
 
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {
@@ -894,8 +900,6 @@ impl Adapter for Acp {
             .ok_or("The prompt did not start a turn")?;
         turn.run.start(run, ());
         run_execution::publish_started(run, turn.key.clone(), &mut step.events);
-        // While it answers the run, the turn takes nothing steered into it.
-        step.events.push(self.capabilities());
         Ok(step)
     }
 
@@ -1033,10 +1037,11 @@ impl Adapter for Acp {
                 id: Some(id),
                 outcome,
             } => {
-                scoped = self
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.requests.contains(&id));
+                // A message the agent refused is no part of the run it was
+                // sent into, and why it was refused is not why the run ends.
+                scoped = self.turn.as_ref().is_some_and(|turn| {
+                    turn.requests.contains(&id) && !turn.refused_steer(id, &outcome)
+                });
                 self.respond(id, outcome, &mut step);
             }
         }

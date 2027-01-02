@@ -31,6 +31,8 @@ const REFUSED: &str =
 const AWAITING_ANSWER: &str =
     "The run before it was waiting for your answer. Open the automation to find that run.";
 
+const AWAITING_START: &str = "The run before it is still waiting to start, and does this one's work once it starts. Open the automation to see what that run waits for.";
+
 const FAILED: &str = "Its run failed before its agent started. Its history says why.";
 
 /// What a notice says of a run that was skipped for `reason`.
@@ -169,6 +171,7 @@ fn event(untold: &Untold, name: &str) -> Event {
             preview: presentation::plain_preview(&match &untold.missed {
                 Some(Missed::Skipped(reason)) => skipped(reason),
                 Some(Missed::AwaitingAnswer) => AWAITING_ANSWER.into(),
+                Some(Missed::AwaitingStart) => AWAITING_START.into(),
                 Some(Missed::Failed) => FAILED.into(),
                 None if untold.is_refused_start() => REFUSED.into(),
                 None => SIGNED_OUT.into(),

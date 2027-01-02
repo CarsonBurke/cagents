@@ -18,11 +18,13 @@ mod history;
 mod kept_chat;
 mod standing;
 mod taking_turns;
+mod told;
 mod unsent;
 
 pub(super) use going_back::{settle_subagents, settle_unsent, settle_unstarted};
-pub(in crate::host) use kept_chat::{PutBack, RanWith};
+pub(in crate::host) use kept_chat::{Did, PutBack, RanWith};
 pub(super) use taking_turns::{TRIGGERED, resume, set_aside};
+pub(in crate::host) use told::{Holds, Told};
 pub(crate) use unsent::Unsent as UnsentRun;
 
 pub(super) fn workspace_title(name: &str) -> String {
@@ -36,8 +38,8 @@ use crate::automations::LifecycleCause;
 use crate::automations::{
     AccountReason, Automation, CommandChoice, Definition, Firing, FiringState, HistoryCursor,
     HistoryPage, MAX_HISTORY_PAGE, Occurrence, RunAccount, SUBAGENTS_AT_WORK, SessionMode,
-    StartProblem, Summary, Trigger, TriggerId, Visibility, WAITED_FOR_ANSWER, When,
-    schedule::Compiled,
+    StartProblem, Summary, Trigger, TriggerId, Visibility, WAITED_FOR_ANSWER, WAITED_TO_START,
+    When, schedule::Compiled,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -661,12 +663,13 @@ pub(super) fn detach_automation_chat(
     Ok(put_there)
 }
 
-/// As [`detach_automation_chat`], for a person who directs the chat of `agent`,
-/// whose process ran with `before`. One whose automation could no longer put it
+/// As [`detach_automation_chat`], for a person who `did` this in the chat of
+/// `agent`, whose process ran with `before`. One whose automation could no longer put it
 /// back is theirs from here on.
 pub(super) fn person_directs_automation_chat(
     db: &Connection,
     agent: &crate::agent_execution::Agent,
+    did: Did,
     before: &RanWith,
     now_ms: u64,
 ) -> Result<bool, String> {
@@ -675,7 +678,7 @@ pub(super) fn person_directs_automation_chat(
     }
     let changed = detach_automation_chat(db, agent)?;
     if kept_chat::is_kept(db, agent)? {
-        kept_chat::note_use(db, agent, before, now_ms)?;
+        kept_chat::note_use(db, agent, did, before, now_ms)?;
     }
     Ok(changed)
 }
@@ -2429,11 +2432,9 @@ impl Registry {
             }),
             diagnostic: Some(format!(
                 "{}Skipped every time from {from} up to its next, {up_to} ({zone}).",
-                if overlaps && waits_for_answer(&tx, &automation)? {
-                    format!("{WAITED_FOR_ANSWER} ")
-                } else {
-                    String::new()
-                }
+                held_waits_for(&tx, &automation)?
+                    .map(|waits| format!("{waits} "))
+                    .unwrap_or_default()
             )),
             skipped_occurrences: None,
             account: None,
@@ -3330,11 +3331,16 @@ impl Registry {
     pub(in crate::host) fn project_automation_history(
         &self,
         repository: &std::path::Path,
-        id: Uuid,
+        id: Option<Uuid>,
         before: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, super::AuthorityError> {
         let repository = super::repository_key(repository)?;
+        // Every firing that ran in the project is one that naming its
+        // automation would read too.
+        let Some(id) = id else {
+            return Ok(self.history_page(None, Some(repository), before, limit)?);
+        };
         // One snapshot for the scope check and the page it authorizes.
         let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         let allowed: bool = tx
@@ -3356,7 +3362,7 @@ impl Registry {
         Ok(page)
     }
 
-    /// `repository` keeps one automation's firings whose execution revision
+    /// `repository` keeps the firings whose execution revision
     /// targeted that project, before the page boundary is chosen.
     fn history_page(
         &self,
@@ -3376,7 +3382,7 @@ impl Registry {
             } else {
                 "SELECT f.record,json_extract(r.definition,'$.name'),f.created_ms,f.id FROM automation_firings f JOIN automation_revisions r ON r.automation=f.automation AND r.revision=f.revision WHERE ?1 IS NULL
             AND (?2 IS NULL OR f.created_ms < ?2 OR (f.created_ms = ?2 AND f.id < ?3))
-            AND ?5 IS NULL
+            AND (?5 IS NULL OR json_extract(r.definition,'$.agent.target.repository')=?5)
             ORDER BY f.created_ms DESC,f.id DESC LIMIT ?4"
             })
             .map_err(|error| error.to_string())?;
@@ -4331,8 +4337,11 @@ impl Registry {
             firing.state = FiringState::Skipped;
             firing.skip = Some(SkipReason::Overlap);
             firing.finished_ms = Some(now_ms);
-            firing.diagnostic =
-                waits_for_answer(&tx, &automation)?.then(|| WAITED_FOR_ANSWER.into());
+            // One that somebody starts can be given something of its own to do.
+            let scheduled = matches!(firing.trigger, Trigger::Scheduled { .. });
+            firing.diagnostic = held_waits_for(&tx, &automation)?
+                .filter(|waits| scheduled || *waits != WAITED_TO_START)
+                .map(Into::into);
         } else {
             automation.hold(firing.id);
         }
@@ -5518,14 +5527,27 @@ fn refuse_start(
     Ok(())
 }
 
-/// Whether a run `automation` holds waits for the person's answer.
-fn waits_for_answer(tx: &Transaction<'_>, automation: &Automation) -> Result<bool, String> {
+/// What a scheduled run of `automation` is skipped for, where that is more than
+/// that a run it holds is under way: that one waits for the person's answer, or
+/// has yet to start and then does the same work.
+fn held_waits_for(
+    tx: &Transaction<'_>,
+    automation: &Automation,
+) -> Result<Option<&'static str>, String> {
+    let mut waits = None;
     for held in automation.held() {
-        if read_firing(tx, held)?.state == FiringState::Waiting {
-            return Ok(true);
+        let held = read_firing(tx, held)?;
+        if held.state == FiringState::Waiting {
+            return Ok(Some(WAITED_FOR_ANSWER));
+        }
+        // One started by hand or by a command can be about something else, and
+        // one that its account stopped may have been sent.
+        let unsent = held.awaits_start() || held.retry_cause().is_some();
+        if unsent && matches!(held.trigger, Trigger::Scheduled { .. }) {
+            waits = Some(WAITED_TO_START);
         }
     }
-    Ok(false)
+    Ok(waits)
 }
 
 fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> String {

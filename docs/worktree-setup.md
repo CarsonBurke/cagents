@@ -12,8 +12,11 @@ setup = ["pnpm install", "pnpm build"]
 
 The new worktree dialog then shows a **Worktree setup** section with what it will
 copy and run. Choose **Trust commands** once you have read them; they run in a
-terminal in the new worktree. Until you do, only the files are copied. **Skip
-setup** leaves both out for that worktree.
+terminal in the new worktree. Until you do, only the files are copied, and a
+notice offers **Review and run** once the worktree is there. It shows the
+commands again, trusts exactly those, and runs them in that worktree. If the file
+changes before you agree, nothing runs and it shows you the new commands. **Skip
+setup** leaves both files and commands out for that worktree.
 
 If the file can't be used, the worktree is created without it, and a notice says
 what is wrong with it.
@@ -23,10 +26,10 @@ form without that section, gets the files but not the commands. Run them there
 with `cagents work setup run`.
 
 That terminal shows how the commands go and, once they end, whether they
-succeeded. The first that fails stops those after it. If the terminal couldn't
-start, or was lost before they finished, such as when the computer restarted, it
-says so there. To run them then, open a terminal in the worktree and enter
-`cagents work setup run .`
+succeeded. The first that fails stops those after it. If no terminal could open,
+a notice says so and offers to try again. If the terminal was lost before they
+finished, such as when the computer restarted, it says so there. To run them
+then, open a terminal in the worktree and enter `cagents work setup run .`
 
 They run there once. Right before they do, cagents reads the setup file and its
 trust in the main checkout again. If either changed, or can't be read, nothing
@@ -74,8 +77,7 @@ cagents work setup prepare .worktrees/my-feature --skip
   if a command fails. What the commands print appears as they run; `--json`
   returns it at the end instead.
 
-If you made a worktree in the app without trusting its setup commands, open a
-terminal in that worktree to run them:
+To run the setup commands of a worktree from its own terminal:
 
 ```sh
 cagents work setup show    # read the commands
