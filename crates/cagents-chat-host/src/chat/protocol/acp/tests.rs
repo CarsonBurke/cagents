@@ -1099,7 +1099,8 @@ fn a_streamed_message_is_opened_by_an_item_and_extended_by_deltas() {
 }
 
 /// Thoughts between steps, as Antigravity sends them: short summaries of
-/// its progress, each streamed in chunks, one of several paragraphs.
+/// its progress, each streamed in chunks, one of several paragraphs, and one
+/// that its answer follows in the same message.
 fn thoughts_between_steps() -> Vec<Value> {
     let call = |id: &str, status: &str| {
         json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": "List files",
@@ -1114,6 +1115,8 @@ fn thoughts_between_steps() -> Vec<Value> {
         json!({"sessionUpdate": "agent_thought_chunk", "messageId": "t2",
             "content": {"type": "text", "text": "Need to verify it.\n\nThen compare the hashes."}}),
         call("c2", "completed"),
+        json!({"sessionUpdate": "agent_thought_chunk", "messageId": "m1",
+            "content": {"type": "text", "text": "The hashes match."}}),
         json!({"sessionUpdate": "agent_message_chunk", "messageId": "m1",
             "content": {"type": "text", "text": "The build is current."}}),
     ]
@@ -1128,106 +1131,71 @@ fn transcript(events: impl IntoIterator<Item = Event>) -> Vec<Item> {
     folded.finish().0
 }
 
-/// Each text item's text, whether it is reasoning, and its phase.
-fn texts(items: &[Item]) -> Vec<(String, bool, Phase)> {
+/// Each text item's text, and whether it is reasoning.
+fn texts(items: &[Item]) -> Vec<(String, bool)> {
     items
         .iter()
         .filter_map(|item| match &item.content {
             ItemContent::Text {
                 text,
                 thinking,
-                phase,
-            } if item.role == Role::Assistant => Some((text.clone(), *thinking, *phase)),
+                phase: Phase::Final,
+            } if item.role == Role::Assistant => Some((text.clone(), *thinking)),
             _ => None,
         })
         .collect()
 }
 
+/// The same live and read back, and the answer stands by itself though the
+/// agent was thinking right before it.
 #[test]
-fn antigravity_thoughts_are_narration_between_its_steps_live_and_replayed() {
-    let expected = vec![
-        (
-            "Discovered a build in the index.".to_owned(),
-            false,
-            Phase::Commentary,
-        ),
+fn thoughts_are_reasoning_live_and_replayed() {
+    let expected = [
+        ("Discovered a build in the index.".to_owned(), true),
         (
             "Need to verify it.\n\nThen compare the hashes.".to_owned(),
-            false,
-            Phase::Commentary,
+            true,
         ),
-        ("The build is current.".to_owned(), false, Phase::Final),
+        ("The hashes match.".to_owned(), true),
+        ("The build is current.".to_owned(), false),
     ];
-    let mut acp = adapter(&[], None);
-    let session = ready(&mut acp);
-    acp.profile = &antigravity::PROFILE;
-    prompt(&mut acp, "check");
-    let mut live = Vec::new();
-    for frame in thoughts_between_steps() {
-        live.extend(acp.receive(update(&session, frame)).unwrap().events);
-    }
-    // The opening item says it is narration; a delta has no phase to say so.
-    assert!(live.iter().any(|event| matches!(event,
-        Event::Item(Item { id, content: ItemContent::Text { phase: Phase::Commentary, thinking: false, .. }, .. })
-            if id == "acp-thought:t1")));
-    assert!(!live.iter().any(|event| matches!(
-        event,
-        Event::TextDelta { thinking: true, .. }
-            | Event::Item(Item {
-                content: ItemContent::Text { thinking: true, .. },
-                ..
-            })
-    )));
-    let live = transcript(live);
-    assert_eq!(texts(&live), expected);
-
-    let mut resumed = adapter(&[], Some("s"));
-    resumed.profile = &antigravity::PROFILE;
-    resumed.session = Some("s".into());
-    resumed.replay = Some(history::Replay::default());
-    for frame in thoughts_between_steps() {
-        assert!(
-            resumed
-                .receive(update("s", frame))
-                .unwrap()
-                .events
-                .is_empty()
-        );
-    }
-    let (replayed, _, _) = resumed.replay.take().unwrap().finish();
-    assert_eq!(texts(&replayed), expected);
-    let ids = |items: &[Item]| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
-    assert_eq!(
-        ids(&replayed),
-        ids(&live),
-        "a reload keeps every row's identity"
-    );
-}
-
-#[test]
-fn other_agents_thoughts_stay_reasoning() {
-    for profile in [&TEST_PROFILE, &muse::PROFILE] {
+    for profile in [
+        &antigravity::PROFILE,
+        &muse::PROFILE,
+        &opencode::PROFILE,
+        &vibe::PROFILE,
+    ] {
         let mut acp = adapter(&[], None);
         let session = ready(&mut acp);
         acp.profile = profile;
         prompt(&mut acp, "check");
-        let mut events = Vec::new();
+        let mut live = Vec::new();
         for frame in thoughts_between_steps() {
-            events.extend(acp.receive(update(&session, frame)).unwrap().events);
+            live.extend(acp.receive(update(&session, frame)).unwrap().events);
         }
-        let kinds = texts(&transcript(events))
-            .into_iter()
-            .map(|(_, thinking, phase)| (thinking, phase))
-            .collect::<Vec<_>>();
+        let live = transcript(live);
+        assert_eq!(texts(&live), expected, "{}", profile.label);
+
+        let mut resumed = adapter(&[], Some("s"));
+        resumed.profile = profile;
+        resumed.session = Some("s".into());
+        resumed.replay = Some(history::Replay::default());
+        for frame in thoughts_between_steps() {
+            assert!(
+                resumed
+                    .receive(update("s", frame))
+                    .unwrap()
+                    .events
+                    .is_empty()
+            );
+        }
+        let (replayed, _, _) = resumed.replay.take().unwrap().finish();
+        assert_eq!(texts(&replayed), expected, "{}", profile.label);
+        let ids = |items: &[Item]| items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
         assert_eq!(
-            kinds,
-            [
-                (true, Phase::Final),
-                (true, Phase::Final),
-                (false, Phase::Final)
-            ],
-            "{}",
-            profile.label
+            ids(&replayed),
+            ids(&live),
+            "a reload keeps every row's identity"
         );
     }
 }
@@ -3527,8 +3495,8 @@ fn a_steer_waits_out_a_reply_whose_thinking_shares_its_message_id() {
     assert_eq!(shown.len(), 2, "{shown:?}");
     assert_eq!(shown[0].0, "Summarizing the build.");
     assert_eq!(shown[1].0, "The build is green.");
-    // The thinking keeps its own voice, apart from the reply.
-    assert_ne!((shown[0].1, shown[0].2), (shown[1].1, shown[1].2));
+    // The thought stays a thought, apart from the reply.
+    assert!(shown[0].1 && !shown[1].1, "{shown:?}");
     let step = acp
         .receive(chunk("agent_message_chunk", "step-5", "The tests pass."))
         .unwrap();

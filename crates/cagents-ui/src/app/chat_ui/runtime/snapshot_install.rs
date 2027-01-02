@@ -783,6 +783,7 @@ impl Runtime {
         let turns = (grouping_dirty
             || plan_was_pinned != snapshot.pinned_plan(self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
+            || at_rest_on_newest(&self.snapshot) != at_rest_on_newest(&snapshot)
             || self.asked_steps()
                 != asked_steps::AskedSteps::read(&snapshot, self.session.launch.provider)
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)

@@ -352,8 +352,9 @@ fn only_the_prompt_cagents_sent_reads_as_its_note() {
 fn a_stop_is_explained_by_what_cagents_asked_next() {
     use super::{
         CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CONTINUE_PAST_LIMIT, CUT_OFF_NOTICE,
-        CUT_SHORT_NOTICE, Item, ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, explain_stop,
-        is_stopped_notice, recognize_internal_prompt, stop_explained_by, stopped_notice,
+        CUT_SHORT_NOTICE, Item, ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, ends_turn,
+        explain_stop, is_stopped_notice, recognize_internal_prompt, stop_explained_by,
+        stopped_notice,
     };
     let asked = |role, text: &str| Item {
         id: "next".into(),
@@ -387,7 +388,9 @@ fn a_stop_is_explained_by_what_cagents_asked_next() {
     assert!(explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
     assert!(is_stopped_notice(&marker.content));
     assert!(!explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    assert!(ends_turn(&marker.content));
     assert!(explain_stop(&mut marker, CUT_SHORT_NOTICE));
+    assert!(!ends_turn(&marker.content));
     assert!(is_stopped_notice(&marker.content));
     let mut other = asked(Role::User, "Carry on");
     assert!(!explain_stop(&mut other, STOPPED_BY_UPDATE_NOTICE));
@@ -571,6 +574,51 @@ fn transcript_part_ids_round_trip_and_reject_partial_claims() {
         "msg:native-part:x:text:0-1:0-0",
     ] {
         assert_eq!(super::TranscriptPart::parse(claim), None, "{claim}");
+    }
+}
+
+/// A chat's helper or daemon may still be of the version that gave an
+/// Antigravity thought as what the agent said between its steps.
+#[test]
+fn a_thought_an_older_version_narrated_reads_as_a_thought() {
+    use super::{Item, ItemContent, Phase, Role, TranscriptPart};
+    let item = |id: &str, thinking, phase| Item {
+        started_at: Some(1),
+        id: id.into(),
+        role: Role::Assistant,
+        content: ItemContent::Text {
+            text: "Discovered a build.".into(),
+            thinking,
+            phase,
+        },
+        at: Some(2),
+    };
+    let long = TranscriptPart {
+        item: "acp-thought:step-3",
+        index: 1,
+        layout: "text",
+        fields: [(8, 16), (0, 0)],
+    }
+    .id();
+    for id in ["acp-thought:step-3", long.as_str(), "acp:12"] {
+        let narrated = item(id, false, Phase::Commentary);
+        let thought = item(id, true, Phase::Final);
+        let wire = postcard::to_stdvec(&narrated).unwrap();
+        assert_eq!(postcard::from_bytes::<Item>(&wire).unwrap(), thought);
+        let record = serde_json::to_string(&narrated).unwrap();
+        assert_eq!(serde_json::from_str::<Item>(&record).unwrap(), thought);
+    }
+    for said in [
+        item("acp-message:step-3", false, Phase::Final),
+        item("acp:12", false, Phase::Final),
+        item("msg-1:0", false, Phase::Commentary),
+        Item {
+            role: Role::System,
+            ..item("acp:12", false, Phase::Commentary)
+        },
+    ] {
+        let wire = postcard::to_stdvec(&said).unwrap();
+        assert_eq!(postcard::from_bytes::<Item>(&wire).unwrap(), said);
     }
 }
 

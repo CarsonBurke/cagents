@@ -1089,6 +1089,91 @@ fn readable_thoughts_between_commands_keep_them_in_one_group() {
     assert_eq!(turns[0].summary, "Ran 3 commands · 1 failed");
 }
 
+/// A turn that was stopped, or failed, can end on a thought. It is all the
+/// reader has of what the agent made of its work, so it stays in view.
+#[test]
+fn the_thought_a_turn_without_an_answer_ended_on_stays_beneath_its_steps() {
+    let worked = || {
+        vec![
+            text("u1", Role::User, Phase::Final, false),
+            command("c1", ToolStatus::Succeeded),
+            text("r1", Role::Assistant, Phase::Final, true),
+            command("c2", ToolStatus::Succeeded),
+            text("r2", Role::Assistant, Phase::Final, true),
+        ]
+    };
+    let with = |more: Vec<Item>| {
+        let mut items = worked();
+        items.extend(more);
+        items
+    };
+    let said = |id: &str, role| text(id, role, Phase::Final, false);
+
+    let one = group(&worked()[..3], &unasked(), plain);
+    assert_eq!(steps(&one[0]), [1]);
+    assert_eq!(slots(&one[0]), [(2, Slot::Thinking)]);
+
+    let ended = group(&worked(), &unasked(), plain);
+    assert_eq!(steps(&ended[0]), [1, 2, 3]);
+    assert_eq!(slots(&ended[0]), [(4, Slot::Thinking)]);
+    assert_eq!(ended[0].summary, "Ran 2 commands");
+
+    let stopped = with(vec![said("stopped", Role::System)]);
+    let stopped = group(&stopped, &unasked(), plain);
+    assert_eq!(
+        slots(&stopped[0]),
+        [(4, Slot::Thinking), (5, Slot::Commentary)]
+    );
+
+    // It stays once the reader goes on, and nothing folds it away.
+    let went_on = with(vec![said("u2", Role::User)]);
+    for turns in [
+        group(&went_on, &unasked(), plain),
+        group(&went_on, &unasked(), Working),
+    ] {
+        assert_eq!(slots(&turns[0]), [(4, Slot::Thinking)]);
+        assert_eq!(turns[0].fold, None);
+    }
+
+    // So it does once a helper's report sets the agent to work after a stop,
+    // but not where the reply only made way for the next message.
+    let mut marker = chat::stopped_notice("stop".into());
+    let stopped = with(vec![marker.clone(), report("r")]);
+    let stopped = group(&stopped, &unasked(), Working);
+    assert_eq!(slots(&stopped[0])[0], (4, Slot::Thinking));
+    assert!(chat::explain_stop(&mut marker, chat::CUT_SHORT_NOTICE));
+    let cut_short = with(vec![marker, report("r")]);
+    let cut_short = group(&cut_short, &unasked(), Working);
+    assert_eq!(steps(&cut_short[0]), [1, 2, 3, 4]);
+
+    // At work, answered or asked about, it is one of the steps.
+    let working = group(&worked(), &unasked(), Working);
+    assert_eq!(steps(&working[0]), [1, 2, 3, 4]);
+    let answered = with(vec![said("answer", Role::Assistant)]);
+    let answered = group(&answered, &unasked(), plain);
+    assert_eq!(steps(&answered[0]), [1, 2, 3, 4]);
+    let asked = group(&worked(), &HashSet::from(["r2".to_owned()]), plain);
+    assert_eq!(steps(&asked[0]), [1, 2, 3, 4]);
+}
+
+/// Work that folds leaves the thought it ended on in view.
+#[test]
+fn a_fold_without_an_answer_keeps_the_thought_it_ended_on() {
+    let items = vec![
+        text("u1", Role::User, Phase::Final, false),
+        command("c1", ToolStatus::Succeeded),
+        text("note", Role::Assistant, Phase::Commentary, false),
+        command("c2", ToolStatus::Succeeded),
+        command("c3", ToolStatus::Succeeded),
+        text("r1", Role::Assistant, Phase::Final, true),
+        text("u2", Role::User, Phase::Final, false),
+    ];
+    let turns = group(&items, &unasked(), plain);
+    assert_eq!(slots(&turns[1]), [(5, Slot::Thinking)]);
+    let fold = turns[1].fold.as_ref().expect("the work folds");
+    assert_eq!(fold.answer, Some(0), "the thought stays in view");
+}
+
 /// Narration still hands back: the work after it is a group of its own,
 /// which the thoughts that led to it open, rather than trailing the
 /// words before.

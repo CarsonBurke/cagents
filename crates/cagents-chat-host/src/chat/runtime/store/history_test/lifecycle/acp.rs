@@ -159,19 +159,15 @@ fn a_reopened_acp_conversation_names_its_turns_apart_from_the_last_process() {
 
 #[test]
 fn antigravity_tracked_turn_and_queued_followup_match_saved_acp_history() {
-    tracked_and_resumed(
-        Provider::Antigravity,
-        ANTIGRAVITY_VERSION,
-        Phase::Commentary,
-    );
+    tracked_and_resumed(Provider::Antigravity, ANTIGRAVITY_VERSION);
 }
 
 #[test]
 fn muse_tracked_turn_and_queued_followup_match_saved_acp_history() {
-    tracked_and_resumed(Provider::Muse, MUSE_VERSION, Phase::Final);
+    tracked_and_resumed(Provider::Muse, MUSE_VERSION);
 }
 
-fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) {
+fn tracked_and_resumed(provider: Provider, version: &str) {
     let directory = tempfile::tempdir().unwrap();
     let mut live = Replay::new(provider, directory.path(), None);
     let (run, first_request, first_key) = start_first_turn(&mut live, version);
@@ -291,10 +287,10 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
             "acp-message:followup",
         ]
     );
-    assert!(
-        matches!(&items[1].content, ItemContent::Text { phase, thinking, .. }
-        if *phase == thought_phase && *thinking == (provider == Provider::Muse))
-    );
+    assert!(matches!(
+        &items[1].content,
+        ItemContent::Text { thinking: true, .. }
+    ));
     assert!(
         matches!(&items[2].content, ItemContent::Command { output, status: ToolStatus::Succeeded,
         exit_code: Some(0), .. } if output == "hello")

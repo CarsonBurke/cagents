@@ -2615,6 +2615,7 @@ struct Grouping<'c> {
     provider: Provider,
     failures: &'c [failure::Note],
     working: bool,
+    at_rest: bool,
     subagents: &'c [chat::Subagent],
     addresses: &'c std::collections::BTreeMap<String, String>,
     /// The folds the transcript had when the turn under way began.
@@ -2644,6 +2645,9 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     }
     fn working(&self) -> bool {
         self.working
+    }
+    fn at_rest(&self) -> bool {
+        self.at_rest
     }
     fn being_written(&self, item: &chat::Item) -> bool {
         self.working && self.provider == Provider::Claude && item.being_written()
@@ -2766,6 +2770,12 @@ fn reports_by_launch(
 /// window that ends before the conversation does is not.
 fn working_on_newest(snapshot: &Snapshot) -> bool {
     snapshot.busy && !snapshot.has_later
+}
+
+/// Whether the agent is done with the newest item `snapshot` holds, which in
+/// a window that ends before the conversation does may be mid-turn.
+fn at_rest_on_newest(snapshot: &Snapshot) -> bool {
+    !snapshot.busy && !snapshot.has_later
 }
 
 /// A recorded message time as its footer reads it now, with the full time

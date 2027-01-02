@@ -177,17 +177,6 @@ pub struct Profile {
     /// which it reports as the title with nothing to tell it from a title.
     /// Only a title its log says the person chose is then taken for one.
     pub picks_names: bool,
-    /// Whether what the agent sends as its thoughts, `agent_thought_chunk`,
-    /// is progress written for the reader ("Discovered X. Need to verify
-    /// Y."), which the transcript shows as narration between the steps, as
-    /// it does Claude's narration and Codex's commentary. Otherwise thoughts
-    /// are reasoning, folded away.
-    ///
-    /// Only an agent known to send summaries alone qualifies: reasoning
-    /// shown as narration would put the model's private working in the
-    /// transcript's prose, while a summary folded as reasoning is only a
-    /// click away.
-    pub thoughts_narrate: bool,
     /// The agent's own commands among what it lists as available. ACP lists
     /// an agent's commands and the skills it can be asked for alike, by name
     /// and description, so these names, and an entry that asks for input,
@@ -766,20 +755,10 @@ struct Steered {
 /// A text stream being written into one item.
 struct Segment {
     role: Role,
-    voice: Voice,
+    /// Whether it is the agent's reasoning, rather than a message.
+    thinking: bool,
     message: Option<String>,
     id: String,
-}
-
-/// How the transcript shows a stream of text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Voice {
-    /// The agent's or the reader's message.
-    Message,
-    /// The agent's reasoning, folded away.
-    Reasoning,
-    /// The agent's progress between steps, as prose.
-    Narration,
 }
 
 /// An open request the agent waits on the reader for: an approval or a
@@ -3086,7 +3065,6 @@ const TEST_PROFILE_INIT: Profile = Profile {
     backgrounds_commands: true,
     subagents: true,
     picks_names: false,
-    thoughts_narrate: false,
     commands: &["compact"],
     skill_reach: SkillReach::Leading,
     tracks_timers: true,

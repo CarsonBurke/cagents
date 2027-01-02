@@ -20,7 +20,8 @@ The prompt chooses the turn, by the first of these words it contains as a
 word:
 
   thoughts    short streamed thoughts, one of several paragraphs, between three
-              shell commands, then an answer
+              shell commands, then another and an answer; with `silent` no
+              answer comes, until the turn is stopped (at most 60 seconds)
   tools       a plan, a shell command, a file edit with its diff, then an answer
   work        replays the Claude Code turn in FAKE_ACP_WORK as ACP messages,
               shell commands and edits: the conversation-work fixture's
@@ -1364,7 +1365,7 @@ class Agent:
         elif text.strip().startswith("/compact"):
             self.say(session, "Compacted the conversation.")
         elif "thoughts" in words:
-            stop = self.thoughts(session)
+            stop = self.thoughts(session, "silent" in words)
         elif "tools" in words:
             stop = self.tools(session)
         elif "work" in words:
@@ -1491,9 +1492,11 @@ class Agent:
             session.update({"sessionUpdate": "agent_thought_chunk", "messageId": message,
                             "content": {"type": "text", "text": text[start:start + 24]}})
 
-    def thoughts(self, session):
-        """Antigravity's short progress notes between its tool calls, one of
-        them several paragraphs long, then its answer."""
+    def thoughts(self, session, silent):
+        """Antigravity's short thought summaries between its tool calls, one of
+        them several paragraphs long, and right before its answer. When `silent`,
+        that one is its last until the turn is stopped: a real turn ends on a
+        thought only so, as Antigravity has the model try again."""
         def run(title, command, output):
             call = "call-" + uuid.uuid4().hex[:8]
             session.update({"sessionUpdate": "tool_call", "toolCallId": call, "title": title,
@@ -1518,6 +1521,11 @@ class Agent:
                                      "environment keeps the existing one as a fallback.")
         run("Install the wheel", "uv pip install torch==2.9.1+rocm7.1",
             "Installed 1 package in 3.2s")
+        self.stream_thought(session, "The install finished without touching the existing "
+                                     "environment.\n\nThe wheel's targets include this GPU, so "
+                                     "nothing has to be built from source.")
+        if silent and self.pause(60, session):
+            return "cancelled"
         self.say(session, "Installed torch 2.9.1 built for ROCm 7.1. It supports gfx1151, "
                           "so no source build is needed.")
         return "end_turn"

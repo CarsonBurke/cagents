@@ -2849,6 +2849,7 @@ impl Runtime {
                 provider: self.session.launch.provider,
                 failures: &self.failures,
                 working: working_on_newest(snapshot),
+                at_rest: at_rest_on_newest(snapshot),
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
                 settled_folds: &self.settled_folds,

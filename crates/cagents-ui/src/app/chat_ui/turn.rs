@@ -757,6 +757,40 @@ fn trailing_thoughts(placed: &mut Vec<Placed>) -> Vec<Placed> {
     placed.split_off(from)
 }
 
+/// Draws the thought a turn ended on beneath its steps, where the turn has no
+/// answer, as when the reader stopped it. It is the last the agent made of its
+/// work, which would otherwise go under the line that counts the steps.
+///
+/// A turn ends where it was stopped, or the reader's next message begins
+/// another, and the newest one where `over`.
+fn keep_last_thoughts<T: Borrow<Item>>(turns: &mut [Turn], items: &[T], over: bool) {
+    for at in 0..turns.len() {
+        let ended = match turns.get(at + 1) {
+            Some(next) => {
+                let asked = |&index: &usize| items[index].borrow().reader_message();
+                next.prompt.iter().any(asked) && !steers(next, items)
+            }
+            None => over,
+        };
+        let turn = &mut turns[at];
+        let notice = |placed: &Placed| items[placed.index].borrow().role == Role::System;
+        let stopped = |placed: &Placed| chat::ends_turn(&items[placed.index].borrow().content);
+        if !(ended || turn.prose.iter().any(stopped))
+            || turn.messages
+            || turn.running
+            || turn.outcome == Some(ToolStatus::Waiting)
+            || !turn.prose.iter().all(notice)
+        {
+            continue;
+        }
+        let last = trailing_thoughts(&mut turn.steps);
+        for pause in &mut turn.pauses {
+            pause.after = pause.after.min(turn.steps.len());
+        }
+        turn.prose.splice(..0, last);
+    }
+}
+
 /// Whether the agent has said something after `turn`'s steps: anything
 /// among its prose but thoughts and pictures, which work after them joins.
 fn said<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
@@ -1423,6 +1457,11 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     {
         turns[at].pauses.extend(run.pause());
     }
+    keep_last_thoughts(
+        &mut turns,
+        items,
+        presented.at_rest() && state != Open::Closed,
+    );
     if !rows.is_empty() {
         for turn in &mut turns {
             for placed in turn.prose.iter().chain(&turn.steps) {
@@ -1537,11 +1576,11 @@ fn fold_exchanges<'c, T: Borrow<Item>>(
         // a stop, is over, and so is one that had folded before: what set
         // the agent to work again without the reader, such as a helper's
         // report, does not open what they last saw closed.
-        if shown.is_none()
-            && opened + 2 == heads.len()
-            && presented.working()
-            && !presented.settled(&key)
-        {
+        let over = shown.is_some_and(|shown| {
+            let kept = &exchange[answering].prose[shown..];
+            kept.iter().any(|placed| placed.slot != Slot::Thinking)
+        });
+        if !over && opened + 2 == heads.len() && presented.working() && !presented.settled(&key) {
             continue;
         }
         let folded = &exchange[..=answering];
@@ -1730,11 +1769,11 @@ fn steers<T: Borrow<Item>>(turn: &Turn, items: &[T]) -> bool {
 /// such as one more command, or a helper's report and the work it led to,
 /// stays in view, so the fold never takes the answer with it; the line's
 /// time runs to those words, as the work it counts ends there. Without any
-/// words, as where the reader stopped the work before it said anything,
-/// what the harness said at the end, such as that the turn was stopped,
-/// stays. Words said before `steered`, the group of the last message that
-/// steered the exchange, answer nothing: the agent was still at work, and
-/// the steer often overruled them.
+/// words, as where the reader stopped the work before it said anything, the
+/// thought it ended on stays, and what the harness said at the end, such as
+/// that the turn was stopped. Words said before `steered`, the group of the
+/// last message that steered the exchange, answer nothing: the agent was
+/// still at work, and the steer often overruled them.
 fn answer_of<T: Borrow<Item>>(
     exchange: &[Turn],
     steered: usize,
@@ -1753,12 +1792,14 @@ fn answer_of<T: Borrow<Item>>(
     }
     let last = exchange.len() - 1;
     let prose = &exchange[last].prose;
-    let notices = prose
+    let ending = prose
         .iter()
         .rev()
-        .take_while(|placed| items[placed.index].borrow().role == Role::System)
+        .take_while(|placed| {
+            placed.slot == Slot::Thinking || items[placed.index].borrow().role == Role::System
+        })
         .count();
-    (last, (notices > 0).then(|| prose.len() - notices))
+    (last, (ending > 0).then(|| prose.len() - ending))
 }
 
 /// Which of `before`, an exchange's groups before the one holding its last
@@ -1878,6 +1919,11 @@ pub(super) trait Presented<'c> {
     /// thought with nothing to read at the end is thinking still going on.
     fn working(&self) -> bool {
         false
+    }
+    /// Whether the agent has finished with these items: it is not at work,
+    /// and they end where the conversation does.
+    fn at_rest(&self) -> bool {
+        !self.working()
     }
     /// Whether the agent is still writing the shell command `item`.
     fn being_written(&self, _item: &Item) -> bool {
