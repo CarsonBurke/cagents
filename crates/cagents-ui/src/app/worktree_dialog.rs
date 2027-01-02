@@ -706,12 +706,24 @@ impl Cagents {
         }
         let branch_prefix = self
             .settings
-            .worktree_branch_prefix(project_id)
+            .worktree_branch_prefix(
+                project_id,
+                self.branch_prefix_folder(project_id, &repository),
+            )
             .unwrap_or_default()
             .to_owned();
         let dialog =
             WorktreeDialog::new(project_id, repository, draft).with_branch_prefix(branch_prefix);
         self.show_worktree_dialog(dialog, error)
+    }
+
+    /// The path that the branch prefix of `project_id` is saved by: what the
+    /// sidebar knows the project by, as a dialog can be about a checkout of it
+    /// at `repository`.
+    fn branch_prefix_folder<'a>(&'a self, project_id: ProjectId, repository: &'a Path) -> &'a Path {
+        self.sidebar_model
+            .project(project_id)
+            .map_or(repository, |project| &project.repository)
     }
 
     fn show_worktree_dialog(
@@ -1181,23 +1193,19 @@ impl Cagents {
             destination: draft.destination.clone(),
             operation_id,
         };
-        let prefix_save = if let Some(desired) = save_prefix
-            && self
-                .settings
-                .worktree_branch_prefix(project_id)
-                .unwrap_or("")
-                != desired
-        {
+        let prefix_changed = save_prefix.is_some_and(|desired| {
+            let folder = self
+                .branch_prefix_folder(project_id, &input.repository)
+                .to_path_buf();
             self.settings
-                .set_worktree_branch_prefix(project_id, &desired);
-            if self.settings_path.is_some() && !self.settings_write_blocked {
+                .set_worktree_branch_prefix(project_id, &folder, &desired)
+        });
+        let prefix_save =
+            if prefix_changed && self.settings_path.is_some() && !self.settings_write_blocked {
                 self.save_settings_task(false)
             } else {
                 Task::none()
-            }
-        } else {
-            Task::none()
-        };
+            };
         let resolve = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 worktree_creation::resolve_input(
@@ -4808,7 +4816,12 @@ mod tests {
         // Cancelling after editing the prefix leaves saved settings untouched.
         drop(app.update(Message::WorktreePrefixChanged("temp/".into())));
         drop(app.update(Message::CancelDialog));
-        assert_eq!(app.settings.worktree_branch_prefix(project), None);
+        let saved = |app: &Cagents| {
+            app.settings
+                .worktree_branch_prefix(project, Path::new("/repo"))
+                .map(str::to_owned)
+        };
+        assert_eq!(saved(&app), None);
 
         let _ = app.open_worktree_dialog(
             project,
@@ -4826,7 +4839,16 @@ mod tests {
             Ok("agent/task-one")
         );
         drop(app.update(Message::SubmitWorktree));
-        assert_eq!(app.settings.worktree_branch_prefix(project), Some("agent/"));
+        assert_eq!(saved(&app).as_deref(), Some("agent/"));
+
+        // Another window has an ID of its own for the project.
+        let _ = app.open_worktree_dialog(
+            ProjectId::new(),
+            PathBuf::from("/repo"),
+            WorktreeDraft::default(),
+            None,
+        );
+        assert_eq!(dialog(&app).active_branch_prefix(), Some("agent/"));
 
         // Reopening for the same project prefills the saved prefix; clearing it
         // and submitting removes the saved entry; another project starts empty.
@@ -4842,7 +4864,7 @@ mod tests {
         drop(app.update(Message::WorktreePrefixChanged(String::new())));
         drop(app.update(Message::WorktreeBranchChanged("task-two".into())));
         drop(app.update(Message::SubmitWorktree));
-        assert_eq!(app.settings.worktree_branch_prefix(project), None);
+        assert_eq!(saved(&app), None);
 
         let other = ProjectId::new();
         let _ = app.open_worktree_dialog(

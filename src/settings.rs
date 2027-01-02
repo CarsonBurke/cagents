@@ -1218,9 +1218,15 @@ pub struct AppSettings {
     pub sidebar_worktrees: SidebarWorktrees,
     #[serde(default)]
     pub sidebar_worktree_overrides: BTreeMap<crate::model::ProjectId, SidebarWorktrees>,
-    /// Optional branch-name prefix prepended to new worktree branches in a
-    /// project, keyed by project id (for example `agent/` or `feat/`). Empty
-    /// entries are omitted.
+    /// What the names of a project's new branches start with (for example
+    /// `agent/` or `feat/`), by the path that names the project in every
+    /// window: its common Git directory. Empty entries are omitted. Read
+    /// through [`AppSettings::worktree_branch_prefix`].
+    #[serde(default)]
+    pub project_branch_prefixes: BTreeMap<String, String>,
+    /// Where those were once saved: by an ID that each window makes up for a
+    /// project, so no other window found them. Kept until the window that has
+    /// the ID saves the project's prefix again.
     #[serde(default)]
     pub worktree_branch_prefixes: BTreeMap<crate::model::ProjectId, String>,
     /// The visible mode [`Self::sidebar_worktrees`] last had, which showing
@@ -1715,6 +1721,7 @@ impl Default for AppSettings {
             worktree_sort: WorktreeSort::default(),
             sidebar_worktrees: default_sidebar_worktrees(),
             sidebar_worktree_overrides: BTreeMap::new(),
+            project_branch_prefixes: BTreeMap::new(),
             worktree_branch_prefixes: BTreeMap::new(),
             sidebar_worktrees_when_shown: SidebarWorktrees::default(),
             default_worktree_pane: DefaultPane::default(),
@@ -3292,17 +3299,23 @@ impl AppSettings {
                 "managed_worktree_directory must be a nonempty path without control characters",
             ));
         }
-        for prefix in self.worktree_branch_prefixes.values_mut() {
+        for prefix in self
+            .project_branch_prefixes
+            .values_mut()
+            .chain(self.worktree_branch_prefixes.values_mut())
+        {
             let trimmed = prefix.trim();
             if !is_valid_worktree_branch_prefix(trimmed) {
                 return Err(SettingsError::Invalid(
-                    "worktree_branch_prefixes entries must be valid Git branch prefixes",
+                    "branch prefixes must be valid starts of Git branch names",
                 ));
             }
             if trimmed.len() != prefix.len() {
                 *prefix = trimmed.to_owned();
             }
         }
+        self.project_branch_prefixes
+            .retain(|_, prefix| !prefix.is_empty());
         self.worktree_branch_prefixes
             .retain(|_, prefix| !prefix.is_empty());
         if !(1..=64).contains(&self.lsp_max_sessions) {
@@ -3325,28 +3338,40 @@ impl AppSettings {
         Ok(self)
     }
 
-    /// The trimmed branch prefix saved for `project_id`, or `None` when none is
+    /// The trimmed branch prefix saved for the project at `repository`, which
+    /// the asking window knows as `project_id`, or `None` when none is
     /// configured.
-    pub fn worktree_branch_prefix(&self, project_id: crate::model::ProjectId) -> Option<&str> {
-        self.worktree_branch_prefixes
-            .get(&project_id)
+    pub fn worktree_branch_prefix(
+        &self,
+        project_id: crate::model::ProjectId,
+        repository: &Path,
+    ) -> Option<&str> {
+        self.project_branch_prefixes
+            .get(repository.to_string_lossy().as_ref())
+            .or_else(|| self.worktree_branch_prefixes.get(&project_id))
             .map(|prefix| prefix.trim())
             .filter(|prefix| !prefix.is_empty())
     }
 
-    /// Sets or clears the branch prefix saved for `project_id`.
+    /// Sets or clears the branch prefix saved for the project at `repository`,
+    /// and says whether that leaves something to save.
     pub fn set_worktree_branch_prefix(
         &mut self,
         project_id: crate::model::ProjectId,
+        repository: &Path,
         prefix: &str,
-    ) {
+    ) -> bool {
         let prefix = prefix.trim();
-        if prefix.is_empty() {
-            self.worktree_branch_prefixes.remove(&project_id);
+        let folder = repository.to_string_lossy();
+        let had_id = self.worktree_branch_prefixes.remove(&project_id).is_some();
+        let changed = if prefix.is_empty() {
+            self.project_branch_prefixes.remove(&*folder).is_some()
         } else {
-            self.worktree_branch_prefixes
-                .insert(project_id, prefix.to_owned());
-        }
+            self.project_branch_prefixes
+                .insert(folder.into_owned(), prefix.to_owned())
+                .is_none_or(|before| before != prefix)
+        };
+        had_id || changed
     }
 }
 
