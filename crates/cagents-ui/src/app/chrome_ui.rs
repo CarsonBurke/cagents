@@ -3948,16 +3948,16 @@ impl Cagents {
                 used: self.slots_ui.slots.cards().len(),
                 most: self.panes_side_by_side(),
             });
-        let inspectors_control =
-            self.header_inspectors_state()
-                .map(|open| InspectorsControlProps {
-                    open,
-                    tip: workspace_widget::shortcut_tooltip_named(
-                        workspace_widget::GlobalShortcut::ToggleAllInspectors,
-                        &self.settings.keyboard_shortcuts,
-                        pane_inspector::all_inspectors_label(open),
-                    ),
-                });
+        let inspectors_control = self
+            .strip_inspectors_state()
+            .map(|open| InspectorsControlProps {
+                open,
+                tip: workspace_widget::shortcut_tooltip_named(
+                    workspace_widget::GlobalShortcut::ToggleAllInspectors,
+                    &self.settings.keyboard_shortcuts,
+                    pane_inspector::all_inspectors_label(open),
+                ),
+            });
         let commands_tip = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::RunSavedCommand,
             &self.settings.keyboard_shortcuts,

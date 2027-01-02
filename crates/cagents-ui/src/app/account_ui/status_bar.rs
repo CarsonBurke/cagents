@@ -503,9 +503,7 @@ fn build_status_bar(props: &StatusBarProps) -> Element<'static, Message> {
     let notice_row: Element<'static, Message> = widget::row::with_children(vec![
         crate::interaction::attended(
             widget::Id::new("notices.row"),
-            widget::container(iced::widget::Space::new().width(Length::Fill))
-                .width(Length::Fill)
-                .into(),
+            widget::container(iced::widget::Space::new().width(Length::Fill)).width(Length::Fill),
             None,
             props.notice_attended,
             |attended| Message::NoticeRow(crate::app::notice_row::Action::Attended(attended)),

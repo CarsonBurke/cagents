@@ -2601,7 +2601,7 @@ impl<'a> PaneMoveMenuContext<'a> {
         if let Some((_, _, _, cached)) = self
             .cache
             .iter()
-            .find(|(s, p, c, _)| *s == scope && *p == shown_in && *c == crosses)
+            .find(|(s, p, c, _)| *s == *scope && *p == shown_in && *c == crosses)
         {
             return std::rc::Rc::clone(cached);
         }
@@ -2681,8 +2681,12 @@ impl<'a> PaneMoveMenuContext<'a> {
                 elsewhere,
             })
         };
-        self.cache
-            .push((scope, shown_in, crosses, std::rc::Rc::clone(&choice)));
+        self.cache.push((
+            scope.into_owned(),
+            shown_in,
+            crosses,
+            std::rc::Rc::clone(&choice),
+        ));
         choice
     }
 }
