@@ -214,6 +214,35 @@ mod tests {
         );
     }
 
+    /// `gh pr checkout` adds no remote for a pull request from a fork: the
+    /// branch has the fork's address where a remote's name would be.
+    #[test]
+    fn a_fork_that_gh_checked_out_is_named_by_its_address() {
+        let thread = std::thread::current();
+        let Some(_git_fixture) = isolated_git_test(thread.name().unwrap()) else {
+            return;
+        };
+        for address in [
+            remote_url("author"),
+            "git@github.com:author/example-project.git".to_owned(),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let checkouts = clone_with_worktrees(temp.path());
+            let main = &checkouts[0].0;
+            for (key, value) in [
+                ("remote", address.as_str()),
+                ("pushRemote", address.as_str()),
+                ("merge", "refs/heads/tracking"),
+            ] {
+                git(main, &["config", &format!("branch.tracking.{key}"), value]);
+            }
+
+            let (owners, reads) = owners(&checkouts);
+            assert_eq!(owners, ["origin", "author", "fork"]);
+            assert_eq!(reads, 1);
+        }
+    }
+
     #[test]
     fn a_checkout_with_configuration_of_its_own_is_read_alone() {
         let thread = std::thread::current();

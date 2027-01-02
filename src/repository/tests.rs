@@ -4199,6 +4199,45 @@ fn branch_publication_remote_honors_explicit_targets_and_never_guesses_between_f
         (None, None, None, Some("origin")),
         (Some("missing"), None, Some("origin"), None),
         (None, None, Some("."), None),
+        // As `gh pr checkout` has it for a pull request from a fork.
+        (
+            Some("https://github.com/fork/repo.git"),
+            None,
+            Some("https://github.com/fork/repo.git"),
+            Some("https://github.com/fork/repo.git"),
+        ),
+        (
+            Some("https://github.com/fork/repo.git"),
+            Some("origin"),
+            Some("https://github.com/fork/repo.git"),
+            Some("https://github.com/fork/repo.git"),
+        ),
+        (
+            None,
+            None,
+            Some("https://github.com/fork/repo.git"),
+            Some("https://github.com/fork/repo.git"),
+        ),
+        (
+            None,
+            Some("origin"),
+            Some("git@github.com:fork/repo.git"),
+            Some("origin"),
+        ),
+        (
+            Some("https://user:token@github.com/fork/repo.git"),
+            None,
+            None,
+            Some("https://user:token@github.com/fork/repo.git"),
+        ),
+        (
+            None,
+            None,
+            Some("github-alias:fork/repo.git"),
+            Some("github-alias:fork/repo.git"),
+        ),
+        (Some("/srv/repo.git"), None, Some("origin"), None),
+        (Some("file:///srv/repo.git"), None, Some("origin"), None),
     ] {
         let mut config = remote_config.to_vec();
         for (key, value) in [
