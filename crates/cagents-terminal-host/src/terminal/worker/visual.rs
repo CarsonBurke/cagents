@@ -7,8 +7,9 @@ use std::{
 
 use ghostty_vt::{
     RenderState, Terminal,
-    render::{CellIterator, CursorVisualStyle, Dirty, RowIterator},
-    style::{Palette, RgbColor as GhosttyRgb, Underline as GhosttyUnderline},
+    render::{CellIterator, CursorVisualStyle, Dirty, RowId, RowIterator},
+    screen::{Cell as GhosttyCell, Row as GhosttyRow},
+    style::{Palette, RgbColor as GhosttyRgb, StyleColor, Underline as GhosttyUnderline},
     terminal::{Mode, Point, PointCoordinate, TrackedGridRef},
 };
 
@@ -25,11 +26,102 @@ fn own_rgb(value: GhosttyRgb) -> Rgb {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_u64(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(FNV_PRIME)
+}
+
+fn hash_raw_cells(cells: &[GhosttyCell]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for cell in cells {
+        hash = fnv_u64(hash, cell.raw_bits());
+    }
+    hash
+}
+
+fn hash_row_content(wrapped: bool, cells: &[CellSnapshot], hyperlinks: &[HyperlinkSpan]) -> u64 {
+    let mut hash = fnv_u64(FNV_OFFSET, u64::from(wrapped));
+    hash = fnv_u64(hash, cells.len() as u64);
+    for cell in cells {
+        let packed_attrs = u64::from(cell.foreground.red)
+            | (u64::from(cell.foreground.green) << 8)
+            | (u64::from(cell.foreground.blue) << 16)
+            | (u64::from(cell.background.red) << 24)
+            | (u64::from(cell.background.green) << 32)
+            | (u64::from(cell.background.blue) << 40)
+            | (u64::from(cell.style.bold) << 48)
+            | (u64::from(cell.style.italic) << 49)
+            | (u64::from(cell.style.faint) << 50)
+            | (u64::from(cell.style.blink) << 51)
+            | (u64::from(cell.style.invisible) << 52)
+            | (u64::from(cell.style.strikethrough) << 53)
+            | (u64::from(cell.style.overline) << 54)
+            | ((cell.style.underline as u64) << 55);
+        hash = fnv_u64(hash, packed_attrs);
+        let bytes = cell.text.as_str().as_bytes();
+        hash = fnv_u64(hash, bytes.len() as u64);
+        for &byte in bytes {
+            hash = fnv_u64(hash, u64::from(byte));
+        }
+    }
+    hash = fnv_u64(hash, hyperlinks.len() as u64);
+    for span in hyperlinks {
+        hash = fnv_u64(hash, (u64::from(span.start) << 16) | u64::from(span.end));
+        for &byte in span.uri.as_bytes() {
+            hash = fnv_u64(hash, u64::from(byte));
+        }
+    }
+    hash
+}
+
+#[inline]
+fn resolve_style_color(
+    value: StyleColor,
+    palette: &[GhosttyRgb; 256],
+    default: GhosttyRgb,
+) -> GhosttyRgb {
+    match value {
+        StyleColor::None => default,
+        StyleColor::Rgb(rgb) => rgb,
+        StyleColor::Palette(index) => palette[usize::from(index.0)],
+    }
+}
+
+#[derive(Clone)]
+struct PreviousRowMeta {
+    id: RowId,
+    raw_row: Option<GhosttyRow>,
+    /// Populated only for unstyled, non-grapheme, non-hyperlink rows where
+    /// the raw cells + global colors + contrast completely determine the
+    /// rendered `RowSnapshot`, allowing shifted-row reuse with zero per-cell
+    /// FFI calls.
+    raw_cells: Option<Arc<[GhosttyCell]>>,
+    raw_cells_hash: u64,
+    content_hash: u64,
+}
+
+impl PreviousRowMeta {
+    fn empty() -> Self {
+        Self {
+            id: RowId::default(),
+            raw_row: None,
+            raw_cells: None,
+            raw_cells_hash: 0,
+            content_hash: 0,
+        }
+    }
+}
+
 pub(crate) struct VisualResources {
     render_state: RenderState,
     rows: RowIterator,
     cells: CellIterator,
     previous: Option<Arc<RenderSnapshot>>,
+    previous_rows: Vec<PreviousRowMeta>,
+    previous_palette: Option<[GhosttyRgb; 256]>,
     published_rows_match_colors: bool,
     published_minimum_contrast: TerminalMinimumContrast,
     /// Reused across every cell of every capture. Ghostty appends the cluster
@@ -52,6 +144,8 @@ impl VisualResources {
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
             previous: None,
+            previous_rows: Vec::new(),
+            previous_palette: None,
             published_rows_match_colors: false,
             published_minimum_contrast: TerminalMinimumContrast::default(),
             grapheme_scratch: String::new(),
@@ -111,37 +205,139 @@ impl VisualResources {
         should_publish |= contrast_changed;
 
         let row_count = usize::from(rows);
-        let mut lines = if rebuild_all {
-            Vec::with_capacity(row_count)
+        let (mut lines, mut next_rows_meta) = if rebuild_all {
+            (Vec::with_capacity(row_count), Vec::with_capacity(row_count))
         } else {
-            self.previous
+            let lines = self
+                .previous
                 .as_ref()
                 .map(|previous| previous.lines.as_ref().to_vec())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let mut meta = self.previous_rows.clone();
+            meta.resize_with(row_count, PreviousRowMeta::empty);
+            (lines, meta)
         };
 
         let previous_same_dims = self
             .previous
             .as_ref()
             .filter(|previous| previous.columns == columns && previous.rows == rows);
+        let previous_rows = &self.previous_rows;
+        let can_reuse_raw_unstyled = !force
+            && !contrast_changed
+            && self.published_rows_match_colors
+            && previous_same_dims.is_some_and(|previous| {
+                previous.foreground == foreground
+                    && previous.background == background
+                    && previous.scroll.alternate_screen == scroll.alternate_screen
+                    && self.previous_palette.as_ref() == Some(&colors.palette)
+                    && previous_rows.len() == previous.lines.len()
+            });
+
         let mut row_iteration = self.rows.update(&snapshot)?;
         let mut row_index = 0usize;
         let mut ink = LegibleInk::new(minimum_contrast);
+        let (default_blank_fg, default_blank_faint) =
+            ink.ink("", foreground, background, false, false);
+        let default_blank_cell = CellSnapshot {
+            text: CellText::default(),
+            foreground: default_blank_fg,
+            background,
+            style: CellStyle {
+                faint: default_blank_faint,
+                ..CellStyle::default()
+            },
+        };
+        let mut known_blank_raw: Option<GhosttyCell> = None;
+        let mut last_scroll_delta: Option<isize> = None;
         let local_host = std::cell::OnceCell::new();
         while let Some(row) = row_iteration.next() {
             let row_dirty = row.dirty()?;
             should_publish |= row_dirty;
             if rebuild_all || row_dirty {
                 let raw_row = row.raw_row()?;
-                let row_has_hyperlink = raw_row.has_hyperlink()?;
-                let wrapped = raw_row.is_wrapped()?;
+                let row_flags = raw_row.flags()?;
+                let row_id = row.id()?;
+                let cells_raw = row.cells_raw()?;
+                let unstyled_fast =
+                    !row_flags.styled && !row_flags.grapheme && !row_flags.hyperlink;
+                let raw_hash = if unstyled_fast {
+                    hash_raw_cells(cells_raw)
+                } else {
+                    0
+                };
+
+                if unstyled_fast
+                    && can_reuse_raw_unstyled
+                    && let Some(previous) = previous_same_dims
+                    && let Some(prev_idx) = find_reusable_unstyled_row(
+                        row_index,
+                        row_id,
+                        raw_row,
+                        cells_raw,
+                        raw_hash,
+                        last_scroll_delta,
+                        previous_rows,
+                    )
+                {
+                    if prev_idx != row_index {
+                        last_scroll_delta = Some(prev_idx as isize - row_index as isize);
+                    }
+                    let line = Arc::clone(&previous.lines[prev_idx]);
+                    let meta = PreviousRowMeta {
+                        id: row_id,
+                        raw_row: Some(raw_row),
+                        raw_cells: previous_rows[prev_idx].raw_cells.clone(),
+                        raw_cells_hash: raw_hash,
+                        content_hash: previous_rows[prev_idx].content_hash,
+                    };
+                    if rebuild_all {
+                        if row_index < row_count {
+                            lines.push(line);
+                            next_rows_meta.push(meta);
+                        }
+                    } else if let Some(existing) = lines.get_mut(row_index) {
+                        *existing = line;
+                        if let Some(existing_meta) = next_rows_meta.get_mut(row_index) {
+                            *existing_meta = meta;
+                        }
+                    }
+                    row.set_dirty(false)?;
+                    row_index += 1;
+                    continue;
+                }
+
                 let mut cell_iteration = self.cells.update(row)?;
                 self.cells_scratch.clear();
                 self.cells_scratch.reserve(usize::from(columns));
                 self.hyperlinks_scratch.clear();
-                while let Some(cell) = cell_iteration.next() {
-                    if row_has_hyperlink && cell.raw_cell()?.has_hyperlink()? {
-                        let column = self.cells_scratch.len() as u16;
+                let mut prev_raw: Option<GhosttyCell> = None;
+                let mut iter_next_expected = 0usize;
+                for (col_idx, &raw_cell) in cells_raw.iter().enumerate() {
+                    if known_blank_raw == Some(raw_cell) {
+                        self.cells_scratch.push(default_blank_cell.clone());
+                        prev_raw = Some(raw_cell);
+                        continue;
+                    }
+                    if !row_flags.grapheme
+                        && !row_flags.hyperlink
+                        && prev_raw == Some(raw_cell)
+                        && let Some(prev_snapshot) = self.cells_scratch.last()
+                    {
+                        self.cells_scratch.push(prev_snapshot.clone());
+                        continue;
+                    }
+                    let cell = if iter_next_expected == col_idx {
+                        cell_iteration
+                            .next()
+                            .ok_or(ghostty_vt::Error::InvalidValue)?
+                    } else {
+                        cell_iteration.select(col_idx as u16)?
+                    };
+                    iter_next_expected = col_idx + 1;
+
+                    if row_flags.hyperlink && raw_cell.has_hyperlink()? {
+                        let column = col_idx as u16;
                         let reference =
                             terminal.grid_ref(ghostty_vt::terminal::Point::Viewport(
                                 ghostty_vt::terminal::PointCoordinate {
@@ -176,62 +372,132 @@ impl VisualResources {
                             }
                         }
                     }
-                    let style = cell.style()?;
-                    let mut cell_foreground = cell.fg_color()?.unwrap_or(colors.foreground);
-                    let mut cell_background = cell.bg_color()?.unwrap_or(colors.background);
-                    if style.inverse {
-                        std::mem::swap(&mut cell_foreground, &mut cell_background);
-                    }
-                    let themed = themed_text(&style);
 
                     self.grapheme_scratch.clear();
                     cell.graphemes_utf8(&mut self.grapheme_scratch)?;
-                    let background = own_rgb(cell_background);
-                    let (drawn_foreground, faint) = ink.ink(
-                        &self.grapheme_scratch,
-                        own_rgb(cell_foreground),
-                        background,
-                        themed,
-                        style.faint,
-                    );
-                    self.cells_scratch.push(CellSnapshot {
-                        text: CellText::new(&self.grapheme_scratch),
-                        foreground: drawn_foreground,
-                        background,
-                        style: CellStyle {
-                            bold: style.bold,
-                            italic: style.italic,
-                            faint,
-                            blink: style.blink,
-                            invisible: style.invisible,
-                            strikethrough: style.strikethrough,
-                            overline: style.overline,
-                            underline: map_underline(style.underline),
-                        },
-                    });
+
+                    if !row_flags.styled || !cell.has_styling()? {
+                        let cell_bg = if self.grapheme_scratch.is_empty() {
+                            cell.bg_color()?
+                        } else {
+                            None
+                        };
+                        if self.grapheme_scratch.is_empty() && cell_bg.is_none() {
+                            if known_blank_raw.is_none()
+                                && (!row_flags.hyperlink || !raw_cell.has_hyperlink()?)
+                                && raw_cell.wide()? == ghostty_vt::screen::CellWide::Narrow
+                            {
+                                known_blank_raw = Some(raw_cell);
+                            }
+                            self.cells_scratch.push(default_blank_cell.clone());
+                        } else {
+                            let background = own_rgb(cell_bg.unwrap_or(colors.background));
+                            let (drawn_foreground, faint) = ink.ink(
+                                &self.grapheme_scratch,
+                                foreground,
+                                background,
+                                false,
+                                false,
+                            );
+                            self.cells_scratch.push(CellSnapshot {
+                                text: CellText::new(&self.grapheme_scratch),
+                                foreground: drawn_foreground,
+                                background,
+                                style: CellStyle {
+                                    faint,
+                                    ..CellStyle::default()
+                                },
+                            });
+                        }
+                    } else {
+                        let style = cell.style()?;
+                        let mut cell_foreground =
+                            resolve_style_color(style.fg_color, &colors.palette, colors.foreground);
+                        let mut cell_background = if self.grapheme_scratch.is_empty() {
+                            cell.bg_color()?.unwrap_or(colors.background)
+                        } else {
+                            resolve_style_color(style.bg_color, &colors.palette, colors.background)
+                        };
+                        if style.inverse {
+                            std::mem::swap(&mut cell_foreground, &mut cell_background);
+                        }
+                        let themed = themed_text(&style);
+                        let background = own_rgb(cell_background);
+                        let (drawn_foreground, faint) = ink.ink(
+                            &self.grapheme_scratch,
+                            own_rgb(cell_foreground),
+                            background,
+                            themed,
+                            style.faint,
+                        );
+                        self.cells_scratch.push(CellSnapshot {
+                            text: CellText::new(&self.grapheme_scratch),
+                            foreground: drawn_foreground,
+                            background,
+                            style: CellStyle {
+                                bold: style.bold,
+                                italic: style.italic,
+                                faint,
+                                blink: style.blink,
+                                invisible: style.invisible,
+                                strikethrough: style.strikethrough,
+                                overline: style.overline,
+                                underline: map_underline(style.underline),
+                            },
+                        });
+                    }
+                    prev_raw = Some(raw_cell);
                 }
 
                 localize_file_links(&mut self.hyperlinks_scratch, &local_host);
-                let line = match previous_same_dims
-                    .and_then(|previous| previous.lines.get(row_index))
-                    .filter(|previous| {
-                        previous.wrapped == wrapped
-                            && previous.cells == self.cells_scratch
-                            && previous.hyperlinks == self.hyperlinks_scratch
-                    }) {
-                    Some(existing) => Arc::clone(existing),
+                let content_hash = hash_row_content(
+                    row_flags.wrapped,
+                    &self.cells_scratch,
+                    &self.hyperlinks_scratch,
+                );
+                let line = match previous_same_dims.and_then(|previous| {
+                    find_reusable_content_row(
+                        row_index,
+                        row_id,
+                        row_flags.wrapped,
+                        &self.cells_scratch,
+                        &self.hyperlinks_scratch,
+                        content_hash,
+                        last_scroll_delta,
+                        &previous.lines,
+                        previous_rows,
+                    )
+                    .map(|prev_idx| {
+                        if prev_idx != row_index {
+                            last_scroll_delta = Some(prev_idx as isize - row_index as isize);
+                        }
+                        Arc::clone(&previous.lines[prev_idx])
+                    })
+                }) {
+                    Some(existing) => existing,
                     None => Arc::new(RowSnapshot {
                         cells: self.cells_scratch.clone(),
-                        wrapped,
+                        wrapped: row_flags.wrapped,
                         hyperlinks: std::mem::take(&mut self.hyperlinks_scratch),
                     }),
+                };
+                let meta = PreviousRowMeta {
+                    id: row_id,
+                    raw_row: Some(raw_row),
+                    raw_cells: unstyled_fast.then(|| Arc::from(cells_raw)),
+                    raw_cells_hash: raw_hash,
+                    content_hash,
                 };
                 if rebuild_all {
                     if row_index < row_count {
                         lines.push(line);
+                        next_rows_meta.push(meta);
                     }
                 } else if let Some(existing) = lines.get_mut(row_index) {
                     *existing = line;
+                    if let Some(existing_meta) = next_rows_meta.get_mut(row_index) {
+                        *existing_meta = meta;
+                    }
                 }
             }
 
@@ -245,6 +511,7 @@ impl VisualResources {
             // The iterator normally yields exactly `row_count` rows. Preserve the
             // prior defensive defaults if the backend ever yields fewer.
             lines.resize_with(row_count, || Arc::new(RowSnapshot::default()));
+            next_rows_meta.resize_with(row_count, PreviousRowMeta::empty);
         }
 
         snapshot.set_dirty(Dirty::Clean)?;
@@ -255,23 +522,15 @@ impl VisualResources {
 
         // A program that hides the cursor still takes text where it is, and an
         // input method has to know that place.
-        let cursor = if let Some(position) = snapshot.cursor_viewport()? {
-            Some(CursorSnapshot {
-                column: position.x,
-                row: position.y,
-                shape: map_cursor(snapshot.cursor_visual_style()?),
-                color: own_rgb(
-                    snapshot
-                        .cursor_color()?
-                        .or(colors.cursor)
-                        .unwrap_or(colors.foreground),
-                ),
-                visible: snapshot.cursor_visible()?,
-                blinking: snapshot.cursor_blinking()?,
-            })
-        } else {
-            None
-        };
+        let cursor_state = snapshot.cursor_state()?;
+        let cursor = cursor_state.viewport.map(|position| CursorSnapshot {
+            column: position.x,
+            row: position.y,
+            shape: map_cursor(cursor_state.visual_style),
+            color: own_rgb(colors.cursor.unwrap_or(colors.foreground)),
+            visible: cursor_state.visible,
+            blinking: cursor_state.blinking,
+        });
 
         let owned = Arc::new(RenderSnapshot {
             generation,
@@ -290,11 +549,14 @@ impl VisualResources {
         self.published_rows_match_colors = rebuild_all
             || (self.published_rows_match_colors
                 && self.published_minimum_contrast == minimum_contrast
+                && self.previous_palette.as_ref() == Some(&colors.palette)
                 && self.previous.as_ref().is_some_and(|previous| {
                     previous.foreground == foreground && previous.background == background
                 }));
         self.published_minimum_contrast = minimum_contrast;
         self.previous = Some(Arc::clone(&owned));
+        self.previous_rows = next_rows_meta;
+        self.previous_palette = Some(colors.palette);
         Ok(Some(owned))
     }
 
@@ -310,6 +572,89 @@ impl VisualResources {
                 .as_deref()
                 .is_some_and(|previous| std::ptr::eq(previous, base))
     }
+}
+
+fn find_reusable_unstyled_row(
+    row_index: usize,
+    row_id: RowId,
+    raw_row: GhosttyRow,
+    cells_raw: &[GhosttyCell],
+    raw_hash: u64,
+    last_scroll_delta: Option<isize>,
+    previous_rows: &[PreviousRowMeta],
+) -> Option<usize> {
+    let matches = |idx: usize| -> bool {
+        previous_rows.get(idx).is_some_and(|prev| {
+            prev.raw_row == Some(raw_row)
+                && prev.raw_cells_hash == raw_hash
+                && prev.raw_cells.as_deref() == Some(cells_raw)
+        })
+    };
+    if matches(row_index) {
+        return Some(row_index);
+    }
+    if let Some(delta) = last_scroll_delta
+        && let Some(shifted) = row_index.checked_add_signed(delta)
+        && shifted != row_index
+        && matches(shifted)
+    {
+        return Some(shifted);
+    }
+    if let Some(idx) = previous_rows.iter().position(|prev| prev.id == row_id)
+        && matches(idx)
+    {
+        return Some(idx);
+    }
+    previous_rows.iter().enumerate().find_map(|(idx, prev)| {
+        (prev.raw_cells_hash == raw_hash
+            && prev.raw_row == Some(raw_row)
+            && prev.raw_cells.as_deref() == Some(cells_raw))
+        .then_some(idx)
+    })
+}
+
+fn find_reusable_content_row(
+    row_index: usize,
+    row_id: RowId,
+    wrapped: bool,
+    cells: &[CellSnapshot],
+    hyperlinks: &[HyperlinkSpan],
+    content_hash: u64,
+    last_scroll_delta: Option<isize>,
+    previous_lines: &[Arc<RowSnapshot>],
+    previous_rows: &[PreviousRowMeta],
+) -> Option<usize> {
+    let matches = |idx: usize| -> bool {
+        previous_lines.get(idx).is_some_and(|prev| {
+            prev.wrapped == wrapped && prev.cells == cells && prev.hyperlinks == hyperlinks
+        })
+    };
+    if matches(row_index) {
+        return Some(row_index);
+    }
+    if previous_rows.len() != previous_lines.len() {
+        return None;
+    }
+    if let Some(delta) = last_scroll_delta
+        && let Some(shifted) = row_index.checked_add_signed(delta)
+        && shifted != row_index
+        && previous_rows
+            .get(shifted)
+            .is_some_and(|meta| meta.content_hash == content_hash)
+        && matches(shifted)
+    {
+        return Some(shifted);
+    }
+    if let Some(idx) = previous_rows.iter().position(|meta| meta.id == row_id)
+        && previous_rows[idx].content_hash == content_hash
+        && matches(idx)
+    {
+        return Some(idx);
+    }
+    previous_rows
+        .iter()
+        .enumerate()
+        .find_map(|(idx, meta)| (meta.content_hash == content_hash && matches(idx)).then_some(idx))
 }
 
 /// Respells links to this machine's files by its host name in the host-less
@@ -682,10 +1027,6 @@ fn capture_viewport_rows<const RETAIN: bool>(
     reuse_published: bool,
     minimum_contrast: TerminalMinimumContrast,
 ) -> Result<ViewportCapture, ghostty_vt::Error> {
-    use ghostty_vt::{
-        style::StyleColor,
-        terminal::{Point, PointCoordinate},
-    };
     let mut snapshot = base.clone();
     snapshot.columns = terminal.cols()?;
     snapshot.rows = rows.clamp(1, 500);
@@ -710,11 +1051,8 @@ fn capture_viewport_rows<const RETAIN: bool>(
         StyleColor::Rgb(rgb) => own_rgb(rgb),
         StyleColor::Palette(index) => own_rgb(palette.get(index)),
     };
-    let mut lines = if RETAIN {
-        Vec::with_capacity(snapshot.scroll.len as usize)
-    } else {
-        Vec::new()
-    };
+    let total_viewport_rows = snapshot.scroll.len as usize;
+    let mut lines = Vec::with_capacity(total_viewport_rows);
     let previous = previous.and_then(|window| {
         let capture = &window.capture;
         let frame = &capture.frame;
@@ -747,31 +1085,31 @@ fn capture_viewport_rows<const RETAIN: bool>(
         && base.scroll.alternate_screen == snapshot.scroll.alternate_screen
         && base.foreground == foreground
         && base.background == background;
-    let mut row_bytes = Vec::with_capacity(lines.capacity());
-    let mut graphemes = if RETAIN { Vec::new() } else { vec!['\0'; 32] };
-    let mut text = String::new();
-    let mut uri = if RETAIN { Vec::new() } else { vec![0; 1024] };
-    let local_host = std::cell::OnceCell::new();
-    let mut ink = LegibleInk::new(minimum_contrast);
-    for row in snapshot.scroll.offset..snapshot.scroll.offset + snapshot.scroll.len {
+
+    // Identify cache hits up front so every missing row is resolved in a single
+    // page-list walk instead of one walk per row.
+    let mut cached_lines: Vec<Option<(Arc<RowSnapshot>, usize)>> = vec![None; total_viewport_rows];
+    let mut first_miss: Option<usize> = None;
+    let mut last_miss = 0usize;
+    for (index, slot) in cached_lines.iter_mut().enumerate() {
+        let row = snapshot.scroll.offset + index as u64;
         if RETAIN {
             if let Some((old, bytes)) = previous.and_then(|(start, capture)| {
-                let index = row.checked_sub(start)? as usize;
+                let prev_index = row.checked_sub(start)? as usize;
                 capture
                     .frame
                     .lines
-                    .get(index)
-                    .zip(capture.row_bytes.get(index))
+                    .get(prev_index)
+                    .zip(capture.row_bytes.get(prev_index))
             }) {
-                lines.push(Arc::clone(old));
-                row_bytes.push(*bytes);
+                *slot = Some((Arc::clone(old), *bytes));
                 continue;
             }
             if reuse_published
                 && let Some(line) = row
                     .checked_sub(base.scroll.offset)
-                    .filter(|&index| index < base.scroll.len)
-                    .and_then(|index| base.lines.get(index as usize))
+                    .filter(|&i| i < base.scroll.len)
+                    .and_then(|i| base.lines.get(i as usize))
                 && line.cells.len() == usize::from(snapshot.columns)
                 && !has_file_links(line)
                 && !line.cells.iter().any(|cell| {
@@ -781,64 +1119,157 @@ fn capture_viewport_rows<const RETAIN: bool>(
                 })
             {
                 let text_bytes = line.cells.iter().map(|cell| cell.text.as_str().len()).sum();
-                row_bytes.push(retained_row_bytes(line, text_bytes));
-                lines.push(Arc::clone(line));
+                *slot = Some((Arc::clone(line), retained_row_bytes(line, text_bytes)));
                 continue;
             }
-            if graphemes.is_empty() {
-                graphemes.resize(32, '\0');
-                uri.resize(1024, 0);
+        }
+        first_miss.get_or_insert(index);
+        last_miss = index;
+    }
+
+    let miss_refs = if let Some(first) = first_miss {
+        terminal.screen_row_refs(
+            snapshot.scroll.offset + first as u64,
+            last_miss - first + 1,
+            snapshot.columns.saturating_sub(1),
+        )?
+    } else {
+        Vec::new()
+    };
+
+    let mut row_bytes = Vec::with_capacity(if RETAIN { total_viewport_rows } else { 0 });
+    let mut graphemes = if first_miss.is_some() {
+        vec!['\0'; 32]
+    } else {
+        Vec::new()
+    };
+    let mut text = String::new();
+    let mut uri = if first_miss.is_some() {
+        vec![0; 1024]
+    } else {
+        Vec::new()
+    };
+    let local_host = std::cell::OnceCell::new();
+    let mut ink = LegibleInk::new(minimum_contrast);
+    let (default_blank_fg, default_blank_faint) = ink.ink("", foreground, background, false, false);
+    let default_blank_cell = CellSnapshot {
+        text: CellText::default(),
+        foreground: default_blank_fg,
+        background,
+        style: CellStyle {
+            faint: default_blank_faint,
+            ..CellStyle::default()
+        },
+    };
+    let mut known_blank_raw: Option<GhosttyCell> = None;
+
+    for (index, cached) in cached_lines.into_iter().enumerate() {
+        if let Some((line, bytes)) = cached {
+            lines.push(line);
+            if RETAIN {
+                row_bytes.push(bytes);
             }
+            continue;
         }
         let mut cells = Vec::with_capacity(snapshot.columns as usize);
         let mut hyperlinks: Vec<HyperlinkSpan> = Vec::new();
         let mut text_bytes = 0usize;
-        // Finding a row walks the history from its start, so it is found once.
-        let last = terminal.grid_ref(Point::Screen(PointCoordinate {
-            x: snapshot.columns.saturating_sub(1),
-            y: row as u32,
-        }))?;
-        let flags = last.row()?;
-        let wrapped = flags.is_wrapped()?;
-        let has_hyperlink = flags.has_hyperlink()?;
+        let last = &miss_refs[index - first_miss.unwrap()];
+        let row_flags = last.row()?.flags()?;
+        let mut prev_raw: Option<GhosttyCell> = None;
         for column in 0..snapshot.columns {
             let reference = last.at_column(column)?;
-            let style = reference.style()?;
-            let mut fg = color(style.fg_color, foreground);
-            let mut bg = color(style.bg_color, background);
-            if style.inverse {
-                std::mem::swap(&mut fg, &mut bg);
+            let raw_cell = reference.cell()?;
+            if known_blank_raw == Some(raw_cell) {
+                cells.push(default_blank_cell.clone());
+                prev_raw = Some(raw_cell);
+                continue;
             }
-            let length = match reference.graphemes(&mut graphemes) {
-                Err(ghostty_vt::Error::OutOfSpace { required }) => {
-                    graphemes.resize(required, '\0');
-                    reference.graphemes(&mut graphemes)?
+            if !row_flags.grapheme
+                && !row_flags.hyperlink
+                && prev_raw == Some(raw_cell)
+                && let Some(prev_cell) = cells.last()
+            {
+                let cloned = prev_cell.clone();
+                if RETAIN {
+                    text_bytes = text_bytes.saturating_add(cloned.text.as_str().len());
                 }
-                result => result?,
-            };
-            text.clear();
-            text.extend(&graphemes[..length]);
-            if RETAIN {
-                text_bytes = text_bytes.saturating_add(text.len());
+                cells.push(cloned);
+                continue;
             }
-            let (drawn_foreground, faint) =
-                ink.ink(&text, fg, bg, themed_text(&style), style.faint);
-            cells.push(CellSnapshot {
-                text: CellText::new(&text),
-                foreground: drawn_foreground,
-                background: bg,
-                style: CellStyle {
-                    bold: style.bold,
-                    italic: style.italic,
-                    faint,
-                    blink: style.blink,
-                    invisible: style.invisible,
-                    strikethrough: style.strikethrough,
-                    overline: style.overline,
-                    underline: map_underline(style.underline),
-                },
-            });
-            if has_hyperlink && reference.cell()?.has_hyperlink()? {
+
+            let cell_has_text = raw_cell.has_text()?;
+            let cell_has_styling = row_flags.styled && raw_cell.has_styling()?;
+            let cell_has_hyperlink = row_flags.hyperlink && raw_cell.has_hyperlink()?;
+            if !cell_has_text && !cell_has_styling {
+                if known_blank_raw.is_none()
+                    && !cell_has_hyperlink
+                    && raw_cell.wide()? == ghostty_vt::screen::CellWide::Narrow
+                    && !raw_cell.is_bg_color_only()?
+                {
+                    known_blank_raw = Some(raw_cell);
+                }
+                cells.push(default_blank_cell.clone());
+            } else {
+                text.clear();
+                if cell_has_text {
+                    if !row_flags.grapheme {
+                        if let Some(character) = raw_cell.codepoint()? {
+                            text.push(character);
+                        }
+                    } else {
+                        let length = match reference.graphemes(&mut graphemes) {
+                            Err(ghostty_vt::Error::OutOfSpace { required }) => {
+                                graphemes.resize(required, '\0');
+                                reference.graphemes(&mut graphemes)?
+                            }
+                            result => result?,
+                        };
+                        text.extend(&graphemes[..length]);
+                    }
+                    if RETAIN {
+                        text_bytes = text_bytes.saturating_add(text.len());
+                    }
+                }
+                if !cell_has_styling {
+                    let (drawn_foreground, faint) =
+                        ink.ink(&text, foreground, background, false, false);
+                    cells.push(CellSnapshot {
+                        text: CellText::new(&text),
+                        foreground: drawn_foreground,
+                        background,
+                        style: CellStyle {
+                            faint,
+                            ..CellStyle::default()
+                        },
+                    });
+                } else {
+                    let style = reference.style()?;
+                    let mut fg = color(style.fg_color, foreground);
+                    let mut bg = color(style.bg_color, background);
+                    if style.inverse {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    let (drawn_foreground, faint) =
+                        ink.ink(&text, fg, bg, themed_text(&style), style.faint);
+                    cells.push(CellSnapshot {
+                        text: CellText::new(&text),
+                        foreground: drawn_foreground,
+                        background: bg,
+                        style: CellStyle {
+                            bold: style.bold,
+                            italic: style.italic,
+                            faint,
+                            blink: style.blink,
+                            invisible: style.invisible,
+                            strikethrough: style.strikethrough,
+                            overline: style.overline,
+                            underline: map_underline(style.underline),
+                        },
+                    });
+                }
+            }
+            if cell_has_hyperlink {
                 let length = match reference.hyperlink_uri(&mut uri) {
                     Err(ghostty_vt::Error::OutOfSpace { required }) if required <= 65536 => {
                         uri.resize(required, 0);
@@ -849,11 +1280,11 @@ fn capture_viewport_rows<const RETAIN: bool>(
                 if let Ok(link) = std::str::from_utf8(&uri[..length])
                     && !link.is_empty()
                 {
-                    if let Some(last) = hyperlinks
+                    if let Some(last_span) = hyperlinks
                         .last_mut()
-                        .filter(|last| last.end == column && last.uri == link)
+                        .filter(|last_span| last_span.end == column && last_span.uri == link)
                     {
-                        last.end += 1;
+                        last_span.end += 1;
                     } else {
                         hyperlinks.push(HyperlinkSpan {
                             start: column,
@@ -863,11 +1294,12 @@ fn capture_viewport_rows<const RETAIN: bool>(
                     }
                 }
             }
+            prev_raw = Some(raw_cell);
         }
         localize_file_links(&mut hyperlinks, &local_host);
         let line = Arc::new(RowSnapshot {
             cells,
-            wrapped,
+            wrapped: row_flags.wrapped,
             hyperlinks,
         });
         if RETAIN {
@@ -2099,6 +2531,308 @@ mod tests {
         }
         eprintln!(
             "TUI 40x120 full-screen repaint capture (38/40 shared, 2 wire rows): {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn capture_reuses_shifted_row_arcs_across_scrolling_and_matches_forced_rebuild() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 20,
+            max_scrollback: 1024 * 1024,
+        })
+        .unwrap();
+        terminal.vt_write(b"\x1b[?2027h");
+        for row in 0..20u32 {
+            match row % 5 {
+                0 => terminal.vt_write(format!("plain build line {row:02}").as_bytes()),
+                1 => terminal.vt_write(
+                    format!("\x1b[1;32mCompiling\x1b[0m crate-{row:02} \x1b[38;2;120;180;240m(0.4s)\x1b[0m")
+                        .as_bytes(),
+                ),
+                2 => terminal.vt_write(
+                    format!("wide 漢 emoji 👩‍💻 combining e\u{301} row {row:02}").as_bytes(),
+                ),
+                3 => terminal.vt_write(
+                    format!("\x1b]8;;https://example.test/row/{row}\x1b\\link-{row:02}\x1b]8;;\x1b\\")
+                        .as_bytes(),
+                ),
+                _ => terminal.vt_write(b"\x1b[44m\x1b[K\x1b[0m"),
+            }
+            if row + 1 < 20 {
+                terminal.vt_write(b"\r\n");
+            }
+        }
+
+        let mut visual = VisualResources::new().unwrap();
+        let first = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+
+        // Scroll up by 1 line: rows 1..20 move to 0..19.
+        terminal.vt_write(b"\r\nnew scrolled line 20");
+        let second = visual
+            .capture(
+                &terminal,
+                2,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
+
+        // Every shifted row must reuse its previous Arc<RowSnapshot>.
+        for row in 0..19 {
+            assert!(
+                Arc::ptr_eq(&second.lines[row], &first.lines[row + 1]),
+                "row {row} did not reuse shifted Arc from previous row {}",
+                row + 1
+            );
+        }
+        assert!(!Arc::ptr_eq(&second.lines[19], &first.lines[19]));
+
+        // Must match a fresh forced capture byte-for-byte.
+        let mut fresh = VisualResources::new().unwrap();
+        let expected = fresh
+            .capture(&terminal, 2, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(*second, *expected);
+
+        // Scroll up by 5 lines at once: rows 5..20 move to 0..15.
+        for n in 21..=25u32 {
+            terminal.vt_write(format!("\r\n\x1b[33mwarn\x1b[0m line {n}").as_bytes());
+        }
+        let third = visual
+            .capture(
+                &terminal,
+                3,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
+        for row in 0..15 {
+            assert!(
+                Arc::ptr_eq(&third.lines[row], &second.lines[row + 5]),
+                "row {row} did not reuse 5-line shifted Arc from previous row {}",
+                row + 5
+            );
+        }
+        let mut fresh = VisualResources::new().unwrap();
+        let expected = fresh
+            .capture(&terminal, 3, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(*third, *expected);
+    }
+
+    #[test]
+    fn capture_detects_in_place_style_change_on_a_scrolled_row() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 16,
+            rows: 4,
+            max_scrollback: 1024,
+        })
+        .unwrap();
+        terminal.vt_write(b"line0\r\nline1\r\nline2\r\n\x1b[31mA\x1b[0m");
+        let mut visual = VisualResources::new().unwrap();
+        let first = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::Off)
+            .unwrap()
+            .unwrap();
+
+        // Overwrite the same character with a different color (potentially
+        // reusing the page's style_id slot) and scroll it up in one write.
+        terminal.vt_write(b"\x1b[4;1H\x1b[34mA\x1b[0m\r\nline4");
+        let second = visual
+            .capture(&terminal, 2, false, None, TerminalMinimumContrast::Off)
+            .unwrap()
+            .unwrap();
+        let mut fresh = VisualResources::new().unwrap();
+        let expected = fresh
+            .capture(&terminal, 2, true, None, TerminalMinimumContrast::Off)
+            .unwrap()
+            .unwrap();
+        assert_eq!(*second, *expected);
+        assert_ne!(
+            second.lines[2].cells[0].foreground,
+            first.lines[3].cells[0].foreground
+        );
+    }
+
+    #[test]
+    fn capture_and_viewport_preserve_repeated_char_separated_by_blank_cells() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 16,
+            rows: 4,
+            max_scrollback: 64,
+        })
+        .unwrap();
+        // Row 0 teaches `known_blank_raw`; rows 1 and 2 place identical
+        // characters around empty (tab / CUF-skipped) cells, plus a wide char
+        // spacer on row 0 to confirm SpacerTail does not hijack known_blank_raw.
+        terminal.vt_write("漢\r\na\ta\r\nb\x1b[2Cb\r\nend".as_bytes());
+        let mut visual = VisualResources::new().unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+        let viewport = capture_viewport(
+            &terminal,
+            &live,
+            Some(0),
+            4,
+            TerminalMinimumContrast::default(),
+        )
+        .unwrap();
+        for snap in [&live, &viewport] {
+            assert_eq!(snap.lines[0].cells[0].text, "漢");
+            assert_eq!(snap.lines[1].cells[0].text, "a");
+            assert_eq!(snap.lines[1].cells[1].text, "");
+            assert_eq!(snap.lines[1].cells[8].text, "a");
+            assert_eq!(snap.lines[2].cells[0].text, "b");
+            assert_eq!(snap.lines[2].cells[1].text, "");
+            assert_eq!(snap.lines[2].cells[3].text, "b");
+        }
+    }
+
+    #[test]
+    fn cold_scrolled_viewport_matches_deep_scrollback_at_top_middle_and_bottom() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 60,
+            rows: 10,
+            max_scrollback: 8 * 1024 * 1024,
+        })
+        .unwrap();
+        terminal.vt_write(b"\x1b[?2027h");
+        for i in 0..800u32 {
+            match i % 4 {
+                0 => terminal.vt_write(format!("plain-{i:04}\r\n").as_bytes()),
+                1 => terminal.vt_write(format!("\x1b[1;36mstyled-{i:04}\x1b[0m\r\n").as_bytes()),
+                2 => terminal.vt_write(format!("wide-漢-👩‍💻-{i:04}\r\n").as_bytes()),
+                _ => terminal.vt_write(
+                    format!("\x1b]8;;https://example.test/{i}\x1b\\link-{i:04}\x1b]8;;\x1b\\\r\n")
+                        .as_bytes(),
+                ),
+            }
+        }
+        let mut visual = VisualResources::new().unwrap();
+        let live = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+        let total = live.scroll.total;
+        assert!(total > 600);
+
+        for offset in [0u64, total / 2 - 5, total.saturating_sub(25)] {
+            let cold = capture_viewport(
+                &terminal,
+                &live,
+                Some(offset),
+                12,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap();
+            assert_eq!(cold.scroll.offset, offset);
+            assert_eq!(cold.lines.len(), 12);
+            for (i, row) in cold.lines.iter().enumerate() {
+                let abs = offset + i as u64;
+                if abs < 800 {
+                    let expected_prefix = match abs % 4 {
+                        0 => format!("plain-{abs:04}"),
+                        1 => format!("styled-{abs:04}"),
+                        2 => "wide-".to_owned(),
+                        _ => format!("link-{abs:04}"),
+                    };
+                    let got_prefix: String = row
+                        .cells
+                        .iter()
+                        .take(expected_prefix.len())
+                        .map(|c| c.text.as_str())
+                        .collect();
+                    assert_eq!(got_prefix, expected_prefix, "mismatch at abs row {abs}");
+                    if abs % 4 == 3 {
+                        assert_eq!(row.hyperlinks.len(), 1);
+                        assert_eq!(row.hyperlinks[0].uri, format!("https://example.test/{abs}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_capture_scrolling_and_cold_viewport() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 120,
+            rows: 50,
+            max_scrollback: 16 * 1024 * 1024,
+        })
+        .unwrap();
+        for i in 0..50u32 {
+            terminal.vt_write(format!("Compiling crate-{i:04} v0.1.0\r\n").as_bytes());
+        }
+        let mut visual = VisualResources::new().unwrap();
+        let _ = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap();
+
+        let started = Instant::now();
+        for frame in 2..=201u64 {
+            terminal.vt_write(format!("Compiling crate-{frame:04} v0.1.0\r\n").as_bytes());
+            let snap = visual
+                .capture(
+                    &terminal,
+                    frame,
+                    false,
+                    None,
+                    TerminalMinimumContrast::default(),
+                )
+                .unwrap()
+                .unwrap();
+            std::hint::black_box(snap);
+        }
+        println!(
+            "scrolling 50x120 x 200 frames: total={:?} per_frame={:?}",
+            started.elapsed(),
+            started.elapsed() / 200
+        );
+
+        for i in 0..15_000u32 {
+            terminal.vt_write(format!("log line {i:05} ok\r\n").as_bytes());
+        }
+        let live = visual
+            .capture(
+                &terminal,
+                202,
+                true,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let mid = live.scroll.total / 2;
+        let started = Instant::now();
+        for step in 0..20u64 {
+            let snap = capture_viewport(
+                &terminal,
+                &live,
+                Some(mid + step * 50),
+                50,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap();
+            std::hint::black_box(snap);
+        }
+        println!(
+            "cold viewport 50x120 on {} rows x 20 reads: total={:?} per_read={:?}",
+            live.scroll.total,
+            started.elapsed(),
+            started.elapsed() / 20
         );
     }
 }

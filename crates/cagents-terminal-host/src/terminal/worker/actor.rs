@@ -2044,6 +2044,7 @@ impl Worker {
             } => {
                 match search::search(&self.terminal, &query, case_sensitive, || {
                     latest.load(Ordering::Acquire) != request
+                        || self.published.shutdown_requested.load(Ordering::Acquire)
                 }) {
                     Ok(Some((mut matches, truncated))) => {
                         let pruned = self.pruned_rows();
