@@ -1230,6 +1230,30 @@ class Installed(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "window shows no"):
                 open_from([row], opened=wrong)
 
+    def test_a_control_not_found_is_told_from_one_not_read(self):
+        run = object.__new__(proof.InstalledProof)
+        run.at_desktop = threading.Lock()
+        answer = {}
+        run.rehearse = lambda *args: json.dumps(answer)
+        walk = proof.app.App(run, None)
+
+        def look(*names, forgone=None):
+            answer.update(forgone=forgone, runs=[
+                {"text": name, "role": "button", "x": 1, "y": 2, "width": 3, "height": 4} for name in names])
+            try:
+                with patch.object(proof.app, "until", twice):
+                    return walk.find("Stop the turn")
+            except RuntimeError as error:
+                return str(error)
+            except proof.app.Unexpected as error:
+                return str(error)
+
+        self.assertEqual(look("New tab", "Stop the turn"), "2,4")
+        self.assertIn("but 'Stop before the turn begins'", look("New tab", "Stop before the turn begins"))
+        cut = "it wasn't read to its end within 15s"
+        self.assertIn(cut, look("New tab", forgone=cut))
+        self.assertFalse(walk.named()[1], "such a list proves nothing gone")
+
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
         windows = self.windows()
         windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
@@ -1875,6 +1899,7 @@ class AppPass(unittest.TestCase):
     class Service:
         project = Path("/nowhere/project")
         has_desktop = False
+        unread = None
         windows = SimpleNamespace(now=lambda: ["cagents"])
 
         def __init__(self, **answers):
@@ -2014,7 +2039,8 @@ class AppPass(unittest.TestCase):
                          ["the x of a tab that isn't focused doesn't close it"])
         self.assertEqual(self.tabs(closes=lambda focused: not focused)[0],
                          ["the x of the focused tab doesn't close it"])
-        self.assertEqual(self.tabs(focuses=False)[0], ["the window shows no 'Settings pane .*, focused.*'"])
+        [said] = self.tabs(focuses=False)[0]
+        self.assertRegex(said, "^the window shows no 'Settings pane .*, focused.*', but 'Settings pane .*, not focused'")
 
     def in_window(self, **parts):
         """What the parts of a window leave behind, in the order they run in, by what each does to it."""

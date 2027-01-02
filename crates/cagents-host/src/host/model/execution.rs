@@ -52,6 +52,27 @@ pub(in crate::host) struct EndedTurn {
     pub(in crate::host) finished_at: Option<u64>,
 }
 
+/// What an open agent goes on with, as far as it was chosen or is kept.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(in crate::host) struct AgentSettings {
+    pub(in crate::host) mode: Option<String>,
+    pub(in crate::host) model: Option<String>,
+    pub(in crate::host) effort: Option<String>,
+}
+
+/// What is saved of a conversation that no process has.
+#[derive(Default)]
+pub(in crate::host) struct ConversationTraces {
+    /// The chats it is shown in, and the one that had it last.
+    pub(in crate::host) chats: Vec<TerminalId>,
+    /// How many chats it is shown in.
+    pub(in crate::host) panes: usize,
+    /// What is saved of each open agent that has it.
+    pub(in crate::host) agents: Vec<AgentSettings>,
+    /// The helper that had it last since the computer started.
+    pub(in crate::host) last: Option<crate::daemon::holder_registry::Record>,
+}
+
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
@@ -2147,6 +2168,98 @@ impl Registry {
         id: crate::model::TerminalId,
     ) -> Result<Option<Agent>, String> {
         agent_for_session_in(&self.db, id)
+    }
+
+    /// What is saved here of the conversation that `provider` calls `id`, found
+    /// by that name alone: what only reads it has a session of its own. `boot`
+    /// is this one, whose processes left proof of how they ended.
+    pub(in crate::host) fn traces_of_conversation(
+        &self,
+        provider: crate::agent::Provider,
+        id: &str,
+        boot: &BootId,
+    ) -> Result<ConversationTraces, String> {
+        let sql = |error: rusqlite::Error| error.to_string();
+        let provider = serde_json::to_string(&provider).map_err(|error| error.to_string())?;
+        let mut chats: Vec<String> = self
+            .db
+            .prepare_cached(
+                "SELECT resource FROM panes WHERE kind = 'chat' AND provider_session = ?1",
+            )
+            .and_then(|mut query| query.query_map([id], |row| row.get(0))?.collect())
+            .map_err(sql)?;
+        let panes = chats.len();
+        // A helper is registered before its provider names the conversation, and
+        // its retirement says which that was.
+        let last: Option<(String, String)> = self
+            .db
+            .prepare_cached(
+                "SELECT allocation, ownership FROM (
+                     SELECT o.rowid AS began, o.allocation, o.ownership,
+                         ifnull(o.ownership -> '$.pending.source.launch',
+                             o.ownership -> '$.source.launch') AS launch,
+                         ifnull(r.receipt ->> '$.pending.confirmed_session',
+                             r.receipt ->> '$.confirmed_session') AS confirmed
+                     FROM native_actor_ownerships o
+                     LEFT JOIN native_actor_retirements r ON r.actor = o.actor
+                     WHERE o.boot = ?1
+                 )
+                 WHERE ifnull(confirmed, launch ->> '$.session_id') = ?2
+                     AND launch -> '$.provider' = ?3
+                 ORDER BY began DESC LIMIT 1",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_row([boot.as_str(), id, &provider], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()
+            })
+            .map_err(sql)?;
+        let last = last
+            .map(|(chat, ownership)| {
+                chats.push(chat);
+                let ownership: super::NativeActorOwnership = decode(&ownership)?;
+                Ok::<_, String>(ownership.owner().clone())
+            })
+            .transpose()?;
+        let named = serde_json::to_string(&chats).map_err(|error| error.to_string())?;
+        // An agent's record can lack the name, which its pane has then.
+        let agents = self
+            .db
+            .prepare_cached(
+                "SELECT p.permission_mode, a.record ->> '$.spec.model',
+                     a.record ->> '$.spec.reasoning_effort'
+                 FROM live_agents a LEFT JOIN agent_policies p ON p.agent = a.id
+                 WHERE a.record -> '$.spec.provider' = ?2
+                     AND (a.record ->> '$.session.Chat.launch.session_id' = ?1
+                         OR a.session_id IN (SELECT value FROM json_each(?3)))",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map([id, &provider, &named], |row| {
+                        Ok(AgentSettings {
+                            mode: row.get(0)?,
+                            model: row.get(1)?,
+                            effort: row.get(2)?,
+                        })
+                    })?
+                    .collect()
+            })
+            .map_err(sql)?;
+        let chats = chats
+            .iter()
+            .map(|chat| {
+                chat.parse()
+                    .map_err(|_| "Stored chat ID is invalid".to_owned())
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ConversationTraces {
+            chats,
+            panes,
+            agents,
+            last,
+        })
     }
 
     /// The chat saved of an automation's agent, live or ended, by its

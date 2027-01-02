@@ -370,6 +370,16 @@ impl ResumeSettings {
         self.permission_mode.as_deref()
     }
 
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// The reasoning effort that was set since the launch, `Some(None)` where
+    /// that was the model's default.
+    pub fn effort(&self) -> Option<Option<&str>> {
+        self.flags.get("effortLevel").map(Value::as_str)
+    }
+
     /// These with `mode` as the permission mode the next process opens in.
     pub fn in_permission_mode(mut self, mode: String) -> Self {
         self.permission_mode = Some(mode);
@@ -3524,10 +3534,8 @@ fn context_item(id: String, body: String) -> Item {
 /// Where compaction restarted the model's context, with the summary that
 /// replaced the turns before it available on demand.
 fn compaction_item(id: String, body: String) -> Item {
-    notice_item(id, COMPACTED, body)
+    notice_item(id, crate::chat::COMPACTED_NOTICE, body)
 }
-
-const COMPACTED: &str = "Context compacted";
 
 /// The status while Claude Code compacts the conversation, by itself or
 /// for `/compact`.

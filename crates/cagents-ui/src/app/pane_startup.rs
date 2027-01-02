@@ -775,9 +775,9 @@ impl Cagents {
     ///
     /// While the right window edge is free, the shell starts a resize from any
     /// press within [`design::WINDOW_RESIZE_BORDER`] of it, before the press
-    /// reaches a widget. Panes put their scrollbars at their right edge, so the
-    /// rightmost pane's scrollbar would lie wholly in that border. Maximized,
-    /// fullscreen and right-tiled windows have no border there and stay flush.
+    /// reaches a widget; only the scroller of a scrollbar keeps its press.
+    /// Maximized, fullscreen and right-tiled windows have no border there and
+    /// stay flush.
     ///
     /// macOS has no such border: AppKit resizes the window from its frame.
     pub(super) fn window_edge_inset(&self) -> f32 {
@@ -812,21 +812,15 @@ impl Cagents {
         }
     }
 
-    /// The trailing padding the rightmost surface gives its interactive edge
-    /// content - its scrollbar rail, its trailing controls - so they stay out
-    /// of the window's resize border.
+    /// The trailing padding the rightmost surface gives its trailing controls
+    /// so they stay out of the window's resize border.
     ///
-    /// Surfaces, rules and backgrounds still run flush to the window edge;
-    /// only what a press could land on is inset. The window controls' header,
-    /// the status bar, the workspace strip while nothing is docked beside it
-    /// and the docked inspector each apply it themselves.
+    /// Surfaces, rules, backgrounds and scrollbars still run flush to the
+    /// window edge. The window controls' header, the status bar and a browser
+    /// pane each apply it themselves; other panes keep their controls further
+    /// in than the border, past their scrollbar's rail.
     pub(super) fn trailing_edge_inset(&self) -> f32 {
         self.window_edge_inset()
-    }
-
-    /// The window width left to the interface beside the resize border.
-    pub(super) fn content_width(&self) -> f32 {
-        self.window_geometry.content_width(self.settings.ui_scale)
     }
 
     /// Reads the main window's OS display scale factor from the windowing
@@ -892,7 +886,7 @@ impl Cagents {
             // width estimate. Use the window's current bounds until one mounts.
             let sidebar =
                 sidebar::effective_width(self.projects_sidebar_mode(), self.settings.sidebar_width);
-            (self.content_width() - sidebar).max(0.0)
+            (self.window_geometry.width - sidebar).max(0.0)
         } else {
             self.workspace.viewport_width()
         };

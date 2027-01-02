@@ -314,7 +314,6 @@ impl State {
                     .padding(design::with_vertical_rail(Padding::ZERO)),
             )
             .id(description.scroll.clone())
-            .class(cosmic::style::iced::Scrollable::Minimal)
             .width(Length::Fill)
             .height(Length::Fill),
             design::base,

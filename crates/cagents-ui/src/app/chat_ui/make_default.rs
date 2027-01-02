@@ -67,9 +67,10 @@ pub(super) fn default_model_name(
 
 impl Runtime {
     /// The model and effort this chat runs with, as the settings keep them.
-    /// `None` where an effort was chosen for a model that Claude's settings
-    /// name and no list has as they spell it, such as `opus[1m]`: they keep an
-    /// effort only with a listed model, and another would take its place.
+    /// `None` where nothing tells them, and where an effort was chosen for a
+    /// model that Claude's settings name and no list has as they spell it, such
+    /// as `opus[1m]`: they keep an effort only with a listed model, and another
+    /// would take its place.
     pub(super) fn model_preference(&self) -> Option<ModelPreference> {
         let chosen = self.chosen_model();
         if self.keeps_configured_model() {
@@ -84,6 +85,9 @@ impl Runtime {
                 (None, None) => Some(None),
                 (None, Some(_)) => None,
             };
+        }
+        if self.effort_unheard() {
+            return None;
         }
         Some(preference(
             chosen

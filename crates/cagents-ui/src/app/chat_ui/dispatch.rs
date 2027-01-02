@@ -1612,6 +1612,9 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if let Some(moving) = self.go_on_after_removal(target) {
+                    return moving;
+                }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -1682,6 +1685,9 @@ impl Cagents {
                     || self.antigravity_account_recovery_required(target.card)
                 {
                     return Task::none();
+                }
+                if let Some(moving) = self.go_on_after_removal(target) {
+                    return moving;
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -4841,10 +4847,22 @@ impl Cagents {
                     // answered the previous model's rules.
                     runtime.drop_attempt_note();
                 }
+                let held = (runtime.settings_unheard() && runtime.holds_choices()).then(|| {
+                    if runtime.held_choices.names_effort() {
+                        held_choice::Terms::Plain
+                    } else {
+                        held_choice::Terms::KeepsEffort
+                    }
+                });
                 let command = Command::SetModel {
                     model: id,
                     reasoning,
                 };
+                if let Some(terms) = held
+                    && self.chat_choice_refusal(target, &command).is_none()
+                {
+                    return self.hold_choice(target, command, terms);
+                }
                 return self.send_chat_choice(target, command);
             }
             Action::Reasoning(target, model_id, reasoning) => {
@@ -4903,6 +4921,9 @@ impl Cagents {
                     self.replace_chat_conversation(target.card, session);
                     return Task::batch([self.save_durable_snapshot_soon(), remember, refocus]);
                 }
+                let keeps_model = runtime.settings_unheard()
+                    && runtime.holds_choices()
+                    && !runtime.held_choices.names_model();
                 let command = Command::SetModel { model, reasoning };
                 if let Some(refusal) = self.chat_choice_refusal(target, &command) {
                     if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -4911,7 +4932,11 @@ impl Cagents {
                     }
                     return Task::none();
                 }
-                let sent = self.send_chat_choice(target, command);
+                let sent = if keeps_model {
+                    self.hold_choice(target, command, held_choice::Terms::KeepsModel)
+                } else {
+                    self.send_chat_choice(target, command)
+                };
                 return Task::batch([sent, refocus]);
             }
             Action::AllowEdits(target) => {

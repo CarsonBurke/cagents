@@ -1,6 +1,7 @@
 //! Literal user text preparation and bounded previews.
 
 use super::{markdown, quotes};
+use crate::chat;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const QUEUE_PREVIEW_BYTES: usize = 480;
@@ -161,12 +162,22 @@ impl Prepared {
     }
 }
 
+/// What a sent message shows while it is folded, and whether it folds. One for
+/// a chat that has its bot's instructions shows what came with the trigger, and
+/// folds what cagents says to the agent, which stands before that.
+pub fn preview(body: &str) -> (String, bool) {
+    match chat::run_again::came(body) {
+        Some(came) => (beginning(&came).0, true),
+        None => beginning(body),
+    }
+}
+
 /// The old preview semantics with a hard bound on the bytes inspected/copied.
 /// More than 2000 characters is already long. Otherwise the complete source
 /// has at most 8000 UTF-8 bytes and the line count is bounded as well.
 /// A collapsed first-12-line preview removes at most twelve CR characters;
 /// 2024 source characters therefore contain its first 2000 output characters.
-pub fn preview(body: &str) -> (String, bool) {
+fn beginning(body: &str) -> (String, bool) {
     let long = body.chars().take(2001).count() > 2000 || body.lines().take(13).count() > 12;
     if !long {
         return (body.to_owned(), false);
@@ -188,6 +199,21 @@ mod tests {
     use super::*;
 
     const QUOTE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
+
+    /// A bot's run in a chat that has its instructions opens with what is new,
+    /// and can be read whole.
+    #[test]
+    fn another_run_of_a_bot_shows_what_came_with_it() {
+        let never = AtomicBool::new(false);
+        let sent = chat::run_again::of(uuid::Uuid::nil(), None);
+        let prompt = Prepared::new(&sent, &never).unwrap();
+        assert!(prompt.long);
+        assert_eq!(
+            &*prompt.shown(false).plain(),
+            "Next run, with the same instructions"
+        );
+        assert_eq!(&*prompt.shown(true).plain(), sent);
+    }
 
     /// A sent message leaves what it quotes to its chips, also opened whole.
     #[test]

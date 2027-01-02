@@ -150,7 +150,6 @@ fn layout<'a>(page: &Page<'a>, width: f32) -> Element<'a, Action> {
         design::scrollbar(),
     ))
     .id(settings_widgets::content_id())
-    .class(cosmic::style::iced::Scrollable::Minimal)
     .width(Length::Fill)
     .height(Length::Fill);
     widget::column::with_children([

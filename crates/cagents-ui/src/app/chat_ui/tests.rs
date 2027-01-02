@@ -30531,7 +30531,7 @@ fn errors(app: &Cagents) -> Vec<String> {
         .collect()
 }
 
-fn retired(app: &mut Cagents, card: CardId) -> Target {
+pub(super) fn retired(app: &mut Cagents, card: CardId) -> Target {
     let targets = app
         .chat_ui
         .retiring
@@ -36422,6 +36422,35 @@ fn removed_account_without_available_alternatives_still_offers_accounts() {
     assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(session));
 }
 
+/// Its messages are still in the account's folder, so a chat whose account was
+/// removed opens to them, under the ways to go on with it.
+#[test]
+fn a_chat_whose_account_was_removed_can_still_be_read() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    // No pane is on screen until the window has a size.
+    drop(app.workspace.resize_viewport(1_600.0));
+    let session = chat_runtime(&app, card).session.clone();
+    app.chat_forget(card);
+    app.cards.insert(card, CardRuntime::Loading);
+    let _ = app.open_chat(card, session.clone(), chat::Intent::Restore);
+    let target = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        target,
+        "This Codex account was removed.",
+        chat::Recovery::Account(None),
+    );
+    assert_eq!(chat_runtime(&app, card).session, session);
+    assert!(
+        matches!(
+            chat_runtime(&app, card).saved_view,
+            Some(saved_view::SavedView::Opening(_))
+        ),
+        "its history is being read"
+    );
+    assert!(app.account_recovery_controls(card).is_some());
+}
+
 #[test]
 fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
     let provider = Provider::Antigravity;
@@ -36692,6 +36721,8 @@ fn an_antigravity_draft_keeps_restore_controls_when_its_cached_account_is_listed
 fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.account_ui.alias_addresses_for_test();
+    // With another account to go on with, the chat would ask nothing.
+    app.account_ui.set_cli_for_test(Provider::Codex, false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
@@ -38115,8 +38146,8 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         );
         assert!(app.chat_ui.removed_accounts.contains(&card));
         assert_eq!(
-            app.notices.recent().next().unwrap().notice.message,
-            WORKSPACE_HOLDS_START
+            chat_runtime(&app, card).composer_note(),
+            Some(WORKSPACE_HOLDS_START)
         );
         app.set_workspace_reopening(None);
 
@@ -38141,13 +38172,9 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             assert!(!app.chat_start_pending(card));
             assert!(app.chat_ui.retiring.is_empty());
             assert!(app.chat_ui.removed_accounts.contains(&card));
-            assert!(matches!(
-                app.cards.get(&card),
-                Some(CardRuntime::Failed(failure)) if failure.message() == "The saved account was removed"
-            ));
             assert_eq!(
-                app.notices.recent().next().unwrap().notice.message,
-                WAITING_FOR_WORKSPACE
+                chat_runtime(&app, card).composer_note(),
+                Some(WAITING_FOR_WORKSPACE)
             );
             assert_eq!(saved(&app), CardKind::Chat(source.clone()));
             app.set_workspace_reopening(None);

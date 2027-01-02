@@ -73,7 +73,7 @@ fn decoder<R: io::Read>(file: R) -> io::Result<impl io::Read> {
 }
 
 /// Reads a compressed rollout from its start.
-pub(super) fn decoded(file: &fs::File) -> io::Result<Box<dyn io::Read + '_>> {
+pub(in crate::handoff) fn decoded(file: &fs::File) -> io::Result<Box<dyn io::Read + '_>> {
     Ok(Box::new(decoder(file)?))
 }
 
@@ -122,7 +122,7 @@ pub fn histories(home: &Path, id: &str) -> Result<Vec<PathBuf>, String> {
     Ok(found)
 }
 
-pub(super) fn index(home: &Path) -> Result<Option<Connection>, String> {
+pub(in crate::handoff) fn index(home: &Path) -> Result<Option<Connection>, String> {
     let result = (|| {
         check_index_location(home)?;
         thread_index(home)
@@ -192,7 +192,7 @@ fn configured_index_home(config: &Path) -> Result<Option<PathBuf>, String> {
         .transpose()
 }
 
-pub(super) fn check_pointer(
+pub(in crate::handoff) fn check_pointer(
     index: Option<&Connection>,
     home: &Path,
     id: Uuid,

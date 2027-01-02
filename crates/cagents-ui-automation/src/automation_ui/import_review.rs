@@ -392,7 +392,6 @@ impl ImportReview {
             .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
                 design::scrollbar(),
             ))
-            .class(cosmic::style::iced::Scrollable::Minimal)
             .height(Length::Fill)
             .width(Length::Fill);
         widget::column::with_children(vec![

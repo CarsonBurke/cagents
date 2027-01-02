@@ -2102,10 +2102,9 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         (design::PRIMARY_CONTROL_SIZE, design::PRIMARY_CONTROL_SIZE),
         "the toggle is a toolbar control"
     );
-    let card_top = panel.y + CARD_GAP;
-    let card_right = panel.x + panel.width - app.card_trailing_gap(card);
+    let card_right = panel.x + panel.width - CARD_GAP;
     assert!(
-        (toggle.y - (card_top + CARD_PADDING)).abs() <= 0.5,
+        (toggle.y - (panel.y + TOGGLE_INSET)).abs() <= 0.5,
         "at the card's top padding: {toggle:?} in {panel:?}"
     );
     assert!(
@@ -2279,8 +2278,7 @@ fn a_deferred_inspector_leaves_the_pane_only_its_toggle() {
     assert!(app.pane_shows_inspector_toggle(card));
     let toggle = mounted_toggle(&app, card, narrow).expect("the toggle is drawn");
     assert!(
-        (narrow.width - (toggle.x + toggle.width))
-            <= app.card_trailing_gap(card) + CARD_PADDING + 0.5,
+        (narrow.width - (toggle.x + toggle.width)) <= CORNER_INSET + 0.5,
         "at the pane's right edge: {toggle:?}"
     );
     assert!((toggle.y - TOGGLE_INSET).abs() <= 0.5, "{toggle:?}");

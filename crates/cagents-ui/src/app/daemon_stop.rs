@@ -275,6 +275,7 @@ impl Application for DaemonStop {
                 ])
                 .spacing(space::S),
             ),
+            space::XL,
             Padding::ZERO.bottom(space::L),
             crate::design::base,
         ))

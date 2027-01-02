@@ -1703,8 +1703,7 @@ fn popover_heading<'a>(provider: Option<Provider>, title: &'static str) -> Eleme
         left: design::list::INSET,
         // The glyph, not the target around it, ends where the rows' content
         // does.
-        right: design::list::INSET
-            - (design::PRIMARY_CONTROL_SIZE - f32::from(design::ROW_ICON_SIZE)) / 2.0,
+        right: design::list::BUTTON_INSET,
         ..Padding::ZERO
     })
     .into()
