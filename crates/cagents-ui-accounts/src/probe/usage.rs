@@ -281,7 +281,9 @@ impl ProbeOwner {
             || snapshot.credits.is_some()
             || !snapshot.resets.is_empty()
             || snapshot.ordinary_usage_allowed.is_some();
-        if !verified && has_quota {
+        // Muse doesn't say whose login it is, and has one at a time.
+        let unnamed = identity.is_none() && self.account().provider == Provider::Muse;
+        if !verified && !unnamed && has_quota {
             if self
                 .usage
                 .unidentified_cache_at

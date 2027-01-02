@@ -35,9 +35,6 @@ const STDERR_LIMIT: u64 = 64 * 1024;
 /// How Muse says a command needs a login: "muse usage: not logged in: run
 /// `muse login` first".
 const NOT_LOGGED_IN: &str = "not logged in";
-/// Why there are no limits to show: Muse's own hint is that its server can
-/// leave them out until the login's first use in a window.
-const NOT_REPORTED_YET: &str = "Muse hasn't said how much is used. It can leave that out until you first use it in a new window.";
 /// The catalog cache layout this reads. Another is left alone.
 const CATALOG_SCHEMA: u64 = 3;
 /// A catalog cache larger than this is not one.
@@ -136,20 +133,22 @@ fn usage(
         return Err("Muse printed something unexpected".into());
     }
     let allowance = &report["allowance"];
-    let windows = windows(allowance);
+    let (windows, past) = windows(allowance, observed_at);
     // A login that works is shown, though its limits are not known: an
     // unavailable system account is taken for one not set up, and hidden.
     let (status, detail) = if !windows.is_empty() {
         (account::status_for(&windows, false, false), None)
+    } else if past || report["reason"] == "server_sent_no_usage" {
+        (UsageStatus::Ok, Some(account::MUSE_LIMITS_NOT_REPORTED_YET))
     } else if !allowance.is_null() {
-        let unread = "cagents couldn't read the limits Muse reported";
+        let unread = "cagents couldn't read the limits Muse reported.";
         (UsageStatus::Ok, Some(unread))
     } else if report["reason"] == "no_allowance" {
         // Why Muse refuses every turn.
         let none = "This Muse login has no subscription usage";
         (UsageStatus::Limited, Some(none))
     } else {
-        (UsageStatus::Ok, Some(NOT_REPORTED_YET))
+        (UsageStatus::Ok, Some("Muse hasn't said how much is used."))
     };
     let mut probed = Probed::state(status, detail.unwrap_or_default(), observed_at, catalog);
     probed.snapshot = UsageSnapshot {
@@ -166,10 +165,14 @@ fn usage(
 }
 
 /// The limits in an allowance: a short window and the week, each with the
-/// percentage used, which may pass 100, and when it starts over.
-fn windows(allowance: &Value) -> Vec<UsageWindow> {
+/// percentage used, which may pass 100, and when it starts over. One that has
+/// by `now`, in Unix milliseconds, is left out, as what was used of it says
+/// nothing of the next; whether there was one is told as well.
+fn windows(allowance: &Value, now: u64) -> (Vec<UsageWindow>, bool) {
     const FIVE_HOURS: u64 = 5 * 3_600;
     const WEEK: u64 = 7 * 86_400;
+    let now = i64::try_from(now / 1_000).unwrap_or(i64::MAX);
+    let past = |window: &UsageWindow| window.resets_at.is_some_and(|at| at <= now);
     let read = |field: &str, kind, label: &str, span| {
         let window = &allowance[field];
         let percent = window["usedPercent"].as_f64().filter(|used| *used >= 0.0)?;
@@ -177,7 +180,7 @@ fn windows(allowance: &Value) -> Vec<UsageWindow> {
             key: format!("muse:{field}"),
             kind,
             label: label.to_owned(),
-            used: (percent / 100.0) as f32,
+            used: account::fraction(percent / 100.0),
             resets_at: window["resetsAtMs"].as_i64().map(|at| at / 1_000),
             span_secs: Some(
                 window["windowDurationMins"]
@@ -188,13 +191,14 @@ fn windows(allowance: &Value) -> Vec<UsageWindow> {
             binding: false,
         })
     };
-    [
+    let (ended, windows): (Vec<_>, Vec<_>) = [
         read("window", WindowKind::Session, "Session", FIVE_HOURS),
         read("weekly", WindowKind::Weekly, "Weekly", WEEK),
     ]
     .into_iter()
     .flatten()
-    .collect()
+    .partition(past);
+    (windows, !ended.is_empty())
 }
 
 /// Muse's data directory: `$XDG_DATA_HOME/muse`, by the base directory
@@ -393,17 +397,28 @@ mod tests {
                 "weekly":{"usedPercent":104,"resetsAtMs":1800500000000}}}"#,
         );
         assert_eq!(spent.status, UsageStatus::Limited);
+        let absurd = read(r#"{"schemaVersion":1,"allowance":{"weekly":{"usedPercent":1e300}}}"#);
+        assert!(absurd.windows[0].used.is_finite());
 
         // A login that works stays shown while its limits aren't known, and
         // says why: none came yet, or they came in a shape not seen before.
         for (report, why) in [
             (
                 r#"{"schemaVersion":1,"allowance":null,"reason":"server_sent_no_usage"}"#,
-                NOT_REPORTED_YET,
+                account::MUSE_LIMITS_NOT_REPORTED_YET,
+            ),
+            // What was used of a window that is over says nothing of this one.
+            (
+                r#"{"schemaVersion":1,"allowance":{"window":{"usedPercent":100,"resetsAtMs":1}}}"#,
+                account::MUSE_LIMITS_NOT_REPORTED_YET,
+            ),
+            (
+                r#"{"schemaVersion":1,"allowance":null,"reason":"another"}"#,
+                "Muse hasn't said how much is used.",
             ),
             (
                 r#"{"schemaVersion":1,"allowance":{"remaining":3},"reason":null}"#,
-                "cagents couldn't read the limits Muse reported",
+                "cagents couldn't read the limits Muse reported.",
             ),
         ] {
             let unknown = read(report);

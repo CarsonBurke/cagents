@@ -297,6 +297,10 @@ pub fn reports_usage_limits(provider: Provider) -> bool {
     !matches!(provider, Provider::OpenCode | Provider::Vibe)
 }
 
+/// Why Muse's answer has no limits to show: its own hint is that its server can
+/// leave them out until the login's first use in a window.
+pub const MUSE_LIMITS_NOT_REPORTED_YET: &str = "Muse hasn't said how much is used. It can leave that out until you first use it in a new window.";
+
 /// Whether what a provider's accounts last reported, `snapshots`, says how
 /// much is left, or that nothing limits them. Muse leaves its limits out until
 /// a login is first used in a window, and for one without an allowance, so an

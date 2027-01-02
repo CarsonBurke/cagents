@@ -2213,14 +2213,21 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     );
     // One whose limits it hasn't reported yet is not one without any.
     let mut unknown = snapshot(Vec::new(), NOW);
-    unknown.detail = Some("It says so after the first use.".into());
-    muse.usage_for_test().snapshot = Some(unknown);
+    unknown.detail = Some(account::MUSE_LIMITS_NOT_REPORTED_YET.into());
+    muse.usage_for_test().snapshot = Some(unknown.clone());
     let summary = chip(&muse, "Muse", NOW, AccountUsageDisplay::Left);
     assert_eq!(summary.text, "Limits not reported yet");
     assert_eq!(
         summary.tooltip.plain(),
-        "Muse is signed in. It says so after the first use."
+        format!(
+            "Muse is signed in. {}",
+            account::MUSE_LIMITS_NOT_REPORTED_YET
+        )
     );
+    unknown.detail = Some("It printed something else.".into());
+    muse.usage_for_test().snapshot = Some(unknown);
+    let summary = chip(&muse, "Muse", NOW, AccountUsageDisplay::Left);
+    assert_eq!(summary.text, "Limits unavailable");
     // With figures it is out as any other account is.
     let mut spent = snapshot(vec![window(1.0, Some(unix_seconds(NOW) + 3_600))], NOW);
     spent.status = UsageStatus::Limited;

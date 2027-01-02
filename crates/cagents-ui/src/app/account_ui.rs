@@ -3367,14 +3367,22 @@ fn shorter_summary_from(
 fn unreported_limits(account: &AccountState) -> (&'static str, String) {
     let provider = account.account.provider;
     if account::reports_usage_limits(provider) {
-        let why = account
-            .usage()
+        let usage = account.usage();
+        let detail = usage
             .snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.detail.clone())
-            .filter(|detail| !detail.is_empty())
-            .unwrap_or_else(|| format!("{} hasn't said how much is used.", provider.label()));
-        ("not reported yet", why)
+            .and_then(|snapshot| snapshot.detail.as_deref())
+            .filter(|detail| !detail.is_empty());
+        let text = if detail == Some(account::MUSE_LIMITS_NOT_REPORTED_YET) {
+            "not reported yet"
+        } else {
+            "unavailable"
+        };
+        let why = detail.map_or_else(
+            || format!("{} hasn't said how much is used.", provider.label()),
+            str::to_owned,
+        );
+        (text, why)
     } else {
         let why = format!(
             "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
