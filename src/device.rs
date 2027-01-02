@@ -3494,6 +3494,20 @@ fn copy_flushed<R: io::Read>(
 pub fn home() -> Option<&'static PathBuf> {
     primary_context().and_then(|context| context.home.get())
 }
+
+/// The home folder `~` names in this window: the device's, as it reported
+/// it, in a window working on another device, and otherwise this computer's.
+///
+/// `None` while it is unknown. A device window never falls back to this
+/// computer's home, which names a folder on another machine.
+pub fn home_folder() -> Option<&'static Path> {
+    if is_remote() {
+        home().map(PathBuf::as_path)
+    } else {
+        crate::chat::step_title::local_home()
+    }
+}
+
 pub fn shell() -> Option<&'static str> {
     primary_context()
         .and_then(|context| context.shell.get())
