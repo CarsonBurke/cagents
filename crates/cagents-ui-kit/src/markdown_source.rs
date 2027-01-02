@@ -610,6 +610,7 @@ impl Blocks {
             self.blank = false;
             self.ended_block = None;
             self.span = 0;
+            self.dollars = Dollars::default();
             out.push_str(text);
             out.push_str(ending);
             return Read::Final;
@@ -1132,7 +1133,8 @@ fn inline(
             }
             b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => at += 2,
             b'$' => {
-                if prose.content_start == Some(at)
+                if dollars.within == 0
+                    && prose.content_start == Some(at)
                     && bytes.get(at + 1) == Some(&b'$')
                     && bytes.get(at + 2) != Some(&b'$')
                 {
@@ -1185,7 +1187,7 @@ fn inline(
                 }
                 at += 1;
             }
-            b'`' => {
+            b'`' if dollars.within == 0 => {
                 let run = run_length(&bytes[at..], b'`');
                 if let Some(end) = closing_run(bytes, at + run, run) {
                     at = end;
@@ -1208,7 +1210,7 @@ fn inline(
                 *span = run;
                 at = bytes.len();
             }
-            b'<' => {
+            b'<' if dollars.within == 0 => {
                 let before = text[..at].trim_end();
                 if before.ends_with("](") || before.ends_with("]:") {
                     // A link destination in angle brackets.
