@@ -896,7 +896,13 @@ pub(super) fn filtered_projects<'a>(
     };
     let mut filtered: Vec<(usize, FilteredProject<'a>)> = projects
         .iter()
-        .filter_map(|project| {
+        .enumerate()
+        .filter_map(|(index, project)| {
+            let menus = ProjectMenus {
+                between: (index > 0, index + 1 < projects.len()),
+                arranged: !project.navigation_order.is_empty(),
+                ..menus
+            };
             let project_rank = prepared
                 .as_ref()
                 .and_then(|prepared| project.search_rank_prepared(&query, prepared));
