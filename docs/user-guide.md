@@ -1913,9 +1913,9 @@ run at a time; one that comes due meanwhile is skipped. A time that a clock chan
 leaves out is skipped, and one it repeats runs once.
 
 A scheduled run that waits to start isn't given up for a later one. Times that come
-due meanwhile are skipped, and the history says that the waiting run does their work:
-scheduled runs are all told the same. What the other triggers found, such as a merge or
-a command's output, is kept until the bot has room for it.
+due meanwhile are skipped, as the waiting run does their work: scheduled runs are
+all told the same. What the other triggers found, such as a merge or a command's
+output, is kept until the bot has room for it.
 
 You get a notification on this computer when a scheduled run is skipped, or fails
 before its agent starts, at most one a day for each automation. It opens the
@@ -1978,8 +1978,8 @@ notification. A run that never could start, such as one whose instructions are t
 long, fails and pauses the automation.
 
 A run that goes on in [the chat of the last one](#keep-one-chat-across-runs) may have to
-wait for that, however long it takes. It is looked at again every minute, and its page
-says more:
+wait for that, however long it takes. It is looked at again every minute, and says
+which it waits for:
 
 - **Waiting for its chat**: the agent is at work there, waits for your answer or has
   messages of yours queued.

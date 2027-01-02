@@ -767,6 +767,24 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
         cagents_ui_kit::bot::last_label(&state.rows[0]),
         Some("Waiting for an agent slot")
     );
+
+    // One that waits for its chat says no more than that.
+    use crate::automations::{CHAT_AT_WORK, CHAT_RUNS_COMMAND};
+    for (cause, label) in [
+        (CHAT_AT_WORK, "Waiting for its chat"),
+        (CHAT_RUNS_COMMAND, "Waiting for a command in its chat"),
+    ] {
+        waiting.diagnostic = Some(format!("Trying again: {cause}"));
+        let Some(Effect::Request { sequence, .. }) = state.update(pressed(&state, BotAction::Run))
+        else {
+            panic!("run request expected")
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Firing(waiting.clone().into()))),
+        });
+        assert_eq!(state.notice, Some(format!("Run requested: {label}")));
+    }
 }
 
 /// A run its account stopped says so beside its automation too, though it
