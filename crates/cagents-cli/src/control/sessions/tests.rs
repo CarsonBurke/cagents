@@ -267,8 +267,8 @@ fn a_large_state_lists_in_a_bounded_page() {
             "\n+131 more chats and terminals (idle 130, exited 1; bitlearn 22, dotfiles 22, notes 22, \
                  redact 22 and 2 more projects)\n\
                  (not run in an open project, so listing all of them)\n\n\
-                 ACCOUNT       LEFT          RESETS\n\
-                 person0@exa…  0% of Weekly  in 3 days\n"
+                 PROVIDER  ACCOUNT       LEFT          RESETS\n\
+                 claude    person0@exa…  0% of Weekly  in 3 days\n"
         ),
         "{human}"
     );
@@ -1874,8 +1874,8 @@ fn a_limited_session_reads_limited_with_its_reset_and_account() {
         [
             "(project Fixture at /fixture)",
             "",
-            "ACCOUNT  LEFT          RESETS",
-            "work     0% of Weekly  in 2 hr",
+            "PROVIDER  ACCOUNT  LEFT          RESETS",
+            "claude    work     0% of Weekly  in 2 hr",
         ]
     );
 
@@ -1910,10 +1910,13 @@ fn an_account_phrase_says_when_its_reading_is_stale_or_missing() {
     unknown.label = None;
     assert_eq!(
         account_phrase(&unknown, 0),
-        "claude/system: usage limit unknown"
+        "claude own login: usage limit unknown"
     );
     unknown.status = Some(cagents::account::UsageStatus::NeedsLogin);
-    assert_eq!(account_phrase(&unknown, 0), "claude/system: needs sign-in");
+    assert_eq!(
+        account_phrase(&unknown, 0),
+        "claude own login: needs sign-in"
+    );
 }
 
 /// A phrase shows a label as a listing does, after its provider: a
@@ -1936,7 +1939,7 @@ fn an_account_phrase_shows_its_label_as_a_listing_does() {
     labelled.label = Some("\u{200B} \t".into());
     assert_eq!(
         account_phrase(&labelled, 0),
-        "claude/system: usage limit unknown"
+        "claude own login: usage limit unknown"
     );
 }
 
@@ -1963,7 +1966,10 @@ fn only_accounts_that_need_attention_are_tabled() {
             WIDE,
             0,
         );
-        (listed.text.contains("\nACCOUNT "), listed.accounts_left_out)
+        (
+            listed.text.contains("\nPROVIDER  ACCOUNT "),
+            listed.accounts_left_out,
+        )
     };
     let with = |status, stale| SessionAccount {
         status: Some(status),
@@ -2111,18 +2117,18 @@ fn each_account_is_listed_once_after_the_rows_that_run_on_it() {
         [
             "(project Fixture at /fixture)",
             "",
-            "ACCOUNT   LEFT           RESETS",
-            "a84362d7  6% of Weekly   in 2 hr",
-            "work      73% of Weekly  in 2 hr",
+            "PROVIDER  ACCOUNT   LEFT           RESETS",
+            "claude    a84362d7  6% of Weekly   in 2 hr",
+            "claude    work      73% of Weekly  in 2 hr",
         ],
         "{human}"
     );
 }
 
-/// Two providers' accounts with the same key are told apart by provider
-/// wherever either is named.
+/// Every place that shows a name shows its provider, so two providers'
+/// accounts may be called alike.
 #[test]
-fn accounts_that_would_read_alike_are_named_with_their_provider() {
+fn an_unnamed_own_login_says_so_whoever_else_has_one() {
     let mut claude = account(0.5, false);
     claude.label = None;
     let mut codex = claude.clone();
@@ -2132,8 +2138,8 @@ fn accounts_that_would_read_alike_are_named_with_their_provider() {
         .parse()
         .unwrap();
     let names = AccountNames::of(&[&claude, &codex, &other]);
-    assert_eq!(names.name(&claude.id), "claude/system");
-    assert_eq!(names.name(&codex.id), "codex/system");
+    assert_eq!(names.name(&claude.id), "own login");
+    assert_eq!(names.name(&codex.id), "own login");
     assert_eq!(names.name(&other.id), "a84362d7");
 }
 
@@ -2173,7 +2179,7 @@ fn a_label_names_its_account_unless_it_would_read_as_another() {
     assert_eq!(names.name(&key.id), "e1f2a3b4 (f2a3b4c5)");
     // A label that reads as another account's whole name gives way to
     // its key.
-    assert_eq!(names.name(&system.id), "system");
+    assert_eq!(names.name(&system.id), "own login");
 
     let names = AccountNames::of(&[&work, &long]);
     assert_eq!(names.name(&work.id), "work");
@@ -2188,10 +2194,11 @@ fn a_label_names_its_account_unless_it_would_read_as_another() {
     assert_eq!(names.name(&wide.id), "研究チーム共有プランの…");
 }
 
-/// Another provider's account of the same name is told apart by its
-/// provider, not a key: `--account PROVIDER/NAME` names it.
+/// An address that two providers' accounts share is whole for both. One that
+/// two accounts of a provider share keeps enough of it to read beside what
+/// tells them apart, however narrow the screen.
 #[test]
-fn a_name_two_providers_share_is_told_apart_by_provider() {
+fn a_shared_address_stays_readable() {
     let with = |id: &str| {
         let mut account = account(0.5, false);
         account.id = id.parse().unwrap();
@@ -2201,10 +2208,13 @@ fn a_name_two_providers_share_is_told_apart_by_provider() {
     let codex = with("codex/system");
     let claude = with("claude/d67d88ca-dded-45f9-882c-fd5d96064159");
     let names = AccountNames::of(&[&codex, &claude]);
-    assert_eq!(names.name(&codex.id), "me@example.org (codex)");
-    assert_eq!(names.name(&claude.id), "me@example.org (claude)");
-    let names = AccountNames::of(&[&claude]);
+    assert_eq!(names.name(&codex.id), "me@example.org");
     assert_eq!(names.name(&claude.id), "me@example.org");
+    let own = with("claude/system");
+    let names = AccountNames::within(&[&codex, &claude, &own], MIN_ACCOUNT_WIDTH);
+    assert_eq!(names.name(&codex.id), "me@example.…");
+    assert_eq!(names.name(&claude.id), "me@exampl… (d67d88ca)");
+    assert_eq!(names.name(&own.id), "me@exampl… (own login)");
 }
 
 /// Characters that show nothing are left out, so two labels that look

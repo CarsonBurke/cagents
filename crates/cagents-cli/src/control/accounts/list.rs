@@ -95,8 +95,14 @@ fn entry<'a>(account: &'a AccountInfo, report: &'a Report, limited: Option<Provi
 }
 
 /// The listing of `report`, read for `limited` to one provider where it
-/// was, with each account's ID beside its name when `ids` asks.
-pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> CommandOutput {
+/// was, with each account's ID beside its name when `ids` asks. A provider
+/// that is `missing` is said to be rather than listed; scripts get its row.
+pub(super) fn output(
+    report: &Report,
+    limited: Option<Provider>,
+    ids: bool,
+    missing: &[Provider],
+) -> CommandOutput {
     let accounts = report
         .accounts
         .iter()
@@ -113,6 +119,7 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
         .accounts
         .iter()
         .zip(&accounts)
+        .filter(|(info, _)| !missing.contains(&info.provider))
         .map(|(info, account)| {
             let (mut left, resets) = super::super::sessions::allowance(
                 info.summary(),
@@ -159,6 +166,9 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
         [true, true, ids, true, true, archived, true, true, true],
         "No accounts",
     );
+    if let Some(notice) = super::uninstalled::notice(missing) {
+        human.push_str(&format!("\n\n{notice}"));
+    }
     if let Some(example) = accounts
         .iter()
         .map(|account| account.reference.as_str())
@@ -187,7 +197,12 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
     }
     CommandOutput {
         command: "account.list",
-        data: json!({"accounts": accounts, "sampled_at": report.sampled_at, "diagnostics": report.diagnostics}),
+        data: json!({
+            "accounts": accounts,
+            "not_installed": missing.iter().map(|provider| provider.executable()).collect::<Vec<_>>(),
+            "sampled_at": report.sampled_at,
+            "diagnostics": report.diagnostics,
+        }),
         human,
     }
 }
@@ -284,7 +299,7 @@ mod tests {
         let settled = server.join();
         settled.unwrap();
         let report = result.unwrap();
-        assert_eq!(output(&report, None, false).data["sampled_at"], 456);
+        assert_eq!(output(&report, None, false, &[]).data["sampled_at"], 456);
     }
 
     #[test]
@@ -385,7 +400,7 @@ mod tests {
             accounts: vec![],
             diagnostics: vec!["Retained account metadata is unavailable".into()],
         };
-        let output = output(&report, None, false);
+        let output = output(&report, None, false, &[]);
         assert!(
             output
                 .human
@@ -475,12 +490,12 @@ mod tests {
             accounts: vec![account],
             diagnostics: vec![],
         };
-        let archived = output(&report, None, false);
+        let archived = output(&report, None, false, &[]);
         assert_eq!(archived.data["accounts"][0]["name"], "old");
         assert_eq!(archived.data["accounts"][0]["reference"], id);
         assert!(!archived.human.contains("hint:"), "{}", archived.human);
         report.accounts[0].archived = false;
-        let active = output(&report, None, false);
+        let active = output(&report, None, false, &[]);
         assert_eq!(active.data["accounts"][0]["reference"], "old");
         assert!(active.human.contains("--account old"), "{}", active.human);
     }
@@ -551,7 +566,7 @@ mod tests {
             accounts: vec![spent_model, refused],
             diagnostics: vec![],
         };
-        let listed = output(&report, None, false);
+        let listed = output(&report, None, false, &[]);
         let accounts = &listed.data["accounts"];
         assert_eq!(accounts[0]["left"]["window"], "Weekly");
         assert_eq!(accounts[0]["left"]["left_percent"], 10);
@@ -560,7 +575,7 @@ mod tests {
         assert_eq!(accounts[1]["left"], Value::Null);
         assert!(listed.human.contains("  limited"), "{}", listed.human);
         // Every window is still listed, the model's too.
-        let info = super::super::human(&report, false, None, None, None);
+        let info = super::super::human(&report, false, None, None, None, &[]);
         assert_eq!(info.matches("Fable: 0% left").count(), 2, "{info}");
         assert_eq!(info.matches(" (limits this account)").count(), 1, "{info}");
         let limiting = info
@@ -636,7 +651,7 @@ mod tests {
                 accounts: vec![info],
                 diagnostics: vec![],
             };
-            let listed = output(&report, None, false);
+            let listed = output(&report, None, false, &[]);
             let row = listed.human.lines().nth(1).unwrap();
             let cells: Vec<_> = row
                 .split("  ")
@@ -645,7 +660,7 @@ mod tests {
                 .collect();
             assert_eq!(cells[cells.len() - 2..], [left, resets], "{row}");
             if resets == "-" {
-                let info = super::super::human(&report, false, None, None, None);
+                let info = super::super::human(&report, false, None, None, None, &[]);
                 assert!(info.contains("% left; reset 1 hr ago ("), "{info}");
             }
             if expect_back && let Some(back_at) = back_at {
@@ -723,7 +738,7 @@ mod tests {
             ],
             diagnostics: vec![],
         };
-        let listed = output(&report, None, false);
+        let listed = output(&report, None, false, &[]);
         let rows: Vec<&str> = listed.human.lines().collect();
         let cells = |row: &str| -> Vec<String> {
             row.split("  ")
@@ -826,7 +841,7 @@ mod tests {
             accounts: vec![max, ultra, signed_out, never_read, codex, reset],
             diagnostics: vec![],
         };
-        let output = output(&report, None, false);
+        let output = output(&report, None, false, &[]);
         let accounts = &output.data["accounts"];
         assert_eq!(accounts[0]["plan"], "Max 20x");
         assert_eq!(accounts[0]["rate_limit_tier"], "default_claude_max_20x");
@@ -915,7 +930,7 @@ mod tests {
         assert_eq!(accounts[5]["left"], Value::Null);
 
         // `account info` names the same plans, in its text and its JSON.
-        let info = super::super::human(&report, false, None, None, None);
+        let info = super::super::human(&report, false, None, None, None, &[]);
         assert!(
             info.contains("\nclaude  own login\n  Plan: Max 20x (reported tier default_claude_max_20x)\n  Usage: ok, as of 1 min ago (from a usage probe)\n  5-hour: 75% left; resets in 3 hr ("),
             "{info}"
