@@ -52,6 +52,16 @@ fn tex_delimiters_are_typeset_and_copy_as_written() {
             false
         )]
     );
+    // A price before one is no part of any math.
+    assert_eq!(
+        answer("It costs $5 for \\(x_1\\) of them."),
+        [(
+            "It costs $5 for x_1 of them.".to_owned(),
+            "It costs $5 for \\(x_1\\) of them.".to_owned(),
+            1,
+            false
+        )]
+    );
     assert_eq!(
         answer("The sum\n\\[\n\\sum_{i=1}^n i\n\\]\nis quadratic."),
         [
@@ -125,7 +135,7 @@ fn display_math_over_lines_is_not_read_as_markdown_blocks() {
 #[test]
 fn streamed_tex_delimiters_end_as_the_whole_answer_does() {
     use super::super::markdown_source::Source;
-    let body = "Intro with \\(x_1\\) and a regex \\(.*\\).\n\nThen\n\\[\n- a \\\\\n+ b\n\\]\nafter \\(y\\) end\n\n$$\n# c\n$$\n";
+    let body = "Intro with \\(x_1\\) and a regex \\(.*\\).\n\nThen\n\\[\n- a \\\\\n+ b\n\\]\nafter \\(y\\) end\n\n$$\n# c\n$$\n\nAt $5, \\(z_1\\) too.\n";
     let whole = answer(body);
     for step in [1, 2, 3, 5, 8] {
         let mut source = Source::default();
@@ -264,6 +274,101 @@ fn prices_code_and_unclosed_dollars_are_not_math() {
     assert_eq!(
         math_paragraphs("Still streaming $\\frac{a}{b")[0].0,
         "Still streaming $\\frac{a}{b"
+    );
+}
+
+/// Two prices or shell variables hid the Markdown and the formulas between
+/// them, which the parser had taken for math.
+#[test]
+fn text_between_prices_is_still_markdown() {
+    for (body, plain, strong, code, formulas) in [
+        (
+            "From $5 to **$10** now.",
+            "From $5 to $10 now.",
+            "$10",
+            "",
+            0,
+        ),
+        (
+            "It costs **$5**-**$6** for $x$ of them.",
+            "It costs $5-$6 for x of them.",
+            "$5$6",
+            "",
+            1,
+        ),
+        (
+            "About $5, or `$HOME`.",
+            "About $5, or $HOME.",
+            "",
+            "$HOME",
+            0,
+        ),
+        (
+            "From $5\nto **$10** now.",
+            "From $5 to $10 now.",
+            "$10",
+            "",
+            0,
+        ),
+    ] {
+        let content = Content::parse(&super::super::markdown_source::rewrite(body));
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        assert_eq!(text.plain().as_ref(), plain);
+        assert_eq!(
+            text.inlines().map_or(0, |inlines| inlines.formulas.len()),
+            formulas
+        );
+        let set = |wanted: fn(&Attributes) -> bool| -> String {
+            text.spans
+                .iter()
+                .filter(|span| wanted(&span.run.attributes))
+                .map(|span| span.text)
+                .collect()
+        };
+        assert_eq!(set(|attributes| attributes.strong), strong, "{body:?}");
+        assert_eq!(set(|attributes| attributes.code), code, "{body:?}");
+    }
+}
+
+#[test]
+fn math_with_backticks_or_autolinks_and_fences_keep_following_prices_markdown() {
+    for (body, strong) in [
+        ("$x + `a$` and $5 to **$10**.", "$10"),
+        ("$x + `a$ and `b` and $5 to **$10**.", "$10"),
+        ("$x + <https://a.test/?q=$> and $5 to **$10**.", "$10"),
+    ] {
+        let content = Content::parse(&super::super::markdown_source::rewrite(body));
+        let Item::Paragraph(text) = &content.items()[0] else {
+            panic!("a paragraph");
+        };
+        let actual: String = text
+            .spans
+            .iter()
+            .filter(|span| span.run.attributes.strong)
+            .map(|span| span.text)
+            .collect();
+        assert_eq!(actual, strong, "{body:?}");
+    }
+    assert_eq!(
+        answer("From $5 to **$10**.\n```\ncode\n```\nAnd $6"),
+        [
+            (
+                "From $5 to $10.".to_owned(),
+                "From $5 to $10.".to_owned(),
+                0,
+                false,
+            ),
+            ("And $6".to_owned(), "And $6".to_owned(), 0, false),
+        ]
+    );
+    assert_eq!(
+        answer("From $5.\n```\ncode\n```\nAnd \\(x\\)"),
+        [
+            ("From $5.".to_owned(), "From $5.".to_owned(), 0, false),
+            ("And x".to_owned(), "And \\(x\\)".to_owned(), 1, false),
+        ]
     );
 }
 
