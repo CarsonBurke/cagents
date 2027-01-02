@@ -10808,8 +10808,11 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
     }
     // A checkout without a branch has its own reason.
     assert_eq!(
-        chosen_in_menu(checkout(false, refused, None, false), REASON),
-        None
+        chosen_in_menu(
+            checkout(false, refused, None, false),
+            "Open or create pull request (detached HEAD)"
+        ),
+        Some(Vec::new())
     );
     assert_eq!(
         chosen_in_menu(
