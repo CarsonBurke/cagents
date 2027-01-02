@@ -217,7 +217,7 @@ impl Earlier {
                 let mut ended = false;
                 if is_exchange_message(&message) {
                     let reply = text(&message, "role") == "assistant";
-                    ended = reply && !std::mem::replace(&mut self.replied, reply);
+                    ended = !std::mem::replace(&mut self.replied, reply) && reply;
                 }
                 PageMessage {
                     message,
