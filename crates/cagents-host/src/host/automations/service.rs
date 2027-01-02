@@ -373,7 +373,7 @@ pub(in crate::host) fn no_session(
     authority: &crate::agent_execution::Authority,
 ) -> &'static str {
     if crate::host::device_trust::peer_origin(host, authority).is_some() {
-        "An agent can't use another computer's bots. Ask the person to run `cagents bot list`."
+        "An agent can't use another computer's bots. Ask the person instead."
     } else {
         "An agent can use bots only from a chat or terminal that is open in cagents"
     }

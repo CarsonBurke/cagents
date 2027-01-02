@@ -836,14 +836,7 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
     .into_protocol();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
     assert!(
-        !error.message.contains("this computer"),
-        "{}",
-        error.message
-    );
-    assert!(
-        error
-            .message
-            .ends_with(". Ask the person to run `cagents bot list`."),
+        error.message.contains("another computer's bots"),
         "{}",
         error.message
     );

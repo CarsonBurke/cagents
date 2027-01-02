@@ -402,7 +402,6 @@ fn daemon_hint_start(message: &str) -> Option<usize> {
         ", from `cagents channel list`",
         ". Run `cagents daemon status` to check progress.",
         ". Ask the person to run `cagents usage`.",
-        ". Ask the person to run `cagents bot list`.",
     ];
     if let Some(reason) = HINT_SUFFIXES
         .iter()
@@ -891,17 +890,15 @@ mod tests {
              Close your agent with `cagents --device fw16 agent close 99998888`, and ask the owners of the other running work before trying again."
         );
         // A linked computer names itself to no one, so the command does.
-        for command in ["usage", "bot list"] {
-            let refusal = |program: &str| {
-                format!(
-                    "An agent can't do this on another computer. Ask the person to run `{program} {command}`."
-                )
-            };
-            assert_eq!(
-                qualify_daemon_hint(&refusal("cagents"), || device_program("fw16")),
-                refusal("cagents --device fw16")
-            );
-        }
+        let refusal = |program: &str| {
+            format!(
+                "An agent can't read what another computer used. Ask the person to run `{program} usage`."
+            )
+        };
+        assert_eq!(
+            qualify_daemon_hint(&refusal("cagents"), || device_program("fw16")),
+            refusal("cagents --device fw16")
+        );
         assert_eq!(hint::<&str>(&[]), "");
         assert_eq!(
             hint(&[

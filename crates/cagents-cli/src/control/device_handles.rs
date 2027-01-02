@@ -88,6 +88,8 @@ pub(super) fn take(
 
 /// The fewest characters of an ID that name what has it.
 const MIN_ID: usize = 4;
+/// How the service refuses a whole ID that no agent the caller may see has.
+const NO_AGENT: &str = "No agent has the ID ";
 /// The most of a list a refusal gives.
 const NAMED: usize = 5;
 
@@ -99,7 +101,10 @@ pub(super) fn locate(message: &mut String, handles: &[String]) {
     let Some(missing) = Missing::from(message, handles) else {
         return;
     };
-    if let Some(found) = missing.here(&sessions_here(), &super::format::program()) {
+    // The other commands take any session there, so they miss none.
+    if missing.takes == Takes::OwnAgent
+        && let Some(found) = missing.here(&sessions_here(), &super::format::program())
+    {
         *message = found;
         return;
     }
@@ -107,7 +112,17 @@ pub(super) fn locate(message: &mut String, handles: &[String]) {
     if saved.is_empty() {
         return;
     }
-    let hint = missing.hint(&saved, &listed());
+    let listed = listed();
+    // An older run's whole ID is refused as an unknown agent's is, so only a
+    // listing tells that one is elsewhere.
+    let hint = if message.starts_with(NO_AGENT) {
+        match missing.found(&saved, &listed) {
+            Some(hint) => hint,
+            None => return,
+        }
+    } else {
+        missing.hint(&saved, &listed)
+    };
     message.truncate(message.trim_end_matches('.').len());
     message.push_str(&hint);
 }
@@ -162,8 +177,7 @@ impl Missing {
     pub(super) fn from(message: &str, handles: &[String]) -> Option<Self> {
         const NOT_HERE: &[(&str, Takes)] = &[
             ("No open agent or run of yours goes by ", Takes::OwnAgent),
-            // What the service says of a whole ID.
-            ("No agent has the ID ", Takes::OwnAgent),
+            (NO_AGENT, Takes::OwnAgent),
             ("No recipient matches ", Takes::Recipient),
             (
                 cagents::agent_execution::transcript::NO_SESSION,
@@ -181,12 +195,14 @@ impl Missing {
         }
         let plain = |handle: &String| handle.trim().to_ascii_lowercase();
         let handle = match handles {
+            // It gives the whole ID, whatever part of it was typed.
+            [_, ..] if message.starts_with(NO_AGENT) => rest.to_ascii_lowercase(),
             [only] => plain(only),
             many => {
                 let rest = rest.trim_start().to_ascii_lowercase();
                 many.iter()
                     .map(plain)
-                    .find(|handle| rest == *handle || rest.starts_with(&format!("{handle};")))?
+                    .find(|handle| rest.starts_with(&format!("{handle};")))?
             }
         };
         let id = |handle: &str| {
@@ -198,12 +214,9 @@ impl Missing {
     }
 
     /// What goes by it among the `listed` sessions of the computer it was
-    /// looked for on, where the command takes only the caller's own agents, and
-    /// the command of `program` that takes it. The others take any session there.
+    /// looked for on, other than the caller's own agents, and the command of
+    /// `program` that takes it.
     fn here(&self, listed: &[Member], program: &str) -> Option<String> {
-        if self.takes != Takes::OwnAgent {
-            return None;
-        }
         let handle = &self.handle;
         let starts = |id: String| handle.len() >= MIN_ID && id.starts_with(handle.as_str());
         let found: Vec<&Member> = listed
@@ -212,6 +225,7 @@ impl Missing {
                 let session = &member.session;
                 let agent = session.delegation.as_ref().map(|agent| agent.agent);
                 session.provider.is_some()
+                    && session.relation != Relation::Child
                     && (starts(session.id.to_string())
                         || starts(session.lineage.to_string())
                         || agent.is_some_and(|agent| starts(agent.to_string())))
@@ -228,12 +242,6 @@ impl Missing {
             }
         };
         let session = &member.session;
-        if let (Relation::Child, Some(agent)) = (session.relation, &session.delegation) {
-            return Some(format!(
-                "{handle} is the conversation of your agent {}; give that ID instead",
-                agent.agent
-            ));
-        }
         let is = match (session.relation, &session.delegation, session.surface) {
             (Relation::Myself, ..) => "this conversation",
             (_, Some(_), _) => "an agent you didn't start",
@@ -245,17 +253,18 @@ impl Missing {
         ))
     }
 
-    /// How to name it on one of the `saved` devices, going by the sessions
-    /// `listed` of the linked ones.
-    fn hint(&self, saved: &[String], listed: &[DeviceSessions]) -> String {
+    /// How to name it on the `saved` devices whose `listed` sessions have it.
+    fn found(&self, saved: &[String], listed: &[DeviceSessions]) -> Option<String> {
         let mut found: Vec<String> = listed
             .iter()
             .filter(|device| saved.contains(&device.device))
             .flat_map(|device| self.on(device))
             .collect();
         match found.as_slice() {
-            [] => {}
-            [only] => return format!(". It is on another computer: write `{only}` instead"),
+            [] => None,
+            [only] => Some(format!(
+                ". It is on another computer: write `{only}` instead"
+            )),
             many => {
                 let more = many.len() > NAMED;
                 found.truncate(NAMED);
@@ -263,10 +272,18 @@ impl Missing {
                 if more {
                     choices.push_str(" or another that `cagents ls --all` lists");
                 }
-                return format!(
+                Some(format!(
                     ". More than one on another computer matches it: write {choices} instead"
-                );
+                ))
             }
+        }
+    }
+
+    /// How to name it on one of the `saved` devices, going by the sessions
+    /// `listed` of the linked ones.
+    fn hint(&self, saved: &[String], listed: &[DeviceSessions]) -> String {
+        if let Some(found) = self.found(saved, listed) {
+            return found;
         }
         if let [only] = saved {
             return format!(
@@ -471,7 +488,7 @@ mod tests {
     }
 
     const NO_RECIPIENT: &str = "No recipient matches \"tests\". Use an agent name";
-    const NO_AGENT: &str =
+    const NO_OWN_AGENT: &str =
         "No open agent or run of yours goes by tests; `cagents agent list` lists them";
 
     #[test]
@@ -498,9 +515,9 @@ mod tests {
             ". More than one on another computer matches it: write `lab:7c0f0001-0000-0000-0000-000000000000` or `lab:7c0f0002-0000-0000-0000-000000000000` instead"
         );
         // An agent command takes only the caller's own there.
-        assert!(!hinted(NO_AGENT, "tests", &saved, &both).contains("`lab:tests`"));
+        assert!(!hinted(NO_OWN_AGENT, "tests", &saved, &both).contains("`lab:tests`"));
         let own = [device("lab", vec![row(1, Some("tests"), true)])];
-        assert!(hinted(NO_AGENT, "tests", &saved, &own).contains("`lab:tests`"));
+        assert!(hinted(NO_OWN_AGENT, "tests", &saved, &own).contains("`lab:tests`"));
         // Nor does any take a plain shell, or a device that isn't saved.
         let mut shell = row(0x7c0f_ba49, None, false);
         shell.row.terminal = true;
@@ -611,8 +628,8 @@ mod tests {
                 .starts_with("7c0fba49 is an agent you didn't start,")
         );
         assert_eq!(
-            here("7c0fba49", &[listed(Relation::Child, true, chat)]).unwrap(),
-            "7c0fba49 is the conversation of your agent 00000000-0000-4000-8000-000000000002; give that ID instead"
+            here("7c0fba49", &[listed(Relation::Child, true, chat)]),
+            None
         );
         let two = [
             listed(Relation::Peer, false, chat),
@@ -624,17 +641,20 @@ mod tests {
                 .contains("the IDs of 2 chats")
         );
         assert_eq!(here("99998888", &two), None);
-        // `send` and the like take any session here, so they miss none.
-        let message = "No recipient matches \"7c0fba49\". Use an agent name";
-        let missing = Missing::from(message, &["7c0fba49".into()]).unwrap();
-        assert_eq!(missing.here(&two, "cagents"), None);
+        // A whole ID may be an older run's here, so it is sent elsewhere only
+        // where a device lists it.
+        let saved = ["lab".to_owned()];
+        assert_eq!(missing(&whole).found(&saved, &[]), None);
     }
 
     #[test]
     fn a_refusal_is_read_for_the_handle_it_is_about() {
         let handles = ["lint".to_owned(), "Tests".to_owned()];
-        assert_eq!(Missing::from(NO_AGENT, &handles).unwrap().handle, "tests");
+        assert_eq!(
+            Missing::from(NO_OWN_AGENT, &handles).unwrap().handle,
+            "tests"
+        );
         assert!(Missing::from("The background service is stopping", &handles).is_none());
-        assert!(Missing::from(NO_AGENT, &["lint".into(), "test".into()]).is_none());
+        assert!(Missing::from(NO_OWN_AGENT, &["lint".into(), "test".into()]).is_none());
     }
 }
