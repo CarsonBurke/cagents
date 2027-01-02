@@ -384,13 +384,18 @@ fn a_title_left_unanswered_does_not_hold_the_switch() {
     let mut adapter = asking();
     adapter.naming.connected("2.1.354");
     adapter.naming.observe("Fix the history paging");
+    adapter.turn_start.begin();
     assert!(asks_title(&end_turn(&mut adapter)));
     choose_bypass(&mut adapter);
     let mut restart = restarted(&mut adapter);
     open(&mut restart);
     let adapter = restart.adapter.as_mut();
     adapter
-        .send_prompt("Go on".into(), vec![], PromptMode::Send)
+        .command(Command::Prompt {
+            text: "Go on".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
         .unwrap();
     adapter
         .receive(json!({"type":"stream_event",

@@ -157,8 +157,11 @@ fn a_chat_with_a_title_is_not_asked_for_another() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = directory.path().canonicalize().unwrap();
     let launch = launch_in(&cwd, &cwd.join("config"));
-    let path = crate::agent::claude_transcript(&cwd.join("config"), &cwd, SESSION).unwrap();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let key = cwd.to_str().unwrap();
+    let key = key.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let project = cwd.join("config/projects").join(key);
+    std::fs::create_dir_all(&project).unwrap();
+    let path = project.join(format!("{SESSION}.jsonl"));
     for (name, expected) in [(None, true), (Some("Login bug"), false)] {
         let mut lines = vec![json!({"type":"user","sessionId":SESSION,"cwd":cwd,
             "message":{"content":"fix the login bug"}})];
