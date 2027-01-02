@@ -21,7 +21,6 @@ use crate::workspace_model::{
 };
 mod removal;
 pub(super) use strip_move::StripMove;
-pub(super) use sync::{PaneMoveMenuContext, TabMoveMenuChoice};
 /// What became of a pane closed before its views answered, once they have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeferredCapture {

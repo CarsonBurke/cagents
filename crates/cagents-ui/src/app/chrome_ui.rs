@@ -80,6 +80,9 @@ pub(super) fn measure_tab_title(title: &str) -> f32 {
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) hovered_tab: Option<CardId>,
+    /// Which tab a menu is about. The strip is built once and kept, so its
+    /// tabs only say whose menu it is, and the header around them builds it.
+    tab_menu: crate::interaction::MenuSubject<CardId>,
     /// Where `hovered_tab` sits in the strip, so the tab that takes its
     /// place under the pointer when it closes can be hovered in its stead.
     hovered_slot: Option<usize>,
@@ -424,6 +427,8 @@ pub enum Action {
     CloseToRight(CardId),
     Clone(CardId),
     CopyPath(CardId),
+    /// Goes to a pane, then does this to it.
+    InPane(super::pane_actions::OnPane),
     /// Copies a command a notice names.
     CopyCommand(String),
     Reveal(CardId),
@@ -468,31 +473,6 @@ pub(super) enum RenameDraft {
     Named,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PaneMenuCommand {
-    Rename,
-    Clone,
-    CopyPath,
-    Reveal,
-    CloseOthers,
-    CloseToRight,
-    Close,
-    EndChat,
-    Switch,
-    Fork(chat_ui::Target),
-    ReviewChanges(chat_ui::Target),
-    MoveTo(crate::model::ChannelId),
-    MoveToChannel,
-    MoveToAnotherProject,
-    MoveBack(crate::model::ProjectId),
-    PickSlotPane,
-    OpenInChannel,
-    RemoveFromWorkspace,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PaneMenu(CardId, PaneMenuCommand);
-
 /// Where a chat is listed beside others.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum ChatPlace {
@@ -508,88 +488,6 @@ fn untitled_card_title(kind: &CardKind) -> &'static str {
         CardKind::Chat(session) => session.launch.provider.chat_title(),
         CardKind::Terminal(_) => "",
         kind => super::card_kind_labels(Some(kind)).type_label,
-    }
-}
-
-/// The shortcuts a tab's menu names: those that act on the pane, which only
-/// the focused one, `focused`, has, and that the pane leaves to the
-/// application, as a terminal doesn't leave the keys shells use.
-///
-/// In the workspace, the close shortcut takes the pane's slot away.
-fn pane_menu_bindings(
-    id: CardId,
-    focused: Option<workspace_widget::FocusedPane>,
-    workspace_slot: bool,
-    shortcuts: &crate::settings::KeyboardShortcuts,
-) -> HashMap<widget::menu::KeyBind, PaneMenu> {
-    use workspace_widget::GlobalShortcut;
-    let Some(focused) = focused else {
-        return HashMap::new();
-    };
-    let close = if workspace_slot {
-        PaneMenuCommand::RemoveFromWorkspace
-    } else {
-        PaneMenuCommand::Close
-    };
-    let keys = [
-        (GlobalShortcut::RenamePane, PaneMenuCommand::Rename),
-        (GlobalShortcut::ClonePane, PaneMenuCommand::Clone),
-        (GlobalShortcut::CloseFocusedCard, close),
-    ]
-    .map(|(action, command)| {
-        (
-            workspace_widget::shortcut_keys_in(action, shortcuts, focused),
-            command,
-        )
-    });
-    crate::interaction::menu_shortcuts(
-        keys.iter()
-            .map(|(chords, command)| (&**chords, PaneMenu(id, *command))),
-    )
-}
-
-impl widget::menu::Action for PaneMenu {
-    type Message = Message;
-    fn message(&self) -> Message {
-        let id = self.0;
-        Message::ChromeUi(match self.1 {
-            PaneMenuCommand::Rename => Action::Rename(id),
-            PaneMenuCommand::Clone => Action::Clone(id),
-            PaneMenuCommand::CopyPath => Action::CopyPath(id),
-            PaneMenuCommand::Reveal => Action::Reveal(id),
-            PaneMenuCommand::CloseOthers => Action::CloseOthers(id),
-            PaneMenuCommand::CloseToRight => Action::CloseToRight(id),
-            PaneMenuCommand::Close => return Message::CloseCard(id),
-            PaneMenuCommand::EndChat => return Message::EndCard(id),
-            PaneMenuCommand::PickSlotPane => {
-                return Message::Slots(slots::Action::Pick(slots::Pick::Replace(id)));
-            }
-            PaneMenuCommand::OpenInChannel => {
-                return Message::Slots(slots::Action::OpenInChannel(id));
-            }
-            PaneMenuCommand::RemoveFromWorkspace => {
-                return Message::Slots(slots::Action::Remove(id));
-            }
-            PaneMenuCommand::Switch => return Message::ChatUi(chat_ui::Action::Switch(id)),
-            PaneMenuCommand::Fork(target) => {
-                return Message::ChatUi(chat_ui::Action::BranchPicker(target, true));
-            }
-            PaneMenuCommand::ReviewChanges(target) => {
-                return Message::ChatUi(chat_ui::Action::ChangesPicker(target, true));
-            }
-            PaneMenuCommand::MoveTo(channel) => {
-                return Message::MovePaneToChannel { card: id, channel };
-            }
-            PaneMenuCommand::MoveToChannel => {
-                return Message::Palette(palette_ui::Action::MovePane(id));
-            }
-            PaneMenuCommand::MoveToAnotherProject => {
-                return Message::Palette(palette_ui::Action::MovePaneElsewhere(id));
-            }
-            PaneMenuCommand::MoveBack(project) => {
-                return Message::MovePaneBack { card: id, project };
-            }
-        })
     }
 }
 
@@ -803,6 +701,7 @@ struct TabStripProps {
     reorder_enabled: bool,
     modal_open: bool,
     new_tab_tip: crate::interaction::RichTip<'static>,
+    menu: crate::interaction::MenuSubject<CardId>,
     tabs: Vec<TabProps>,
 }
 
@@ -839,22 +738,6 @@ struct TabSwitchProps {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct TabMenuProps {
-    page: bool,
-    /// Only the focused tab binds menu shortcuts (`Rename`, `Clone`, `Close`),
-    /// avoiding cloning the full `KeyboardShortcuts` struct per tab per frame.
-    menu_shortcuts: Option<[Vec<String>; 3]>,
-    switch_label: Option<&'static str>,
-    fork_target: Option<chat_ui::Target>,
-    changes_target: Option<chat_ui::Target>,
-    move_back: Option<(crate::model::ProjectId, String)>,
-    move_destinations: std::rc::Rc<super::shared_views::TabMoveMenuChoice>,
-    is_workspace_slot: bool,
-    slot_home_label: Option<&'static str>,
-    holds_agent: bool,
-}
-
-#[derive(Clone, PartialEq, Eq)]
 struct TabProps {
     id: CardId,
     focused: bool,
@@ -878,7 +761,6 @@ struct TabProps {
     close_shortcut: Option<String>,
     close_enabled: bool,
     is_workspace_slot: bool,
-    menu: TabMenuProps,
 }
 
 #[derive(Clone, PartialEq)]
@@ -923,175 +805,11 @@ struct WorkflowHeaderProps {
     update_control: Option<super::update_ui::UpdateButtonProps>,
 }
 
-fn build_pane_menu_bindings(
-    id: CardId,
-    workspace_slot: bool,
-    shortcuts: Option<&[Vec<String>; 3]>,
-) -> HashMap<widget::menu::KeyBind, PaneMenu> {
-    let Some([rename, clone, close_keys]) = shortcuts else {
-        return HashMap::new();
-    };
-    let close = if workspace_slot {
-        PaneMenuCommand::RemoveFromWorkspace
-    } else {
-        PaneMenuCommand::Close
-    };
-    crate::interaction::menu_shortcuts([
-        (rename.as_slice(), PaneMenu(id, PaneMenuCommand::Rename)),
-        (clone.as_slice(), PaneMenu(id, PaneMenuCommand::Clone)),
-        (close_keys.as_slice(), PaneMenu(id, close)),
-    ])
-}
-
-fn build_pane_menu_entries(
-    id: CardId,
-    menu: &TabMenuProps,
-) -> Vec<widget::menu::Item<PaneMenu, String>> {
-    use super::shared_views::TabMoveMenuChoice;
-    let mut entries: Vec<widget::menu::Item<PaneMenu, String>> = vec![widget::menu::Item::Button(
-        "Rename".into(),
-        Some(Icon::Rename.handle()),
-        PaneMenu(id, PaneMenuCommand::Rename),
-    )];
-    if !menu.page {
-        entries.extend([
-            widget::menu::Item::Button(
-                "Clone pane".into(),
-                Some(Icon::Copy.handle()),
-                PaneMenu(id, PaneMenuCommand::Clone),
-            ),
-            widget::menu::Item::Divider,
-            widget::menu::Item::Button(
-                "Copy path".into(),
-                Some(Icon::CopyPath.handle()),
-                PaneMenu(id, PaneMenuCommand::CopyPath),
-            ),
-            widget::menu::Item::Button(
-                "Reveal in Projects".into(),
-                Some(Icon::OpenFolder.handle()),
-                PaneMenu(id, PaneMenuCommand::Reveal),
-            ),
-        ]);
-    }
-    if let Some(label) = menu.switch_label {
-        entries.push(widget::menu::Item::Button(
-            label.into(),
-            None,
-            PaneMenu(id, PaneMenuCommand::Switch),
-        ));
-    }
-    if let Some(target) = menu.fork_target {
-        entries.push(widget::menu::Item::Button(
-            "Fork chat".into(),
-            None,
-            PaneMenu(id, PaneMenuCommand::Fork(target)),
-        ));
-    }
-    if let Some(target) = menu.changes_target {
-        entries.push(widget::menu::Item::Button(
-            "Review file changes".into(),
-            None,
-            PaneMenu(id, PaneMenuCommand::ReviewChanges(target)),
-        ));
-    }
-    let has_destinations = !matches!(*menu.move_destinations, TabMoveMenuChoice::None);
-    if has_destinations || menu.move_back.is_some() {
-        entries.push(widget::menu::Item::Divider);
-    }
-    if let Some((project, name)) = &menu.move_back {
-        entries.push(widget::menu::Item::Button(
-            format!("Move back to {name}"),
-            None,
-            PaneMenu(id, PaneMenuCommand::MoveBack(*project)),
-        ));
-    }
-    match &*menu.move_destinations {
-        TabMoveMenuChoice::None => {}
-        TabMoveMenuChoice::Direct { here, elsewhere } => {
-            for (channel_id, label) in here {
-                entries.push(widget::menu::Item::Button(
-                    format!("Move to {label}"),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::MoveTo(*channel_id)),
-                ));
-            }
-            if *elsewhere {
-                entries.push(widget::menu::Item::Button(
-                    "Move to another project's channel".into(),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::MoveToAnotherProject),
-                ));
-            }
-        }
-        TabMoveMenuChoice::Picker => {
-            entries.push(widget::menu::Item::Button(
-                "Move to channel".into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::MoveToChannel),
-            ));
-        }
-    }
-    entries.push(widget::menu::Item::Divider);
-    if menu.is_workspace_slot {
-        entries.push(widget::menu::Item::Button(
-            "Choose another pane".into(),
-            Some(Icon::Repeat.handle()),
-            PaneMenu(id, PaneMenuCommand::PickSlotPane),
-        ));
-        if let Some(label) = menu.slot_home_label {
-            entries.push(widget::menu::Item::Button(
-                label.into(),
-                Some(Icon::Open.handle()),
-                PaneMenu(id, PaneMenuCommand::OpenInChannel),
-            ));
-        }
-        entries.push(widget::menu::Item::Button(
-            "Remove from workspace".into(),
-            Some(Icon::Minus.handle()),
-            PaneMenu(id, PaneMenuCommand::RemoveFromWorkspace),
-        ));
-        entries.push(widget::menu::Item::Button(
-            "Close pane".into(),
-            Some(Icon::Close.handle()),
-            PaneMenu(id, PaneMenuCommand::Close),
-        ));
-        if menu.holds_agent {
-            entries.push(widget::menu::Item::Button(
-                "End chat".into(),
-                Some(Icon::Stop.handle()),
-                PaneMenu(id, PaneMenuCommand::EndChat),
-            ));
-        }
-        return entries;
-    }
-    entries.extend([
-        widget::menu::Item::Button(
-            "Close other panes".into(),
-            Some(Icon::Close.handle()),
-            PaneMenu(id, PaneMenuCommand::CloseOthers),
-        ),
-        widget::menu::Item::Button(
-            "Close panes to the right".into(),
-            Some(Icon::Close.handle()),
-            PaneMenu(id, PaneMenuCommand::CloseToRight),
-        ),
-        widget::menu::Item::Button(
-            "Close pane".into(),
-            Some(Icon::Close.handle()),
-            PaneMenu(id, PaneMenuCommand::Close),
-        ),
-    ]);
-    if menu.holds_agent {
-        entries.push(widget::menu::Item::Button(
-            "End chat".into(),
-            Some(Icon::Stop.handle()),
-            PaneMenu(id, PaneMenuCommand::EndChat),
-        ));
-    }
-    entries
-}
-
-fn build_retained_tab(tab: &TabProps, width: f32) -> Element<'static, Message> {
+fn build_retained_tab(
+    tab: &TabProps,
+    width: f32,
+    menu: &crate::interaction::MenuSubject<CardId>,
+) -> Element<'static, Message> {
     let id = tab.id;
     let focused = tab.focused;
     let compact = width < design::TAB_MIN_WIDTH;
@@ -1271,13 +989,7 @@ fn build_retained_tab(tab: &TabProps, width: f32) -> Element<'static, Message> {
     let tab_el = iced::widget::mouse_area(tab_el)
         .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
         .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));
-    let menu = tab.menu.clone();
-    crate::interaction::context_menu_lazy(tab_el, move || {
-        widget::menu::items(
-            &build_pane_menu_bindings(id, menu.is_workspace_slot, menu.menu_shortcuts.as_ref()),
-            build_pane_menu_entries(id, &menu),
-        )
-    })
+    crate::interaction::names_menu(tab_el, menu.clone(), id)
 }
 
 fn build_retained_tab_strip(props: &TabStripProps, strip: f32) -> Element<'static, Message> {
@@ -1289,7 +1001,7 @@ fn build_retained_tab_strip(props: &TabStripProps, strip: f32) -> Element<'stati
     let tabs = props
         .tabs
         .iter()
-        .map(|tab| build_retained_tab(tab, tab_width))
+        .map(|tab| build_retained_tab(tab, tab_width, &props.menu))
         .collect();
     let generation = props.workspace_view_generation;
     let new_tab = closed_chrome_popover(
@@ -2254,6 +1966,14 @@ impl Cagents {
                 } else {
                     focus
                 }
+            }
+            Action::InPane(wanted) => {
+                let focus = self.dispatch(Message::FocusCard(wanted.card));
+                if self.workspace.focused() != Some(wanted.card) {
+                    return focus;
+                }
+                let does = widget::menu::Action::message(&wanted);
+                Task::batch([focus, self.dispatch(does)])
             }
             Action::CopyPath(id) => self.pane_path(id).map_or_else(Task::none, |path| {
                 chat_ui::copy_saying(path.display().to_string(), "Copied path")
@@ -3587,11 +3307,19 @@ impl Cagents {
         &'a self,
         content: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let header = self.workspace_chrome_header();
+        let header = self.with_tab_menus(self.workspace_chrome_header());
         widget::column::with_children(vec![header, content])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+
+    /// `header`, with the menu of the tab in it that a right click or the Menu
+    /// key is on.
+    fn with_tab_menus<'a>(&'a self, header: Element<'a, Message>) -> Element<'a, Message> {
+        crate::interaction::context_menu_of(header, self.chrome_ui.tab_menu.clone(), |card| {
+            self.pane_menu(card, pane_actions::MenuFrom::Tab)
+        })
     }
 
     fn workspace_chrome_header(&self) -> Element<'_, Message> {
@@ -3672,71 +3400,7 @@ impl Cagents {
         }
     }
 
-    fn tab_menu_props<'a>(
-        &'a self,
-        id: CardId,
-        focused: bool,
-        move_menu: &mut super::shared_views::PaneMoveMenuContext<'a>,
-    ) -> TabMenuProps {
-        use workspace_widget::GlobalShortcut;
-        let page = self
-            .card_state(id)
-            .is_some_and(|card| card.kind.is_utility());
-        let switch_label = (self.chat_switch_available(id) && self.chat_switch_ready(id))
-            .then(|| self.chat_switch_label(id));
-        let move_destinations = move_menu.for_card(self, id);
-        let move_back = self.pane_move_back_project(id).and_then(|project| {
-            self.sidebar_model
-                .project(project)
-                .map(|listed| (project, listed.name.clone()))
-        });
-        let menu_shortcuts = focused.then(|| {
-            let focused_pane = self.focused_pane();
-            let shortcuts = &self.settings.keyboard_shortcuts;
-            [
-                workspace_widget::shortcut_keys_in(
-                    GlobalShortcut::RenamePane,
-                    shortcuts,
-                    focused_pane,
-                )
-                .into_owned(),
-                workspace_widget::shortcut_keys_in(
-                    GlobalShortcut::ClonePane,
-                    shortcuts,
-                    focused_pane,
-                )
-                .into_owned(),
-                workspace_widget::shortcut_keys_in(
-                    GlobalShortcut::CloseFocusedCard,
-                    shortcuts,
-                    focused_pane,
-                )
-                .into_owned(),
-            ]
-        });
-        let is_workspace_slot = self.is_workspace_slot(id);
-        TabMenuProps {
-            page,
-            menu_shortcuts,
-            switch_label,
-            fork_target: self.chat_fork_target(id),
-            changes_target: self.chat_changes_target(id),
-            move_back,
-            move_destinations,
-            is_workspace_slot,
-            slot_home_label: is_workspace_slot
-                .then(|| self.slot_home_label(id))
-                .flatten(),
-            holds_agent: self.holds_agent(id),
-        }
-    }
-
-    fn tab_props<'a>(
-        &'a self,
-        id: CardId,
-        focused: bool,
-        move_menu: &mut super::shared_views::PaneMoveMenuContext<'a>,
-    ) -> TabProps {
+    fn tab_props(&self, id: CardId, focused: bool) -> TabProps {
         let card = self.card_state(id);
         let labels = self.card_labels(card.map(|card| &card.kind));
         let chrome = self.card_chrome.get(&id);
@@ -3871,7 +3535,6 @@ impl Cagents {
             close_shortcut,
             close_enabled: self.close_control_enabled(id),
             is_workspace_slot,
-            menu: self.tab_menu_props(id, focused, move_menu),
         }
     }
 
@@ -3902,11 +3565,10 @@ impl Cagents {
             }),
         );
         let focused_card = self.workspace.focused();
-        let mut move_menu = self.pane_move_menu_context();
         let tabs = self
             .workspace
             .shown()
-            .map(|id| self.tab_props(id, focused_card == Some(id), &mut move_menu))
+            .map(|id| self.tab_props(id, focused_card == Some(id)))
             .collect();
         let tabs_props = std::rc::Rc::new(TabStripProps {
             tabs_held: self.chrome_ui.tabs_hold.is_held(),
@@ -3916,6 +3578,7 @@ impl Cagents {
             reorder_enabled: !self.workspace_inputs_blocked(),
             modal_open: self.modal_is_open(),
             new_tab_tip,
+            menu: self.chrome_ui.tab_menu.clone(),
             tabs,
         });
 
@@ -5108,17 +4771,7 @@ impl Cagents {
         let tab = iced::widget::mouse_area(tab)
             .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
             .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));
-        crate::interaction::context_menu_lazy(tab, move || {
-            widget::menu::items(
-                &pane_menu_bindings(
-                    id,
-                    focused.then(|| self.focused_pane()),
-                    self.is_workspace_slot(id),
-                    &self.settings.keyboard_shortcuts,
-                ),
-                self.pane_menu_entries(id),
-            )
-        })
+        crate::interaction::names_menu(tab, self.chrome_ui.tab_menu.clone(), id)
     }
 
     /// What Copy path copies for pane `id`: the file it shows, or else the
@@ -5137,169 +4790,6 @@ impl Cagents {
                 .and_then(super::worktree_ui::card_directory)
                 .map(Path::to_path_buf),
         }
-    }
-
-    /// The tab menu of pane `id`.
-    fn pane_menu_entries(&self, id: CardId) -> Vec<widget::menu::Item<PaneMenu, String>> {
-        // An application page, such as Settings, is one per window and
-        // belongs to no folder, so it has no copy to make and no path.
-        let page = self
-            .card_state(id)
-            .is_some_and(|card| card.kind.is_utility());
-        let mut entries: Vec<widget::menu::Item<PaneMenu, String>> =
-            vec![widget::menu::Item::Button(
-                "Rename".into(),
-                Some(Icon::Rename.handle()),
-                PaneMenu(id, PaneMenuCommand::Rename),
-            )];
-        if !page {
-            entries.extend([
-                widget::menu::Item::Button(
-                    "Clone pane".into(),
-                    Some(Icon::Copy.handle()),
-                    PaneMenu(id, PaneMenuCommand::Clone),
-                ),
-                widget::menu::Item::Divider,
-                widget::menu::Item::Button(
-                    "Copy path".into(),
-                    Some(Icon::CopyPath.handle()),
-                    PaneMenu(id, PaneMenuCommand::CopyPath),
-                ),
-                widget::menu::Item::Button(
-                    "Reveal in Projects".into(),
-                    Some(Icon::OpenFolder.handle()),
-                    PaneMenu(id, PaneMenuCommand::Reveal),
-                ),
-            ]);
-        }
-        if self.chat_switch_available(id) && self.chat_switch_ready(id) {
-            entries.push(widget::menu::Item::Button(
-                self.chat_switch_label(id).into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::Switch),
-            ));
-        }
-        if let Some(target) = self.chat_fork_target(id) {
-            entries.push(widget::menu::Item::Button(
-                "Fork chat".into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::Fork(target)),
-            ));
-        }
-        if let Some(target) = self.chat_changes_target(id) {
-            entries.push(widget::menu::Item::Button(
-                "Review file changes".into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::ReviewChanges(target)),
-            ));
-        }
-        // The project the pane is shown in keeps its channels at hand; other
-        // projects' channels are one picker away rather than lengthening the
-        // menu with every project's.
-        let destinations = self.pane_move_labeled_destinations(id, false);
-        // A pane shown away from the project it works in can always go back,
-        // even when that project has no channel left to take it.
-        let back = self.pane_move_back_project(id).and_then(|project| {
-            self.sidebar_model
-                .project(project)
-                .map(|listed| (project, listed.name.clone()))
-        });
-        if !destinations.is_empty() || back.is_some() {
-            entries.push(widget::menu::Item::Divider);
-        }
-        if let Some((project, name)) = back {
-            entries.push(widget::menu::Item::Button(
-                format!("Move back to {name}"),
-                None,
-                PaneMenu(id, PaneMenuCommand::MoveBack(project)),
-            ));
-        }
-        let shown_in = self.pane_move_shown_in(id);
-        let (here, elsewhere): (Vec<_>, Vec<_>) = destinations
-            .into_iter()
-            .partition(|(channel, _)| Some(channel.repository.as_path()) == shown_in);
-        if here.len() <= 5 {
-            entries.extend(here.into_iter().map(|(channel, label)| {
-                widget::menu::Item::Button(
-                    format!("Move to {label}"),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::MoveTo(channel.id)),
-                )
-            }));
-            if !elsewhere.is_empty() {
-                entries.push(widget::menu::Item::Button(
-                    "Move to another project's channel".into(),
-                    None,
-                    PaneMenu(id, PaneMenuCommand::MoveToAnotherProject),
-                ));
-            }
-        } else {
-            entries.push(widget::menu::Item::Button(
-                "Move to channel".into(),
-                None,
-                PaneMenu(id, PaneMenuCommand::MoveToChannel),
-            ));
-        }
-        entries.push(widget::menu::Item::Divider);
-        // In the workspace, the other panes belong to other places: closing
-        // them all from here would end sessions this pane has nothing to do
-        // with.
-        if self.is_workspace_slot(id) {
-            entries.push(widget::menu::Item::Button(
-                "Choose another pane".into(),
-                Some(Icon::Repeat.handle()),
-                PaneMenu(id, PaneMenuCommand::PickSlotPane),
-            ));
-            if let Some(label) = self.slot_home_label(id) {
-                entries.push(widget::menu::Item::Button(
-                    label.into(),
-                    Some(Icon::Open.handle()),
-                    PaneMenu(id, PaneMenuCommand::OpenInChannel),
-                ));
-            }
-            entries.push(widget::menu::Item::Button(
-                "Remove from workspace".into(),
-                Some(Icon::Minus.handle()),
-                PaneMenu(id, PaneMenuCommand::RemoveFromWorkspace),
-            ));
-            entries.push(widget::menu::Item::Button(
-                "Close pane".into(),
-                Some(Icon::Close.handle()),
-                PaneMenu(id, PaneMenuCommand::Close),
-            ));
-            entries.extend(self.end_chat_entry(id));
-            return entries;
-        }
-        entries.extend([
-            widget::menu::Item::Button(
-                "Close other panes".into(),
-                Some(Icon::Close.handle()),
-                PaneMenu(id, PaneMenuCommand::CloseOthers),
-            ),
-            widget::menu::Item::Button(
-                "Close panes to the right".into(),
-                Some(Icon::Close.handle()),
-                PaneMenu(id, PaneMenuCommand::CloseToRight),
-            ),
-            widget::menu::Item::Button(
-                "Close pane".into(),
-                Some(Icon::Close.handle()),
-                PaneMenu(id, PaneMenuCommand::Close),
-            ),
-        ]);
-        entries.extend(self.end_chat_entry(id));
-        entries
-    }
-
-    /// End chat, below the closes, which leave a chat at work running.
-    fn end_chat_entry(&self, id: CardId) -> Option<widget::menu::Item<PaneMenu, String>> {
-        self.holds_agent(id).then(|| {
-            widget::menu::Item::Button(
-                "End chat".into(),
-                Some(Icon::Stop.handle()),
-                PaneMenu(id, PaneMenuCommand::EndChat),
-            )
-        })
     }
 
     /// The navigation row the context rail speaks for: the active worktree's

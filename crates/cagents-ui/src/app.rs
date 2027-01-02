@@ -203,6 +203,7 @@ mod opening;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
+mod pane_actions;
 #[cfg(test)]
 mod pane_divider_tests;
 mod pane_follow;
@@ -2460,6 +2461,10 @@ impl Application for Cagents {
             },
         )
         .map(Message::Sidebar);
+        let sidebar =
+            crate::interaction::context_menu_of(sidebar, self.sidebar_state.pane_menu(), |card| {
+                self.pane_menu(card, pane_actions::MenuFrom::Sidebar)
+            });
         drop(sidebar_part);
         let sidebar = crate::input_trace::sidebar(crate::ui_trace::region("sidebar", sidebar));
         let workspace_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "workspace");

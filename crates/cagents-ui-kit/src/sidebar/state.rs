@@ -1508,6 +1508,12 @@ impl SidebarState {
         self.nav.channel_offers(channel).closed_tabs
     }
 
+    /// The pane whose row a right click or the Menu key was on. Its menu is its
+    /// tab's, which the application builds, so the list only says whose.
+    pub fn pane_menu(&self) -> crate::interaction::MenuSubject<CardId> {
+        self.nav.pane_menu.clone()
+    }
+
     /// Whether `row` can be opened in a new slot now: a channel or pane,
     /// each of which names the pane the slot would show, while the
     /// workspace shows.

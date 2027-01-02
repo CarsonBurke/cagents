@@ -148,6 +148,11 @@ impl Cagents {
             .then_some(away.card)
     }
 
+    /// Whether `card` has no tab and goes on, so that only ending it closes it.
+    pub(super) fn only_ending_closes(&self, card: CardId) -> bool {
+        self.is_put_away(card) && self.keeps_going(card)
+    }
+
     /// Whether `card` runs an agent, natively or in a terminal, which End chat
     /// ends.
     pub(super) fn holds_agent(&self, card: CardId) -> bool {

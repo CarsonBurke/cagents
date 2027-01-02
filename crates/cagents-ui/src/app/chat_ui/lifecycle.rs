@@ -3118,6 +3118,28 @@ impl Cagents {
             })
     }
 
+    /// The chat of `card` if it can be forked, or why it can't be yet; `None`
+    /// for one that can't be at all.
+    pub(in crate::app) fn chat_fork(&self, card: CardId) -> Option<Result<Target, &'static str>> {
+        if let Some(target) = self.chat_fork_target(card) {
+            return Some(Ok(target));
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let snapshot = &runtime.snapshot;
+        if !snapshot.capabilities.branch || snapshot.exited || snapshot.read_only_reason.is_some() {
+            return None;
+        }
+        Some(Err(
+            if runtime.turn_under_way() || !runtime.commands.is_idle() {
+                "Wait for the chat to finish its turn."
+            } else {
+                "Wait for the chat to connect."
+            },
+        ))
+    }
+
     pub(in crate::app) fn chat_fork_target(&self, card: CardId) -> Option<Target> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
@@ -3173,14 +3195,6 @@ impl Cagents {
             _ => "Switch to chat",
         }
     }
-    /// Whether the card's switch control can act now rather than only be seen.
-    ///
-    /// A start, a return, or a close in flight owns the card until it answers,
-    /// and a switch pressed meanwhile used to vanish without a word.
-    pub(in crate::app) fn chat_switch_ready(&self, card: CardId) -> bool {
-        self.chat_switch_blocker(card).is_none()
-    }
-
     pub(in crate::app) fn workspace_holds_chat_start(&self, card: CardId) -> bool {
         self.workspace_write_held() || self.chat_has_reopening_attachment(card)
     }

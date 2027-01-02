@@ -162,9 +162,9 @@ What the project forbids still holds where the agent has a way to be told, and c
   showing **Files** to pick one from. **New editor** is also in
   the command palette, and on a worktree with nothing open.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
-  terminals launch a separate process, chats start a separate
-  chat, and browser and repository panes open at the same location.
-  Clones never share the original process or chat.
+  terminals launch a separate process, and browser and repository panes open at
+  the same location. On a chat it is **New chat like this one**: an empty chat
+  with the same agent in the same folder. **Fork chat** copies what was said.
 - A pull request pane's tab says where it is: the pull request or issue you are
   reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
