@@ -7560,46 +7560,41 @@ fn pull_request_recovery_survives_cancelling_an_unrelated_worktree_dialog() {
 #[test]
 fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out_of_its_border() {
     use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use cosmic::iced::advanced::{
+        Layout, layout, mouse,
+        widget::{Id, Operation, Tree},
+    };
     use iced_accessibility::accesskit::Role;
 
-    fn rules(node: &layout::Node, origin: iced::Point, out: &mut Vec<iced::Rectangle>) {
-        let bounds = node.bounds() + iced::Vector::new(origin.x, origin.y);
-        if node.children().is_empty() && bounds.height == design::BORDER_WIDTH {
+    fn rules(layout: Layout<'_>, out: &mut Vec<iced::Rectangle>) {
+        let bounds = layout.bounds();
+        if layout.children().next().is_none() && bounds.height == design::BORDER_WIDTH {
             out.push(bounds);
         }
-        for child in node.children() {
-            rules(child, bounds.position(), out);
+        for child in layout.children() {
+            rules(child, out);
         }
     }
 
+    /// The [`rules`] inside retained subtrees, such as the header's and the
+    /// status bar's, which the window's layout has only the bounds of.
     #[derive(Default)]
     struct KeptRules(Vec<iced::Rectangle>);
 
-    impl cosmic::iced::advanced::widget::Operation for KeptRules {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
-        ) {
+    impl Operation for KeptRules {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
             operate(self);
         }
 
         fn custom(
             &mut self,
-            _: Option<&cosmic::iced::widget::Id>,
+            _: Option<&Id>,
             bounds: iced::Rectangle,
             state: &mut dyn std::any::Any,
         ) {
-            if let Some(request) =
-                state.downcast_mut::<cagents_ui_kit::retained_subtree::KeptLayoutRequest>()
-            {
-                request.0 = true;
-            } else if let Some(cagents_ui_kit::retained_subtree::KeptLayout(kept)) =
-                state.downcast_ref()
-            {
-                let origin =
-                    iced::Point::new(bounds.x - kept.bounds().x, bounds.y - kept.bounds().y);
-                rules(kept, origin, &mut self.0);
+            if let Some(cagents_ui_kit::retained_subtree::KeptLayout(node)) = state.downcast_ref() {
+                let offset = bounds.position() - node.bounds().position();
+                rules(Layout::with_offset(offset, node), &mut self.0);
             }
         }
     }
@@ -7637,13 +7632,12 @@ fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
         );
-        let mut found = Vec::new();
-        rules(&node, iced::Point::ORIGIN, &mut found);
-        let mut kept_rules = KeptRules::default();
+        let mut kept = KeptRules::default();
         element
             .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut kept_rules);
-        found.extend(kept_rules.0);
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut kept);
+        let mut found = kept.0;
+        rules(Layout::new(&node), &mut found);
         // Every rule that runs toward the edge reaches it, rather than
         // stopping where the resize border begins: the header rule of the
         // rightmost surface and the status bar rule, at least.

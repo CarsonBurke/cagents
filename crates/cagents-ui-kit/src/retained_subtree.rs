@@ -155,13 +155,9 @@ pub(crate) fn content_layout(tree: &Tree) -> &layout::Node {
     (holder.layout_node)(holder.inner.as_ref()).expect("retained subtree has been laid out")
 }
 
-/// Passed to `Operation::custom` by `RetainedSubtree::operate` so downstream
-/// operations can opt in to receiving a cloned [`KeptLayout`] without paying a
-/// layout clone during normal operations.
-pub struct KeptLayoutRequest(pub bool);
-
 /// What a retained subtree hands a test's operation: the layout it keeps,
 /// which begins where the bounds passed with it do.
+#[cfg(any(test, feature = "test-support"))]
 pub struct KeptLayout(pub layout::Node);
 
 /// A widget that retains an owned `Element<'static, Message>` and its
@@ -676,16 +672,8 @@ where
             return;
         };
         let child = &mut children[0];
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         operation.custom(None, layout.bounds(), &mut KeptLayout(kept.node.clone()));
-        #[cfg(not(test))]
-        {
-            let mut request = KeptLayoutRequest(false);
-            operation.custom(None, layout.bounds(), &mut request);
-            if request.0 {
-                operation.custom(None, layout.bounds(), &mut KeptLayout(kept.node.clone()));
-            }
-        }
         let placed = kept.place(layout);
         let widget: &mut dyn Widget<Message, Theme, Renderer> = match &mut self.source {
             Source::Live(element) => element.as_widget_mut(),
