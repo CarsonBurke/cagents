@@ -28,7 +28,7 @@ pub(super) fn guidance(availability: &GitHubAvailability) -> String {
 pub(super) fn guidance_elsewhere(availability: &GitHubAvailability) -> String {
     let mut said = guidance(availability);
     if availability.needs_setup() {
-        said.push_str(" Its project’s menu can set it up.");
+        said.push_str(" The project's menu in the sidebar can set it up.");
     }
     said
 }
