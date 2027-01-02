@@ -1,7 +1,8 @@
 # What cagents goes without for each provider, because that lacks it or because
-# nobody has used it yet, and the version somebody last checked that with. `mise run check:providers` says what
-# the installed versions offer that isn't in the lists beside this file. See
-# "What a provider supplies" in docs/development.md.
+# nobody has used it yet, and the version somebody last checked that with.
+# `mise run check:providers` says what the installed versions offer that isn't
+# in the lists beside this file. See "What a provider supplies" in
+# docs/development.md.
 
 [claude]
 program = "claude"
