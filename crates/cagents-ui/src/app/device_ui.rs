@@ -1063,9 +1063,7 @@ impl Cagents {
                 }
                 // It can't be read, so it has the checkouts last known, and
                 // a message for one of them isn't another project's.
-                if project.worktrees.is_empty() {
-                    checkouts.push(worktree_ui::project_main_checkout(project));
-                }
+                checkouts.push(worktree_ui::project_main_checkout(project));
             }
             checkouts.extend(project.worktrees.iter().map(|row| row.path.clone()));
         }
