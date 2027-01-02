@@ -145,9 +145,10 @@ impl Claude {
     fn bypass_ahead(&self) -> bool {
         if self.bypass_awaited {
             // Whatever takes the conversation on meanwhile gives it this mode,
-            // which it mustn't have while a rule Claude may have taken is
-            // unknown; see [`Self::withdraw_unconfirmed`].
-            return self.unconfirmed_permissions.is_empty();
+            // which it mustn't have without a rule Claude may have taken or is
+            // still to answer for; see [`Self::withdraw_unconfirmed`].
+            return self.unconfirmed_permissions.is_empty()
+                && !self.controls.values().any(changes_permissions);
         }
         let mut asked = self
             .restore_settings

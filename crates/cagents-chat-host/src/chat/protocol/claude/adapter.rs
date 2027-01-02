@@ -1055,6 +1055,7 @@ impl Adapter for Claude {
                         // The change gets its own time, not what is left of
                         // the read's.
                         self.permissions_asked = Some(Instant::now());
+                        self.publish_next_mode(&mut step);
                         Ok(step)
                     }
                     Some(_) if asking => Err(
@@ -1074,6 +1075,7 @@ impl Adapter for Claude {
                         };
                         let asked = self.ask_permissions(request)?;
                         step.writes.extend(asked.writes);
+                        self.publish_next_mode(&mut step);
                         Ok(step)
                     }
                 }

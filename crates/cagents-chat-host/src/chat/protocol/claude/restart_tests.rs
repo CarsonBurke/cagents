@@ -691,6 +691,35 @@ fn the_mode_is_not_told_while_a_rule_is_unconfirmed() {
         ]}),
     );
     assert_eq!(next_modes(&read), [Some(BYPASS)]);
+
+    // Nor while Claude has yet to answer for one changed since.
+    for read_first in [false, true] {
+        let mut adapter = asking();
+        adapter.permissions = Some(reported_settings());
+        choose_bypass(&mut adapter);
+        let change = if read_first {
+            // The change waits for a read that was asked for before.
+            let read = adapter.command(Command::RefreshPermissions).unwrap();
+            assert!(next_modes(&read).is_empty(), "a read changes nothing");
+            assert_eq!(next_modes(&adapter.command(deny_rule()).unwrap()), [None]);
+            let none = json!({"effective":{},"sources":[]});
+            answer(&mut adapter, &read.writes[0], none)
+        } else {
+            let change = adapter.command(deny_rule()).unwrap();
+            assert_eq!(next_modes(&change), [None]);
+            change
+        };
+        let taken = answer(&mut adapter, &change.writes[0], json!({}));
+        assert!(next_modes(&taken).is_empty(), "it is read back first");
+        let read = answer(
+            &mut adapter,
+            &taken.writes[0],
+            json!({"effective":{},"sources":[
+                {"source":"flagSettings","settings":{"permissions":{"deny":["Read(.env)"]}}}
+            ]}),
+        );
+        assert_eq!(next_modes(&read), [Some(BYPASS)]);
+    }
 }
 
 /// The bypass a new process is still to be asked for must not go out after a
