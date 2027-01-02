@@ -326,15 +326,169 @@ impl Cagents {
                     .pending_close()
                     .is_none_or(|close| close.unmounting != pane.id));
         if !nothing_lost && shown {
+            let pane = self.notice_pane_subject(change.pane_id());
             self.notices.record(TransientNotice::warning(
                 Raised::Background,
-                if retried_layout {
-                    PANE_CHANGED_ELSEWHERE_KEPT_LAYOUT
-                } else {
-                    PANE_CHANGED_ELSEWHERE
-                },
+                pane_changed_elsewhere(&pane, retried_layout),
             ));
         }
+    }
+
+    /// Makes the name, width or place `operation` gave a pane again, on the
+    /// pane as the registry holds it now, as what refused it may have been
+    /// about what has changed since. Whether that settles it: it is asked for
+    /// once more, or nothing is left to ask for. It isn't if it was refused
+    /// before, or if the pane is gone, has gone elsewhere or has another name
+    /// by now.
+    pub(in crate::app) fn reapply_refused_edit(
+        &mut self,
+        scope: &Scope,
+        operation: uuid::Uuid,
+    ) -> bool {
+        let pending = &self.shared_views.pending;
+        let Some(index) = pending
+            .iter()
+            .position(|(id, owner, _)| *id == operation && owner == scope)
+        else {
+            return false;
+        };
+        let change = &pending[index].2;
+        let card = change.pane_id();
+        if self.shared_views.reapplied.contains(&operation)
+            || self.shared_views.peer_presentation.contains_key(&operation)
+            || self.shared_views.blocked.contains(scope)
+            || self.shared_views.quarantined.contains(&card)
+            || self.pane_transfer_pending(card)
+            || self.is_pending_fresh_chat_edit(card, operation)
+            || self.workspace_write_admission().is_none()
+            || !self
+                .card_state(card)
+                .is_some_and(|card| card.existence.is_open())
+        {
+            return false;
+        }
+        let Some((view, current)) = self
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.scope == *scope && !view.retired.contains(&card))
+            .and_then(|view| Some((view, view.panes.iter().find(|pane| pane.id == card)?)))
+        else {
+            return false;
+        };
+        let again = match change {
+            Change::Update { before, pane } if !views::updates_source(before, pane) => {
+                let wanted = moved_presentation(before, pane, current);
+                let lost = (before.user_title != pane.user_title
+                    && wanted.user_title != pane.user_title)
+                    || (before.width_fraction != pane.width_fraction
+                        && wanted.width_fraction != pane.width_fraction);
+                if lost {
+                    return false;
+                }
+                (wanted != *current).then(|| Change::Update {
+                    before: current.clone(),
+                    pane: wanted,
+                })
+            }
+            Change::Move { before, .. } => {
+                if before.is_some_and(|next| !view.panes.iter().any(|pane| pane.id == next)) {
+                    return false;
+                }
+                Some(change.clone())
+            }
+            _ => return false,
+        };
+        // One made since on the same pane says what the person wants now.
+        let again = again.filter(|again| {
+            !pending[index + 1..].iter().any(|(_, _, later)| {
+                later.pane_id() == card
+                    && std::mem::discriminant(later) == std::mem::discriminant(again)
+            })
+        });
+        let revision = view.revision;
+        let Some(change) = again else {
+            self.refuse_shared_operation(operation);
+            return true;
+        };
+        let retry = uuid::Uuid::new_v4();
+        self.shared_views.pending[index] = (retry, scope.clone(), change.clone());
+        if let Some(basis) = self.shared_views.source_bases.remove(&operation) {
+            self.shared_views.source_bases.insert(retry, basis);
+        }
+        let waiting: HashSet<_> = self
+            .shared_views
+            .pending
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect();
+        self.shared_views
+            .reapplied
+            .retain(|operation| waiting.contains(operation));
+        self.shared_views.reapplied.insert(retry);
+        self.publish_model_edit(ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: retry,
+            change,
+        })
+    }
+
+    /// What the person is told when the registry won't make `change` to a pane
+    /// of `scope`, which this window then shows as it is saved. Nothing for
+    /// what they didn't ask for, as a page or a session a pane went on to, nor
+    /// for a width, which they see, or a pane they have closed.
+    pub(in crate::app) fn refused_change_told(
+        &self,
+        scope: &Scope,
+        change: &Change,
+    ) -> Option<String> {
+        if !self
+            .card_state(change.pane_id())
+            .is_some_and(|card| card.existence.is_open())
+        {
+            return None;
+        }
+        let said = match change {
+            // A refused chat stays, and says so in its pane.
+            Change::Insert { pane, .. } | Change::InsertIfEmpty { pane }
+                if matches!(pane.kind, CardKind::Chat(_)) =>
+            {
+                return None;
+            }
+            Change::Insert { pane, .. } | Change::InsertIfEmpty { pane } => format!(
+                "{} couldn't be added to “{}”.",
+                self.notice_pane_subject(pane.id),
+                self.seed_scope_name(scope)
+            ),
+            Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } => {
+                if before.user_title == pane.user_title {
+                    return None;
+                }
+                let named = match before.shown_title().trim() {
+                    "" => "This pane".to_owned(),
+                    title => format!("“{title}”"),
+                };
+                match pane.user_title.as_deref() {
+                    Some(title) => format!("{named} couldn't be renamed to “{title}”."),
+                    None => format!("{named} couldn't go back to the name it had by itself."),
+                }
+            }
+            Change::Move { id, .. } => format!(
+                "{} couldn't be moved to its new place.",
+                self.notice_pane_subject(*id)
+            ),
+            Change::Transfer {
+                id, destination, ..
+            } => format!(
+                "{} couldn't be moved to “{}”.",
+                self.notice_pane_subject(*id),
+                self.seed_scope_name(destination)
+            ),
+            // A refused close says what became of its pane.
+            Change::Remove { .. } | Change::RemoveSource { .. } => return None,
+        };
+        Some(format!("{said} Try it again."))
     }
 
     /// Settle what the person is told about a Close the registry refused,

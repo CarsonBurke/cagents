@@ -526,19 +526,18 @@ pub(super) fn pane_closed_here_kept_elsewhere(title: Option<&str>) -> String {
     }
 }
 
-/// Any other pane edit the registry would not save: a rename, a resize, a
-/// move or an added pane. This window then shows the panes as saved.
-pub(super) const PANE_CHANGE_NOT_SAVED: &str = "A pane change couldn't be saved. Try it again.";
-
-/// A pane's conversation or terminal changed elsewhere, as when another
+/// `pane`'s conversation or terminal changed elsewhere, as when another
 /// window or its agent updated it, while this window was saving its own
-/// change to it. The pane now shows that version.
-pub(super) const PANE_CHANGED_ELSEWHERE: &str =
-    "This pane changed elsewhere at the same time, so it now shows that version.";
-
-/// [`PANE_CHANGED_ELSEWHERE`] once this window's rename or resize of the
-/// pane has been saved again on top of that version.
-pub(super) const PANE_CHANGED_ELSEWHERE_KEPT_LAYOUT: &str = "This pane changed elsewhere at the same time, so it now shows that version, with this window's name and width.";
+/// change to it. The pane now shows that version, with this window's rename or
+/// resize saved again on top of it if it `kept_layout`.
+pub(super) fn pane_changed_elsewhere(pane: &str, kept_layout: bool) -> String {
+    let layout = if kept_layout {
+        ", with this window's name and width"
+    } else {
+        ""
+    };
+    format!("{pane} changed elsewhere at the same time, so it now shows that version{layout}.")
+}
 
 /// What a fenced pane tells its reader, whatever its kind.
 pub(super) const FENCED_PANE_EXPLANATION: &str = "cagents can't confirm that this pane's saved session is the one its agent is running now, so the pane stays as saved and won't reconnect. Other panes here work normally. Closing the pane doesn't stop its agent.";
@@ -832,6 +831,9 @@ pub(super) struct State {
     /// Old-scope receipts that cannot settle a retry against the destination.
     deferred_transfer_receipts: HashSet<uuid::Uuid>,
     peer_presentation: HashMap<uuid::Uuid, PeerPresentation>,
+    /// Edits made again because the registry refused them once. A second
+    /// refusal is final.
+    reapplied: HashSet<uuid::Uuid>,
     deferred_view_conflicts: Vec<DeferredViewConflict>,
     pub attached: Revisioned<HashSet<CardId>>,
     /// Ended terminals a restored window counts as shared until the registry
@@ -1192,6 +1194,7 @@ impl State {
             .remove(&operation)
             .map(|transfer| transfer.card);
         self.peer_presentation.remove(&operation);
+        self.reapplied.remove(&operation);
         self.source_bases.remove(&operation);
         self.pending.retain(|(id, _, _)| *id != operation);
         transfer
@@ -1290,6 +1293,7 @@ impl State {
             deferred_transfer_updates,
             deferred_transfer_receipts,
             peer_presentation,
+            reapplied,
             deferred_view_conflicts,
             attached,
             held_ended,
@@ -1368,6 +1372,7 @@ impl State {
             deferred_transfer_updates: deferred_transfer_updates.clone(),
             deferred_transfer_receipts: deferred_transfer_receipts.clone(),
             peer_presentation: peer_presentation.clone(),
+            reapplied: reapplied.clone(),
             deferred_view_conflicts: deferred_view_conflicts.clone(),
             attached: attached.clone(),
             held_ended: held_ended.clone(),

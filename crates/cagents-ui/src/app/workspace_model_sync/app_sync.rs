@@ -1483,6 +1483,9 @@ impl Cagents {
                 if self.shared_views.is_requested_transfer(operation) {
                     self.reject_pane_transfer(operation, error);
                 } else {
+                    if self.reapply_refused_edit(&scope, operation) {
+                        return self.reconcile_shared_views();
+                    }
                     let Some((_, _, change)) = self
                         .shared_views
                         .pending
@@ -1506,6 +1509,7 @@ impl Cagents {
                         ) => Some((*channel, pane.id)),
                         _ => None,
                     };
+                    let told = self.refused_change_told(&scope, change);
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
                     if let Some((channel, card)) = inserted
                         && let Some(panes) = self.take_refused_strip_move(channel, Some(card))
@@ -1535,18 +1539,10 @@ impl Cagents {
                         return projected;
                     }
                     let Some(card) = closed else {
-                        // A refused chat stays, and says so in its pane.
-                        let added = inserted
-                            .filter(|(_, card)| !self.is_chat_card(*card))
-                            .and_then(|(_, card)| self.notice_pane_name(card));
-                        let message = added.map_or_else(
-                            || super::shared_views::PANE_CHANGE_NOT_SAVED.to_owned(),
-                            |pane| {
-                                let channel = self.seed_scope_name(&scope);
-                                format!("{pane} couldn't be added to “{channel}”. Try it again.")
-                            },
-                        );
-                        self.status = Some(TransientNotice::warning(Raised::Background, message));
+                        if let Some(message) = told {
+                            self.status =
+                                Some(TransientNotice::warning(Raised::Background, message));
+                        }
                         return self.reconcile_shared_views();
                     };
                     let projected = self.reconcile_shared_views();
