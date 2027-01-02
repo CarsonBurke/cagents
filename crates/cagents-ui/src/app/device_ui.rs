@@ -4158,7 +4158,7 @@ impl Cagents {
             crate::interaction::context_menu_lazy(
                 crate::interaction::tooltip(row, name),
                 move || {
-                    let label = "Open in this computer's app";
+                    let label = crate::ui_controls::CommonAction::OpenInThisComputersApp.label();
                     let action = ListedFileMenu(name);
                     let item = if busy {
                         widget::menu::Item::ButtonDisabled(label, None, action)

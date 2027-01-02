@@ -1184,7 +1184,7 @@ fn a_refusal_beside_a_held_agent_names_it_and_what_can_be_done() {
         unknown.starts_with("An agent may still be working, but its console could not reconnect."),
         "{unknown}"
     );
-    assert!(unknown.contains("Use Retry on its pane"), "{unknown}");
+    assert!(unknown.contains("Press Try again on its pane"), "{unknown}");
     assert!(!unknown.contains("close"), "{unknown}");
 }
 

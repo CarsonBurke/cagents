@@ -892,7 +892,7 @@ mod tests {
         let (session, _) = lose(&mut app, card, &peer);
         assert!(
             !app.terminal_waits_to_rejoin(card),
-            "reachable: Retry is the reader's"
+            "reachable: Try again is the reader's"
         );
         let mark = |app: &Cagents| app.tab_status(card, "Starting").map(|status| status.mark);
         assert_eq!(mark(&app), Some(super::super::chrome_ui::TabMark::Warning));
@@ -1014,7 +1014,7 @@ mod tests {
         let (session, _) = lose(&mut app, card, &peer);
         assert!(
             !app.terminal_waits_to_rejoin(card),
-            "the primary's pane keeps Retry"
+            "the primary's pane keeps Try again"
         );
         drop(app.look_for_terminal_lost_off_the_primary(card));
         assert_eq!(
@@ -1282,7 +1282,10 @@ mod tests {
                 disk: false,
             },
         )));
-        assert!(!app.terminal_waits_to_rejoin(card), "Retry is the reader's");
+        assert!(
+            !app.terminal_waits_to_rejoin(card),
+            "Try again is the reader's"
+        );
         let said = app
             .terminal_rejoin_found_no_daemon(card)
             .expect("the pane says why");

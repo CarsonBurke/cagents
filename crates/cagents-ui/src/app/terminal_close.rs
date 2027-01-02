@@ -1434,8 +1434,8 @@ impl Cagents {
             {
                 self.bring_back_closing_pane(card);
                 let message = match self.notice_pane_name(card) {
-                    Some(pane) => format!("{pane}: {}", kept.reason),
-                    None => kept.reason,
+                    Some(pane) => format!("{pane}: {}", kept.shown()),
+                    None => kept.shown(),
                 };
                 self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));
                 self.next_queued_card_close()
@@ -1463,7 +1463,7 @@ impl Cagents {
         kept: Option<KeptPane>,
     ) -> Task<Message> {
         let (detail, unreadable) = kept
-            .map(|kept| (Some(kept.reason), kept.unreadable))
+            .map(|kept| (Some(kept.shown()), kept.unreadable))
             .unwrap_or_default();
         self.terminal_close_state.intent = Some(CloseIntent {
             card,
@@ -2405,7 +2405,7 @@ impl Cagents {
                     | CloseOutcome::NotHosted
                     // What was asked about isn't what the pane holds now.
                     | CloseOutcome::Unreachable(_) => TERMINAL_CHANGED.into(),
-                    CloseOutcome::Kept(kept) => kept.reason,
+                    CloseOutcome::Kept(kept) => kept.shown(),
                     CloseOutcome::Unconfirmed { reason, processes } => {
                         format_unconfirmed_exited_detail(&reason, &processes)
                     }
@@ -3292,7 +3292,7 @@ fn kept_release_outcome(
     if probe_only && kept.unreadable.is_empty() && still_runs {
         ReleaseOutcome::still_active()
     } else {
-        ReleaseOutcome::failed(kept.reason)
+        ReleaseOutcome::failed(kept.shown())
     }
 }
 

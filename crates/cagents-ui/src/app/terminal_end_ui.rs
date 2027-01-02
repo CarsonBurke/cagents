@@ -101,7 +101,7 @@ impl TerminalRelaunch {
             Self::Restart => "Restart",
             Self::NewTerminal => "Open new terminal",
             Self::SignInAgain => "Try signing in again",
-            Self::InstallAgain | Self::CloneAgain => "Try again",
+            Self::InstallAgain | Self::CloneAgain => CommonAction::TryAgain.label(),
             Self::OpenProject => "Open project",
             Self::LookAgain => "Check again",
             Self::BackToChat => "Back to chat",

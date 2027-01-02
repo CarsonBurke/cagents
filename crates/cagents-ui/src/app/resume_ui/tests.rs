@@ -1254,9 +1254,9 @@ fn a_refused_preparation_says_so_in_the_pane_and_retry_asks_again() {
         Some(CardRuntime::Failed(failure))
             if failure.message() == "The background service did not answer within 5 s."));
     // Switching it to a terminal would reopen what was refused.
-    assert!(app.chat_switch_blocker(card).unwrap().contains("Retry"));
+    assert!(app.chat_switch_blocker(card).unwrap().contains("Try again"));
     assert!(app.reopen_failed(card));
-    assert!(!app.chat_start_pending(card), "Retry is offered");
+    assert!(!app.chat_start_pending(card), "Try again is offered");
     assert!(!app.chat_start_began(card));
     assert_eq!(
         app.card_state(card).unwrap().kind,

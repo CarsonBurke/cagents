@@ -568,7 +568,7 @@ floats over the side. The sidebar's edge works the same way.
   definitions request.
   Neither appears while there is nothing to show. When the server can't be
   found, stopped, or is still starting, Problems says so in one line:
-  **Retry** after installing a missing server or setting its full path in
+  **Try again** after installing a missing server or setting its full path in
   [`language_servers`](configuration.md#language-servers), **Restart** one
   that stopped, and press the line itself for the full reason and the
   server's last output.
@@ -2288,7 +2288,9 @@ as it would into any task, then answers in a sentence, such as "Denied. The last
 deletes your home directory." You can write to it there.
 
 cagents acts on the answer only when it starts with "Allowed.", "Denied." or "Left for
-you."; anything else, such as a yes on a condition, leaves the request for you. A yes
+you."; anything else, such as a yes on a condition or one that goes on to say it
+couldn't look, is asked about once more, and the request is left for you if the answer
+still isn't clear. A yes
 allows the request once, never for longer. A line under the answer says so when it
 couldn't be used, as when you had answered first.
 
@@ -2346,7 +2348,7 @@ you are notified of the first failure only. Each decision appears in the chat's
 transcript, such as "Allowed by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
-decided nothing, such as failed ones, are under **Runs**; **Run history** has
+didn't finish, such as failed ones, are under **Runs**; **Run history** has
 them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
 answer prompts it left for you or that waited before you turned it on. In a terminal,
 use `cagents bot run-now`. A waiting prompt says whether an automation will
@@ -3729,10 +3731,10 @@ nothing. If the agent refuses it, the chat says so and your message stays unsent
 
 A chat that loses its connection while it works, as when the background service restarts, keeps
 your draft and reconnects by itself. Only when that has failed for about a minute does it say so,
-with **Retry**. No message is sent again. One that was queued goes before the next message
+with **Try again**. No message is sent again. One that was queued goes before the next message
 you send; one that may already have arrived is left out, and offers **Send again**.
 
-If the chat can't be brought back, it says what went wrong and keeps your message; **Retry**
+If the chat can't be brought back, it says what went wrong and keeps your message; **Try again**
 sends it. When the agent may still be running, cagents doesn't start it a second time.
 **Details** names the process that may be it, where it is known; once that has ended, send
 your message again. Or **Start a new chat**, with your message in it but without the earlier
@@ -3784,7 +3786,7 @@ marks its pane as having something new until you look at it.
 
 ### After the computer restarts
 
-A shell or command pane that starts again, by itself or with **Retry**, first
+A shell or command pane that starts again, by itself or with **Try again**, first
 shows the end of what it last printed, above a line that says where it started
 again. The programs that ran in it are not started again. Output is recorded
 for this in a private log per terminal, which keeps the newest 1 MiB at most.

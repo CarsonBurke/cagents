@@ -86,7 +86,7 @@ fn close_without_saving_dialog(window: window::Id, error: &str) -> Element<'stat
                     .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
                     .on_press(Message::CloseWithoutSaving)
                     .into(),
-                crate::ui_controls::button::primary("Try again")
+                crate::ui_controls::button::primary(CommonAction::TryAgain.label())
                     .on_press(Message::WindowCloseRequested(window))
                     .into(),
             ])
@@ -1310,9 +1310,10 @@ impl Cagents {
                 match self.github_remedy(project.id) {
                     Some(remedy) => crate::ui_controls::button::quiet(remedy)
                         .on_press(Message::SetUpGitHub(project.id)),
-                    None => crate::ui_controls::button::quiet("Try again").on_press_maybe(
-                        (!project.reloading).then_some(Message::PullRequestReadAgain),
-                    ),
+                    None => crate::ui_controls::button::quiet(CommonAction::TryAgain.label())
+                        .on_press_maybe(
+                            (!project.reloading).then_some(Message::PullRequestReadAgain),
+                        ),
                 }
             });
             widget::row::with_capacity(2)

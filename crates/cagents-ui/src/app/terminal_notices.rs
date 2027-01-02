@@ -199,12 +199,12 @@ pub(super) fn failure_notice(
 ) -> TransientNotice {
     let headline = match operation {
         "wait for child" => {
-            format!("The program in {pane} ended without reporting how. Retry it from its pane.")
+            format!("The program in {pane} ended without reporting how. Try again from its pane.")
         }
         "connect to cagents daemon" => {
-            format!("{pane} lost its connection to its terminal. Retry it from its pane.")
+            format!("{pane} lost its connection to its terminal. Try again from its pane.")
         }
-        _ => format!("{pane} stopped working. Retry it from its pane."),
+        _ => format!("{pane} stopped working. Try again from its pane."),
     };
     TransientNotice::error(Raised::Background, headline)
         .with_details(details(operation, message))
@@ -379,7 +379,7 @@ mod tests {
         );
         assert_eq!(
             ended.message,
-            "The program in “zsh 1” ended without reporting how. Retry it from its pane."
+            "The program in “zsh 1” ended without reporting how. Try again from its pane."
         );
         assert_eq!(
             ended.details.as_deref(),
@@ -391,7 +391,7 @@ mod tests {
         let other = failure_notice(card, PANE, "read PTY", "Input/output error (os error 5)");
         assert_eq!(
             other.message,
-            "“zsh 1” stopped working. Retry it from its pane."
+            "“zsh 1” stopped working. Try again from its pane."
         );
     }
 
@@ -522,11 +522,14 @@ mod tests {
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
         assert_eq!(
             notice.message,
-            format!("Couldn't reload {pane}. Retry it from its pane.")
+            format!("Couldn't reload {pane}. Try again from its pane.")
         );
         assert_eq!(notice.details.as_deref(), Some("worker exited"));
         assert_eq!(notice.key, Some(key(card, TerminalTopic::Runtime)));
-        assert_eq!(app.failed_pane_lead(card), FailedPaneLead::Retry("Retry"));
+        assert_eq!(
+            app.failed_pane_lead(card),
+            FailedPaneLead::Retry("Try again")
+        );
 
         // A pane with nothing to press yet gets no advice to press it.
         assert_eq!(

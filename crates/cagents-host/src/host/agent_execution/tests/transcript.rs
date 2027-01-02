@@ -828,10 +828,11 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
         .find(|member| member.session.id == session.id)
         .expect("a saved pane stays its channel's member");
     assert!(member.exited, "its provider is not running: {member:?}");
-    // An agent's chat is named for its task, over what its pane saved.
+    // An agent's chat goes by its conversation's title, which its pane saved,
+    // over the words of its task.
     assert_eq!(
         member.session.title.as_deref(),
-        Some("Read the owned fixture")
+        Some("Find the flaky login test")
     );
     assert_eq!(member.session.channel, Some(channel));
     assert!(member.active_at.is_some(), "the saved conversation's time");

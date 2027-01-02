@@ -1623,10 +1623,17 @@ impl Cagents {
         headline: PaneFailure,
     ) -> TransientNotice {
         self.fail_runtime(card, cause.clone());
-        let message = self.missing_terminal_notice(card).unwrap_or_else(|| {
-            headline.message(&self.pane_notice_name(card), self.failed_pane_advice(card))
-        });
-        self.keyed_for_pane_failure(card, TransientNotice::failure(raised, message, cause))
+        let notice = match self.missing_terminal_notice(card) {
+            Some(message) => TransientNotice::failure(raised, message, cause),
+            // It points at the pane's button, which helps only once a lost
+            // daemon is back, so the details say that too.
+            None => TransientNotice::error(
+                raised,
+                headline.message(&self.pane_notice_name(card), self.failed_pane_advice(card)),
+            )
+            .with_workspace_error(cause),
+        };
+        self.keyed_for_pane_failure(card, notice)
     }
 
     /// What a failed pane's controls lead with. The pane draws them from
@@ -1673,9 +1680,9 @@ impl Cagents {
             FailedPaneLead::ReopenProject => Some("Reopen the project from its pane."),
             FailedPaneLead::NewTerminal => Some("Open a new terminal from its pane instead."),
             FailedPaneLead::Retry(_) if self.terminal_retry_opens_conversation(card) => {
-                Some("Press Retry in its pane to open its chat.")
+                Some("Press Try again in its pane to open its chat.")
             }
-            FailedPaneLead::Retry(_) => Some("Retry it from its pane."),
+            FailedPaneLead::Retry(_) => Some("Try again from its pane."),
         }
     }
 
@@ -2310,6 +2317,6 @@ pub(super) fn retry_label(browser: bool) -> &'static str {
     if cfg!(not(target_os = "linux")) && browser {
         SYSTEM_BROWSER_RETRY
     } else {
-        "Retry"
+        CommonAction::TryAgain.label()
     }
 }

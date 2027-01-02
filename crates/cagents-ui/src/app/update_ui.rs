@@ -2131,12 +2131,12 @@ impl Cagents {
         } else if !self.settings.check_for_updates {
             Some("Check for updates")
         } else if check_failed {
-            Some("Try again")
+            Some(CommonAction::TryAgain.label())
         } else if failed_job.is_some() || state.check_failures == 0 {
             None
         } else {
             // Still retrying quietly, but the person may ask now.
-            Some("Try again")
+            Some(CommonAction::TryAgain.label())
         };
         let can_check = !development && !state.checking && !state.updating();
         UpdateSummary {

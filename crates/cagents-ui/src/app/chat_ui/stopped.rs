@@ -455,7 +455,7 @@ impl Runtime {
                     if self.is_draft() {
                         ("Send again", Press::SendAgain, enabled)
                     } else {
-                        ("Retry", Press::Reconnect, enabled)
+                        (CommonAction::TryAgain.label(), Press::Reconnect, enabled)
                     }
                 });
                 return Stopped {
@@ -525,7 +525,7 @@ impl Runtime {
                     Some(reason) => chat::ReadOnlyReason::from(reason).into(),
                 },
                 primary: Some((
-                    "Retry",
+                    CommonAction::TryAgain.label(),
                     Press::ResumeSaved,
                     self.reconnect_enabled(transitioning),
                 )),
@@ -557,7 +557,7 @@ impl Runtime {
                 } else {
                     format!("{provider} stopped. {kept}")
                 },
-                primary: Some(("Retry", Press::Retry, enabled)),
+                primary: Some((CommonAction::TryAgain.label(), Press::Retry, enabled)),
                 secondary: (unresumable && !resuming).then_some((
                     "Start a new chat",
                     Press::StartFresh,
@@ -578,7 +578,7 @@ impl Runtime {
                         blocked_recovery::RETRY_OR_FRESH
                     )
                 },
-                primary: Some(("Retry", Press::Reconnect, enabled)),
+                primary: Some((CommonAction::TryAgain.label(), Press::Reconnect, enabled)),
                 secondary: Some(("Start a new chat", Press::StartFresh, enabled)),
             };
         }
@@ -609,7 +609,7 @@ impl Runtime {
                         "This chat lost its link to the {provider} session, which may still be running{place}. Your draft is kept."
                     )
                 },
-                primary: Some(("Retry", Press::Reconnect, enabled)),
+                primary: Some((CommonAction::TryAgain.label(), Press::Reconnect, enabled)),
                 secondary: None,
             };
         }
@@ -669,7 +669,7 @@ impl Runtime {
                 } else {
                     format!("This chat couldn't be reached. {provider} may still be working.")
                 },
-                Some(("Retry", Press::Retry, enabled)),
+                Some((CommonAction::TryAgain.label(), Press::Retry, enabled)),
             ),
         };
         Stopped {
@@ -945,14 +945,14 @@ impl Runtime {
     /// stopped pane's first button. `None` when the pane offers no step.
     pub(super) fn way_back(&self, then: &str, fresh_available: bool) -> Option<String> {
         if self.capacity_refused() {
-            return Some(format!("Press Retry above, then {then}."));
+            return Some(format!("Press Try again above, then {then}."));
         }
         if self.auth_error().is_some() {
             return Some(format!("Follow the sign-in steps above, then {then}."));
         }
         if let Some(provider) = self.missing_cli_provider() {
             return Some(format!(
-                "Install {}, press Retry above, then {then}.",
+                "Install {}, press Try again above, then {then}.",
                 provider.label()
             ));
         }
@@ -1060,7 +1060,7 @@ impl Runtime {
         }
         let body = (!said.is_empty()).then(|| failure::card_text(said));
         let again = stopped.primary.map(|(_, pressed, enabled)| {
-            crate::ui_controls::button::primary("Retry")
+            crate::ui_controls::button::primary(CommonAction::TryAgain.label())
                 .description(if pressed == Press::Retry {
                     "Connects this chat again, and sends what couldn't be sent"
                 } else {
@@ -1180,7 +1180,7 @@ impl Runtime {
                 })
             });
             Some(
-                action_button("Retry", primary)
+                action_button(CommonAction::TryAgain.label(), primary)
                     .on_press_maybe(retry_message)
                     .into(),
             )
@@ -1334,7 +1334,10 @@ mod tests {
 
         let stopped = runtime.stopped(false, false);
         assert_eq!(stopped.guidance, "This automation run has finished.");
-        assert_eq!(stopped.primary, Some(("Retry", Press::ResumeSaved, true)));
+        assert_eq!(
+            stopped.primary,
+            Some(("Try again", Press::ResumeSaved, true))
+        );
         assert_eq!(stopped.secondary, None);
         assert!(runtime.sends_by_resuming_saved());
         assert!(runtime.send_refusal(false).is_none());
@@ -1369,7 +1372,7 @@ mod tests {
             "{}",
             stopped.guidance
         );
-        assert_eq!(stopped.primary, Some(("Retry", Press::Reconnect, true)));
+        assert_eq!(stopped.primary, Some(("Try again", Press::Reconnect, true)));
 
         // Once it is known to have quit, nothing says it may still be running.
         for error in [
@@ -1383,7 +1386,7 @@ mod tests {
             Arc::make_mut(&mut runtime.snapshot).error = Some(error);
             let stopped = runtime.stopped(false, false);
             assert_eq!(stopped.guidance, "Codex stopped. The chat is kept.");
-            assert_eq!(stopped.primary, Some(("Retry", Press::Reconnect, true)));
+            assert_eq!(stopped.primary, Some(("Try again", Press::Reconnect, true)));
         }
     }
 
@@ -1421,7 +1424,10 @@ mod tests {
         assert_eq!(stopped.guidance, "Claude Code stopped. The chat is kept.");
         // The pane doesn't draw that: a message is all it needs.
         assert!(runtime.comes_back_on_send(false));
-        assert_eq!(stopped.primary, Some(("Retry", Press::ResumeSaved, true)));
+        assert_eq!(
+            stopped.primary,
+            Some(("Try again", Press::ResumeSaved, true))
+        );
         assert!(runtime.sends_by_resuming_saved());
         assert_eq!(runtime.send_refusal(false), None);
         assert_eq!(runtime.resume_saved_refusal(), None);
@@ -1443,7 +1449,7 @@ mod tests {
         assert!(runtime.commands.only_reads_history());
         assert_eq!(
             runtime.stopped(false, false).primary,
-            Some(("Retry", Press::ResumeSaved, true))
+            Some(("Try again", Press::ResumeSaved, true))
         );
         assert!(runtime.sends_by_resuming_saved());
         assert_eq!(runtime.send_refusal(false), None);
@@ -1460,7 +1466,7 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.stopped(false, false).primary,
-            Some(("Retry", Press::ResumeSaved, false))
+            Some(("Try again", Press::ResumeSaved, false))
         );
         assert_eq!(
             runtime.resume_saved_refusal().as_deref(),
@@ -1482,7 +1488,7 @@ mod tests {
         assert!(!runtime.commands.only_reads_history());
         assert_eq!(
             runtime.stopped(false, false).primary,
-            Some(("Retry", Press::ResumeSaved, false))
+            Some(("Try again", Press::ResumeSaved, false))
         );
         assert!(!runtime.sends_by_resuming_saved());
         assert_eq!(

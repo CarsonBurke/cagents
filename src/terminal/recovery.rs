@@ -530,7 +530,7 @@ pub fn inspect(
         }
         if !explicit_retry {
             return Err(
-                "the terminal exited while disconnected; use Retry to launch it again".into(),
+                "the terminal exited while disconnected; press Try again to launch it".into(),
             );
         }
     }
@@ -568,7 +568,7 @@ pub fn inspect(
                 crate::model::TerminalContinuity::RelaunchAvailable { .. }
             )
         {
-            return Err("the recovered command already ran or its state is uncertain; use Retry only after checking its result".into());
+            return Err("the recovered command already ran or its state is uncertain; press Try again only after checking its result".into());
         }
         initial_holder_checks.push((replacement_id, Some(candidate)));
         replacement_id = recovery_terminal_id(replacement_id, &proof);
@@ -628,7 +628,7 @@ pub fn inspect(
         return Err(survivor_refusal(
             &survivor,
             NOTHING_STARTED,
-            "use Retry or Close again",
+            "press Try again or Close",
         ));
     }
     // Recheck the lease after process inspection. If discovery raced replacement,
@@ -752,7 +752,7 @@ pub fn check_holders(
                 unfinished_check_refusal()
             })? {
                 return Err(format!(
-                    "This terminal's earlier process (PID {pid}) may still be running, {NOTHING_STARTED}: a second copy could run beside it. If you no longer need what it was running, stop that process, then use Retry or Close again. Otherwise leave this pane open."
+                    "This terminal's earlier process (PID {pid}) may still be running, {NOTHING_STARTED}: a second copy could run beside it. If you no longer need what it was running, stop that process, then press Try again or Close. Otherwise leave this pane open."
                 ));
             }
         }

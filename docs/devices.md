@@ -324,7 +324,7 @@ When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat
-comes back with your next message, and a terminal keeps **Retry**. The window
+comes back with your next message, and a terminal keeps **Try again**. The window
 still has its chats' messages, so only new and changed ones are sent as they
 reconnect, which needs cagents 0.2.29 or later on both computers. When this computer wakes, a window asks
 the device at once whether their connection still works, and tries another
@@ -496,7 +496,7 @@ Per-pane device switching is tracked separately in [#687](https://github.com/Car
 Images you paste, and images and files you drop or attach, in a device window
 come from this computer. The window sends each one to the device, showing
 **Sending to DEVICE… N%** with **Cancel** beside the composer. If you cancel, or
-the connection fails, your message and the file are kept: **Retry** sends the
+the connection fails, your message and the file are kept: **Try again** sends the
 file again, or **Send again** when your message was waiting for it, and
 **Discard** lets the file go. A file can be any size the device's disk has room
 for; images have the same limits as in a local chat. The device keeps a sent

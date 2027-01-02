@@ -27,8 +27,8 @@ use crate::{
     repository::{ChangeArea, ChangeKind},
     steward_ui,
     ui_controls::{
-        Close, Icon, SCROLLING_FRAME, badge, icon_button, owned, placeholder, pointer_moves_focus,
-        popover, popover_choice, popover_item, popover_part, popover_parts,
+        Close, CommonAction, Icon, SCROLLING_FRAME, badge, icon_button, owned, placeholder,
+        pointer_moves_focus, popover, popover_choice, popover_item, popover_part, popover_parts,
     },
 };
 
@@ -283,7 +283,7 @@ impl Page {
                 .class(cosmic::theme::Text::Custom(design::warning_text))
                 .width(Length::Fill)
                 .into(),
-            crate::ui_controls::button::secondary("Try again")
+            crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                 .on_press_maybe(self.gated(context, Action::Retry))
                 .into(),
         ];
@@ -1046,7 +1046,7 @@ impl Page {
         };
         if stuck && self.sending.is_none() {
             actions.push(link(
-                "Try again",
+                CommonAction::TryAgain.label(),
                 self.gated(context, Action::Resend(event.sequence)),
             ));
             if matches!(destination, FeedbackDestination::Author) {
@@ -1285,7 +1285,7 @@ impl Page {
                     .icon(Icon::Warning.handle())
                     .detail(error.as_str())
                     .action(
-                        crate::ui_controls::button::secondary("Try again")
+                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                             .on_press_maybe(self.gated(context, Action::RetryRead)),
                     )
                     .into();
@@ -1389,7 +1389,7 @@ impl Page {
                     .icon(Icon::Warning.handle())
                     .detail(error.as_str())
                     .action(
-                        crate::ui_controls::button::secondary("Try again")
+                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                             .on_press_maybe(self.gated(context, Action::RetryRead)),
                     )
                     .into();
@@ -1423,7 +1423,7 @@ impl Page {
                 ))
                 .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
-                crate::ui_controls::button::secondary("Try again")
+                crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                     .on_press_maybe(self.gated(context, Action::RetryRead))
                     .into(),
             ],
@@ -1678,7 +1678,8 @@ impl Page {
                                     .compact()
                                     .on_press_maybe(self.gated(context, Action::EditDraft(index)))
                                     .into(),
-                                icon_button(Icon::Delete, "Remove draft comment")
+                                CommonAction::DeleteDraftComment
+                                    .icon_button()
                                     .compact()
                                     .on_press_maybe(self.gated(context, Action::RemoveDraft(index)))
                                     .into(),

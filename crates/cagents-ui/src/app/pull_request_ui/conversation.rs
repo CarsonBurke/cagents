@@ -2098,8 +2098,8 @@ fn menu_entries(
         }
         if let Some(branch) = work.branch().filter(|_| work.pull_request().is_none()) {
             entries.push(item(
-                "Copy branch",
-                Icon::Branch,
+                CommonAction::CopyBranch.label(),
+                CommonAction::CopyBranch.icon(),
                 Action::Copy {
                     text: branch.to_owned(),
                     notice: format!("Copied branch {branch}"),
@@ -2115,10 +2115,8 @@ fn menu_entries(
             },
         ));
         entries.push(MenuEntry {
-            label: device.map_or(Cow::Borrowed("Show in file manager"), |device| {
-                Cow::Owned(format!("Browse files on {device}"))
-            }),
-            icon: Icon::OpenFolder,
+            label: CommonAction::folder_label(device),
+            icon: CommonAction::ShowInFileManager.icon(),
             action: Action::OpenFolder(path.to_path_buf()),
             divided: false,
             within: None,

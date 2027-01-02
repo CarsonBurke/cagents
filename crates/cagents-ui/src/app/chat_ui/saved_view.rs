@@ -1327,7 +1327,7 @@ mod tests {
             assert!(runtime.composer_submit_available());
 
             let said = shown(&app, card);
-            for absent in ["isn't connected", "Reconnect", "Retry", "Details"] {
+            for absent in ["isn't connected", "Reconnect", "Try again", "Details"] {
                 assert!(!said.contains(absent), "{absent}: {said}");
             }
             // Message bodies are rich text, which reports no words here; what
@@ -1878,7 +1878,7 @@ mod tests {
         let said = shown(&app, card);
         let line = "Earlier messages couldn’t be read.";
         assert_eq!(said.matches(line).count(), 1, "{said}");
-        assert!(said.contains("Retry"), "{said}");
+        assert!(said.contains("Try again"), "{said}");
         assert!(!said.contains("once you send"), "{said}");
         // It isn't asked for again by itself until the chat has tried to
         // connect again.
@@ -1902,7 +1902,7 @@ mod tests {
         // It leads a page that is drawn; the messages' words aren't reported.
         assert!(said.contains("Load earlier history"), "{said}");
         assert!(!said.contains(line), "{said}");
-        assert!(!said.contains("Retry"), "{said}");
+        assert!(!said.contains("Try again"), "{said}");
     }
 
     #[test]
@@ -1915,7 +1915,7 @@ mod tests {
         let said = shown(&app, card);
         let line = chat::failure::HISTORY_NOT_SAVED;
         assert_eq!(said.matches(line).count(), 1, "{said}");
-        assert!(!said.contains("Retry"), "{said}");
+        assert!(!said.contains("Try again"), "{said}");
     }
 
     /// Reading on goes to the saved conversation, and nothing else does.
@@ -2068,7 +2068,7 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("Your message is kept."), "{said}");
-        assert_eq!(said.matches("Retry").count(), 1, "{said}");
+        assert_eq!(said.matches("Try again").count(), 1, "{said}");
         assert!(!said.contains("isn't connected"), "{said}");
         assert!(!said.contains(REASON), "{said}");
     }
@@ -2884,7 +2884,7 @@ mod tests {
         answer(&mut app, view, Ok(handle));
         preparation::drain_fixture(chat_runtime_mut(&mut app, card));
         let said = shown(&app, card);
-        for absent in ["connect", "Retry", "reached", "stopped"] {
+        for absent in ["connect", "Try again", "reached", "stopped"] {
             assert!(!said.contains(absent), "{absent}: {said}");
         }
         assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
@@ -3255,7 +3255,7 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("Your message is kept."), "{said}");
-        assert_eq!(said.matches("Retry").count(), 1, "{said}");
+        assert_eq!(said.matches("Try again").count(), 1, "{said}");
         assert!(!said.contains("Connecting to"), "{said}");
     }
 

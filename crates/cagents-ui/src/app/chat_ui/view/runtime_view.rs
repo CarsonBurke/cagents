@@ -3331,7 +3331,7 @@ impl Runtime {
                 && !self.choosing_attachments()
                 && (!self.composer.is_blank() || !self.attachments.is_empty());
             content.push(
-                crate::ui_controls::button::primary("Retry")
+                crate::ui_controls::button::primary(CommonAction::TryAgain.label())
                     .on_press_maybe(enabled.then(|| action(Action::RetryRefusedView(target))))
                     .into(),
             );
@@ -3342,7 +3342,7 @@ impl Runtime {
                 && (!self.is_draft() || !self.composer.is_blank() || !self.attachments.is_empty());
             // The refusal's notice above says what to do; Retry follows it.
             content.push(
-                crate::ui_controls::button::primary("Retry")
+                crate::ui_controls::button::primary(CommonAction::TryAgain.label())
                     .on_press_maybe(enabled.then(|| {
                         action(if self.is_draft() {
                             self.submit_action(PromptMode::Send, false)

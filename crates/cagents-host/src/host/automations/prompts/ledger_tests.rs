@@ -938,6 +938,35 @@ fn a_prompt_whose_session_stays_unreadable_is_given_up() {
     assert!(ledger.settle(&key, &prompt, 0));
 }
 
+/// However it came to be asked about in between.
+#[test]
+fn an_unclear_reply_is_asked_about_once_more_and_no_more() {
+    const LATER: u64 = u64::MAX;
+    let session = TerminalId::new();
+    let prompt = request("r1", "Push");
+    let key = (session, prompt.id.clone());
+    let mut ledger = Ledger::default();
+    ledger.observe(to_a([(session, prompt.clone())]), none(), 0);
+    let turn = |ledger: &mut Ledger| {
+        start_at(ledger, A, LATER);
+        ledger.end_turn(A);
+    };
+    turn(&mut ledger);
+    assert!(!ledger.ask_again(&key, &prompt, Unclear::Untold));
+    assert!(ledger.ask_again(&key, &prompt, Unclear::Unread));
+    turn(&mut ledger);
+    assert!(ledger.retry(&key, &prompt, 0));
+    turn(&mut ledger);
+    assert!(ledger.give_back(&key, &prompt));
+    turn(&mut ledger);
+    assert_eq!(ledger.unclear(&key), Some(Unclear::Unread));
+    assert!(!ledger.ask_again(&key, &prompt, Unclear::NoRuling));
+    // A clear one takes back what the next question would say of it.
+    ledger.cleared_up(&key);
+    assert_eq!(ledger.unclear(&key), None);
+    assert!(!ledger.ask_again(&key, &prompt, Unclear::NoRuling));
+}
+
 #[test]
 fn restored_decisions_fence_reemitted_prompts_without_blocking_new_ones() {
     let session = TerminalId::new();

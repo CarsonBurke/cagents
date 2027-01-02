@@ -909,11 +909,11 @@ fn an_old_offstrip_close_cannot_retire_or_report_against_a_retried_sign_in() {
             && matches!(current.continuity, TerminalContinuity::RelaunchAvailable { last_exit: Some(_), .. })));
     drop(app.update(Message::RetryCard(card)));
     let CardKind::Terminal(replacement) = &mut app.card_state_mut(card).unwrap().kind else {
-        panic!("Retry retains the terminal card")
+        panic!("Try again retains the terminal card")
     };
     assert_ne!(
         replacement.id, source.id,
-        "actual Retry creates a new terminal identity"
+        "actual Try again creates a new terminal identity"
     );
     assert_eq!(replacement.predecessor, Some(source.id));
     assert_eq!(replacement.launch, source.launch);

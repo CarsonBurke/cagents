@@ -120,12 +120,12 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
     match command {
         ProjectCommand::NewTerminal => Icon::Terminal,
         ProjectCommand::NewChannel => Icon::ChannelAdd,
-        ProjectCommand::NewWorktree
-        | ProjectCommand::NewWorktreeFromBranch
-        | ProjectCommand::CopyBranch => Icon::Branch,
+        ProjectCommand::NewWorktree | ProjectCommand::NewWorktreeFromBranch => Icon::Branch,
+        ProjectCommand::CopyBranch => CommonAction::CopyBranch.icon(),
         ProjectCommand::NewBot => Icon::Alarm,
         ProjectCommand::CopyPath => Icon::CopyPath,
-        ProjectCommand::Reveal | ProjectCommand::OpenEditor(_) => Icon::OpenFolder,
+        ProjectCommand::Reveal => CommonAction::ShowInFileManager.icon(),
+        ProjectCommand::OpenEditor(_) => Icon::OpenFolder,
         ProjectCommand::RepositoryUrl => Icon::Browser,
         ProjectCommand::SetUpGitHub => Icon::Terminal,
         ProjectCommand::PullRequest => Icon::Changes,
@@ -204,10 +204,7 @@ pub(super) fn project_menu_commands(
 ) -> Vec<(String, Option<icon::Handle>, ProjectCommand)> {
     let mut commands = vec![
         (
-            match menus.device {
-                Some(device) => format!("Browse files on {device}"),
-                None => "Show in file manager".to_owned(),
-            },
+            CommonAction::folder_label(menus.device).into_owned(),
             None,
             ProjectCommand::Reveal,
         ),
@@ -228,7 +225,11 @@ pub(super) fn project_menu_commands(
     commands.push(("Copy path".into(), None, ProjectCommand::CopyPath));
     if worktree_id.is_some() {
         if git {
-            commands.push(("Copy branch".into(), None, ProjectCommand::CopyBranch));
+            commands.push((
+                CommonAction::CopyBranch.label().into(),
+                None,
+                ProjectCommand::CopyBranch,
+            ));
             commands.push((
                 "New worktree from this branch".into(),
                 None,
@@ -660,7 +661,7 @@ pub(super) fn file_commands(
 ) -> impl Iterator<Item = (String, Icon, FileCommand)> {
     let reveal = match menus.device {
         Some(device) => format!("Browse folder on {device}"),
-        None => "Show in file manager".to_owned(),
+        None => CommonAction::ShowInFileManager.label().to_owned(),
     };
     [
         ("Rename".to_owned(), Icon::Rename, FileCommand::Rename),
@@ -679,7 +680,11 @@ pub(super) fn file_commands(
             Icon::CopyRelativePath,
             FileCommand::CopyRelativePath,
         ),
-        (reveal, Icon::OpenFolder, FileCommand::RevealInFileManager),
+        (
+            reveal,
+            CommonAction::ShowInFileManager.icon(),
+            FileCommand::RevealInFileManager,
+        ),
         ("Delete".to_owned(), Icon::Delete, FileCommand::Delete),
     ]
     .into_iter()

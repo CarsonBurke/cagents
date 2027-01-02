@@ -1,6 +1,7 @@
 //! The trusted projects of the device a window works with.
 
 use super::*;
+use cagents_ui_kit::ui_controls::CommonAction;
 
 /// Which projects chats trust, as the computer they run on keeps it.
 pub enum Trust<'a> {
@@ -121,7 +122,7 @@ pub(super) fn unknown<'a>(
     }
     if again {
         lines.push(
-            ui_controls::button::secondary("Try again")
+            ui_controls::button::secondary(CommonAction::TryAgain.label())
                 .on_press(Action::ReadDeviceTrust)
                 .into(),
         );

@@ -1395,7 +1395,7 @@ pub(super) fn resume_retained(
         // the way out: it stops the helper and keeps the saved conversation.
         return Err(StartFailure::retry(format!(
             "An earlier process still holds this conversation, so nothing was started in its place. {} If retrying does not reconnect it, close this pane to end that process; the conversation stays saved and reopens from Resume.",
-            refusal.unwrap_or_else(|| "Retry once it has finished closing.".to_owned())
+            refusal.unwrap_or_else(|| "Try again once it has finished closing.".to_owned())
         )));
     }
     if !crate::chat::is_retained_resume_successor(&session, &prepared) {
