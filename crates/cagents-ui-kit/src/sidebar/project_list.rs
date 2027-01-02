@@ -659,7 +659,7 @@ impl StripStep {
             Some(crate::ui_controls::row_label(self.label)),
             count,
         );
-        crate::interaction::tooltip(
+        crate::interaction::tooltip_beside(
             grid.control(content, false)
                 .id(self.id)
                 .name(self.name)
@@ -679,7 +679,7 @@ impl StripStep {
         } else {
             rail::Badges::default()
         };
-        crate::interaction::tooltip(
+        crate::interaction::tooltip_beside(
             rail::control(rail::cell(self.glyph(ROW_ICON_SIZE), badges), false, false)
                 .id(self.id)
                 .name(self.name)

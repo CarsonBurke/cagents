@@ -1694,9 +1694,7 @@ impl State {
                 .into(),
             Catalog::Read => placeholder("No commands yet")
                 .icon(Icon::Command.handle())
-                .detail(
-                    "Save instructions you give agents often, then run them from the palette with a pull request, an issue or a few words of input.",
-                )
+                .detail("Save instructions you give agents often and run them from the palette.")
                 .into(),
         })
     }

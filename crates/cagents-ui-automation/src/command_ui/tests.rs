@@ -1513,3 +1513,21 @@ fn failed_command_history_offers_try_again_that_reloads_history() {
     assert!(reads_history(&retry), "Try again must re-request history");
     assert!(matches!(state.history, History::Unread));
 }
+
+#[test]
+fn empty_commands_page_explains_commands_briefly() {
+    let mut state = State::default();
+    state.set_catalog(&[], Catalog::Read);
+    let shown = texts(&state, 900.0);
+    assert!(
+        shown.iter().any(|text| text == "No commands yet"),
+        "{shown:?}"
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|text| text
+                == "Save instructions you give agents often and run them from the palette."),
+        "{shown:?}"
+    );
+}
