@@ -1,5 +1,26 @@
 [
   {
+    "tag": "v0.2.28",
+    "date": "2027-01-02",
+    "headline": "Your Claude, Codex and Muse bots stop repeating their instructions in a chat they keep, and closing a chat that waits for you ends it.",
+    "new": [
+      "Your own Claude, Codex and Muse bots that keep one chat get their instructions there once, and later runs send only what is new. A bot's row shows whether it works, needs you or is held up.",
+      "Claude chats get a title of their own after the first reply, so you can tell them apart.",
+      "Remove a Claude or Codex account by answering one question. Write in one of its chats and it goes on with another account you have for that agent.",
+      "The button in a pane shows or hides that pane's inspector, and the one in the title bar does it for all of them. The side buttons of your mouse go back and forward through the places you were at.",
+      "Sign in to GitHub from a project's menu, on this computer or in a window that works with another one. Such a window also changes more of that computer's settings, once both have this update."
+    ],
+    "fixed": [
+      "Closing a chat that waits for you now ends it, after asking, so Next decision no longer brings it back. A bot's chat closes the first time.",
+      "Write to an Antigravity agent while it works for another agent. What you queued for when it's done no longer waits for a command it left in the background.",
+      "After an update or a restart, a Claude or Codex chat whose agent has stopped shows its model and permissions under the message box again, and you can change them before you write.",
+      "The time, Edit and Copy are in one place beneath a message, scrollbars stay off the text, and on Linux the window's buttons are no longer blank without COSMIC's icons."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.27",
     "date": "2027-01-01",
     "headline": "Chat with OpenCode and Mistral Vibe, and open a page for each project with its agent instructions.",
