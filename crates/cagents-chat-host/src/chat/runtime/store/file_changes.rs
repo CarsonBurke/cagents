@@ -504,7 +504,7 @@ impl Store {
     /// Lets go of the edits of `old` that `new` has as well, as where a
     /// subagent was listed twice and its conversation read for both, and
     /// counts once the files that both have edits of.
-    fn keep_one_of_each(&mut self, old: &str, new: &str) -> Result<(), StoreError> {
+    fn keep_one_of_each(&mut self, old: &str, new: &str) -> Result<bool, StoreError> {
         let both = {
             let mut items = self.db.prepare(
                 "SELECT DISTINCT item_id FROM file_edits WHERE source=?1
@@ -514,8 +514,9 @@ impl Store {
                 .query_map([old, new], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?
         };
+        let mut removed = false;
         for item in both {
-            self.remove_file_item(old, &item)?;
+            removed |= self.remove_file_item(old, &item)?;
         }
         let shared = {
             let mut paths = self.db.prepare(
@@ -533,6 +534,7 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?
         };
         for (path, resolved, both_applied) in shared {
+            removed = true;
             self.file_keys = self.file_keys.saturating_sub(1);
             if !both_applied {
                 continue;
@@ -550,7 +552,7 @@ impl Store {
                 self.applied_files = self.applied_files.saturating_sub(1);
             }
         }
-        Ok(())
+        Ok(removed)
     }
 
     pub(super) fn index_child_event(&mut self, event: &Event) -> Result<(), StoreError> {
@@ -567,11 +569,12 @@ impl Store {
                 // file index savepoint is part of a longer transaction.
                 self.db.execute_batch("PRAGMA defer_foreign_keys=ON")?;
                 let (from, into) = (format!("c:{from}"), format!("c:{into}"));
-                let moved = self
-                    .keep_one_of_each(&from, &into)
-                    .and_then(|()| give_files_to(&self.db, &from, &into, revision));
+                let changed = self.keep_one_of_each(&from, &into).and_then(|removed| {
+                    let moved = give_files_to(&self.db, &from, &into, revision)?;
+                    Ok(removed || moved)
+                });
                 self.db.execute_batch("PRAGMA defer_foreign_keys=OFF")?;
-                if moved? {
+                if changed? {
                     self.file_revision = revision;
                 }
             }
@@ -1469,6 +1472,53 @@ mod tests {
             .unwrap();
         let result = summary(&mut store);
         assert_eq!((result.total_files, result.applied_files), (0, 0));
+    }
+
+    #[test]
+    fn merging_a_child_whose_edits_are_all_duplicates_republishes_file_changes() {
+        let mut store = Store::new().unwrap();
+        let mut state = Snapshot::default();
+        for owner in ["child", "tool:invocation"] {
+            store
+                .apply(Event::SubagentItem {
+                    id: owner.into(),
+                    item: item(
+                        "duplicate",
+                        "a.rs",
+                        DIFF,
+                        ToolStatus::Succeeded,
+                        ChangeKind::Updated,
+                    ),
+                })
+                .unwrap();
+        }
+        store.publish_files(&mut state).unwrap();
+        let before_revision = state.file_changes.revision;
+        assert_eq!(state.file_changes.total_files, 2);
+        assert_eq!(state.file_changes.applied_files, 2);
+        assert_eq!(state.file_changes.files.len(), 2);
+
+        store
+            .apply(Event::SubagentMerged {
+                from: "child".into(),
+                into: "tool:invocation".into(),
+            })
+            .unwrap();
+        store.publish_files(&mut state).unwrap();
+        assert!(state.file_changes.revision > before_revision);
+        assert_eq!(state.file_changes.total_files, 1);
+        assert_eq!(state.file_changes.applied_files, 1);
+        assert_eq!(state.file_changes.files.len(), 1);
+        assert_eq!(
+            state.file_changes.files[0].key,
+            FileChangeKey {
+                source: FileChangeSource::Subagent {
+                    id: "tool:invocation".into()
+                },
+                path: "a.rs".into(),
+            }
+        );
+        assert_eq!(state.file_changes.files[0].succeeded, 1);
     }
 
     #[test]
