@@ -11858,6 +11858,40 @@ fn the_form_keeps_the_permissions_and_folder_of_a_bot_that_also_answers_prompts(
     }
 }
 
+/// A reviewer kept in a mode that refuses it the files it judges by is not
+/// found out only from what it refuses.
+#[test]
+fn a_bot_that_cannot_read_what_it_judges_says_so() {
+    const UNREAD: &str = "it can't read files outside its own folder";
+    let mut bot = reviewer(true);
+    bot.definition.agent.provider = Provider::Claude;
+    for (mode, unread) in [
+        (None, 0),
+        (Some("manual"), 0),
+        (Some("bypassPermissions"), 0),
+        (Some("dontAsk"), 1),
+    ] {
+        bot.definition.agent.permission_mode = mode.map(Into::into);
+        let state = State {
+            selected: Some(bot.clone()),
+            ..State::default()
+        };
+        assert_eq!(said(&state, UNREAD), unread, "the page, with {mode:?}");
+        assert_eq!(said(&state, "Change permissions"), unread, "{mode:?}");
+        let form = Outline::of(&editing_placed(&bot), 900.0, 3000.0);
+        form.text("Permissions");
+        assert_eq!(form.says(UNREAD), unread == 1, "the form, with {mode:?}");
+    }
+
+    // One that works in its own folder is told nothing of others'.
+    bot.definition.when = When::External { label: None };
+    let state = State {
+        selected: Some(bot),
+        ..State::default()
+    };
+    assert_eq!(said(&state, UNREAD), 0);
+}
+
 #[test]
 fn what_waits_behind_a_run_is_said_of_every_trigger() {
     let said = |kinds: &[usize]| Meanwhile::said(kinds.iter().copied().map(Meanwhile::of));

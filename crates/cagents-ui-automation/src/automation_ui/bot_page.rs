@@ -600,7 +600,7 @@ impl State {
     /// What isn't among its settings: what it is for, what turning it on would
     /// let it do, and why it is held up.
     fn standing<'a>(&'a self, selected: &'a Automation, busy: bool) -> Option<Element<'a, Action>> {
-        let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(6);
+        let mut said: Vec<Element<'_, Action>> = Vec::with_capacity(8);
         said.extend(
             self.read_first
                 .as_ref()
@@ -615,6 +615,14 @@ impl State {
             self.before_enabling(selected)
                 .map(|allows| crate::design::body(allows).into())
         });
+        let agent = &selected.definition.agent;
+        if selected.definition.has_permission_prompt()
+            && let Some(unread) = judges_unread(agent.provider, agent.permission_mode.as_deref())
+        {
+            said.push(crate::design::body(unread).into());
+            // What it may do is the person's choice, which they save there.
+            said.push(button("Change permissions", Action::Edit, !busy));
+        }
         if builtin.is_some_and(|it| {
             !builtin::unedited(&selected.definition)
                 && builtin::latest(&it.key).is_some_and(|latest| latest > it.version)

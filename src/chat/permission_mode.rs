@@ -144,6 +144,13 @@ pub fn never_asks(provider: Provider, mode: &str) -> bool {
         || (provider == Provider::Muse && mode == crate::agent::muse::READ_ONLY)
 }
 
+/// Whether an agent of `provider` in `mode` goes without reading what is outside
+/// its own folders: Claude Code's `dontAsk` refuses such a read, as it refuses
+/// anything else nobody is there to allow.
+pub fn reads_only_its_folder(provider: Provider, mode: &str) -> bool {
+    provider == Provider::Claude && process_mode(provider, mode) == "dontAsk"
+}
+
 /// Whether a new agent's launch spec can start `provider` in its draft mode
 /// `mode`, translated by [`spec_mode`], as the phone's start does.
 pub fn spec_takes(provider: Provider, mode: &str) -> bool {
