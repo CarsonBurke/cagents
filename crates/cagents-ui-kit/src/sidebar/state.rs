@@ -652,7 +652,45 @@ impl SidebarState {
         }
     }
 
-    /// Drops kept rows whose channel or pane no longer has one. A pane that
+    /// Call before [`Self::set_project_bots`] and [`SidebarModel::set_bots`]
+    /// with `bots`. Those that needed the person and no longer do were dealt
+    /// with, here or elsewhere, so, as with a pane, the Attention filter keeps
+    /// the rows `model` lists for them, dimmed.
+    pub fn settle_project_bots(
+        &mut self,
+        model: &SidebarModel,
+        bots: &[SidebarBot],
+        compact: bool,
+    ) {
+        if self.nav.filter != SidebarFilter::Attention {
+            return;
+        }
+        let mut handled: Vec<_> = self
+            .nav
+            .project_bots
+            .values()
+            .flatten()
+            .filter(|bot| bot.needs_attention())
+            .filter(|old| {
+                bots.iter()
+                    .any(|bot| bot.id == old.id && !bot.needs_attention())
+            })
+            .map(|bot| SelectionRow::Bot(bot.id))
+            .collect();
+        if handled.is_empty() {
+            return;
+        }
+        let listed = visible_selection_rows(model, self, compact);
+        handled.retain(|row| listed.contains(row));
+        for row in handled {
+            self.nav
+                .retained_attention
+                .entry(row)
+                .or_insert(Listing::Handled);
+        }
+    }
+
+    /// Drops kept rows whose channel, pane or bot no longer has one. A pane that
     /// closed, or joined a channel, is not listed again as though it had
     /// been read.
     pub fn prune_retained_attention(&mut self, model: &SidebarModel) {
@@ -676,6 +714,13 @@ impl SidebarState {
                     .other_folders
                     .iter()
                     .map(|card| SelectionRow::Card(card.id)),
+            )
+            .chain(
+                model
+                    .bots
+                    .iter()
+                    .filter(|bot| bot.project.is_some())
+                    .map(|bot| SelectionRow::Bot(bot.id)),
             )
             .collect();
         if self

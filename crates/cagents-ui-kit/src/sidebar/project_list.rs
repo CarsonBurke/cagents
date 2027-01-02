@@ -403,6 +403,7 @@ pub(super) fn view_inner<'a>(
         }
         content = content.push(bots::bot_mode_list(
             &model.bots,
+            &model.projects,
             &model.bot_list,
             &state.nav,
             compact,
@@ -1487,6 +1488,10 @@ pub(super) fn lists_kept_attention_rows(
                     .cards
                     .iter()
                     .any(|card| project.nav.card_listing(card) != Listing::Live)
+                || project
+                    .bots
+                    .iter()
+                    .any(|bot| project.nav.bot_listing(bot) != Listing::Live)
         })
 }
 
@@ -2340,7 +2345,14 @@ fn project_bot_row(
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
     RowInteraction::selectable(
-        bots::bot_row(bot, &nav.query, compact, modal_open),
+        bots::bot_row_listed(
+            bot,
+            nav.bot_listing(bot),
+            None,
+            &nav.query,
+            compact,
+            modal_open,
+        ),
         SelectionRow::Bot(bot.id),
         nav,
         !modal_open,
@@ -4215,7 +4227,7 @@ pub(super) enum Listing {
 
 impl Listing {
     /// Spoken after the row's name, as the muted ink shows it.
-    fn accessible_suffix(self) -> &'static str {
+    pub(super) fn accessible_suffix(self) -> &'static str {
         match self {
             Self::Live => "",
             Self::Read => ", read",

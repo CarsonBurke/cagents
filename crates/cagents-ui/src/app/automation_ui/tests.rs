@@ -1176,6 +1176,91 @@ fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
     assert!(!warning.failed);
 }
 
+/// Deleting a retained handled bot or moving it to "All projects"
+/// (`project_agnostic = true`) drops its kept row from `retained_attention`
+/// during `sync_sidebar_bots`, so moving it back (or returning its id) while
+/// quiet does not resurrect it as handled under the Attention filter.
+#[test]
+fn sync_sidebar_bots_prunes_retained_attention_for_deleted_or_project_agnostic_bots() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let project = ProjectId::new();
+    let repository = PathBuf::from("/fixture");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "Fixture".into(),
+        repository.clone(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    drop(app.update(Message::Sidebar(SidebarAction::SetFilter(
+        crate::sidebar::SidebarFilter::Attention,
+    ))));
+
+    let list_bots = |app: &mut Cagents, bots: Vec<crate::automations::Summary>| {
+        app.automation_ui.make_way();
+        let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::ReadList)
+        else {
+            panic!("reading the bot list must issue a request");
+        };
+        listed(app, sequence, Ok(Response::Listed(bots)));
+    };
+
+    let mut summary = automation().summary(Some(FiringState::Failed));
+    summary.enabled = true;
+    summary.project_agnostic = false;
+    summary.directory = repository.clone();
+    summary.repository = Some(repository.clone());
+    let row = crate::sidebar::SelectionRow::Bot(summary.id);
+
+    // 1. A project bot that needed attention and becomes quiet stays listed as
+    // handled under Attention.
+    list_bots(&mut app, vec![summary.clone()]);
+    assert!(app.visible_sidebar_rows().contains(&row));
+
+    summary.last_state = Some(FiringState::Succeeded);
+    list_bots(&mut app, vec![summary.clone()]);
+    assert!(
+        app.visible_sidebar_rows().contains(&row),
+        "a handled project bot stays listed under Attention"
+    );
+
+    // 2. Moving it to "All projects" (`project_agnostic = true`) prunes its
+    // retained attention, so moving it back while quiet does not resurrect it.
+    summary.project_agnostic = true;
+    summary.repository = None;
+    list_bots(&mut app, vec![summary.clone()]);
+    assert!(!app.visible_sidebar_rows().contains(&row));
+
+    summary.project_agnostic = false;
+    summary.repository = Some(repository);
+    list_bots(&mut app, vec![summary.clone()]);
+    assert!(
+        !app.visible_sidebar_rows().contains(&row),
+        "returning a quiet bot from All projects must not resurrect it as handled"
+    );
+
+    // 3. Deleting a retained handled bot also prunes its retained attention.
+    summary.last_state = Some(FiringState::Failed);
+    list_bots(&mut app, vec![summary.clone()]);
+    assert!(app.visible_sidebar_rows().contains(&row));
+
+    summary.last_state = Some(FiringState::Succeeded);
+    list_bots(&mut app, vec![summary.clone()]);
+    assert!(app.visible_sidebar_rows().contains(&row));
+
+    list_bots(&mut app, Vec::new());
+    assert!(!app.visible_sidebar_rows().contains(&row));
+
+    // If a quiet bot with the same id appears again, it must not be remembered
+    // as handled from before deletion.
+    list_bots(&mut app, vec![summary]);
+    assert!(
+        !app.visible_sidebar_rows().contains(&row),
+        "deleting a retained handled bot must prune its retained attention"
+    );
+}
+
 #[test]
 fn automation_directory_labels_disambiguate_duplicate_non_main_names() {
     let main = Path::new("/repo");

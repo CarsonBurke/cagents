@@ -209,6 +209,70 @@ fn filters_and_searches_list_a_projects_bots_under_it() {
     assert_eq!(rows[4..6], [asks, quiet], "{rows:?}");
 }
 
+/// As a channel the person dealt with, until they hide it.
+#[test]
+fn a_bot_dealt_with_keeps_its_row_in_the_attention_list() {
+    let (mut model, mut state, [asks, quiet]) = project_bots();
+    let project = SelectionRow::Project(model.projects[0].id);
+    let answer = |model: &mut SidebarModel, state: &mut SidebarState| {
+        let mut bots = (*model.bots).clone();
+        for bot in &mut bots {
+            bot.end = None;
+        }
+        state.settle_project_bots(model, &bots, false);
+        state.set_project_bots(&bots);
+        model.set_bots(bots);
+        state.prune_retained_attention(model);
+    };
+    let (mut elsewhere, mut all) = (model.clone(), state.clone());
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    answer(&mut model, &mut state);
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [project, asks]
+    );
+    for compact in [false, true] {
+        let names = accessible_names(
+            &headless_renderer(),
+            project_list(&model, &state, compact, false),
+        );
+        assert!(
+            names.iter().any(|name| name == "Asks, handled"),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|name| name == "Hide handled"));
+    }
+    state.apply(&SidebarAction::HideReadAttention);
+    assert!(!visible_selection_rows(&model, &state, false).contains(&asks));
+
+    // Nothing is kept of what was dealt with before the filter was chosen.
+    answer(&mut elsewhere, &mut all);
+    all.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let rows = visible_selection_rows(&elsewhere, &all, false);
+    assert!(!rows.contains(&asks) && !rows.contains(&quiet), "{rows:?}");
+}
+
+/// The list of all bots has no headings that tell two of one name apart.
+#[test]
+fn bots_of_one_name_say_which_project_each_works_in() {
+    let (mut model, mut state, _) = project_bots();
+    let (id, name) = (model.projects[0].id, model.projects[0].name.clone());
+    state.apply(&SidebarAction::EnterBotMode);
+    let says = |model: &SidebarModel, state: &SidebarState| {
+        bot_mode_texts(model, state)
+            .iter()
+            .filter(|text| **text == name)
+            .count()
+    };
+    assert_eq!(says(&model, &state), 0);
+    model.set_bots(vec![
+        bot_of(None, 50, "Triage"),
+        bot_of(Some(id), 51, "Triage"),
+        bot_of(Some(id), 52, "Releases"),
+    ]);
+    assert_eq!(says(&model, &state), 1);
+}
+
 #[test]
 fn the_rail_draws_a_projects_bots_with_news_and_the_one_in_front() {
     let (mut model, mut state, [asks, quiet]) = project_bots();

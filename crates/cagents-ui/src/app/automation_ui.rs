@@ -414,8 +414,13 @@ impl Cagents {
             .collect();
         bots.sort_by_cached_key(|bot| (bot.name.to_lowercase(), bot.id));
         self.sidebar_model.bot_list = self.bot_list();
+        let compact = self.projects_sidebar_mode() == crate::sidebar::SidebarMode::Compact;
+        self.sidebar_state
+            .settle_project_bots(&self.sidebar_model, &bots, compact);
         self.sidebar_state.set_project_bots(&bots);
         self.sidebar_model.set_bots(bots);
+        self.sidebar_state
+            .prune_retained_attention(&self.sidebar_model);
         self.automation_ui
             .set_listed_in_projects(projects.into_keys().collect());
     }
@@ -446,13 +451,27 @@ impl Cagents {
             .iter()
             .filter(|row| !row.project_agnostic && !row.answers_everywhere())
             .filter_map(|row| {
-                let listed = listed.get_or_insert_with(|| {
+                let (listed, main_checkouts) = listed.get_or_insert_with(|| {
                     self.automation_projects()
-                        .map(|project| (project.repository.as_path(), project.id))
-                        .collect::<std::collections::HashMap<_, _>>()
+                        .map(|project| {
+                            (
+                                (project.repository.as_path(), project.id),
+                                (project.primary_worktree(), project.id),
+                            )
+                        })
+                        .unzip::<_, _, std::collections::HashMap<_, _>, std::collections::HashMap<_, _>>()
                 });
                 let project = match &row.repository {
-                    Some(repository) => listed.get(repository.as_path()).copied(),
+                    // A project opened as a plain folder and again as the
+                    // repository it became, or the other way round, has
+                    // another key for the same main checkout.
+                    Some(repository) => listed
+                        .get(repository.as_path())
+                        .or_else(|| {
+                            main_checkouts
+                                .get(crate::workspace_model::primary_checkout(repository))
+                        })
+                        .copied(),
                     // A daemon before this one names only the directory, which
                     // may be one of the project's other checkouts.
                     None => self
