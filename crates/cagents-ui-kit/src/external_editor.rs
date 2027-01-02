@@ -3,7 +3,7 @@ use crate::sidebar::SidebarEditor;
 use std::{
     borrow::Cow,
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -77,9 +77,7 @@ pub fn installed() -> Vec<Editor> {
         let Some(executable) = executable else {
             continue;
         };
-        let icon = entries
-            .iter()
-            .find(|entry| entry.runs(binaries, &executable))
+        let icon = editor_entry(&entries, binaries, &executable)
             .map_or_else(|| fallback_icon.into(), |entry| entry.icon.clone());
         editors.push(Editor {
             choice: SidebarEditor {
@@ -113,19 +111,38 @@ struct EditorEntry {
 }
 
 impl EditorEntry {
-    /// Whether it starts the editor installed at `executable`, one of whose
-    /// commands is in `binaries`. Packages name the entry itself as they
-    /// like, but not the program.
-    fn runs(&self, binaries: &[&str], executable: &Path) -> bool {
-        self.program
-            .file_name()
-            .is_some_and(|name| binaries.iter().any(|binary| name == *binary))
-            || self.program.is_absolute()
-                && matches!(
-                    (self.program.canonicalize(), executable.canonicalize()),
-                    (Ok(program), Ok(executable)) if program == executable
-                )
+    fn is_called(&self, name: &OsStr) -> bool {
+        self.program.file_name() == Some(name)
     }
+
+    /// Whether its program and `executable` are one file, which is not the
+    /// launcher that every snap's command is a link to.
+    fn starts(&self, executable: &Path) -> bool {
+        self.program.is_absolute()
+            && matches!(
+                (self.program.canonicalize(), executable.canonicalize()),
+                (Ok(program), Ok(executable))
+                    if program == executable && program.file_name() != Some("snap".as_ref())
+            )
+    }
+}
+
+/// The one of `entries` that starts the editor installed at `executable`, any
+/// of whose commands is in `binaries`. Packages name the entry itself as they
+/// like, but not the program. Of two builds of one editor, each with an entry,
+/// it is the one installed there.
+fn editor_entry<'a>(
+    entries: &'a [EditorEntry],
+    binaries: &[&str],
+    executable: &Path,
+) -> Option<&'a EditorEntry> {
+    let find = |runs: &dyn Fn(&EditorEntry) -> bool| entries.iter().find(|entry| runs(entry));
+    find(&|entry| entry.starts(executable))
+        .or_else(|| {
+            let name = executable.file_name()?;
+            find(&|entry| entry.is_called(name))
+        })
+        .or_else(|| find(&|entry| binaries.iter().any(|name| entry.is_called(name.as_ref()))))
 }
 
 /// The desktop entries in `directories` that can open a file and have an icon
@@ -629,7 +646,19 @@ mod tests {
         let command = root.path().join("subl");
         fs::write(&program, "").unwrap();
         std::os::unix::fs::symlink(&program, &command).unwrap();
+        let launcher = root.path().join("snap");
+        fs::write(&launcher, "").unwrap();
+        let browser = root.path().join("chromium");
+        let snapped = root.path().join("codium");
+        for snap in [&browser, &snapped] {
+            std::os::unix::fs::symlink(&launcher, snap).unwrap();
+        }
         for (name, exec, rest) in [
+            (
+                "a-browser",
+                &*format!("{} %U", browser.display()),
+                "Icon=browser",
+            ),
             ("a-project", "code /work/project", "Icon=project"),
             (
                 "b-links",
@@ -637,10 +666,11 @@ mod tests {
                 "Icon=links\nNoDisplay=true",
             ),
             ("c-gone", "code %F", "Icon=/nowhere/code.png"),
+            ("code-oss", "/usr/lib/code-oss %F", "Icon=oss"),
             ("com.microsoft.VSCode", "code %F", "Icon=vscode"),
             (
                 "code_code",
-                "env HINT=code.desktop /snap/bin/codium %F",
+                &format!("env HINT=code.desktop {} %F", snapped.display()),
                 "Icon=snap",
             ),
             ("text", &format!("{} %F", program.display()), "Icon=text"),
@@ -652,16 +682,18 @@ mod tests {
             .unwrap();
         }
         let entries = editor_entries(&[root.path().to_owned()]);
-        let icon = |binary: &str, executable: &Path| {
-            entries
-                .iter()
-                .find(|entry| entry.runs(&[binary], executable))
-                .map(|entry| entry.icon.as_str())
+        let icon = |binaries: &[&str], executable: &Path| {
+            editor_entry(&entries, binaries, executable).map(|entry| entry.icon.as_str())
         };
-        assert_eq!(icon("code", Path::new("/usr/bin/code")), Some("vscode"));
-        assert_eq!(icon("codium", Path::new("/snap/bin/codium")), Some("snap"));
-        assert_eq!(icon("subl", &command), Some("text"));
-        assert_eq!(icon("cursor", Path::new("/usr/bin/cursor")), None);
+        let code = ["code", "code-oss"];
+        assert_eq!(icon(&code, Path::new("/usr/bin/code")), Some("vscode"));
+        assert_eq!(icon(&code, Path::new("/usr/bin/code-oss")), Some("oss"));
+        assert_eq!(icon(&["codium"], &snapped), Some("snap"));
+        assert_eq!(icon(&["subl"], &command), Some("text"));
+        // No entry is for this build of it, but one is for another.
+        let insiders = Path::new("/usr/bin/code-insiders");
+        assert_eq!(icon(&["code-insiders", "code"], insiders), Some("vscode"));
+        assert_eq!(icon(&["cursor"], Path::new("/usr/bin/cursor")), None);
     }
 
     /// An icon no theme has left an empty space before the editor's name.

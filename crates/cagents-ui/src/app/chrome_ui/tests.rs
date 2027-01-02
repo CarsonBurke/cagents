@@ -2496,14 +2496,17 @@ fn the_widgets_icons_need_no_icon_theme() {
     found.remove("link-symbolic");
     assert!(found.contains("window-close-symbolic"), "{found:?}");
 
+    // `found`, because what stands in for a missing one would hide it here.
     let missing: Vec<_> = found
         .into_iter()
-        .filter(|name| match from_name(name.as_str()).handle().data {
-            Data::Svg(handle) => {
-                !matches!(handle.data(), svg::Data::Bytes(bytes) if !bytes.is_empty())
-            }
-            Data::Image(_) => true,
-        })
+        .filter(
+            |name| match from_name(name.as_str()).found().map(|icon| icon.data) {
+                Some(Data::Svg(handle)) => {
+                    !matches!(handle.data(), svg::Data::Bytes(bytes) if !bytes.is_empty())
+                }
+                Some(Data::Image(_)) | None => true,
+            },
+        )
         .collect();
     assert!(missing.is_empty(), "not embedded: {missing:?}");
 }
