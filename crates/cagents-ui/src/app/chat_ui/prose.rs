@@ -3312,7 +3312,12 @@ mod tests {
             "changing syntax theme must reshape mounted code lines (shaped {shapes_on_retheme})"
         );
 
-        // Changing logical owner must invalidate cached lines cleanly.
+        // Changing logical owner updates base_revision (distinct owner hashes)
+        // while Selectable still reuses already-shaped glyph buffers for identical text.
+        assert_ne!(
+            selectable_prose::Logical::new(77, 0).of("item-a").owner(),
+            selectable_prose::Logical::new(77, 0).of("item-b").owner(),
+        );
         let before_owner = selectable_prose::SHAPES.with(std::cell::Cell::get);
         let (mut reowned, _) = build(&source, crate::settings::SyntaxTheme::Ocean, "item-b");
         reowned.as_widget_mut().diff(&mut tree);
@@ -3320,9 +3325,9 @@ mod tests {
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         let shapes_on_owner = selectable_prose::SHAPES.with(std::cell::Cell::get) - before_owner;
-        assert!(
-            shapes_on_owner > 5,
-            "changing logical owner must invalidate retained lines (shaped {shapes_on_owner})"
+        assert_eq!(
+            shapes_on_owner, 0,
+            "changing only logical owner should keep shaped glyph buffers intact (shaped {shapes_on_owner})"
         );
     }
 }

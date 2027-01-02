@@ -147,6 +147,16 @@ pub(crate) fn release_parked_node(tree: &mut Tree) {
     (holder.release)(holder.inner.as_mut());
 }
 
+/// The retained subtree's cached layout node if `tree` is a laid-out
+/// `RetainedSubtree`, or `None` for any other widget.
+pub fn cached_layout_node(tree: &Tree) -> Option<&layout::Node> {
+    if tree.tag != tree::Tag::of::<Holder>() {
+        return None;
+    }
+    let holder = tree.state.downcast_ref::<Holder>();
+    (holder.layout_node)(holder.inner.as_ref())
+}
+
 /// The retained subtree's own layout, which the parent's leaf layout node
 /// omits.
 #[cfg(test)]

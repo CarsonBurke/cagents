@@ -1726,7 +1726,7 @@ pub(super) mod tests {
             .map(|index| ActivityEntry {
                 at: format!("2026-10-14T10:{:02}:{:02}Z", index / 60, index % 60),
                 ..did(
-                    "ann",
+                    &format!("author-{index}"),
                     Happened::Commented {
                         id: format!("IC_{index}"),
                         body: format!("Marker comment number {index}"),
@@ -1742,15 +1742,11 @@ pub(super) mod tests {
         });
         let shown = super::super::tests::element_texts(state.timeline(600.0));
         assert!(
-            shown
-                .iter()
-                .any(|text| text.contains("Marker comment number 0")),
-            "leading comments should be mounted"
+            shown.iter().any(|text| text == "author-0"),
+            "leading comments should be mounted: {shown:?}"
         );
         assert!(
-            !shown
-                .iter()
-                .any(|text| text.contains("Marker comment number 99")),
+            !shown.iter().any(|text| text == "author-99"),
             "far off-screen comments should be culled rather than built eagerly"
         );
     }

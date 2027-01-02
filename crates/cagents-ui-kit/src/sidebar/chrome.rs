@@ -2278,9 +2278,14 @@ mod tests {
             }
         }
 
-        // Verify prefix extension narrows the candidate count and avoids resorting.
+        // Verify monotonic prefix extension narrows the candidate count and avoids resorting.
         let sort = WorktreeSort::Newest;
-        let q1 = "feat";
+        let q0 = "feat";
+        let p0 = crate::search_match::PreparedQuery::new(q0);
+        let _ = rank_worktrees_in_display_order(&project, sort, q0, &p0, None, false);
+
+        // Introducing '/' enables path-fallback matching, so it safely rescans.
+        let q1 = "feat/";
         let p1 = crate::search_match::PreparedQuery::new(q1);
         let _ = rank_worktrees_in_display_order(&project, sort, q1, &p1, None, false);
 
