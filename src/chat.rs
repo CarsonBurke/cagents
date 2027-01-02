@@ -384,8 +384,8 @@ mod launch;
 use launch::*;
 pub use launch::{
     ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode, apply_claude_model,
-    apply_claude_permission_mode, apply_native_permission_mode, apply_terminal_permission_mode,
-    clear_claude_mode_options, clear_claude_permission_mode,
+    apply_claude_permission_mode, apply_model_settings, apply_native_permission_mode,
+    apply_terminal_permission_mode, clear_claude_mode_options, clear_claude_permission_mode,
 };
 
 /// What a card is asking the daemon to do with a conversation.

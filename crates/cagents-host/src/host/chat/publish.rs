@@ -722,7 +722,7 @@ fn start_publishing_inner(
             && launch.provider != Provider::Codex
         {
             let provider = launch.provider;
-            super::super::agent_execution::settings::apply_recorded_model_settings(
+            crate::chat::apply_model_settings(
                 &mut launch.recipe,
                 provider,
                 settings.model.as_deref(),
@@ -992,7 +992,7 @@ fn start_publishing_inner(
             // One that never got ready reported no model, so its launch's own
             // stays.
             if settings.model.is_some() {
-                super::super::agent_execution::settings::apply_recorded_model_settings(
+                crate::chat::apply_model_settings(
                     &mut process_launch.recipe,
                     Provider::Antigravity,
                     settings.model.as_deref(),
@@ -1044,7 +1044,7 @@ fn start_publishing_inner(
         // process left. One nothing was chosen for goes on with the latter.
         && (!keeps_model || model.is_some() || effort.is_some())
     {
-        super::super::agent_execution::settings::apply_recorded_model_settings(
+        crate::chat::apply_model_settings(
             &mut process_launch.recipe,
             process_launch.provider,
             model.as_deref(),

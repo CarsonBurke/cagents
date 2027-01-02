@@ -138,6 +138,19 @@ impl Runtime {
         copy.terminal = None;
         copy.launch.session_id = Some(id.into());
         copy.launch.recipe = copy.launch.terminal_recipe()?;
+        let provider = copy.launch.provider;
+        if provider.speaks_acp() {
+            // Its agent opens a conversation in what the launch names, not in
+            // what was chosen in the one it was copied from.
+            let recipe = &mut copy.launch.recipe;
+            if let Some(model) = &self.snapshot.selected_model {
+                let effort = self.snapshot.reasoning.as_deref();
+                chat::apply_model_settings(recipe, provider, Some(model), effort);
+            }
+            if let Some(mode) = &self.snapshot.permission_mode {
+                chat::apply_native_permission_mode(recipe, provider, mode);
+            }
+        }
         Some(copy)
     }
 

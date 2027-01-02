@@ -485,8 +485,11 @@ impl Acp {
                 }
                 Ok(step)
             }
-            Command::ListBranches | Command::Branch { .. } => {
-                Err(format!("{label} cannot branch a conversation."))
+            // It copies whole conversations only.
+            Command::ListBranches => Ok(Step::default()),
+            Command::Branch { id: None } => self.fork(),
+            Command::Branch { id: Some(_) } => {
+                Err(format!("{label} can only fork the whole chat here."))
             }
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => {
                 Err("Permission rule settings are available for Claude sessions".into())
