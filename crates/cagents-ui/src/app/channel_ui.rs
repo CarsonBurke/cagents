@@ -3284,6 +3284,7 @@ impl Cagents {
 
     /// Whether channel `id`, just asked to be deleted, is going or gone rather
     /// than refused.
+    #[cfg(test)]
     pub(super) fn channel_deletion_started(&self, id: ChannelId) -> bool {
         self.channel_ui.is_deleting(id)
             || !self.durable.channels.iter().any(|channel| channel.id == id)
