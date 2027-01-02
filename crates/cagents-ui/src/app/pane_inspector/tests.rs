@@ -1397,9 +1397,9 @@ fn showing_every_inspector_shows_one_even_where_none_can_dock() {
     assert_eq!(app.pane_inspector_layout(narrow), None);
 
     toggle_all(&mut app);
-    app.workspace.set_card_width(terminal, quarter).unwrap();
+    drop(app.workspace.resize_viewport(900.0));
     app.sync_pane_inspectors();
-    assert!(app.pane_too_narrow(terminal));
+    assert!(app.pane_too_narrow(narrow) && app.pane_too_narrow(terminal));
     toggle_all(&mut app);
     let over = Some(InspectorLayout::Overlay);
     assert_eq!(app.pane_inspector_layout(narrow), over);
@@ -1430,6 +1430,7 @@ fn showing_every_inspector_from_a_page_shows_a_narrow_panes() {
     app.workspace
         .set_card_width(terminal, crate::workspace::CardWidth::Fraction(0.25))
         .unwrap();
+    drop(app.workspace.resize_viewport(900.0));
     app.sync_pane_inspectors();
     assert_eq!(app.workspace.focused(), Some(page));
     assert!(app.pane_too_narrow(terminal));
