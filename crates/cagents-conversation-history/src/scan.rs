@@ -595,6 +595,7 @@ struct Finders {
     omp_session: Field,
     omp_user: Field,
     omp_assistant: Field,
+    omp_skill: Field,
     muse_meta: memmem::Finder<'static>,
     muse_intake: memmem::Finder<'static>,
     muse_name: memmem::Finder<'static>,
@@ -629,6 +630,7 @@ impl Finders {
             omp_session: Field::new("type", "session"),
             omp_user: Field::new("role", "user"),
             omp_assistant: Field::new("role", "assistant"),
+            omp_skill: Field::new("customType", "skill-prompt"),
             muse_meta: memmem::Finder::new(b"\"runtime.session.metadata\""),
             muse_intake: memmem::Finder::new(b"\"session_start_intake"),
             muse_name: memmem::Finder::new(b"\"session.name.changed\""),
@@ -746,7 +748,8 @@ impl<'a> Records<'a> {
                 let session = !declared && self.finder.omp_session.within(line);
                 let prompt = self.finder.omp_user.within(line);
                 let reply = self.finder.omp_assistant.within(line);
-                if !(session || prompt || reply || titled) {
+                let skill = self.finder.omp_skill.within(line);
+                if !(session || prompt || reply || skill || titled) {
                     return;
                 }
                 let Ok(value) = serde_json::from_slice::<Value>(line) else {
@@ -759,6 +762,9 @@ impl<'a> Records<'a> {
                 if !declared || value["type"] != "message" {
                     if declared && titled {
                         self.titles(&value);
+                    }
+                    if declared && skill {
+                        self.omp_skill(&value);
                     }
                     return;
                 }
@@ -810,6 +816,30 @@ impl<'a> Records<'a> {
             // The catalog lists no transcript of other ACP providers to read.
             _ => {}
         }
+    }
+
+    /// A message that runs a skill is recorded as the whole skill, with what
+    /// the reader typed told apart, which is what their chat shows of it.
+    fn omp_skill(&mut self, record: &Value) {
+        if record["type"] != "custom_message"
+            || record["customType"] != "skill-prompt"
+            || record["display"] == false
+            || record["attribution"] == "agent"
+        {
+            return;
+        }
+        let details = &record["details"];
+        let Some(name) = text(&details["name"]) else {
+            return;
+        };
+        let typed = match details["prompt"].as_str() {
+            Some(prompt) => prompt.to_owned(),
+            None => match text(&details["args"]) {
+                Some(asked) => format!("/skill:{name} {asked}"),
+                None => format!("/skill:{name}"),
+            },
+        };
+        self.message(&Value::String(typed));
     }
 
     fn muse(&mut self, value: &Value) {
@@ -1825,6 +1855,43 @@ mod tests {
         assert_eq!(summary.first_prompt.as_deref(), Some("Restore me"));
         assert_eq!(summary.last_reply.as_deref(), Some("Restored"));
         assert_eq!(summary.title().as_deref(), Some("Restore me"));
+    }
+
+    #[test]
+    fn an_oh_my_pi_skill_the_reader_ran_is_what_they_typed() {
+        let skill = |details: Value| {
+            json!({"type":"custom_message","customType":"skill-prompt","display":true,
+                "attribution":"user","content":"# The whole skill","details":details})
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.jsonl");
+        let mut records = vec![
+            json!({"type":"session","id":ID,"cwd":"/work/api"}),
+            skill(json!({"name":"review","path":"/s","args":"the config parser"})),
+            json!({"type":"message","message":{"role":"assistant","model":"m","content":[{"type":"text","text":"Reviewed"}]}}),
+            skill(json!({"name":"review","prompt":"Now /skill:review the lexer"})),
+            skill(json!({"name":"tidy"})),
+        ];
+        let mut agents = skill(json!({"name":"review","args":"hidden"}));
+        agents["attribution"] = "agent".into();
+        records.push(agents);
+        records.push(
+            json!({"type":"custom_message","customType":"mine","display":true,
+            "content":"hidden"}),
+        );
+        write(&path, &records);
+        let scan = read(Provider::Omp, &path, None);
+        let summary = scan.summary().unwrap();
+        assert_eq!((summary.prompts, summary.replies), (3, 1));
+        assert_eq!(
+            summary.first_prompt.as_deref(),
+            Some("/skill:review the config parser")
+        );
+        assert_eq!(
+            summary.asked,
+            "/skill:review the config parser\nNow /skill:review the lexer\n/skill:tidy"
+        );
+        assert!(summary.title().is_some());
     }
 
     /// A grown transcript is read from where the last scan stopped, and a
