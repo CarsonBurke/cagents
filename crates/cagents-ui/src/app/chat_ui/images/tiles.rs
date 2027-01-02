@@ -329,7 +329,7 @@ impl Runtime {
                 let image = ImageRef::Transcript(self.target, handle.id());
                 let path = clipboard::has_copyable_path(self, &item.content);
                 crate::interaction::context_menu_lazy(tile, move || {
-                    clipboard::menu(image, path, false)
+                    clipboard::menu(image, path, None)
                 })
             }
             None => tile,

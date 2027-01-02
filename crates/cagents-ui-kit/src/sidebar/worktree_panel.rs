@@ -572,10 +572,10 @@ fn source_control_header_parts_scoped<'a>(
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
         .map(|branch| PanelCommand {
-            icon: if dense { Icon::Branch } else { Icon::CopyPath },
+            icon: CommonAction::CopyBranch.icon(),
             // A menu hangs from the header that names the branch.
             label: if dense {
-                "Copy branch".into()
+                CommonAction::CopyBranch.label().into()
             } else {
                 format!("Copy branch {branch}").into()
             },

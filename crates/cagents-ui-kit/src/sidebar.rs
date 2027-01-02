@@ -41,7 +41,7 @@ use crate::{
         upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
-    ui_controls::Icon,
+    ui_controls::{CommonAction, Icon},
     work::CheckOutcome,
 };
 use row_interaction::{RowInteraction, RowKeys, RowSelect};

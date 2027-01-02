@@ -1,5 +1,6 @@
 use super::*;
 use crate::text_selection::document::Document as _;
+use crate::ui_controls::CommonAction;
 
 /// Which part of a file's changes a pull-request review diff shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1158,8 +1159,8 @@ pub(super) fn file_menu<'a, M: Clone + 'static>(
     let mut external = Vec::new();
     if runtime.can_open_in_system_app() {
         external.push(command(
-            Icon::PopOut.handle(),
-            "Open in this computer's app".to_owned(),
+            CommonAction::OpenInThisComputersApp.icon().handle(),
+            CommonAction::OpenInThisComputersApp.label().to_owned(),
             RepositoryAction::OpenInSystemApp { card },
         ));
     }
@@ -6586,7 +6587,7 @@ fn read_only_state(
             .icon(Icon::Info)
             .detail(detail)
             .action(
-                crate::ui_controls::button::secondary("Open in this computer's app")
+                crate::ui_controls::button::secondary(CommonAction::OpenInThisComputersApp.label())
                     .on_press(RepositoryAction::OpenInSystemApp { card }),
             )
             .into();

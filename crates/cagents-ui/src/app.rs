@@ -377,7 +377,7 @@ use crate::{
     },
     splitter::{Edge as SplitterEdge, Splitter},
     terminal::{TerminalConfig, TerminalEvent},
-    ui_controls::Icon,
+    ui_controls::{CommonAction, Icon},
     workspace::{
         CardWidth, ViewportUpdate, VisibilityClass, VisibilityTransition, Workspace, WorkspaceCard,
         WorkspaceConfig, normalize_card_name,

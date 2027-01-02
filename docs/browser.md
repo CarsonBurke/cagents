@@ -418,8 +418,8 @@ Chromium's subprocesses.
   download finishes, the UI checks that the file is the one it named, at the
   size reported, and moves it into the Downloads folder. A strip under the
   page lists the pane's downloads, newest first, keeping the last eight that
-  ended and any whose file couldn't be moved there. A running download offers Cancel; a saved one offers Open and Show
-  in folder; a failed one offers Try again, which downloads its address
+  ended and any whose file couldn't be moved there. A running download offers
+  Cancel; a saved one offers Open and Show in file manager; a failed one offers Try again, which downloads its address
   again in the same pane.
   - A page's first download goes ahead, and so does one after the person
     presses a key or button in the pane, or one at the very address they
