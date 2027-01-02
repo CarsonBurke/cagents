@@ -255,6 +255,11 @@ impl Folder {
             Err(error) => Known::Unread(error),
             Ok(None) => Known::Nowhere,
             Ok(Some(read)) => {
+                // One that is there by now needs no adding, whoever made it.
+                self.problems.retain(|path, _| {
+                    (read.instructions.iter())
+                        .any(|file| file.path == *path && file.holds == Holds::Missing)
+                });
                 let mut before = match std::mem::take(&mut self.known) {
                     Known::Contents { files, .. } => files,
                     Known::Nothing | Known::Nowhere | Known::Unread(_) => Vec::new(),
@@ -666,8 +671,8 @@ impl Cagents {
                 folder.stale = true;
                 return Task::none();
             }
-            Command::OpenLink(target) => {
-                let document = folder.root.join(agent_instructions::AGENTS);
+            Command::OpenLink(file, target) => {
+                let document = folder.root.join(file);
                 let page = self.utility_card(&CardKind::Settings);
                 return self.open_clicked_document_link_from(page, Some(&document), &target);
             }
@@ -1164,5 +1169,46 @@ mod tests {
             shown(&app).problems[&file],
             "Couldn’t add it: the disk is full"
         );
+
+        // It stays while the file is missing, and goes once someone made it.
+        let read = |app: &mut Cagents, holds: &[(&str, &str)]| {
+            drop(app.sync_project_page());
+            let generation = shown(app).reading.expect("the page reads the folder");
+            drop(app.update(Message::ProjectPage(Action::Read {
+                generation,
+                followed: None,
+                result: Ok(Some(instructions(holds))),
+            })));
+        };
+        read(&mut app, &[("AGENTS.md", "Be kind.")]);
+        assert!(shown(&app).problems.contains_key(&file));
+        drop(app.update(Message::ProjectPage(Action::Asked(Command::ReadAgain))));
+        read(&mut app, &[("CLAUDE.md", "Be kind.")]);
+        assert!(shown(&app).problems.is_empty());
+    }
+
+    /// A link is from the file it is written in, as in that file's editor.
+    #[test]
+    fn a_link_leads_from_the_file_it_is_in() {
+        for (file, link, opens) in [
+            ("AGENTS.md", "docs/style.md", "/fieldnotes/docs/style.md"),
+            (
+                ".claude/CLAUDE.md",
+                "../docs/style.md",
+                "/fieldnotes/docs/style.md",
+            ),
+            ("CLAUDE.md", "#style", "/fieldnotes/CLAUDE.md"),
+        ] {
+            let (mut app, _, project) = fixture(Path::new("/fieldnotes"));
+            let page = open(&mut app, project);
+            let link = Command::OpenLink(file.into(), link.into());
+            drop(app.update(Message::ProjectPage(Action::Asked(link))));
+            let editor = app.workspace.order().find(|card| *card != page).unwrap();
+            let CardKind::Repository(view) = &app.card_state(editor).unwrap().kind else {
+                panic!("a file opens in an editor");
+            };
+            let opened = view.worktree.join(view.selected_file.as_ref().unwrap());
+            assert_eq!(opened, Path::new(opens), "{file}");
+        }
     }
 }

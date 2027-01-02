@@ -30,7 +30,9 @@ pub enum Command {
     /// They start on the account that other projects' do.
     UseEveryones(agent::Provider),
     Remove,
-    OpenLink(String),
+    /// Opens a link in the text of an instruction file, which is named first, by
+    /// its path in the project.
+    OpenLink(PathBuf, String),
 }
 
 pub struct Page<'a> {
@@ -272,7 +274,7 @@ fn instruction_file<'a>(row: &InstructionRow<'a>, device: Option<&str>) -> Eleme
                 design::markdown_settings(&cosmic::theme::active(), design::text_body()),
                 preview.fences,
             )
-            .map(|uri| press(Command::OpenLink(uri.to_string()))),
+            .map(move |uri| press(Command::OpenLink(path.clone(), uri.to_string()))),
         );
         if text.opening().is_some() {
             children.push(if text.whole().is_none() {
