@@ -345,7 +345,12 @@ impl<R: Repository + Change> Steps<'_, R> {
             ));
         };
         let worktree = self.reader.checkout()?;
-        let snapshot = self.reader.snapshot()?;
+        let mut snapshot = self.reader.snapshot()?;
+        // A repository inside this one, such as a worktree an agent made for
+        // itself, isn't a file of it: committing one records a pointer nobody
+        // asked for.
+        (snapshot.status.entries)
+            .retain(|entry| !(entry.submodule && entry.area == ChangeArea::Untracked));
         let checked_out = item.worktree.is_some();
         if checked_out {
             if snapshot.status.branch() != Some(branch.as_str()) {
