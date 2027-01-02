@@ -12750,8 +12750,6 @@ fn a_restored_antigravity_conversation_keeps_when_it_was_last_active() {
         db.execute_batch("INSERT INTO steps (idx) VALUES (0), (1)")
             .unwrap();
         if let Some(metadata) = metadata {
-            db.execute_batch("ALTER TABLE steps ADD COLUMN metadata BLOB")
-                .unwrap();
             db.execute("UPDATE steps SET metadata = ?1 WHERE idx = 1", [metadata])
                 .unwrap();
         }
