@@ -264,9 +264,8 @@ fn a_project_makes_a_bot_from_its_own_menu() {
         .any(|(_, _, command)| *command == ProjectCommand::NewBot)
     };
     assert!(offered(None, None));
-    assert!(!offered(None, Some("studio")));
-    assert!(!offered(
-        Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
-        None
-    ));
+    assert!(offered(None, Some("studio")));
+    let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
+    assert!(!offered(worktree, None));
+    assert!(!offered(worktree, Some("studio")));
 }
