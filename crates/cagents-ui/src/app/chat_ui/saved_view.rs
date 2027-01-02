@@ -1485,6 +1485,77 @@ mod tests {
         }
     }
 
+    /// The page of a chat opened from History: connected to what was `read` of
+    /// it rather than to an agent.
+    fn opened_from_history(provider: Provider, read: Snapshot) -> (Cagents, CardId) {
+        let (mut app, card, _) = live_app_for(provider, Some(THREAD));
+        size(&mut app);
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        runtime.session.terminal = None;
+        let handle = saved(&app, card, read);
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.snapshot = handle.snapshot();
+        runtime.connection = Connection::Live(handle);
+        preparation::drain_fixture(runtime);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.has_connected_saved_history(&runtime.snapshot));
+        (app, card)
+    }
+
+    /// Whether `card`'s box shows `words` by themselves.
+    fn says(app: &Cagents, card: CardId, words: &str) -> bool {
+        shown(app, card).lines().any(|line| line == words)
+    }
+
+    /// Nothing can be chosen there before its agent is back, so the box names
+    /// what the chat goes on with, or says when that will show.
+    #[test]
+    fn a_chat_opened_from_history_names_the_settings_it_goes_on_with() {
+        let told = Snapshot {
+            permission_mode: Some("yolo".into()),
+            selected_model: Some("gpt-6.3-astra".into()),
+            reasoning: Some("high".into()),
+            ..page("The shed is tidy.")
+        };
+        let (mut app, card) = opened_from_history(Provider::Codex, told);
+        assert!(says(&app, card, "gpt-6.3-astra · High"), "no list names it");
+        lists(
+            &mut app,
+            Provider::Codex,
+            &[("gpt-6.3-astra", "GPT-6.3 Astra")],
+        );
+        assert!(says(&app, card, "GPT-6.3 Astra · High"));
+        assert!(says(&app, card, "YOLO"));
+        let offers = settings(&app, card);
+        assert!(
+            !offers
+                .iter()
+                .any(|name| name.starts_with("Choose a model")
+                    || name.starts_with("Choose permissions")),
+            "{offers:?}"
+        );
+
+        let (app, card) = opened_from_history(Provider::Claude, page("The shed is tidy."));
+        assert!(says(&app, card, "Model") && says(&app, card, "Permissions"));
+
+        // No message can bring this one back, so nothing will show.
+        let (mut app, card) = opened_from_history(Provider::Claude, page("The shed is tidy."));
+        chat_runtime_mut(&mut app, card).terminal_handoff_stopped = true;
+        assert!(!says(&app, card, "Model") && !says(&app, card, "Permissions"));
+    }
+
+    /// Without the conversation's ID there is no record of it to read.
+    #[test]
+    fn a_chat_whose_agent_never_named_it_says_when_its_settings_show() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.session.launch.session_id = None;
+        runtime.snapshot = Arc::new(Snapshot::default());
+        assert!(runtime.never_attached() && !runtime.settings_unheard());
+        assert!(says(&app, card, "Model") && says(&app, card, "Permissions"));
+    }
+
     /// What is saved can be older than the chat's settings, so a choice that
     /// agrees with it is set all the same, before the message goes.
     #[test]

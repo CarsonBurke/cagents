@@ -16,6 +16,7 @@ mod new_chat_row;
 mod plan;
 mod request_view;
 mod runtime_view;
+mod saved_settings;
 mod schedule;
 mod task_stops;
 mod transcript_memo;
