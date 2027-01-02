@@ -150,6 +150,23 @@ pub(super) fn edits_field(request: &Request) -> bool {
     }
 }
 
+/// Whether `request` is the person doing something in the page, rather than
+/// pointing at it or scrolling it.
+pub(super) fn uses_page(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Pointer {
+            action: wire::Pointer::Press { .. },
+            ..
+        } | Request::Touch {
+            action: wire::Touch::Press,
+            ..
+        } | Request::Key { pressed: true, .. }
+            | Request::Ime { .. }
+            | Request::DropFiles { .. }
+    )
+}
+
 /// Whether `key` is the text it types rather than a key's name, as the host
 /// tells them apart.
 fn types_text(key: &str) -> bool {

@@ -14,8 +14,10 @@ profile before choosing **Import**, which needs at least one site.
 When profiles contain the same cookie, the first selected profile wins.
 
 Selected cookies are installed in the in-app browser's own profile, which every
-tab the person opens shares and agents' pages never see. Reload a tab to use
-the imported login. The profile keeps them across launches, encrypted as
+tab the person opens shares and agents' pages never see. Open tabs of the
+imported sites load again by themselves, except one the person clicked or typed
+in, which the result counts for them to reload. An import that fails keeps the
+choice of sites, to try again or change. The profile keeps them across launches, encrypted as
 Chromium encrypts its other cookies (see [the CEF engine](browser.md)). The
 import does not change the source browser, copy saved passwords, or import
 localStorage. Some services require another sign-in even with their cookies

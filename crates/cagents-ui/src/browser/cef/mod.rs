@@ -387,6 +387,9 @@ struct Card {
     /// When the person last typed or pasted into the document it shows, which
     /// would lose that if it hibernated.
     typed: Option<Instant>,
+    /// Whether the person clicked, touched or pressed a key in the document it
+    /// shows, which may hold what they did there.
+    used: bool,
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
@@ -480,6 +483,7 @@ impl Card {
             self.pdf_fetch_lost(PAGE_MOVED);
             self.requests.clear();
             self.typed = None;
+            self.used = false;
             self.field_focused = false;
             for event in [
                 BrowserEvent::InputMethod(None),
@@ -493,6 +497,7 @@ impl Card {
             self.history.arrived(&mut self.restore);
             // Whether the person typed in it there isn't known.
             self.typed = Some(Instant::now());
+            self.used = true;
         }
         self.events.semantic(BrowserEvent::Elsewhere(elsewhere));
         self.settle_waiting();
@@ -780,6 +785,7 @@ impl Client {
             hibernation_deferred: false,
             field_focused: false,
             typed: None,
+            used: false,
             pdf_fetch: None,
             pane: None,
             opener: None,
@@ -955,6 +961,7 @@ impl Client {
         card.closed_by_page = false;
         card.field_focused = false;
         card.typed = None;
+        card.used = false;
         // Requests from a browser the card had before can't be answered.
         card.requests.clear();
         card.surface = Some(surface);
@@ -1402,6 +1409,11 @@ impl Client {
                     past_cache,
                 })
             }
+            Command::OpenAnew { kept } => {
+                if !self.open_anew(index) {
+                    let _ = kept.send(());
+                }
+            }
             Command::Follow {
                 url,
                 history,
@@ -1696,8 +1708,11 @@ impl Client {
             },
             None => (None, Vec::new()),
         };
-        if card.field_focused && text.is_some() {
-            card.typed = Some(Instant::now());
+        if text.is_some() {
+            card.used = true;
+            if card.field_focused {
+                card.typed = Some(Instant::now());
+            }
         }
         host.send_with(Request::Paste { pane, id, text }, fds);
     }
@@ -1714,6 +1729,7 @@ impl Client {
         let Some(request) = input::request(pane, event) else {
             return;
         };
+        card.used |= input::uses_page(&request);
         if card.field_focused && input::edits_field(&request) {
             card.typed = Some(Instant::now());
         }
@@ -1864,6 +1880,32 @@ impl Client {
         } else {
             self.close_to_reopen(index);
         }
+    }
+
+    /// Opens card `index`'s page again at the address it shows, if that loses
+    /// nothing. Returns whether it loads anew, now or when it is next shown.
+    ///
+    /// A reload would send a form again if the page is what one answered.
+    fn open_anew(&mut self, index: usize) -> bool {
+        let card = &self.cards[index];
+        if card.pane.is_none() {
+            return true;
+        }
+        if card.used
+            || card.typed.is_some()
+            || card.elsewhere
+            || card.opener.is_some()
+            || self.is_busy(index)
+        {
+            return false;
+        }
+        if card.wants_browser() {
+            self.close_browser_inner(index, false, false, DOWNLOAD_CLOSED);
+            self.open(index);
+        } else {
+            self.close_to_reopen(index);
+        }
+        true
     }
 
     /// Hibernates the pages typed in longest ago, of those that stay open for
@@ -2489,6 +2531,7 @@ impl Client {
                     wire::Arrival::Other => DocumentArrival::Other,
                 };
                 card.typed = None;
+                card.used = false;
                 card.with_history(|history, restore| history.document_started(restore));
                 card.events.semantic(BrowserEvent::DocumentStarted {
                     arrival,
@@ -3203,7 +3246,10 @@ mod tests {
     use cosmic::iced::keyboard::key::{Code, Physical};
 
     use super::*;
-    use crate::browser::{BrowserInput, BrowserKeyLocation, BrowserModifiers, ButtonState};
+    use crate::browser::{
+        BrowserInput, BrowserKeyLocation, BrowserModifiers, BrowserMouseButton, ButtonState,
+        DevicePoint,
+    };
 
     #[test]
     fn only_the_web_pdf_an_agent_s_pane_shows_is_shown_for_it() {
@@ -3472,6 +3518,7 @@ mod tests {
             hibernation_deferred: false,
             field_focused: false,
             typed: None,
+            used: false,
             pane: Some(pane),
             opener: None,
             parted: None,
@@ -4511,6 +4558,42 @@ mod tests {
         client.command(0, key("j"));
         hide_and_hibernate(&mut client, 0);
         assert_eq!(client.cards[0].pane, None);
+    }
+
+    #[test]
+    fn a_page_opens_anew_only_if_nobody_used_it() {
+        let press = Command::Input(BrowserInput::MouseButton {
+            state: ButtonState::Pressed,
+            button: BrowserMouseButton::Left,
+            point: DevicePoint { x: 1.0, y: 1.0 },
+        });
+        for used in [Some(key("a")), Some(press), None] {
+            let (mut client, _peer, _teardown) = page_with_field();
+            let expected = used.is_some();
+            if let Some(used) = used {
+                client.command(0, used);
+            }
+            let (kept, left) = crossbeam_channel::unbounded();
+            client.command(0, Command::OpenAnew { kept });
+            assert_eq!(left.iter().count(), usize::from(expected));
+            assert_eq!(client.cards[0].pane.is_some(), expected);
+
+            // Another document has nothing of theirs in it.
+            if expected {
+                client.host_event(
+                    Event::Document {
+                        pane: PaneId(1),
+                        arrival: wire::Arrival::Other,
+                        unverified: false,
+                    },
+                    Vec::new(),
+                );
+                let (kept, left) = crossbeam_channel::unbounded();
+                client.command(0, Command::OpenAnew { kept });
+                assert_eq!(left.iter().count(), 0);
+                assert_eq!(client.cards[0].pane, None);
+            }
+        }
     }
 
     #[test]

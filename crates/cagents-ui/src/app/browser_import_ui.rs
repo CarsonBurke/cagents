@@ -87,7 +87,7 @@ mod tests {
         assert_eq!(one.title, "Browser logins imported");
         assert_eq!(
             one.body,
-            "Cookies for 1 site from 1 profile are now in the in-app browser. Reload any open tabs to use them."
+            "Cookies for 1 site from 1 profile are now in the in-app browser."
         );
         assert_eq!(one.details, ["1 cookie imported."]);
         assert!(one.imported && !one.again);
@@ -189,9 +189,12 @@ mod tests {
         assert!(present(&app, scan));
         app.browser_import.phase = Phase::Finished(Outcome::failed(IMPORT_FAILED, "Gone"));
         ends(&app, scan);
-        app.browser_import.phase = Phase::Finished(Outcome::blocked("No tab"));
-        ends(&app, cancel);
-        assert!(!present(&app, scan));
+        let choose = "dialog.browser-import.choose";
+        assert!(!present(&app, choose));
+        app.browser_import.phase =
+            Phase::Finished(Outcome::failed(IMPORT_FAILED, "Gone").of_choice());
+        ends(&app, "dialog.browser-import.import");
+        assert!(present(&app, choose) && !present(&app, scan));
         app.browser_import.phase = Phase::Scanning;
         app.browser_import.confirm_cancel = true;
         ends(&app, "dialog.browser-import.stop");
@@ -557,115 +560,183 @@ mod tests {
         assert!(app.dialogs.transient_work_close.is_none());
     }
 
-    #[test]
-    fn cancelling_intro_leaves_no_orphaned_browser_tab_and_consent_creates_it() {
+    /// An app about to import `profile(2)`'s first site, whose only browser
+    /// tab is saved and hasn't started.
+    #[cfg(feature = "browser-protocol-fixture")]
+    fn choosing() -> Cagents {
         let mut app = super::super::tests::context_inspector_test_app(false);
-        assert!(app.durable.cards.is_empty());
-        let _ = app.update(Message::BrowserImport(Action::Open));
-        assert!(matches!(app.browser_import.phase, Phase::Intro));
-        assert!(
-            app.durable.cards.is_empty(),
-            "opening the Intro dialog must not create an about:blank tab before consent"
-        );
-        let _ = app.update(Message::BrowserImport(Action::Cancel));
-        assert!(!app.browser_import.open());
-        assert!(
-            app.durable.cards.is_empty(),
-            "cancelling Intro must not leave an orphaned about:blank tab"
-        );
-
-        let _ = app.update(Message::BrowserImport(Action::Open));
-        let _ = app.update(Message::BrowserImport(Action::Consent));
-        assert!(matches!(app.browser_import.phase, Phase::Scanning));
-        assert_eq!(app.durable.cards.len(), 1);
-        assert!(matches!(app.durable.cards[0].kind, CardKind::Browser(_)));
-        let created = app.durable.cards[0].id;
-        assert_eq!(app.browser_import.created_browser, Some(created));
-
-        // Cancelling from Selection while the synthetic tab is still about:blank
-        // removes it without pushing it onto recently_closed.
+        drop(app.add_browser(Url::parse("https://example.test/").unwrap()));
+        assert!(matches!(
+            app.cards.get(&app.durable.cards[0].id),
+            Some(CardRuntime::Loading)
+        ));
+        drop(app.update_browser_import(Action::Open));
+        drop(app.update_browser_import(Action::Consent));
         let generation = app.browser_import.generation;
-        drop(app.update(Message::BrowserImport(Action::Scanned(
-            generation,
-            Ok(vec![profile(1)]),
-        ))));
-        drop(app.update(Message::BrowserImport(Action::Cancel)));
-        assert!(!app.browser_import.open());
-        assert_eq!(app.browser_import.created_browser, None);
-        assert_eq!(
-            app.workspace
-                .pending_close()
-                .map(|pending| pending.unmounting),
-            Some(created),
-            "cancelling before import should close the untouched synthetic about:blank tab"
-        );
-        drop(app.update(Message::CommitClose(created)));
-        assert!(
-            !app.durable
-                .cards
-                .iter()
-                .any(|card| card.existence.is_open()),
-            "closing the synthetic about:blank tab should leave no open cards"
-        );
-        assert!(
-            app.recently_closed.is_empty(),
-            "synthetic about:blank tab must not enter recently_closed"
-        );
-
-        // If the synthetic tab navigated away from about:blank before Cancel, keep it.
-        let _ = app.update(Message::BrowserImport(Action::Open));
-        let _ = app.update(Message::BrowserImport(Action::Consent));
-        let navigated = app
-            .durable
-            .cards
-            .iter()
-            .find(|card| card.existence.is_open())
-            .expect("second consent creates an open browser tab")
-            .id;
-        if let Some(CardKind::Browser(session)) = app.card_state_mut(navigated).map(|c| &mut c.kind)
-        {
-            let url = Url::parse("https://example.test/").unwrap();
-            session.current_url = url.clone();
-            session.history.push(url);
-            session.history_index = 1;
-        }
-        let generation = app.browser_import.generation;
-        drop(app.update(Message::BrowserImport(Action::Scanned(
-            generation,
-            Ok(vec![profile(1)]),
-        ))));
-        drop(app.update(Message::BrowserImport(Action::Cancel)));
-        assert!(app.workspace.pending_close().is_none());
-        let open_ids: Vec<_> = app
-            .durable
-            .cards
-            .iter()
-            .filter(|card| card.existence.is_open())
-            .map(|card| card.id)
-            .collect();
-        assert_eq!(open_ids, vec![navigated]);
+        drop(app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(2)]))));
+        let left_out = app.browser_import.found[0].sites[1].host.clone();
+        drop(app.update_browser_import(Action::Site(0, left_out, false)));
+        app
     }
 
+    #[cfg(feature = "browser-protocol-fixture")]
+    fn extracted(app: &mut Cagents) {
+        let generation = app.browser_import.generation;
+        let transfer = Transfer {
+            cookies: Mutex::new(Some(Vec::new())),
+            profiles: 1,
+            skipped: 0,
+            undecryptable: 0,
+            errors: Vec::new(),
+            may_pass: false,
+        };
+        drop(app.update_browser_import(Action::Extracted(generation, Arc::new(transfer))));
+    }
+
+    /// The import has an engine of its own, so it needs no tab: neither one
+    /// this window hasn't started nor a new one.
+    #[cfg(feature = "browser-protocol-fixture")]
     #[test]
-    fn dismissed_import_can_reopen_without_duplicating_a_loading_browser() {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        // An already-open browser tab is reused and never duplicated or closed on cancel.
-        drop(app.add_browser(Url::parse("https://example.test/").unwrap()));
-        let card = app.durable.cards[0].id;
-        drop(app.update(Message::BrowserImport(Action::Open)));
-        drop(app.update(Message::BrowserImport(Action::Cancel)));
+    fn an_import_needs_no_running_tab() {
+        let spawns = BrowserHandle::record_spawns();
+        let mut app = choosing();
+        drop(app.update_browser_import(Action::Import));
+        extracted(&mut app);
+        // The engine is still starting: the import waits for it.
+        assert!(matches!(app.browser_import.phase, Phase::Importing));
+        assert!(spawns.spawns().is_empty());
+
+        app.browser_factory =
+            Some(crate::browser::RawWaylandSubsurfaceFactory::prepared_registry_fixture());
+        extracted(&mut app);
+        let [(page, agent, visible)] = &spawns.spawns()[..] else {
+            panic!("the import starts one engine");
+        };
+        assert_eq!(page.url.as_str(), "about:blank");
+        assert!(agent.is_none() && !visible);
+        assert_eq!(app.durable.cards.len(), 1);
+        let engine = app.browser_import.browser.as_ref().unwrap();
+        assert!(matches!(
+            engine.sent_import_commands()[..],
+            [crate::browser::Command::Import(_)]
+        ));
+
+        drop(app.update_browser_import(Action::Cancel));
+        drop(app.update_browser_import(Action::ConfirmCancel));
+        let engine = app.browser_import.browser.as_ref().unwrap();
+        assert!(matches!(
+            engine.sent_import_commands()[..],
+            [crate::browser::Command::CancelImport]
+        ));
+        let generation = app.browser_import.generation;
+        drop(app.update_browser_import(Action::Finished(generation, Err("Gone".into()))));
+        assert!(app.browser_import.browser.is_none());
+    }
+
+    /// A failure costs nobody the sites they picked: they try again as they
+    /// are, can be changed, and are there when the import is opened anew.
+    #[cfg(feature = "browser-protocol-fixture")]
+    #[test]
+    fn a_failed_import_keeps_the_choice() {
+        let _spawns = BrowserHandle::record_spawns();
+        let mut app = choosing();
+        let chosen = app.browser_import.found[0].selected.clone();
+        assert_eq!(chosen.len(), 1);
+        app.browser_factory =
+            Some(crate::browser::RawWaylandSubsurfaceFactory::prepared_registry_fixture());
+        let fail = |app: &mut Cagents| {
+            drop(app.update_browser_import(Action::Import));
+            assert!(matches!(app.browser_import.phase, Phase::Extracting));
+            extracted(app);
+            let generation = app.browser_import.generation;
+            drop(app.update_browser_import(Action::Finished(generation, Err("Gone".into()))));
+            assert!(app.browser_import.chosen());
+            assert_eq!(app.browser_import.found[0].selected, chosen);
+        };
+        fail(&mut app);
+        fail(&mut app);
+        drop(app.update_browser_import(Action::Choose));
+        assert!(matches!(app.browser_import.phase, Phase::Selection));
+        fail(&mut app);
+
+        drop(app.update_browser_import(Action::Cancel));
         assert!(!app.browser_import.open());
-        assert!(!app.modal_is_open());
-        assert_eq!(app.durable.cards.len(), 1);
-        assert_eq!(app.durable.cards[0].id, card);
-        drop(app.update(Message::BrowserImport(Action::Open)));
-        drop(app.update(Message::BrowserImport(Action::Consent)));
-        assert!(app.browser_import.open());
-        assert!(app.modal_is_open());
-        assert!(app.browser_import_dialog().is_some());
-        assert_eq!(app.durable.cards.len(), 1);
-        assert_eq!(app.durable.cards[0].id, card);
-        assert_eq!(app.browser_import.created_browser, None);
+        drop(app.update_browser_import(Action::Open));
+        drop(app.update_browser_import(Action::Consent));
+        let generation = app.browser_import.generation;
+        drop(app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(2)]))));
+        assert_eq!(app.browser_import.found[0].selected, chosen);
+
+        // Given up, the choice goes.
+        drop(app.update_browser_import(Action::Cancel));
+        assert!(app.browser_import.found.is_empty());
+    }
+
+    /// Only the person's own tabs on a site just imported load again, and the
+    /// result counts those that couldn't.
+    #[test]
+    fn open_tabs_of_the_imported_sites_load_again() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let pages = [
+            "https://site-000.example.invalid/inbox",
+            "https://app.site-000.example.invalid/",
+            "https://notsite-000.example.invalid/",
+            "https://site-001.example.invalid/",
+        ];
+        for page in pages {
+            drop(app.add_browser(Url::parse(page).unwrap()));
+        }
+        let cards: Vec<CardId> = pages
+            .iter()
+            .map(|page| {
+                app.durable
+                    .cards
+                    .iter()
+                    .find(|card| {
+                        matches!(&card.kind, CardKind::Browser(session)
+                            if session.current_url.as_str() == *page)
+                    })
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        for card in &cards {
+            app.cards
+                .insert(*card, browser_window::tests::page_runtime(None));
+        }
+        app.browser_import.found = vec![profile(2)];
+        let host = app.browser_import.found[0].sites[1].host.clone();
+        app.browser_import.found[0].select(&host, false);
+        app.browser_import.phase = Phase::Importing;
+        let generation = app.browser_import.generation;
+        let report = crate::browser::ImportReport {
+            cookies: 3,
+            sites: 1,
+            ..Default::default()
+        };
+        drop(app.update_browser_import(Action::Finished(generation, Ok(report))));
+        let anew: Vec<bool> = cards
+            .iter()
+            .map(|card| {
+                let Some(CardRuntime::Browser(browser)) = app.cards.get(card) else {
+                    panic!("expected a browser");
+                };
+                !browser.handle.sent_import_commands().is_empty()
+            })
+            .collect();
+        assert_eq!(anew, [true, true, false, false]);
+
+        let details = |app: &Cagents| {
+            let Phase::Finished(outcome) = &app.browser_import.phase else {
+                panic!("the import ended");
+            };
+            outcome.details.len()
+        };
+        let before = details(&app);
+        drop(app.update_browser_import(Action::Reopened(generation, 0)));
+        assert_eq!(details(&app), before);
+        drop(app.update_browser_import(Action::Reopened(generation, 1)));
+        assert_eq!(details(&app), before + 1);
     }
 
     #[test]
@@ -791,6 +862,10 @@ pub enum Action {
     Import,
     Extracted(u64, Arc<Transfer>),
     Finished(u64, Result<crate::browser::ImportReport, String>),
+    /// How many open tabs of the imported sites were left as they are.
+    Reopened(u64, usize),
+    /// Back to the sites chosen for an import that failed.
+    Choose,
     Cancel,
     KeepWorking,
     ConfirmCancel,
@@ -802,9 +877,9 @@ pub(super) struct State {
     pub(super) offer: Option<crate::browser::ImportOffer>,
     /// Why the import shown was offered, when the profile asked.
     reason: Option<crate::browser::ImportOffer>,
-    /// The `about:blank` browser tab created specifically to host this import,
-    /// removed if the user cancels before importing any cookies.
-    created_browser: Option<CardId>,
+    /// The engine the import runs in, a browser with no page and no tab, so
+    /// that it needs none of the person's to be open or started.
+    pub(super) browser: Option<BrowserHandle>,
     phase: Phase,
     generation: u64,
     /// The profile the scan is reading and how many there are, from 1.
@@ -878,6 +953,8 @@ struct Outcome {
     imported: bool,
     /// Trying again from here may import more.
     again: bool,
+    /// What the person chose is ready to import again.
+    chosen: bool,
 }
 
 impl Outcome {
@@ -889,14 +966,15 @@ impl Outcome {
             details: Vec::new(),
             imported: false,
             again: true,
+            chosen: false,
         }
     }
 
-    /// As [`Self::failed`], where a new scan from the dialog can't help.
-    fn blocked(body: &str) -> Self {
+    /// An import of the chosen sites, which ended as this one says.
+    fn of_choice(self) -> Self {
         Self {
-            again: false,
-            ..Self::failed(IMPORT_FAILED, body)
+            chosen: !self.imported && self.again,
+            ..self
         }
     }
 
@@ -964,6 +1042,11 @@ impl State {
             Action::Cancel
         }
     }
+    /// Whether an import of the chosen sites failed and they can be imported
+    /// again as they are.
+    fn chosen(&self) -> bool {
+        matches!(&self.phase, Phase::Finished(outcome) if outcome.chosen)
+    }
     fn busy(&self) -> bool {
         matches!(
             self.phase,
@@ -1028,7 +1111,7 @@ fn summary(report: Summary) -> Outcome {
         },
         body: if imported {
             format!(
-                "Cookies for {} from {} are now in the in-app browser. Reload any open tabs to use them.",
+                "Cookies for {} from {} are now in the in-app browser.",
                 count(report.sites, "site"),
                 count(report.profiles, "profile"),
             )
@@ -1044,8 +1127,31 @@ fn summary(report: Summary) -> Outcome {
             || report.may_pass
             || report.undecryptable > 0
             || (!imported && !report.unread),
+        chosen: false,
     }
 }
+
+/// What `kept` open tabs, left as they are, need from the person.
+fn kept_tabs(kept: usize) -> String {
+    if kept == 1 {
+        "1 open tab you were using wasn't reloaded. Reload it to use these logins.".to_owned()
+    } else {
+        format!(
+            "{kept} open tabs you were using weren't reloaded. Reload them to use these logins."
+        )
+    }
+}
+
+/// Whether a page on `host` may have cookies of `site`: its own host, or one
+/// beneath it.
+fn in_site(host: &str, site: &str) -> bool {
+    host.strip_suffix(site)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// How long an import waits before it looks again for an engine that is still
+/// starting.
+const ENGINE_WAIT: Duration = Duration::from_millis(200);
 
 /// The sites of every browser profile on this computer, telling `reading` of
 /// each profile, from 1, and how many there are, before it is read.
@@ -1090,36 +1196,34 @@ impl Cagents {
     pub(super) fn update_browser_import(&mut self, action: Action) -> Task<Message> {
         let opens = matches!(action, Action::Open);
         let before = self.browser_import.step();
-        let (browser_task, task) = self.advance_browser_import(action);
+        let task = self.advance_browser_import(action);
         let step = self.browser_import.step();
         let focus = if step == Step::Closed {
             if before == Step::Closed {
-                return Task::batch([browser_task, task]);
+                return task;
             }
             self.focus_after_dialog()
         } else if (opens || step != before) && self.top_modal() == Some(ModalLayer::BrowserImport) {
             iced::widget::operation::focus(self.browser_import.focus()).map(cosmic::Action::App)
         } else {
-            return Task::batch([browser_task, task]);
+            return task;
         };
-        // A browser tab opened for the import takes the keyboard first, so
-        // focus the dialog's control after it while running the scan alongside.
-        Task::batch([browser_task.chain(focus), task])
+        Task::batch([focus, task])
     }
 
-    fn advance_browser_import(&mut self, action: Action) -> (Task<Message>, Task<Message>) {
+    fn advance_browser_import(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
                 if self.browser_import.busy() {
                     self.acknowledge_browser_import_offer();
-                    return (Task::none(), Task::none());
+                    return Task::none();
                 }
                 if let Some(reason) = self.browser_unavailable_reason() {
                     self.status = Some(
                         TransientNotice::error(Raised::Asked, reason.to_string())
                             .with_key(NoticeKey::BrowserUnavailable),
                     );
-                    return (Task::none(), Task::none());
+                    return Task::none();
                 }
                 let had_offer = self.browser_import.offer.is_some();
                 self.browser_import.reason = self.browser_import.offer.take();
@@ -1135,27 +1239,8 @@ impl Cagents {
                     self.browser_import.phase,
                     Phase::Intro | Phase::Selection | Phase::Finished(_)
                 ) {
-                    return (Task::none(), Task::none());
+                    return Task::none();
                 }
-                // Create the hosting browser tab only once the person proceeds
-                // with the import, in this authorized update so the modal input
-                // fence cannot block it and cancelling Intro never orphans a tab.
-                let browser_task = if !self.durable.cards.iter().any(|card| {
-                    card.existence.is_open() && matches!(card.kind, CardKind::Browser(_))
-                }) {
-                    let task = self.add_browser(Url::parse("about:blank").unwrap());
-                    self.browser_import.created_browser = self
-                        .durable
-                        .cards
-                        .iter()
-                        .find(|card| {
-                            card.existence.is_open() && matches!(card.kind, CardKind::Browser(_))
-                        })
-                        .map(|card| card.id);
-                    task
-                } else {
-                    Task::none()
-                };
                 self.browser_import.generation += 1;
                 self.browser_import.cancel = Arc::new(AtomicBool::new(false));
                 self.browser_import.phase = Phase::Scanning;
@@ -1190,7 +1275,7 @@ impl Cagents {
                             .await;
                     },
                 ));
-                return (browser_task, scan_task);
+                return scan_task;
             }
             Action::Reading { generation, at, of }
                 if generation == self.browser_import.generation =>
@@ -1282,7 +1367,10 @@ impl Cagents {
                 self.browser_import.page =
                     page.min(self.browser_import.rows.len().saturating_sub(1) / PAGE_ROWS);
             }
-            Action::Import if matches!(self.browser_import.phase, Phase::Selection) => {
+            Action::Import
+                if matches!(self.browser_import.phase, Phase::Selection)
+                    || self.browser_import.chosen() =>
+            {
                 let selected = self
                     .browser_import
                     .found
@@ -1291,15 +1379,16 @@ impl Cagents {
                     .cloned()
                     .collect::<Vec<_>>();
                 if selected.is_empty() {
-                    return (Task::none(), Task::none());
+                    return Task::none();
                 }
+                self.browser_import.generation += 1;
+                self.browser_import.cancel = Arc::new(AtomicBool::new(false));
+                self.browser_import.errors.clear();
                 self.browser_import.phase = Phase::Extracting;
                 let generation = self.browser_import.generation;
                 let cancel = self.browser_import.cancel.clone();
-                return (
-                    Task::none(),
-                    cosmic::task::future(async move {
-                        let extracted = tokio::task::spawn_blocking(move || {
+                return cosmic::task::future(async move {
+                    let extracted = tokio::task::spawn_blocking(move || {
                         let mut keys = cagents_browser_import::DesktopKeys::new(&cancel);
                         let mut cookies = Vec::new();
                         let mut seen = BTreeSet::new();
@@ -1369,9 +1458,8 @@ impl Cagents {
                         ],
                         may_pass: true,
                     });
-                        message(Action::Extracted(generation, Arc::new(extracted)))
-                    }),
-                );
+                    message(Action::Extracted(generation, Arc::new(extracted)))
+                });
             }
             Action::Extracted(generation, transfer)
                 if generation == self.browser_import.generation =>
@@ -1381,6 +1469,31 @@ impl Cagents {
                 self.browser_import.undecryptable = transfer.undecryptable;
                 self.browser_import.errors = transfer.errors.clone();
                 self.browser_import.errors_may_pass = transfer.may_pass;
+                if self.browser_import.cancel.load(Ordering::Relaxed) {
+                    self.browser_import.confirm_cancel = false;
+                    self.end_browser_import(
+                        Outcome::failed(IMPORT_STOPPED, "No cookies were imported.").of_choice(),
+                    );
+                    return Task::none();
+                }
+                // Said as the import it is, while the engine still starts.
+                self.browser_import.phase = Phase::Importing;
+                if let Some(reason) = self.browser_unavailable_reason() {
+                    self.browser_import.confirm_cancel = false;
+                    self.end_browser_import(
+                        Outcome::failed(IMPORT_FAILED, reason.to_string()).of_choice(),
+                    );
+                    return Task::none();
+                }
+                let Some(factory) = self.browser_factory.clone() else {
+                    return Task::batch([
+                        self.browser_factory_task(),
+                        cosmic::task::future(async move {
+                            tokio::time::sleep(ENGINE_WAIT).await;
+                            message(Action::Extracted(generation, transfer))
+                        }),
+                    ]);
+                };
                 let asking = std::mem::take(&mut self.browser_import.confirm_cancel);
                 let cookies = transfer
                     .cookies
@@ -1388,50 +1501,62 @@ impl Cagents {
                     .ok()
                     .and_then(|mut cookies| cookies.take())
                     .unwrap_or_default();
-                if self.browser_import.cancel.load(Ordering::Relaxed) {
-                    self.browser_import.phase = Phase::Finished(Outcome::failed(
-                        IMPORT_STOPPED,
-                        "No cookies were imported.",
-                    ));
-                    return (Task::none(), Task::none());
-                }
                 let (sender, result) = crossbeam_channel::bounded(1);
                 let request = crate::browser::ImportRequest {
                     cookies,
                     cancel: self.browser_import.cancel.clone(),
                     result: sender,
                 };
-                let Some(CardRuntime::Browser(browser)) = self
-                    .cards
-                    .values()
-                    .find(|card| matches!(card, CardRuntime::Browser(_)))
-                else {
-                    self.browser_import.phase = Phase::Finished(Outcome::blocked(
-                        "No in-app browser tab is open. Close this, open one, then import again.",
-                    ));
-                    return (Task::none(), Task::none());
+                let browser = match BrowserHandle::spawn(
+                    BrowserRestoreState {
+                        url: Url::parse("about:blank").unwrap(),
+                        history: Vec::new(),
+                        history_index: 0,
+                        scroll_x: 0.0,
+                        scroll_y: 0.0,
+                        scale_factor: 1.0,
+                        viewport: PhysicalViewport::new(1280, 800),
+                    },
+                    None,
+                    None,
+                    false,
+                    Some(factory),
+                ) {
+                    Ok(browser) => browser,
+                    Err(error) => {
+                        self.end_browser_import(
+                            Outcome::failed(
+                                IMPORT_FAILED,
+                                format!("The in-app browser couldn't start: {error}"),
+                            )
+                            .of_choice(),
+                        );
+                        return Task::none();
+                    }
                 };
-                if browser.handle.import_cookies(request).is_err() {
-                    self.browser_import.phase = Phase::Finished(Outcome::blocked(
-                        "The in-app browser isn't responding. Close this, reopen its tab, then import again.",
-                    ));
-                    return (Task::none(), Task::none());
+                if let Err(error) = browser.import_cookies(request) {
+                    self.begin_browser_teardown(browser);
+                    self.end_browser_import(
+                        Outcome::failed(
+                            IMPORT_FAILED,
+                            format!("The in-app browser couldn't start: {error}"),
+                        )
+                        .of_choice(),
+                    );
+                    return Task::none();
                 }
-                self.browser_import.phase = Phase::Importing;
+                self.browser_import.browser = Some(browser);
                 self.browser_import.confirm_cancel = asking;
-                return (
-                    Task::none(),
-                    cosmic::task::future(async move {
-                        let result = tokio::task::spawn_blocking(move || {
-                            result.recv().unwrap_or_else(|_| {
-                                Err("The browser stopped before import completed.".into())
-                            })
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        result.recv().unwrap_or_else(|_| {
+                            Err("The browser stopped before import completed.".into())
                         })
-                        .await
-                        .unwrap_or_else(|_| Err("The browser import worker stopped.".into()));
-                        message(Action::Finished(generation, result))
-                    }),
-                );
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("The browser import worker stopped.".into()));
+                    message(Action::Finished(generation, result))
+                });
             }
             Action::Finished(generation, result)
                 if generation == self.browser_import.generation =>
@@ -1454,10 +1579,22 @@ impl Cagents {
                     }
                     Err(error) => Outcome::failed(IMPORT_FAILED, error),
                 };
-                if outcome.imported {
-                    self.browser_import.created_browser = None;
+                let imported = outcome.imported;
+                self.end_browser_import(outcome.of_choice());
+                if imported {
+                    return self.open_imported_tabs_anew(generation);
                 }
-                self.browser_import.phase = Phase::Finished(outcome);
+            }
+            Action::Reopened(generation, kept)
+                if generation == self.browser_import.generation && kept > 0 =>
+            {
+                if let Phase::Finished(outcome) = &mut self.browser_import.phase {
+                    outcome.details.push(kept_tabs(kept));
+                }
+            }
+            Action::Choose if self.browser_import.chosen() => {
+                self.browser_import.errors.clear();
+                self.browser_import.phase = Phase::Selection;
             }
             Action::Cancel => {
                 if self.browser_import.busy() {
@@ -1465,37 +1602,74 @@ impl Cagents {
                     self.browser_import.confirm_cancel =
                         !self.browser_import.cancel.load(Ordering::Relaxed);
                 } else {
-                    self.browser_import.phase = Phase::Closed;
-                    self.browser_import.found.clear();
-                    if let Some(card) = self.browser_import.created_browser.take()
-                        && self
-                            .card_state(card)
-                            .is_some_and(|state| state.existence.is_open())
-                        && self.browser_session(card).is_some_and(|session| {
-                            session.current_url.as_str() == "about:blank"
-                                && session.history.len() <= 1
-                        })
-                    {
-                        self.terminal_close_state.proven_gone_cards.insert(card);
-                        return (Task::none(), self.request_card_removal(card));
+                    // Opened again after one that failed, it offers the
+                    // same choice.
+                    let failed = matches!(&self.browser_import.phase, Phase::Finished(outcome) if !outcome.imported);
+                    if !failed {
+                        self.browser_import.found.clear();
                     }
+                    self.browser_import.phase = Phase::Closed;
                 }
             }
             Action::KeepWorking => self.browser_import.confirm_cancel = false,
             Action::ConfirmCancel => {
                 self.browser_import.cancel.store(true, Ordering::Relaxed);
                 self.browser_import.confirm_cancel = false;
-                if let Some(CardRuntime::Browser(browser)) = self
-                    .cards
-                    .values()
-                    .find(|card| matches!(card, CardRuntime::Browser(_)))
-                {
-                    let _ = browser.handle.cancel_import();
+                if let Some(browser) = &self.browser_import.browser {
+                    let _ = browser.cancel_import();
                 }
             }
             _ => {}
         }
-        (Task::none(), Task::none())
+        Task::none()
+    }
+
+    /// Shows how the import ended and lets its engine go.
+    fn end_browser_import(&mut self, outcome: Outcome) {
+        if let Some(browser) = self.browser_import.browser.take() {
+            self.begin_browser_teardown(browser);
+        }
+        self.browser_import.phase = Phase::Finished(outcome);
+    }
+
+    /// Loads the person's open tabs of the imported sites again, except any
+    /// that would lose something.
+    fn open_imported_tabs_anew(&self, generation: u64) -> Task<Message> {
+        let sites: HashSet<&str> = self
+            .browser_import
+            .found
+            .iter()
+            .flat_map(|found| found.selected.iter().map(String::as_str))
+            .collect();
+        let (kept, left) = crossbeam_channel::unbounded();
+        for card in &self.durable.cards {
+            let (CardKind::Browser(session), Some(CardRuntime::Browser(browser))) =
+                (&card.kind, self.cards.get(&card.id))
+            else {
+                continue;
+            };
+            let imported = browser.profile.is_none()
+                && session
+                    .current_url
+                    .host_str()
+                    .is_some_and(|host| sites.iter().any(|site| in_site(host, site)));
+            if !imported {
+                continue;
+            }
+            if browser.dialog.is_some() {
+                // What they answer it with isn't the engine's to know.
+                let _ = kept.send(());
+            } else {
+                let _ = browser.handle.open_anew(kept.clone());
+            }
+        }
+        drop(kept);
+        cosmic::task::future(async move {
+            let kept = tokio::task::spawn_blocking(move || left.iter().count())
+                .await
+                .unwrap_or(0);
+            message(Action::Reopened(generation, kept))
+        })
     }
 
     fn notify_browser_import_offered(&self) {
@@ -1803,7 +1977,21 @@ impl Cagents {
                             360.0,
                         ));
                     }
-                    if !outcome.imported && outcome.again {
+                    if outcome.chosen {
+                        dialog_ui::confirmation_actions_beside(
+                            Some(
+                                button::quiet("Change sites")
+                                    .outdent()
+                                    .id(widget::Id::new("dialog.browser-import.choose"))
+                                    .on_press(message(Action::Choose))
+                                    .into(),
+                            ),
+                            back("Close", Action::Cancel),
+                            button::primary("Try again")
+                                .id(widget::Id::new("dialog.browser-import.import"))
+                                .on_press(message(Action::Import)),
+                        )
+                    } else if !outcome.imported && outcome.again {
                         dialog_ui::confirmation_actions(
                             back("Close", Action::Cancel),
                             scan(button::primary(CommonAction::TryAgain.label())),

@@ -54,6 +54,10 @@ pub(crate) enum Command {
     ReloadPastCache,
     /// See [`BrowserHandle::reload_fresh`].
     FreshReload,
+    /// See [`BrowserHandle::open_anew`].
+    OpenAnew {
+        kept: Sender<()>,
+    },
     /// See [`BrowserHandle::take_page`].
     Take,
     Stop,
@@ -816,6 +820,14 @@ impl BrowserHandle {
         self.mailbox.send(Command::FreshNavigate(url))
     }
 
+    /// Loads the page again, as with new cookies, by opening its address anew,
+    /// which never sends a form again. `kept` is told if it is left alone
+    /// instead because that could lose something: the person did something in
+    /// it, or a download or a window it opened needs it.
+    pub fn open_anew(&self, kept: Sender<()>) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::OpenAnew { kept })
+    }
+
     /// Another window went to `url` with the tab, entry `current` of
     /// `history`. A pane with no page open, or whose page is in another window,
     /// opens there, and answers with [`BrowserEvent::Followed`]; one that has a
@@ -961,6 +973,19 @@ impl BrowserHandle {
                 Command::FetchPdf { job, path, .. } => Some((job, Some(path))),
                 Command::CancelPdfFetch { job } => Some((job, None)),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// What an import asked of the engine so far, in order.
+    #[cfg(test)]
+    pub(crate) fn sent_import_commands(&self) -> Vec<Command> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter(|command| {
+                matches!(
+                    command,
+                    Command::Import(_) | Command::CancelImport | Command::OpenAnew { .. }
+                )
             })
             .collect()
     }
