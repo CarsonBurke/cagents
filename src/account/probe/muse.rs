@@ -244,6 +244,7 @@ fn observe_catalog(rows: &[Value], observed_at: u64) -> Option<CatalogObservatio
             observed_at,
             default_model,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         },
         reasoning_observed_at: Some(Default::default()),
         probed: false,

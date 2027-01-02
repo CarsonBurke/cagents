@@ -2046,6 +2046,7 @@ impl Runtime {
                 model,
                 default_effort,
                 (!self.effort_unheard()).then_some(self.shown_model().reasoning),
+                catalog,
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
