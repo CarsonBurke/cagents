@@ -961,6 +961,21 @@ impl SidebarState {
         .page_asking(self.page_dialogs.contains(&card))
     }
 
+    /// Every card that currently holds any attention input. Cards absent from
+    /// this iterator are guaranteed to have [`AttentionSummary::default`].
+    /// May yield the same [`CardId`] more than once.
+    pub fn attention_input_cards(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.agent_activity
+            .keys()
+            .chain(self.agent_updates.keys())
+            .chain(self.failures.keys())
+            .chain(self.approval_requests.iter())
+            .chain(self.usage_waits.iter())
+            .chain(self.stopping.iter())
+            .chain(self.page_dialogs.iter())
+            .copied()
+    }
+
     pub(super) fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
         self.agent_activity
             .get(&card)

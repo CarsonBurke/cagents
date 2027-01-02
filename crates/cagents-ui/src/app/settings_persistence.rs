@@ -156,11 +156,26 @@ impl State {
 
 impl Cagents {
     pub(super) fn utility_card(&self, kind: &CardKind) -> Option<CardId> {
-        self.durable
-            .cards
-            .iter()
-            .find(|card| card.existence.is_open() && card.kind == *kind)
-            .map(|card| card.id)
+        self.card_indices.utility_card(&self.durable.cards, kind)
+    }
+
+    /// Whether an open utility pane of `kind` is currently visible on screen.
+    pub(super) fn utility_pane_visible(&self, kind: &CardKind) -> bool {
+        let Some(card) = self.utility_card(kind) else {
+            return false;
+        };
+        if self.workspace.visibility(card) == Some(VisibilityClass::Visible) {
+            return true;
+        }
+        if !self.card_indices.has_duplicate_utility(&self.durable.cards) {
+            return false;
+        }
+        self.workspace.mounted_visibility().any(|(id, class)| {
+            class == VisibilityClass::Visible
+                && self
+                    .card_state(id)
+                    .is_some_and(|state| state.existence.is_open() && state.kind == *kind)
+        })
     }
 
     /// Whether the settings pane is the focused card, and shows the settings.

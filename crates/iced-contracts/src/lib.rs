@@ -708,6 +708,52 @@ mod subscription_events {
             ]
         );
     }
+
+    #[test]
+    fn tracker_update_starts_keeps_dedups_and_drops_across_generations() {
+        let (sender, mut messages) = mpsc::channel(8);
+        let mut tracker = Tracker::new();
+        let mut pool = LocalPool::new();
+
+        let make = |ids: &[&'static str]| {
+            ids.iter()
+                .flat_map(|&name| {
+                    subscription::into_recipes(subscription::filter_map(name, move |_| Some(name)))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Start two recipes; duplicate id in the same call spawns only once.
+        let spawned = tracker.update(make(&["a", "b", "a"]).into_iter(), sender.clone());
+        assert_eq!(spawned.len(), 2);
+        for future in spawned {
+            pool.spawner().spawn_local(future).unwrap();
+        }
+        pool.run_until_stalled();
+
+        // Steady-state update keeps both without spawning new futures.
+        let spawned = tracker.update(make(&["b", "a"]).into_iter(), sender.clone());
+        assert!(spawned.is_empty());
+
+        // Drop "a", keep "b", and add "c".
+        let spawned = tracker.update(make(&["b", "c"]).into_iter(), sender);
+        assert_eq!(spawned.len(), 1);
+        for future in spawned {
+            pool.spawner().spawn_local(future).unwrap();
+        }
+        pool.run_until_stalled();
+
+        // Broadcast an event: only the surviving "b" and "c" deliver messages.
+        tracker.broadcast(Event::SystemThemeChanged(iced_core::theme::Mode::Dark));
+        pool.run_until_stalled();
+
+        let mut received = Vec::new();
+        while let Ok(name) = messages.try_recv() {
+            received.push(name);
+        }
+        received.sort_unstable();
+        assert_eq!(received, vec!["b", "c"]);
+    }
 }
 
 #[cfg(test)]

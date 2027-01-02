@@ -1172,3 +1172,35 @@ fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
     assert_eq!(warning.reason, AWAITING_SIGN_IN);
     assert!(!warning.failed);
 }
+
+#[test]
+fn automation_directory_labels_disambiguate_duplicate_non_main_names() {
+    let main = Path::new("/repo");
+    let wt_main_name = Path::new("/repo/.worktrees/repo-copy");
+    let wt_dup_a = Path::new("/repo/.worktrees/a/feature");
+    let wt_dup_b = Path::new("/repo/.worktrees/b/feature");
+    let wt_unique = Path::new("/repo/.worktrees/fix");
+    let directories = [
+        (main, "repo"),
+        (wt_main_name, "repo"),
+        (wt_dup_a, "feature"),
+        (wt_dup_b, "feature"),
+        (wt_unique, "fix"),
+    ];
+    let counts = super::count_non_main_directory_names(&directories, main);
+    let labels: Vec<String> = directories
+        .iter()
+        .map(|(dir, name)| super::automation_directory_label(dir, name, main, &counts))
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "Main checkout".to_owned(),
+            // Main checkout uses "Main checkout", so its raw name stays free.
+            "repo".to_owned(),
+            format!("feature ({})", display_path(wt_dup_a)),
+            format!("feature ({})", display_path(wt_dup_b)),
+            "fix".to_owned(),
+        ]
+    );
+}

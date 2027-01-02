@@ -173,6 +173,9 @@ pub(super) struct State {
     device_read: Option<crate::device_service::Operation>,
     /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
+    /// `durable.cards.revision()` when `sync_installs` last scanned cards for
+    /// open provider-install terminals.
+    installs_cards_revision: Option<u64>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -384,6 +387,7 @@ impl State {
     #[cfg(test)]
     pub(in crate::app) fn forget_installs_for_test(&mut self) {
         self.installs.clear();
+        self.installs_cards_revision = None;
     }
 
     /// `provider`'s own account as it is while its home doesn't exist.
@@ -556,6 +560,7 @@ impl State {
             #[cfg(test)]
             device_read: None,
             installs: Vec::new(),
+            installs_cards_revision: None,
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,

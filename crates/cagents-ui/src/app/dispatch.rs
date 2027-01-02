@@ -525,13 +525,15 @@ impl Cagents {
                 self.observe_hosted_lineage_result(query, result)
             }
             Message::WorkspaceModelObserved(update) => {
-                let (task, model_projection) = self.apply_workspace_model_updates(vec![*update]);
+                let (task, model_projection) =
+                    self.apply_workspace_model_updates_for_update(vec![*update]);
                 projection = model_projection;
                 task
             }
             Message::WorkspaceModelArrived(arrival) => {
                 let updates = arrival.drain(&self.workspace_model_rx);
-                let (task, model_projection) = self.apply_workspace_model_updates(updates);
+                let (task, model_projection) =
+                    self.apply_workspace_model_updates_for_update(updates);
                 projection = model_projection;
                 task
             }
