@@ -20,10 +20,6 @@ acp = ["agy", "acp"]
 checked = "1.6.7"
 
 [[antigravity.gaps]]
-what = "Forking a chat, which its ACP server offers"
-where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, Branch"
-
-[[antigravity.gaps]]
 what = "Stopping one subagent over ACP"
 where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, StopSubagent"
 
@@ -106,7 +102,3 @@ where = "crates/cagents-host/src/host/agent_execution/transcript.rs"
 [[vibe.gaps]]
 what = "Stopping one subagent over ACP"
 where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, StopSubagent"
-
-[[vibe.gaps]]
-what = "Forking a chat over ACP"
-where = "crates/cagents-chat-host/src/chat/protocol/acp/adapter.rs, Branch"
