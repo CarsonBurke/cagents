@@ -15,10 +15,12 @@ mod cadence;
 mod duplicate;
 pub mod merges;
 pub mod prompts;
+mod reference;
 pub mod schedule;
 pub mod share;
 
 pub use cadence::cadence;
+pub use reference::BotRef;
 
 pub const MAX_NAME_BYTES: usize = 160;
 pub const MAX_PRECHECK_BYTES: usize = 16 * 1024;

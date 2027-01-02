@@ -179,8 +179,7 @@ fn human(queue: &Queue, now_ms: u64) -> String {
                 cagents::hidden_text::shown_line(&taker.name)
             )),
             (None, State::Queued) => Some(
-                "No automation that is on takes it. PR merger can once you turn it on in the app"
-                    .into(),
+                "No bot that is on takes it. PR merger can once you turn it on in the app".into(),
             ),
             (None, _) => None,
         };
@@ -215,7 +214,7 @@ fn next_steps(queue: &Queue) -> Option<String> {
                     ));
                 } else if let Some(firing) = entry.firing {
                     steps.push((
-                        format!("{program} automation run {firing}"),
+                        format!("{program} bot run {firing}"),
                         format!("shows {name}'s run"),
                     ));
                 }
@@ -224,7 +223,7 @@ fn next_steps(queue: &Queue) -> Option<String> {
                 let name = work_name(entry);
                 if let Some(firing) = entry.firing {
                     steps.push((
-                        format!("{program} automation run {firing}"),
+                        format!("{program} bot run {firing}"),
                         format!("shows {name}'s run"),
                     ));
                 }
@@ -320,7 +319,7 @@ mod tests {
         assert!(lines[0].contains("1. Queued  Steward  "), "{shown}");
         assert_eq!(lines[1], "    Waits for Steward");
         assert!(lines[2].contains("2. Queued"), "{shown}");
-        assert!(lines[3].starts_with("    No automation"), "{shown}");
+        assert!(lines[3].starts_with("    No bot"), "{shown}");
         assert!(lines[4].contains("Failed"), "{shown}");
         assert_eq!(lines[5], "    Its branch was gone before its turn");
         assert_eq!(human(&Queue::default(), 0), "The steward queue is empty");
@@ -363,7 +362,7 @@ mod tests {
         assert!(!shown.contains("agent requests"), "{shown}");
         assert!(
             shown.ends_with(&format!(
-                "\nhint: `cagents automation run {}` shows fix's run; \
+                "\nhint: `cagents bot run {}` shows fix's run; \
                  `cagents transcript {agent}` reads fix's chat",
                 Uuid::nil(),
             )),
@@ -412,7 +411,7 @@ mod tests {
         let shown = human(&queue, 60_000);
         assert!(
             shown.ends_with(&format!(
-                "\nhint: `cagents automation run {firing}` shows fix's run"
+                "\nhint: `cagents bot run {firing}` shows fix's run"
             )),
             "{shown}"
         );
@@ -423,7 +422,7 @@ mod tests {
         let shown = human(&queue, 60_000);
         assert!(
             shown.ends_with(&format!(
-                "\nhint: `cagents automation run {firing}` shows fix's run; \
+                "\nhint: `cagents bot run {firing}` shows fix's run; \
                  `cagents transcript {agent}` reads fix's chat"
             )),
             "{shown}"
@@ -440,7 +439,7 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("agent requests"), "{shown}");
-        assert!(!shown.contains("automation run"), "{shown}");
+        assert!(!shown.contains("bot run"), "{shown}");
 
         // Done entries and entries without a run or agent emit no hint.
         queue.entries[0].state = State::Done;

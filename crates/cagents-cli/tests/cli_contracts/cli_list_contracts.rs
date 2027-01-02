@@ -1495,22 +1495,17 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
             "No channels",
             "/fixture    Fixture channel",
         ),
-        (
-            Listing::Automations,
-            "AUTOMATION",
-            "No automations",
-            "Fixture schedule",
-        ),
+        (Listing::Automations, "BOT", "No bots", "Fixture schedule"),
         (
             Listing::AutomationProposals,
             "PROPOSAL",
             "No requests to schedule work",
-            "Fixture request  /fixture\nhint: `cagents --device local automation proposals ",
+            "Fixture request  /fixture\nhint: `cagents --device local bot proposals ",
         ),
         (
             Listing::History,
             "FIRING",
-            "No automation history",
+            "No runs yet",
             "Too many automations were running their first command at once",
         ),
         (
