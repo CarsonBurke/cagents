@@ -1561,11 +1561,12 @@ impl Cagents {
             PopupScope::Provider(provider) => popover_heading(Some(provider), provider.label()),
             PopupScope::RunningLow => popover_heading(None, running_low_heading(&accounts)),
         }];
+        let weekly = self.lists_weeks(&accounts);
         if accounts.iter().any(|account| {
             let stopped = self.account_ui.stopped(account, self.account_ui.now_ms);
             self.ring_fraction(account, stopped.as_ref()).is_some()
         }) {
-            rows.push(column_headings(self.settings.account_usage_display));
+            rows.push(column_headings(self.settings.account_usage_display, weekly));
         }
         let mut footer = None;
         match scope {
@@ -1580,7 +1581,7 @@ impl Cagents {
                         continue;
                     }
                     rows.push(list_heading(provider));
-                    rows.extend(own.map(|account| self.account_row(account, false)));
+                    rows.extend(own.map(|account| self.account_row(account, false, weekly)));
                     rows.extend(self.new_chats_line(provider));
                 }
             }
@@ -1588,14 +1589,14 @@ impl Cagents {
                 rows.extend(
                     accounts
                         .into_iter()
-                        .map(|account| self.account_row(account, false)),
+                        .map(|account| self.account_row(account, false, weekly)),
                 );
                 footer = self.new_chats_line(provider);
             }
             PopupScope::RunningLow => rows.extend(
                 accounts
                     .into_iter()
-                    .map(|account| self.account_row(account, true)),
+                    .map(|account| self.account_row(account, true, weekly)),
             ),
         }
         let mut sections = vec![crate::ui_controls::pointer_moves_focus(
@@ -1607,6 +1608,18 @@ impl Cagents {
             sections.extend([design::horizontal_rule(), footer]);
         }
         sections
+    }
+
+    /// Whether every figure the list shows of `accounts` is of a week, which its
+    /// heading then says for them all.
+    fn lists_weeks(&self, accounts: &[&AccountState]) -> bool {
+        let state = &self.account_ui;
+        let (now, mode) = (state.now_ms, self.settings.account_usage_display);
+        accounts
+            .iter()
+            .filter(|account| reads(state, account) && state.stopped(account, now).is_none())
+            .filter_map(|account| choice_figure(account, now, mode).0)
+            .all(|window| window == "Weekly")
     }
 
     /// Where new chats of `provider` start, and the choice of it: cagents'
@@ -1731,11 +1744,13 @@ impl Cagents {
     /// One account of the popup's list, which opens its details: its name,
     /// what is left beside its ring, and when that resets, each in a column
     /// of its own down the list. One that is stopped says why in place of a
-    /// figure. `names_agent` says which agent's it is, where no heading does.
+    /// figure. `names_agent` says which agent's it is, where no heading does, and
+    /// `weekly` that the heading says which limit the figures are of.
     fn account_row<'a>(
         &'a self,
         account: &'a AccountState,
         names_agent: bool,
+        weekly: bool,
     ) -> Element<'a, Message> {
         let state = &self.account_ui;
         let now = state.now_ms;
@@ -1836,15 +1851,11 @@ impl Cagents {
                 .into(),
         };
 
-        // What the columns leave out: which limit it is where it isn't the
-        // week, a shorter one next to its end, and how old the figures are.
+        // What the columns leave out: which limit it is where the heading
+        // doesn't say, a shorter one next to its end, and how old the figures are.
         let mut notes: Vec<String> = Vec::new();
         if stopped.is_none() {
-            notes.extend(
-                window
-                    .filter(|window| *window != "Weekly")
-                    .map(str::to_owned),
-            );
+            notes.extend(window.filter(|_| !weekly).map(str::to_owned));
             notes.extend(
                 shorter
                     .filter(|shorter| shorter.warns)
@@ -2015,14 +2026,16 @@ fn quiet_line<'a>(text: &'static str) -> Element<'a, Message> {
 }
 
 /// What the rows' columns are, over where each starts.
-fn column_headings<'a>(mode: AccountUsageDisplay) -> Element<'a, Message> {
+fn column_headings<'a>(mode: AccountUsageDisplay, weekly: bool) -> Element<'a, Message> {
     let (amount_width, resets_width) = column_widths();
     widget::container(
         widget::row::with_children(vec![
             iced::widget::Space::new().width(Length::Fill).into(),
-            widget::container(quiet_line(match mode {
-                AccountUsageDisplay::Left => "Weekly limit left",
-                AccountUsageDisplay::Used => "Weekly limit used",
+            widget::container(quiet_line(match (mode, weekly) {
+                (AccountUsageDisplay::Left, true) => "Weekly limit left",
+                (AccountUsageDisplay::Used, true) => "Weekly limit used",
+                (AccountUsageDisplay::Left, false) => "Limit left",
+                (AccountUsageDisplay::Used, false) => "Limit used",
             }))
             .width(amount_width)
             .into(),
