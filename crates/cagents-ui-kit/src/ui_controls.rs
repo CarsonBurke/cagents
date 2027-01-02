@@ -113,6 +113,7 @@ pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
 pub use placeholder::{Placeholder, open_folder, placeholder};
+pub(crate) use popover::SCROLLING_PADDING;
 #[cfg(any(test, feature = "test-support"))]
 pub use popover::focuses;
 pub use popover::is_escape;
@@ -123,9 +124,10 @@ pub use popover::{
     enter_popover, escape_dismisses, focus_and_reveal, focus_from, focus_within, focused_control,
     keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
     menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_noted,
-    popover_item_unavailable, popover_menu, popover_scroll, popover_surface, return_focus,
-    reveal_at_top, reveal_near_top, scrolling_popover, scrolling_popover_surface,
-    scrolling_popover_width, scrolling_width, surface_overlay_anchor, surface_popover, take_left,
+    popover_item_unavailable, popover_list, popover_menu, popover_part, popover_parts,
+    popover_parts_width, popover_scroll, popover_surface, return_focus, reveal_at_top,
+    reveal_near_top, scrolling_popover, scrolling_popover_surface, scrolling_popover_width,
+    scrolling_width, surface_overlay_anchor, surface_popover, take_left,
 };
 pub use pull_request_state::{
     CLOSED_HOLDS_FOR_MS, ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind,

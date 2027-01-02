@@ -235,15 +235,38 @@ pub fn compared_panel_model() -> SidebarModel {
         timestamp: 0,
         offset_minutes: 0,
     };
-    source.append_history(&[crate::repository::CommitSummary {
+    source.append_history(&[commit_by(author)]);
+    model
+}
+
+/// A [`compared_panel_model`] with the commit in its history open.
+pub fn open_commit_panel_model() -> SidebarModel {
+    let mut model = compared_panel_model();
+    let source = model.source_control.as_mut().expect("a bound worktree");
+    let BranchChanges::Ready(branch) = &source.branch_changes else {
+        unreachable!("it compared its branch");
+    };
+    source.commit_changes = Some(CommitChanges {
+        commit: source.history[0].clone(),
+        visible_files: 200,
+        result: Some(Ok(branch
+            .rows
+            .iter()
+            .map(|row| row.entry.clone())
+            .collect())),
+    });
+    model
+}
+
+fn commit_by(author: crate::repository::CommitIdentity) -> crate::repository::CommitSummary {
+    crate::repository::CommitSummary {
         oid: oid_of(0x11),
         parents: vec![oid_of(0x22)],
         author: author.clone(),
         committer: author,
         subject: "Draw the panel".into(),
         body: String::new(),
-    }]);
-    model
+    }
 }
 
 pub fn focus_on(key: &ActiveWorktreeKey) -> SidebarFocus {

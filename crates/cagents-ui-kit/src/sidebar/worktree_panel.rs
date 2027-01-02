@@ -1102,16 +1102,11 @@ fn mutation_problem<'a>(
                 ))
                 .max_height(GIT_OUTPUT_HEIGHT)
                 .width(Length::Fill)
-                .class(theme::Container::custom(|theme| {
-                    cosmic::iced::widget::container::Style {
-                        background: Some(cosmic::iced::Background::Color(design::raised(theme))),
-                        border: cosmic::iced::Border {
-                            radius: design::RADIUS_S.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                })),
+                .class(design::surface(
+                    Some(design::raised),
+                    [design::RADIUS_S; 4],
+                    false,
+                )),
             );
         }
     }
@@ -5182,8 +5177,8 @@ fn commit_changes_section<'a>(
     let mut column = widget::column::with_capacity(5)
         .spacing(space::XS)
         .push(
-            crate::ui_controls::button::quiet("History")
-                .icon(Icon::ChevronLeft)
+            crate::ui_controls::list_row(Some(Icon::ChevronLeft), "History")
+                .dense()
                 .name("Back to history")
                 .on_press_maybe(gated(
                     SidebarAction::CloseCommit { key: key.clone() },

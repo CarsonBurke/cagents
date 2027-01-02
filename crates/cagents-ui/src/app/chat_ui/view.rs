@@ -1590,8 +1590,10 @@ const COMPLETION_ROW: f32 = design::DENSE_ROW_HEIGHT;
 /// whole number of rows before adding the inset that scrolls with them.
 const COMPLETION_CEILING: f32 = 7.0 * COMPLETION_ROW;
 
-/// The completion list's inset from its own edge.
+/// The completion list's inset above and below its rows.
 const COMPLETION_INSET: f32 = space::XS;
+/// How far what the footer's pickers and the `+` menu hold is from their edge.
+const PICKER_INSET: f32 = crate::ui_controls::SCROLLING_FRAME;
 /// The `+` menu's width, which fits a row's name beside a few words of what
 /// it does.
 const COMPOSER_MENU_WIDTH: f32 = 360.0;

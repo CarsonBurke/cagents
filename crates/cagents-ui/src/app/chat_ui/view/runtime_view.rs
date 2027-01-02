@@ -3530,9 +3530,10 @@ impl Runtime {
             Some(crate::interaction::overflow_fade_y(
                 crate::interaction::track_scroll_y(
                     widget::scrollable(crate::ui_controls::listbox::listbox(
-                        widget::column::with_children(rows).padding(design::with_vertical_rail(
-                            iced::Padding::new(COMPLETION_INSET),
-                        )),
+                        // The scrollbar's rail lies within the trailing
+                        // inset, so the rows are inset alike at both sides.
+                        widget::column::with_children(rows)
+                            .padding([COMPLETION_INSET, crate::ui_controls::SCROLLING_FRAME]),
                         completion_listbox_id(target.card),
                         "Suggestions",
                     ))

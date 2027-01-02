@@ -334,10 +334,13 @@ impl Popup {
         matches!(self, Self::Device | Self::Phone | Self::Accounts(_))
     }
 
-    /// Whether the popup's body scrolls as a whole, in a
+    /// Whether the popup's body, or a list in it, scrolls in a
     /// [`crate::ui_controls::scrolling_popover`]'s frame.
     pub(super) fn scrolls(self) -> bool {
-        matches!(self, Self::Phone | Self::Accounts(_))
+        matches!(
+            self,
+            Self::Notices | Self::Device | Self::Phone | Self::Accounts(_)
+        )
     }
 
     /// Whether plain Up and Down arrows step through the popup's controls
@@ -597,13 +600,14 @@ const RENAME_CANCEL: &str = "chrome.rename.cancel";
 const RENAME_SUBMIT: &str = "chrome.rename.submit";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
-/// What Notices keeps free around its notices, beside the scrollbar's rail.
-pub(super) const NOTICES_LIST_PADDING: iced::Padding = iced::Padding {
-    top: 0.0,
-    right: 6.0,
-    bottom: 6.0,
-    left: 6.0,
-};
+/// How far Notices keeps its notices from its frame.
+const NOTICES_INSET: f32 = space::M;
+/// How tall Notices is before its notices scroll.
+pub(super) const NOTICES_CEILING: f32 = 418.0;
+/// How wide Notices draws each notice, so it is as wide as the update's
+/// popover beside it.
+pub(super) const NOTICES_WIDTH: f32 =
+    design::NOTICE_POPOVER_WIDTH - 2.0 * (NOTICES_INSET - space::XS);
 const NOTICES_CLOSE_ID: &str = "chrome.notices.close";
 const NOTICES_DISMISS_ALL_ID: &str = "chrome.notices.dismiss";
 
@@ -2369,31 +2373,21 @@ impl Cagents {
         let heading = widget::row::with_children(heading_children)
             .align_y(Alignment::Center)
             .spacing(space::S);
-        widget::container(
+        widget::container(crate::ui_controls::popover_parts(
             widget::column::with_children(vec![
-                widget::container(heading)
-                    .padding(iced::Padding::new(6.0).bottom(0.0))
-                    .into(),
-                crate::interaction::overflow_fade_y(
-                    widget::scrollable(
-                        widget::column::with_children(notices)
-                            .spacing(space::M)
-                            // Each notice ends in a Dismiss control on
-                            // its right edge, which the floating thumb
-                            // would otherwise cover.
-                            .padding(design::with_vertical_rail(NOTICES_LIST_PADDING)),
-                    )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .height(Length::Shrink),
-                    design::floating_fill,
+                crate::ui_controls::popover_part(heading, NOTICES_INSET),
+                crate::ui_controls::popover_list(
+                    widget::column::with_children(notices).spacing(space::M),
+                    widget::Id::new("chrome.notices.list"),
+                    NOTICES_CEILING,
+                    NOTICES_INSET,
                 ),
             ])
             .spacing(space::S),
-        )
-        .width(design::NOTICE_POPOVER_WIDTH)
-        .max_height(408)
+            NOTICES_WIDTH,
+            NOTICES_INSET,
+        ))
+        .max_height(NOTICES_CEILING)
         .into()
     }
 

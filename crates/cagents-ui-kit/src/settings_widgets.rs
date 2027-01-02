@@ -591,17 +591,11 @@ pub fn headed<'a, Message: 'a>(
 fn surface<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(content)
         .padding(design::BORDER_WIDTH)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(design::raised(theme).into()),
-                border: iced::Border {
-                    color: design::hairline(theme),
-                    width: design::BORDER_WIDTH,
-                    radius: design::RADIUS_M.into(),
-                },
-                ..Default::default()
-            }
-        }))
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
         .width(Length::Fill)
         .into()
 }
