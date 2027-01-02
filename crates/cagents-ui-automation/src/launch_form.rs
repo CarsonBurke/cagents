@@ -152,28 +152,34 @@ pub fn resolve_model_label<'a>(
 /// An identifier not known here, such as Codex's `ultra`, reads as the others
 /// do. An ACP agent's levels can be worded for people already.
 pub fn effort_label(effort: &str) -> Cow<'_, str> {
-    match effort {
-        "low" => "Low".into(),
-        "medium" => "Medium".into(),
-        "high" => "High".into(),
-        "xhigh" => "Extra high".into(),
-        "max" => "Max".into(),
-        "minimal" => "Minimal".into(),
-        "none" => "None".into(),
-        _ if effort
-            .bytes()
-            .any(|byte| !byte.is_ascii_lowercase() && !matches!(byte, b'-' | b'_')) =>
-        {
-            effort.into()
-        }
-        _ => {
-            let mut words = effort.replace(['-', '_'], " ");
-            if let Some(first) = words.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            words.into()
-        }
+    if let Some(name) = common_effort(effort) {
+        return name.into();
     }
+    if effort
+        .bytes()
+        .any(|byte| !byte.is_ascii_lowercase() && !matches!(byte, b'-' | b'_'))
+    {
+        return effort.into();
+    }
+    let mut words = effort.replace(['-', '_'], " ");
+    if let Some(first) = words.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    words.into()
+}
+
+/// What a level most providers offer is called. Its name says what it is for.
+pub fn common_effort(effort: &str) -> Option<&'static str> {
+    Some(match effort {
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra high",
+        "max" => "Max",
+        "minimal" => "Minimal",
+        "none" => "None",
+        _ => return None,
+    })
 }
 
 /// The providers saved agent work can start, in the order the editors list

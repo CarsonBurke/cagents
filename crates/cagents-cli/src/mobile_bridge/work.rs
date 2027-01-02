@@ -1283,7 +1283,6 @@ fn offer(
             // Claude lists its default as a model of its own.
             .or_else(|| Some("default").filter(lists)),
     };
-    let in_use: Vec<_> = model.as_deref().into_iter().chain(default_model).collect();
     api::StartOffer {
         default_permission_mode: default_permission_mode.map(str::to_owned),
         permission_mode_replaced,
@@ -1299,7 +1298,6 @@ fn offer(
             .collect(),
         models: listed
             .iter()
-            .filter(|model| !model.repeats(listed, &in_use))
             .map(|model| api::ModelChoice {
                 id: model.id.clone(),
                 label: model.label.clone(),

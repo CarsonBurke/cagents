@@ -16764,6 +16764,13 @@ fn a_model_listed_under_two_ids_is_one_row_and_the_one_in_use_stays() {
             "{current:?} {query:?}: {:?}",
             texts.0
         );
+        // Under its own ID where it is the dated one.
+        assert_eq!(
+            texts.0.iter().any(|text| text.contains("20251101")),
+            current.is_some() || query == "20251101",
+            "{current:?} {query:?}: {:?}",
+            texts.0
+        );
     }
 }
 
@@ -20995,10 +21002,12 @@ fn a_described_effort_level_says_what_it_is_for() {
         reasoning_defaults: Default::default(),
         effort_descriptions: [(
             model.id.clone(),
-            [(
-                "ultra".to_owned(),
-                "Maximum reasoning with automatic task delegation".to_owned(),
-            )]
+            [
+                ("low", "Fast responses with lighter reasoning"),
+                ("high", "Greater reasoning depth for complex problems"),
+                ("ultra", "Maximum reasoning with automatic task delegation"),
+            ]
+            .map(|(level, words)| (level.to_owned(), words.to_owned()))
             .into(),
         )]
         .into(),
@@ -21017,7 +21026,20 @@ fn a_described_effort_level_says_what_it_is_for() {
         laid.description("Ultra"),
         Some("Maximum reasoning with automatic task delegation")
     );
+    assert_eq!(
+        laid.description("Low"),
+        Some("Selected. Fast responses with lighter reasoning")
+    );
     assert_eq!(laid.description("Persistent"), None);
+    // A name such as "High" says enough in the list.
+    let texts = {
+        let renderer = crate::app::tests::headless_renderer();
+        let (mut tree, node) = laid_out(&mut control, &renderer, iced::Size::new(900.0, 900.0));
+        operated(&mut control, &mut tree, &node, &renderer, Texts(Vec::new())).0
+    };
+    let shown = |words: &str| texts.iter().any(|text| text.contains(words));
+    assert!(shown("automatic task delegation"), "{texts:?}");
+    assert!(!shown("complex problems"), "{texts:?}");
 }
 
 /// The rail keeps the providers' own order whichever one the conversation

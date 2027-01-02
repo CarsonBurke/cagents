@@ -776,18 +776,11 @@ fn mode_until_turn_ends(
 pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
     let capabilities = &snapshot.capabilities;
     let ends = mode_until_turn_ends(snapshot, provider);
-    let in_use: Vec<_> = snapshot
-        .selected_model
-        .as_deref()
-        .into_iter()
-        .chain(snapshot.active_model.as_ref().map(|active| &*active.id))
-        .collect();
     api::Catalog {
         models: if capabilities.model_selection {
             snapshot
                 .models
                 .iter()
-                .filter(|model| !model.repeats(&snapshot.models, &in_use))
                 .map(|model| api::ModelChoice {
                     id: model.id.clone(),
                     label: model.label.clone(),
