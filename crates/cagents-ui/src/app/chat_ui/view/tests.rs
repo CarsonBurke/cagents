@@ -10763,7 +10763,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             .expect("copy saved draft control");
         let toggle = all
             .iter()
-            .find(|node| node.node().label() == Some("Inspectors"))
+            .find(|node| node.node().label() == Some("Toggle inspector"))
             .and_then(|node| node.node().bounds())
             .expect("floating toggle remains accessible");
         assert!(copy.width() > 0.0 && toggle.width() > 0.0);

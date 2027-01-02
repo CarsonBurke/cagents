@@ -3214,15 +3214,13 @@ impl Cagents {
                 Some(card) => self.toggle_pane_inspector(card),
                 None => Task::none(),
             },
-            Message::ToggleInspectorsFrom(_)
-                | Message::TogglePaneInspector(_)
+            Message::TogglePaneInspector(_)
                 | Message::ClosePaneInspector(_)
                 | Message::LeavePaneInspector(_)
                 if self.modal_is_open() =>
             {
                 Task::none()
             }
-            Message::ToggleInspectorsFrom(card) => self.toggle_inspectors_from(card),
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::LeavePaneInspector(card) => self.leave_pane_inspector(card),

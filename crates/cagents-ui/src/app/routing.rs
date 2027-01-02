@@ -217,7 +217,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
         | Message::ToggleAllInspectors
-        | Message::ToggleInspectorsFrom(_)
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::LeavePaneInspector(_)
@@ -588,7 +587,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             }
             | Message::ToggleContextInspector
             | Message::ToggleAllInspectors
-            | Message::ToggleInspectorsFrom(_)
             | Message::TogglePaneInspector(_)
             | Message::ClosePaneInspector(_)
             | Message::LeavePaneInspector(_)

@@ -336,7 +336,7 @@ and `Ctrl`-click.
 | Previous / next channel or worktree | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` | `Option+Shift+Tab` / `Option+Tab`, or `Cmd+Option+PageUp` / `Cmd+Option+PageDown` |
 | Show or hide Projects | `Ctrl+Shift+B` | `Cmd+Shift+B` |
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
-| Show or hide every pane's inspector (also the button at each pane's top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
+| Show or hide every pane's inspector (also the button at the window's top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
 | Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, out of usage, unknown outcome, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
@@ -511,11 +511,10 @@ determine which models and permissions are available.
 
 ## Inspector and source control
 
-Each pane's inspector stacks collapsible sections. The button at a pane's top right
-shows or hides every pane's, in other channels and in panes you open later too;
-**Alt+I** does so in one pane. To give the button to its own pane alone, turn off
-**Settings → Inspector → Show or hide it in every pane at once**: one for all of
-them is then at the window's top right. Each header counts what its section holds, so
+Each pane's inspector stacks collapsible sections. The button at a pane's top right,
+or **Alt+I**, shows or hides that pane's. The one at the window's top right, or
+**Alt+Shift+I**, shows or hides every pane's, in other channels and in panes you
+open later too; you can still change one pane afterwards. Each header counts what its section holds, so
 a collapsed one still reads at a glance, and every header keeps its chevron.
 Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window

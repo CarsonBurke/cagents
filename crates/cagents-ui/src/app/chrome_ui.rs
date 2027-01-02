@@ -2528,7 +2528,7 @@ impl Cagents {
         // Same controls `header_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same predicate `all_inspectors_control` mounts behind.
-        let inspectors = if self.header_inspectors_state().is_some() {
+        let inspectors = if self.strip_inspectors_state().is_some() {
             design::PRIMARY_CONTROL_SIZE + 2.0
         } else {
             0.0
@@ -2882,7 +2882,7 @@ impl Cagents {
                 OverflowCommand::ToggleWorkspace,
             ));
         }
-        if let Some(open) = self.header_inspectors_state() {
+        if let Some(open) = self.strip_inspectors_state() {
             items.push(item(
                 Icon::SplitPanel,
                 pane_inspector::all_inspectors_label(open),
