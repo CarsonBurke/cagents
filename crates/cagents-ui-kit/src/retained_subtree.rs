@@ -147,16 +147,6 @@ pub(crate) fn release_parked_node(tree: &mut Tree) {
     (holder.release)(holder.inner.as_mut());
 }
 
-/// The retained subtree's cached layout node if `tree` is a laid-out
-/// `RetainedSubtree`, or `None` for any other widget.
-pub fn cached_layout_node(tree: &Tree) -> Option<&layout::Node> {
-    if tree.tag != tree::Tag::of::<Holder>() {
-        return None;
-    }
-    let holder = tree.state.downcast_ref::<Holder>();
-    (holder.layout_node)(holder.inner.as_ref())
-}
-
 /// The retained subtree's own layout, which the parent's leaf layout node
 /// omits.
 #[cfg(test)]
@@ -165,10 +155,14 @@ pub(crate) fn content_layout(tree: &Tree) -> &layout::Node {
     (holder.layout_node)(holder.inner.as_ref()).expect("retained subtree has been laid out")
 }
 
+/// Passed to `Operation::custom` by `RetainedSubtree::operate` so downstream
+/// operations can opt in to receiving a cloned [`KeptLayout`] without paying a
+/// layout clone during normal operations.
+pub struct KeptLayoutRequest(pub bool);
+
 /// What a retained subtree hands a test's operation: the layout it keeps,
 /// which begins where the bounds passed with it do.
-#[cfg(test)]
-pub(crate) struct KeptLayout(pub(crate) layout::Node);
+pub struct KeptLayout(pub layout::Node);
 
 /// A widget that retains an owned `Element<'static, Message>` and its
 /// `layout::Node` across frames while its dependency `D` is unchanged, keeping
@@ -352,6 +346,7 @@ where
 struct Holder {
     inner: Box<dyn Any>,
     release: fn(&mut dyn Any),
+    #[cfg(test)]
     layout_node: fn(&dyn Any) -> Option<&layout::Node>,
 }
 
@@ -365,6 +360,7 @@ impl Holder {
                     .expect("retained subtree state type");
                 state.release_parked();
             },
+            #[cfg(test)]
             layout_node: |any| {
                 let state = any
                     .downcast_ref::<State<D, Message>>()
@@ -682,6 +678,14 @@ where
         let child = &mut children[0];
         #[cfg(test)]
         operation.custom(None, layout.bounds(), &mut KeptLayout(kept.node.clone()));
+        #[cfg(not(test))]
+        {
+            let mut request = KeptLayoutRequest(false);
+            operation.custom(None, layout.bounds(), &mut request);
+            if request.0 {
+                operation.custom(None, layout.bounds(), &mut KeptLayout(kept.node.clone()));
+            }
+        }
         let placed = kept.place(layout);
         let widget: &mut dyn Widget<Message, Theme, Renderer> = match &mut self.source {
             Source::Live(element) => element.as_widget_mut(),
