@@ -786,6 +786,7 @@ impl Claude {
                 background_reported,
                 awaiting_courier,
                 interruption,
+                written_since_stop,
                 stop_requests,
                 between_turn_stop_generation,
                 reported,

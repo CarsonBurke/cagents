@@ -673,6 +673,13 @@ impl Claude {
     pub(super) fn hold_queue(&mut self) -> Result<Vec<Value>, String> {
         // One an earlier Stop is still getting back waits for this one too,
         // whatever the reader has written in between.
+        self.leave_held_to_reader();
+        self.take_from_queue(Hold::ForReader, |_| true)
+    }
+
+    /// Everything held here, or on its way back from Claude Code, waits for
+    /// the reader.
+    pub(super) fn leave_held_to_reader(&mut self) {
         for submission in self.submissions.values_mut() {
             if submission.hold.is_some() {
                 submission.hold = Some(Hold::ForReader);
@@ -681,7 +688,6 @@ impl Claude {
         if !self.held.is_empty() {
             self.held_state = BufferedState::ForReader;
         }
-        self.take_from_queue(Hold::ForReader, |_| true)
     }
 
     /// Holds locally buffered messages for the reader and writes best-effort
@@ -1354,14 +1360,7 @@ impl Claude {
         let carriers = std::mem::take(&mut self.turn_carriers);
         if stopped {
             // As after any Stop, what waits does so for the reader.
-            for submission in self.submissions.values_mut() {
-                if submission.hold.is_some() {
-                    submission.hold = Some(Hold::ForReader);
-                }
-            }
-            if !self.held.is_empty() {
-                self.held_state = BufferedState::ForReader;
-            }
+            self.leave_held_to_reader();
             let stop = carriers.finish(format!("{}:stopped", uuid::Uuid::new_v4()), None);
             self.settle_stopped_turn(native_stop, &stop, step);
         }
@@ -1492,13 +1491,8 @@ impl Claude {
             // Claude Code confirmed the Stop, or recorded it, and is at rest:
             // the turn ended as one whose result says it was stopped.
             let held_before = self.holds_for_reader();
-            for submission in self.submissions.values_mut() {
-                if submission.hold.is_some() {
-                    submission.hold = Some(Hold::ForReader);
-                }
-            }
-            if !self.held.is_empty() {
-                self.held_state = BufferedState::ForReader;
+            if self.written_since_stop.is_empty() {
+                self.leave_held_to_reader();
             }
             let carriers = std::mem::take(&mut self.turn_carriers);
             let stop = carriers.finish(format!("{id}:stopped"), Some(&id));
@@ -1511,6 +1505,9 @@ impl Claude {
                 chat::TURN_INTERRUPTED.into(),
                 &mut step,
             );
+            if !self.activity.is_busy() {
+                self.reserve_queued_turn(&mut step);
+            }
             self.publish_hold_change(held_before, &mut step);
             return Some(step);
         }
@@ -1639,7 +1636,8 @@ impl Claude {
         }
         self.awaiting_courier = false;
         if self.pending.is_empty() && !self.turn_start.is_started() {
-            if !self.ended_interrupted && self.reserve_queued_turn(step) {
+            // What a Stop left waits for the reader, which this leaves be.
+            if self.reserve_queued_turn(step) {
                 return;
             }
             let detail = if self.ended_interrupted {
@@ -1784,6 +1782,7 @@ impl Claude {
         self.turn_prompt_queued = false;
         self.turn_is_user_prompt = false;
         self.turn_sign_in_failed = false;
+        self.written_since_stop.clear();
         self.autonomous_turn = false;
         self.idle_result = None;
         self.moved_commands.clear();
@@ -2047,7 +2046,9 @@ impl Claude {
             self.clear_between_turn_interrupts();
             // When unblocked, reserve the next buffered turn so the actor runs
             // `stage_queued_turn()` (and account scope revalidation) after this step.
-            if self.awaiting_courier || self.ended_interrupted || !self.reserve_queued_turn(step) {
+            // What a Stop left waits for the reader; what they wrote since
+            // goes, though the turn before it was stopped.
+            if self.awaiting_courier || !self.reserve_queued_turn(step) {
                 // A courier message Claude Code holds for its next turn still
                 // keeps the conversation at work.
                 let detail = if self.awaiting_courier {
@@ -2073,6 +2074,7 @@ impl Claude {
     }
     fn request_interrupt(&mut self, by: StopBy) -> Result<Step, String> {
         let generation = self.attention_generation;
+        self.written_since_stop.clear();
         // Either of two attempts can confirm Stop. Further presses
         // leave room for other controls if Claude never answers.
         if self.interruption == Some(StopProgress::Accepted)
@@ -2201,6 +2203,7 @@ impl Claude {
 
     pub(super) fn clear_between_turn_interrupts(&mut self) {
         self.between_turn_stop_generation = None;
+        self.written_since_stop.clear();
         self.clear_stop();
         // The same generation identifies the next turn and its own controls.
         self.controls
@@ -2266,6 +2269,10 @@ impl Claude {
         let outcome = if accepted {
             self.save_stop(ended.session.as_deref(), &ended.stop);
             if latest {
+                let held_before = self.holds_for_reader();
+                if ended.written_since_stop.is_empty() {
+                    self.leave_held_to_reader();
+                }
                 self.settle_stopped_calls(None, step);
                 step.events
                     .push(Event::Item(chat::stopped_notice(ended.stop.id)));
@@ -2274,17 +2281,20 @@ impl Claude {
                 // the conversation.
                 self.awaiting_courier &= self.courier_held();
                 let busy = !self.pending.is_empty() || self.awaiting_courier;
-                self.status(
-                    busy,
-                    if !self.pending.is_empty() {
-                        "Claude turn ended; decisions remain"
-                    } else if busy {
-                        "Claude is starting a message from another session"
-                    } else {
-                        chat::TURN_INTERRUPTED
-                    },
-                    step,
-                );
+                if busy || !self.reserve_queued_turn(step) {
+                    self.status(
+                        busy,
+                        if !self.pending.is_empty() {
+                            "Claude turn ended; decisions remain"
+                        } else if busy {
+                            "Claude is starting a message from another session"
+                        } else {
+                            chat::TURN_INTERRUPTED
+                        },
+                        step,
+                    );
+                }
+                self.publish_hold_change(held_before, step);
             }
             crate::notifications::Kind::Cancelled
         } else {

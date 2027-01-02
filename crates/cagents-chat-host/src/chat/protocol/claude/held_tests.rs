@@ -297,6 +297,287 @@ fn a_message_queued_since_the_stop_takes_the_rest_along() {
     assert!(!adapter.capabilities().queue_holds);
 }
 
+/// A conversation whose own turn Claude Code has started.
+fn at_work() -> Claude {
+    let mut adapter = ready_idle();
+    let sent = send(&mut adapter, "work");
+    let id = string(&sent.writes[0], "uuid").to_owned();
+    lifecycle(&mut adapter, &id, "started");
+    adapter
+}
+
+/// Claude Code's answer to the interrupt `stop` wrote last.
+fn accept(adapter: &mut Claude, stop: &Step) -> Step {
+    let request = stop.writes.last().unwrap();
+    assert_eq!(request["request"]["subtype"], "interrupt");
+    adapter
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":request["request_id"],"response":{"still_queued":[]}}}),
+        )
+        .unwrap()
+}
+
+/// Ends the turn as Claude Code ends one it was told to stop, which it
+/// records first where it was at work on an answer.
+fn end_stopped_turn(adapter: &mut Claude, recorded: bool) -> Step {
+    if recorded {
+        adapter
+            .receive(json!({"type":"user","uuid":"stop-record",
+                "message":{"role":"user","content":[
+                    {"type":"text","text":"[Request interrupted by user]"}]}}))
+            .unwrap();
+    }
+    adapter
+        .receive(
+            json!({"type":"result","uuid":"stopped","subtype":"error_during_execution",
+            "is_error":true,"terminal_reason":"aborted_streaming"}),
+        )
+        .unwrap()
+}
+
+/// The composer says "Send once it has stopped" then, so the message goes,
+/// with what it released, whether Claude Code records the stop in the
+/// conversation or answers it only after the turn.
+#[test]
+fn a_message_written_while_a_turn_stops_goes_once_it_has() {
+    for (recorded, answered_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut adapter = at_work();
+        queue(&mut adapter, "before", PromptMode::Queue, true);
+        let stop = adapter.interrupt_by_reader().unwrap();
+        if answered_first {
+            accept(&mut adapter, &stop);
+        }
+        adapter
+            .command(Command::Prompt {
+                text: "since".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .unwrap();
+        end_stopped_turn(&mut adapter, recorded);
+        if !answered_first {
+            accept(&mut adapter, &stop);
+        }
+        let case = format!("recorded: {recorded}, answered first: {answered_first}");
+        assert!(adapter.queued_turn_pending(), "{case}");
+        assert!(!adapter.capabilities().queue_holds, "{case}");
+        let next = adapter.prepare_queued_turn().unwrap();
+        assert_eq!(written(&next), ["before"], "{case}");
+        assert_eq!(listed(&next), Some(vec!["since"]), "{case}");
+    }
+}
+
+/// Only what was written since the latest Stop goes: with nothing written, or
+/// another Stop after it, the queue waits for the reader.
+#[test]
+fn a_recorded_stop_leaves_what_came_before_it_waiting() {
+    for stopped_again in [false, true] {
+        let mut adapter = at_work();
+        queue(&mut adapter, "before", PromptMode::Queue, true);
+        let stop = adapter.interrupt_by_reader().unwrap();
+        accept(&mut adapter, &stop);
+        if stopped_again {
+            adapter
+                .command(Command::Prompt {
+                    text: "since".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Queue,
+                })
+                .unwrap();
+            adapter.interrupt_by_reader().unwrap();
+        }
+        end_stopped_turn(&mut adapter, true);
+        assert!(!adapter.queued_turn_pending(), "{stopped_again}");
+        assert!(!adapter.activity.is_busy(), "{stopped_again}");
+        assert!(adapter.capabilities().queue_holds, "{stopped_again}");
+    }
+}
+
+/// Taking back what was written since the Stop, as to rewrite it, takes back
+/// the word it gave for what waited before it.
+#[test]
+fn a_message_written_since_a_stop_and_taken_back_leaves_the_rest_waiting() {
+    for recorded in [true, false] {
+        let mut adapter = at_work();
+        queue(&mut adapter, "before", PromptMode::Queue, true);
+        let stop = adapter.interrupt_by_reader().unwrap();
+        accept(&mut adapter, &stop);
+        let mut since = Vec::new();
+        for text in ["since", "and since"] {
+            adapter
+                .command(Command::Prompt {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Queue,
+                })
+                .unwrap();
+            since.push(adapter.held.last().unwrap().input.preview.id.clone());
+        }
+        for (id, holds) in since.into_iter().zip([false, true]) {
+            adapter.command(Command::RemoveQueued { id }).unwrap();
+            assert_eq!(adapter.capabilities().queue_holds, holds, "{recorded}");
+        }
+        end_stopped_turn(&mut adapter, recorded);
+        assert!(!adapter.queued_turn_pending(), "{recorded}");
+        assert!(adapter.capabilities().queue_holds, "{recorded}");
+        assert_eq!(recovery_texts(&adapter), ["before"], "{recorded}");
+    }
+}
+
+/// A background agent's question outlasts the turn a Stop ended, and a
+/// message written meanwhile waits for its answer, not for good.
+#[test]
+fn a_message_written_beside_a_question_a_stop_left_goes_once_it_is_answered() {
+    let mut adapter = at_work();
+    adapter
+        .receive(
+            json!({"type":"control_request","request_id":"background-1","request":{
+            "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-1",
+            "input":{"command":"true"}}}),
+        )
+        .unwrap();
+    let stop = adapter.interrupt_by_reader().unwrap();
+    accept(&mut adapter, &stop);
+    end_stopped_turn(&mut adapter, true);
+    assert!(adapter.activity.is_busy(), "the question is still open");
+    adapter
+        .command(Command::Prompt {
+            text: "since".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    assert!(!adapter.queued_turn_pending());
+    adapter
+        .command(Command::Answer {
+            request_id: "background-1".into(),
+            action: chat::DENY.into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert!(adapter.queued_turn_pending());
+    assert_eq!(written(&adapter.prepare_queued_turn().unwrap()), ["since"]);
+}
+
+/// Where Claude Code goes idle after a Stop without emitting a `result`,
+/// what was written since that Stop still goes, and what came before without
+/// anything written since still waits for the reader.
+#[test]
+fn a_message_written_while_a_turn_stops_goes_when_claude_goes_idle_without_a_result() {
+    for (recorded, wrote_since) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut adapter = at_work();
+        queue(&mut adapter, "before", PromptMode::Queue, true);
+        let stop = adapter.interrupt_by_reader().unwrap();
+        accept(&mut adapter, &stop);
+        if wrote_since {
+            adapter
+                .command(Command::Prompt {
+                    text: "since".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Queue,
+                })
+                .unwrap();
+        }
+        if recorded {
+            adapter
+                .receive(json!({"type":"user","uuid":"stop-record",
+                    "message":{"role":"user","content":[
+                        {"type":"text","text":"[Request interrupted by user]"}]}}))
+                .unwrap();
+        }
+        adapter
+            .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+            .unwrap();
+        adapter.expire_idle_prompt().unwrap();
+        let case = format!("recorded: {recorded}, wrote_since: {wrote_since}");
+        if wrote_since {
+            assert!(adapter.queued_turn_pending(), "{case}");
+            assert!(!adapter.capabilities().queue_holds, "{case}");
+            let next = adapter.prepare_queued_turn().unwrap();
+            assert_eq!(written(&next), ["before"], "{case}");
+            assert_eq!(listed(&next), Some(vec!["since"]), "{case}");
+        } else {
+            assert!(!adapter.queued_turn_pending(), "{case}");
+            assert!(!adapter.activity.is_busy(), "{case}");
+            assert!(adapter.capabilities().queue_holds, "{case}");
+            assert_eq!(recovery_texts(&adapter), ["before"], "{case}");
+        }
+    }
+}
+
+/// When Claude Code answers a Stop after the turn's result without recording
+/// the Stop, taking back what was written since Stop—or leaving a background
+/// question open—still honors whether anything written since Stop remains.
+#[test]
+fn a_deferred_stop_answer_honors_written_since_stop_across_removal_and_questions() {
+    // Written since Stop, result arrives first, then written-since message is
+    // removed before Stop's control_response arrives -> earlier message stays held.
+    let mut adapter = at_work();
+    queue(&mut adapter, "before", PromptMode::Queue, true);
+    let stop = adapter.interrupt_by_reader().unwrap();
+    adapter
+        .command(Command::Prompt {
+            text: "since".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    let since_id = adapter.held.last().unwrap().input.preview.id.clone();
+    end_stopped_turn(&mut adapter, false);
+    adapter
+        .command(Command::RemoveQueued { id: since_id })
+        .unwrap();
+    accept(&mut adapter, &stop);
+    assert!(!adapter.queued_turn_pending());
+    assert!(adapter.capabilities().queue_holds);
+    assert_eq!(recovery_texts(&adapter), ["before"]);
+
+    // Same late Stop answer with a pending background question.
+    for wrote_since in [true, false] {
+        let mut adapter = at_work();
+        queue(&mut adapter, "before", PromptMode::Queue, true);
+        adapter
+            .receive(
+                json!({"type":"control_request","request_id":"background-1","request":{
+                "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-1",
+                "input":{"command":"true"}}}),
+            )
+            .unwrap();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        if wrote_since {
+            adapter
+                .command(Command::Prompt {
+                    text: "since".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Queue,
+                })
+                .unwrap();
+        }
+        end_stopped_turn(&mut adapter, false);
+        accept(&mut adapter, &stop);
+        assert!(!adapter.queued_turn_pending(), "{wrote_since}");
+        assert!(adapter.activity.is_busy(), "{wrote_since}");
+        adapter
+            .command(Command::Answer {
+                request_id: "background-1".into(),
+                action: chat::DENY.into(),
+                answers: Vec::new(),
+            })
+            .unwrap();
+        if wrote_since {
+            assert!(adapter.queued_turn_pending());
+            let next = adapter.prepare_queued_turn().unwrap();
+            assert_eq!(written(&next), ["before"]);
+            assert_eq!(listed(&next), Some(vec!["since"]));
+        } else {
+            assert!(!adapter.queued_turn_pending());
+            assert!(adapter.capabilities().queue_holds);
+            assert_eq!(recovery_texts(&adapter), ["before"]);
+        }
+    }
+}
+
 /// The reader stops again after writing: that holds everything once more.
 #[test]
 fn a_second_stop_holds_what_the_message_between_them_let_go() {

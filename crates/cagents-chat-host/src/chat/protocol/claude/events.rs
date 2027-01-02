@@ -360,6 +360,7 @@ impl Claude {
                 courier,
                 between_turn_stop_generation,
                 interruption,
+                written_since_stop,
                 // Settled above, or below once everything else is gone.
                 activity,
                 login,
@@ -1595,6 +1596,7 @@ impl Claude {
                                 session: self.session_id.clone(),
                                 stop,
                                 abort_diagnostic: result_error.take(),
+                                written_since_stop: std::mem::take(&mut self.written_since_stop),
                             },
                         );
                     } else {
@@ -1608,15 +1610,8 @@ impl Claude {
                     }
                 }
                 let turn_error_items = std::mem::take(&mut self.turn_error_items);
-                if native_stop {
-                    for submission in self.submissions.values_mut() {
-                        if submission.hold.is_some() {
-                            submission.hold = Some(Hold::ForReader);
-                        }
-                    }
-                    if !self.held.is_empty() {
-                        self.held_state = BufferedState::ForReader;
-                    }
+                if native_stop && self.written_since_stop.is_empty() {
+                    self.leave_held_to_reader();
                 }
                 if autonomous_before_prompt {
                     let preserved_prompt = self.turn_prompt.take();
@@ -1662,8 +1657,7 @@ impl Claude {
                         self.release_sign_in_held(&mut step);
                     }
                     let courier_held = self.courier_held();
-                    let reserve_next = !native_stop
-                        && !handing_over
+                    let reserve_next = !handing_over
                         && !courier_held
                         && blocking_failure.is_none()
                         && !turn_sign_in_failed
@@ -1993,7 +1987,6 @@ impl Claude {
                     if dropped
                         && !self.activity.is_busy()
                         && !self.turn_start.is_started()
-                        && !self.ended_interrupted
                         && !self.queued_turn_reserved
                     {
                         self.reserve_queued_turn(&mut step);

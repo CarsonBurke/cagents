@@ -1485,6 +1485,7 @@ struct DeferredAttention {
     session: Option<String>,
     stop: StopReceipt,
     abort_diagnostic: Option<String>,
+    written_since_stop: Vec<String>,
 }
 
 /// The fields that can make a projected message fail validation. Preparing
@@ -1862,6 +1863,11 @@ struct Claude {
     /// starts the next; the conversation stays busy until it does.
     awaiting_courier: bool,
     interruption: Option<StopProgress>,
+    /// The messages the person queued after the latest Stop, while the turn
+    /// was still being stopped. They go once it has, with what they released,
+    /// so Claude Code's own record of that Stop holds nothing back. Once all
+    /// of them are taken back, what they released waits again.
+    written_since_stop: Vec<String>,
     /// Unanswered Stops, including recent controls already retired by a
     /// result or the other attempt's answer.
     stop_requests: VecDeque<StopRequest>,
