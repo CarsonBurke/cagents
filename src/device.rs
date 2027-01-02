@@ -1447,6 +1447,20 @@ fn silence(status: &StreamStatus, failure: &StreamFailure) -> Option<Silence> {
 pub fn selected() -> Option<&'static Device> {
     registry().primary().profile()
 }
+
+/// The computer whose projects, chats and Git this process works on, as a
+/// sentence names it.
+pub fn computer() -> &'static str {
+    selected().map_or("this computer", |device| device.name.as_str())
+}
+
+/// Where the person runs a command this process tells them to, as in "in a
+/// terminal on amd".
+pub fn a_terminal() -> std::borrow::Cow<'static, str> {
+    selected().map_or("a terminal".into(), |device| {
+        format!("a terminal on {}", device.name).into()
+    })
+}
 /// Identity policy for a daemon connection routed through one of this
 /// process's device bridges.
 #[doc(hidden)]

@@ -10690,7 +10690,7 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
         let mut state = open();
         let press = if adds {
             state.update(Action::OpenTriggerForm);
-            assert_eq!(said(&state, triggers::RUNS_COMMAND), 1);
+            assert_eq!(said(&state, &triggers::runs_command(None)), 1);
             state.update(Action::TriggerForm(TriggerEdit::Command("true".into())));
             Action::AddTrigger {
                 revision: bot.revision,
