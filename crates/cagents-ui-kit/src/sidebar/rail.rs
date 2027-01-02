@@ -82,6 +82,9 @@ pub(super) enum Activity {
     /// No work now, but an idle chat its provider will run again by itself:
     /// the expanded sidebar's muted loop mark.
     Scheduled,
+    /// A bot's run that starts by itself once what holds it up is over: the
+    /// muted mark of a message that is sent later.
+    Held,
 }
 
 /// What a rail cell pins to its glyph.
@@ -105,7 +108,7 @@ impl Badges {
         Self::state(summary.folded_header_state())
     }
 
-    fn state(state: Option<AttentionState>) -> Self {
+    pub fn state(state: Option<AttentionState>) -> Self {
         let (news, activity) = match state {
             None => (None, None),
             Some(AttentionState::Working) => (None, Some(Activity::Agent)),
@@ -304,12 +307,12 @@ fn status_disc<'a>(
 fn activity_badge<'a>(activity: Activity) -> Element<'a, SidebarAction> {
     let ink: fn(&cosmic::Theme) -> Color = match activity {
         Activity::Agent => design::activity_color,
-        Activity::App | Activity::Scheduled => design::muted_icon_color,
+        Activity::App | Activity::Scheduled | Activity::Held => design::muted_icon_color,
     };
+    let glyph = |icon: Icon| widget::icon(icon.handle()).size(STATUS_GLYPH).into();
     let mark = match activity {
-        Activity::Scheduled => widget::icon(Icon::Repeat.handle())
-            .size(STATUS_GLYPH)
-            .into(),
+        Activity::Scheduled => glyph(Icon::Repeat),
+        Activity::Held => glyph(Icon::Pending),
         Activity::Agent | Activity::App => crate::ui_controls::activity_spinner(SPINNER, ink),
     };
     status_disc(mark, ink)

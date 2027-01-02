@@ -1780,10 +1780,22 @@ impl Cagents {
                 pending_admission::reopening_expiry,
             ));
         }
+        // Collapse all per-card checks into a single pass over `self.cards`.
+        // A freed slot matters only to work waiting for one, so the signal is
+        // not delivered, and the whole update run, for every finished job.
+        let mut any_visible = false;
+        let mut has_deferred_flow = false;
+        let mut has_find = false;
+        let mut has_antigravity_permissions = false;
+        let mut has_preparation_waiting = false;
+        let mut has_stamps = self.refresh_ui.watching();
+        let occluded = self.refresh_ui.is_occluded();
+        let mut has_automation_due = false;
         for runtime in self.cards.values() {
             if let CardRuntime::Chat(runtime) = runtime {
                 subscriptions.extend(Self::chat_image_subscriptions(runtime));
                 if runtime.visible.load(Ordering::Relaxed) {
+                    any_visible = true;
                     subscriptions.extend(logical_prose::subscriptions(runtime));
                     subscriptions.extend(runtime.preparation.arrivals(runtime.target));
                     subscriptions.extend(runtime.preparation.subscriptions(runtime.target));
@@ -1794,29 +1806,37 @@ impl Cagents {
                     );
                     subscriptions.extend(runtime.composer_rest_subscriptions());
                     subscriptions.extend(runtime.send_now_subscription());
+                    if !has_deferred_flow && flow_layout::has_deferred(runtime.target) {
+                        has_deferred_flow = true;
+                    }
+                    if !has_find && runtime.find.is_some() {
+                        has_find = true;
+                    }
+                    if !has_antigravity_permissions && runtime.inherits_antigravity_permissions() {
+                        has_antigravity_permissions = true;
+                    }
+                    if !has_preparation_waiting && runtime.preparation.waiting() {
+                        has_preparation_waiting = true;
+                    }
+                    if !has_stamps && runtime.stamps_change_at.is_some() {
+                        has_stamps = true;
+                    }
+                    if !occluded && !has_automation_due && runtime.lists_automation_due() {
+                        has_automation_due = true;
+                    }
                 }
             }
         }
-        // A freed slot matters only to work waiting for one, so the signal is
-        // not delivered, and the whole update run, for every finished job.
-        let visible = || {
-            self.cards.values().filter_map(|card| match card {
-                CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed) => {
-                    Some(runtime)
-                }
-                _ => None,
-            })
-        };
-        if visible().any(|runtime| flow_layout::has_deferred(runtime.target)) {
+        if has_deferred_flow {
             subscriptions.push(flow_layout::availability());
         }
-        if visible().any(|runtime| runtime.find.is_some()) {
+        if has_find {
             subscriptions.push(find_navigation::availability());
         }
-        if visible().next().is_some() {
+        if any_visible {
             subscriptions.push(Subscription::run(edit_previews_read));
         }
-        if visible().any(|runtime| runtime.inherits_antigravity_permissions()) {
+        if has_antigravity_permissions {
             // Device reads carry the whole account list over the connection.
             let refresh_seconds = if crate::device::is_remote() { 12 } else { 3 };
             subscriptions.push(
@@ -1824,9 +1844,7 @@ impl Cagents {
                     .map(|_| Message::ChatUi(Action::RefreshDraftPermissions)),
             );
         }
-        if self.cards.values().any(|card| {
-            matches!(card, CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed) && runtime.preparation.waiting())
-        }) {
+        if has_preparation_waiting {
             subscriptions.push(preparation::availability());
         }
         // Shown times read relative to now ("5 min ago"), so they are read
@@ -1837,8 +1855,7 @@ impl Cagents {
         // and the accounts keep clocks of their own.) A visible chat with
         // times already ticks; focus adds the tick only when none does.
         // Either way it changes nothing a workspace projection reads.
-        if self.refresh_ui.watching() || visible().any(|runtime| runtime.stamps_change_at.is_some())
-        {
+        if has_stamps {
             subscriptions.push(
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
             );
@@ -1854,8 +1871,7 @@ impl Cagents {
         // An inspector's related automation says how soon it runs, which the
         // daemon's listing does not change as the clock moves. A hidden window
         // reads no listing, so a run that has passed would keep this going.
-        if !self.refresh_ui.is_occluded() && visible().any(|runtime| runtime.lists_automation_due())
-        {
+        if has_automation_due {
             subscriptions.push(
                 iced::time::every(SCHEDULE_CHECK_INTERVAL).map(|_| Message::ChatUi(Action::Tick)),
             );
@@ -3029,6 +3045,15 @@ impl Cagents {
         card: CardId,
         source: &chat::Session,
     ) -> Option<&crate::agent_execution::Agent> {
+        self.open_agent_hosted(card, source.id)
+    }
+
+    /// The open agent in `card`, whose chat or terminal is `hosted`.
+    fn open_agent_hosted(
+        &self,
+        card: CardId,
+        hosted: TerminalId,
+    ) -> Option<&crate::agent_execution::Agent> {
         let managed = crate::model::AgentId::from_uuid(card.as_uuid());
         self.workspace_model.agents.iter().find(|agent| {
             !agent.closed
@@ -3036,7 +3061,20 @@ impl Cagents {
                     || agent
                         .session
                         .as_ref()
-                        .is_some_and(|owner| owner.id() == source.id))
+                        .is_some_and(|owner| owner.id() == hosted))
+        })
+    }
+
+    /// Whether another chat started the agent in `card`, a chat or a
+    /// terminal, to have it do something.
+    pub(in crate::app) fn agent_works_for_another(&self, card: CardId) -> bool {
+        let hosted = match self.card_state(card).map(|state| &state.kind) {
+            Some(CardKind::Chat(session)) => session.id,
+            Some(CardKind::Terminal(terminal)) => terminal.id,
+            _ => return false,
+        };
+        self.open_agent_hosted(card, hosted).is_some_and(|agent| {
+            matches!(agent.origin, crate::agent_execution::Origin::Child { .. })
         })
     }
 
@@ -3659,12 +3697,13 @@ impl Cagents {
             return Some((session.id, true));
         }
         let certain = match self.cards.get(&card) {
-            // The handle's snapshot, not the runtime's copy: that one is only
-            // refreshed while the pane is on screen, and a tab can be closed
-            // without ever being shown.
+            // What the handle heard last, not the runtime's copy: that one is
+            // only refreshed while the pane is on screen, and a tab can be
+            // closed without ever being shown.
             Some(CardRuntime::Chat(runtime)) if runtime.connected() && !pending => {
-                let snapshot = runtime.handle()?.snapshot();
-                match snapshot.activity() {
+                let handle = runtime.handle()?;
+                let snapshot = handle.snapshot();
+                match handle.latest_status().0 {
                     crate::agent::ActivityState::Working
                     | crate::agent::ActivityState::Waiting
                     | crate::agent::ActivityState::Approval
@@ -3720,18 +3759,32 @@ impl Cagents {
             Some(CardRuntime::Chat(_)) => false,
             Some(CardRuntime::Loading) if pending => false,
             Some(CardRuntime::Failed(_)) if self.chat_ui.peer_started.contains_key(&card) => false,
+            // Not attached yet, though the daemon says it asks something.
+            _ if self.agent_waits_on_person(card) => false,
             _ => return None,
         };
         Some((session.id, certain))
     }
 
-    /// Whether `card`'s agent is held up until the person answers it.
-    pub(in crate::app) fn chat_waits_on_person(&self, card: CardId) -> bool {
-        matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
-            if runtime.connected()
-                && runtime
-                    .handle()
-                    .is_some_and(|handle| handle.snapshot().activity().waits_on_user()))
+    /// Whether `card`'s agent, in a chat or a terminal, is held up until the
+    /// person answers it. A chat this window follows says so itself; of any
+    /// other, this is the last the window heard.
+    pub(in crate::app) fn agent_waits_on_person(&self, card: CardId) -> bool {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && runtime.connected()
+            && let Some(handle) = runtime.handle()
+        {
+            return handle.latest_status().0.waits_on_user();
+        }
+        let before_disconnect = match self.card_state(card).map(|state| &state.kind) {
+            Some(CardKind::Chat(session)) => self.decision_inbox.disconnected_activity(session.id),
+            _ => None,
+        };
+        self.sidebar_state
+            .card_activity(card)
+            .map(|activity| activity.state)
+            .or(before_disconnect)
+            .is_some_and(crate::agent::ActivityState::waits_on_user)
     }
 
     /// What `card`'s agent has going in the background while it does nothing
@@ -3741,11 +3794,12 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        let snapshot = runtime.handle().filter(|_| runtime.connected())?.snapshot();
-        let state = snapshot.activity();
+        let (state, background) = runtime
+            .handle()
+            .filter(|_| runtime.connected())?
+            .latest_status();
         state.runs_in_background().then(|| {
-            let sentence = snapshot
-                .background()
+            let sentence = background
                 .unwrap_or_default()
                 .sentence(state, chat::now_ms().unwrap_or_default());
             (sentence, !state.is_unfinished())
@@ -3837,8 +3891,10 @@ impl Cagents {
             return ending;
         }
         if !self.prepare_shared_removal(card) {
-            return Task::none();
+            // Whatever this close asks was answered.
+            return self.close_chat_again_later(card, true);
         }
+        self.forget_held_chat_close(card);
         if let Some(Phase::Returning {
             target,
             close_requested,

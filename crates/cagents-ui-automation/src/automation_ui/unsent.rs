@@ -195,7 +195,6 @@ impl Draft {
         self.trigger_interval = unsent.trigger_interval;
         self.trigger_timeout = unsent.trigger_timeout;
         self.devices.put_back(unsent.devices);
-        self.refresh_timezone_matches();
     }
 }
 

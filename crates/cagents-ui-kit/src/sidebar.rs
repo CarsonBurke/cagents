@@ -328,7 +328,6 @@ pub struct SidebarBot {
     pub name: String,
     pub pinned: bool,
     pub enabled: bool,
-    pub working: bool,
     pub warning: Option<BotWarning>,
     /// What a notice says of it that nobody has looked at, as that it missed a
     /// run.
@@ -336,10 +335,12 @@ pub struct SidebarBot {
     /// Whether a chat in its place has something nobody has read.
     pub unread: bool,
     pub trigger_summary: String,
-    /// Where it runs, how its last run went and what starts it, for its tip.
+    /// Where it runs, how it stands and what starts it, for its tip.
     pub facts: String,
-    /// What its row says at its end.
+    /// What holds it up, which its row ends in.
     pub end: Option<crate::bot::End>,
+    /// What it does meanwhile.
+    pub doing: Option<crate::bot::Doing>,
     /// The states a search finds it by.
     pub states: Vec<String>,
     pub offers: crate::bot::Offers,
@@ -417,15 +418,24 @@ impl SidebarBot {
     /// Whether it asks something, is held up or failed. As with a chat, mere
     /// news isn't that.
     pub fn needs_attention(&self) -> bool {
-        self.warning.is_some() || self.end == Some(crate::bot::End::WaitsForInput)
+        self.warning.is_some() || self.asks()
+    }
+
+    /// Whether a chat of its waits for the person.
+    pub fn asks(&self) -> bool {
+        matches!(self.end, Some(crate::bot::End::Asks(_)))
+    }
+
+    pub fn working(&self) -> bool {
+        self.doing == Some(crate::bot::Doing::Working)
     }
 
     /// Whether what its notice says is what its row is marked for, which its
     /// page tells more of.
     pub fn marked_for_notice(&self) -> bool {
         self.notice.is_some()
-            && !self.working
-            && self.end != Some(crate::bot::End::WaitsForInput)
+            && !self.working()
+            && !self.asks()
             && self.warning.as_ref().is_none_or(|warning| !warning.failed)
     }
 }
@@ -501,6 +511,10 @@ impl SidebarModel {
     pub fn set_bots(&mut self, bots: Vec<SidebarBot>) {
         if *self.bots != bots {
             SharedRevisioned::set(&mut self.bots, bots);
+            // The list of bots may come after the panes in their folders.
+            if self.other_folders.iter().any(|row| row.bot().is_some()) {
+                PaneFolder::tell_apart(&mut self.other_folders, &self.bots);
+            }
         }
     }
 
@@ -891,7 +905,7 @@ impl SidebarModel {
         if projects.contains(&None) {
             let rows = &mut *self.other_folders;
             rebuild(rows, None);
-            PaneFolder::tell_apart(rows);
+            PaneFolder::tell_apart(rows, &self.bots);
         }
     }
 
@@ -1634,15 +1648,21 @@ impl PaneFolder {
     }
 
     /// Names each row's folder by as much of its path as tells it from the
-    /// other rows' folders.
-    fn tell_apart(rows: &mut [SidebarCard]) {
+    /// other rows' folders, and a folder cagents made for a bot by that bot:
+    /// its own name is only the bot's ID.
+    fn tell_apart(rows: &mut [SidebarCard], bots: &[SidebarBot]) {
         let paths: Vec<_> = rows
             .iter()
             .filter_map(|row| Some(row.folder.as_ref()?.path.clone()))
             .collect();
         let names = cagents::folder_names::told_apart(paths.iter().map(PathBuf::as_path));
         for folder in rows.iter_mut().filter_map(|row| row.folder.as_mut()) {
-            if let Some(name) = names.get(folder.path.as_path()) {
+            let bot = cagents::automations::folder_bot(&folder.path)
+                .and_then(|id| bots.iter().find(|bot| bot.id == id));
+            if let Some(name) = bot
+                .map(|bot| &bot.name)
+                .or_else(|| names.get(folder.path.as_path()))
+            {
                 folder.name.clone_from(name);
             }
         }
@@ -1722,12 +1742,21 @@ impl SidebarCard {
             .min()
     }
 
+    /// The bot whose own folder the pane runs in, outside every listed project.
+    fn bot(&self) -> Option<uuid::Uuid> {
+        cagents::automations::folder_bot(&self.folder.as_ref()?.path)
+    }
+
     /// Where the pane runs, as its row says after its title: its checkout in
-    /// `project`, or else its folder.
+    /// `project`, or else its folder. A chat that goes by its bot has said it.
     fn place<'a>(&'a self, project: Option<&'a SidebarProject>) -> Option<&'a str> {
         match project {
             Some(project) => self.checkout(project),
-            None => self.folder.as_ref().map(|folder| folder.name.as_str()),
+            None => self
+                .folder
+                .as_ref()
+                .map(|folder| folder.name.as_str())
+                .filter(|name| self.bot().is_none() || *name != self.title),
         }
     }
 
@@ -4550,11 +4579,7 @@ impl NavigationListState {
 
     /// Whether the Attention list names `bot` under its project.
     fn lists_bot(&self, bot: &SidebarBot) -> bool {
-        self.held_in_list(
-            SelectionRow::Bot(bot.id),
-            bot.needs_attention(),
-            bot.end == Some(crate::bot::End::WaitsForInput),
-        )
+        self.held_in_list(SelectionRow::Bot(bot.id), bot.needs_attention(), bot.asks())
     }
 
     /// Whether the Attention list's main section lists `channel`.

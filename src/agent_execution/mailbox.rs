@@ -632,15 +632,6 @@ pub fn permission_frame(from: &Party, asked: &str, body: &str) -> String {
     )
 }
 
-/// What a chat that `prompt` opens was first asked to allow, if that is a
-/// [`permission_frame`], which may be cut short after its second line. Only for
-/// a name: whoever wrote the prompt, it is their own words that name its chat.
-pub fn opens_with_permission(prompt: &str) -> Option<&str> {
-    let (heading, rest) = prompt.strip_prefix(OPENING)?.split_once("]\n")?;
-    heading.strip_prefix(PERMISSION)?.strip_prefix(" from ")?;
-    rest.lines().next()?.strip_prefix(ASKS_PERMISSION)
-}
-
 /// `frame`, a [`permission_frame`], with the automation's `instructions` below
 /// the request, for a provider that takes none for a whole chat. `None` for
 /// any other text.
@@ -1654,6 +1645,44 @@ pub fn opens_as_frame(text: &str) -> bool {
     text.starts_with(OPENING)
 }
 
+/// Whether `text` begins as a frame's first line does, which is cagents' own
+/// wording. Someone's own words may begin with `[cagents ` too, as in
+/// "[cagents UI] Fix the tabs".
+pub fn opens_with_heading(text: &str) -> bool {
+    text.strip_prefix(OPENING).is_some_and(|heading| {
+        ["message", "reply", "question", "task", PERMISSION]
+            .iter()
+            .filter_map(|kind| heading.strip_prefix(kind))
+            .any(|rest| rest.starts_with(" from "))
+    })
+}
+
+/// What of `prompt` can name the conversation it opens: all of it, or what the
+/// sender wrote in a frame. A permission request names nothing. It asks for
+/// one of the many things its bot is asked about, which goes on to the next.
+pub fn naming_words(prompt: &str) -> &str {
+    if !opens_with_heading(prompt) {
+        return prompt;
+    }
+    if prompt[OPENING.len()..].starts_with(PERMISSION) {
+        return "";
+    }
+    // Something that took the line breaks out may have left the words on it.
+    let line = prompt.lines().next().unwrap_or_default();
+    let heading = if line.trim_end().ends_with(']') {
+        line.len()
+    } else if let Some(end) = line.find("] ") {
+        end + 1
+    } else {
+        return "";
+    };
+    let rest = prompt[heading..].trim_start();
+    match rest.rsplit_once('\n') {
+        Some((words, footer)) if footer.starts_with('[') => words,
+        _ => rest,
+    }
+}
+
 /// Whether `text` opens with the last line of a message cagents itself sent,
 /// which begins as a frame does.
 pub fn opens_as_footer(text: &str) -> bool {
@@ -2279,12 +2308,6 @@ mod tests {
                 seal.recognizer().open(&text).is_none(),
                 "only cagents' own words are a request"
             );
-            // Its chat is named by what is asked.
-            assert_eq!(opens_with_permission(&text), Some("cargo test"));
-            assert_eq!(
-                crate::agent_execution::agent_label("", Some(&text)),
-                "Permission request: cargo test"
-            );
 
             // A provider without instructions of its own for a chat is given
             // them with each request, which still reads first.
@@ -2302,7 +2325,6 @@ mod tests {
         }
         for other in ["", "Look at the tests", &frame(&message(), 0)] {
             assert_eq!(permission_frame_with(other, "Allow the tests."), None);
-            assert_eq!(opens_with_permission(other), None);
             assert_eq!(seal.seal_permission_run(other), None);
         }
     }

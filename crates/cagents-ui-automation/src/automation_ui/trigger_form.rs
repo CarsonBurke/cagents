@@ -110,9 +110,10 @@ impl TriggerForm {
                     expression: self.cron.trim().to_owned(),
                 };
                 pattern.expression()?;
-                let timezone =
-                    crate::automations::schedule::system_timezone().unwrap_or_else(|| "UTC".into());
-                Ok(When::Schedule(Schedule { pattern, timezone }))
+                Ok(When::Schedule(Schedule {
+                    pattern,
+                    timezone: own_timezone(),
+                }))
             }
         }
     }

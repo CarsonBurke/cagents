@@ -1392,6 +1392,7 @@ impl Cagents {
             || self.chat_ui.transition_pending()
             || self.chat_ui.closing_in_background()
             || self.terminal_closing_in_background()
+            || self.chat_closes_held()
         {
             return Some("Finish pending operations and dialogs before updating.".into());
         }
@@ -1584,11 +1585,7 @@ impl Cagents {
     /// Whether the user can see the settings pane, which also shows a
     /// project's page.
     pub(super) fn settings_pane_visible(&self) -> bool {
-        self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Settings
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        })
+        self.utility_pane_visible(&CardKind::Settings)
     }
 
     /// Focus returning is when a stale window is about to be used again.

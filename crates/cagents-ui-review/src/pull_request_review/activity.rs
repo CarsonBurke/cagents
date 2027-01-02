@@ -545,8 +545,36 @@ pub(super) fn quiet_caption<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'
         .into()
 }
 
-pub(super) fn when<'a>(at: Option<Timestamp>) -> Option<Element<'a, super::Action>> {
-    at.map(|at| crate::ui_controls::time_caption(&crate::ui_controls::Calendar::now(), at))
+pub(super) fn when<'a>(
+    calendar: &crate::ui_controls::Calendar,
+    at: Option<Timestamp>,
+) -> Option<Element<'a, super::Action>> {
+    at.map(|at| crate::ui_controls::time_caption(calendar, at))
+}
+
+/// Produces a stable, unique `u64` key for a culled timeline entry.
+pub(super) fn unique_timeline_key(
+    used: &mut std::collections::HashSet<u64>,
+    seed: impl std::hash::Hash,
+    fallback_index: usize,
+) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    seed.hash(&mut hasher);
+    let mut key = hasher.finish();
+    if !used.insert(key) {
+        let mut salt = 0u64;
+        loop {
+            let mut hasher = DefaultHasher::new();
+            (key, fallback_index, salt).hash(&mut hasher);
+            key = hasher.finish();
+            if used.insert(key) {
+                break;
+            }
+            salt += 1;
+        }
+    }
+    key
 }
 
 pub(super) fn tinted<'a>(
@@ -1013,28 +1041,73 @@ impl State {
         let Some(read) = activity.read.as_ref().filter(|_| !activity.rows.is_empty()) else {
             return self.unread(Icon::Comment, "No comments yet");
         };
-        let mut page = widget::column::with_capacity(activity.rows.len() + 1).spacing(space::M);
-        if read.earlier
-            && let Some(target) = &self.target
-        {
-            page = page.push(
-                crate::ui_controls::button::quiet("Earlier activity on GitHub")
-                    .on_press(super::Action::OpenUrl(target.pull_request.url.clone())),
-            );
+        enum TimelineEntry {
+            Earlier,
+            Row(usize),
+            Thread(usize),
+        }
+        let capacity = usize::from(read.earlier && self.target.is_some())
+            + activity.rows.len()
+            + activity.threads.len();
+        let mut entries = Vec::with_capacity(capacity);
+        let mut keys = Vec::with_capacity(capacity);
+        let mut used = std::collections::HashSet::with_capacity(capacity);
+        if read.earlier && self.target.is_some() {
+            entries.push(TimelineEntry::Earlier);
+            keys.push(unique_timeline_key(&mut used, (0u8,), 0));
         }
         let mut threads = activity.threads.iter().peekable();
         for shown in 0..=activity.rows.len() {
-            if let Some(row) = shown.checked_sub(1).and_then(|row| activity.rows.get(row)) {
-                page = page.push(conversation_row(row, &activity.texts, width, text_action));
+            if let Some(row_index) = shown.checked_sub(1).filter(|&i| i < activity.rows.len()) {
+                entries.push(TimelineEntry::Row(row_index));
+                keys.push(match &activity.rows[row_index] {
+                    Row::Said { id, .. } if !id.is_empty() => {
+                        unique_timeline_key(&mut used, (1u8, id.as_str()), row_index)
+                    }
+                    _ => unique_timeline_key(&mut used, (2u8, row_index), row_index),
+                });
             }
-            while let Some((_, thread)) = threads.next_if(|(after, _)| *after <= shown) {
-                page = page.push_maybe(
-                    self.review_thread(*thread)
-                        .map(|thread| self.thread_among_what_was_said(thread)),
-                );
+            while let Some((_, thread_index)) = threads.next_if(|(after, _)| *after <= shown) {
+                if let Some(thread) = self.review_thread(*thread_index) {
+                    entries.push(TimelineEntry::Thread(*thread_index));
+                    keys.push(unique_timeline_key(
+                        &mut used,
+                        (3u8, thread.id.as_str()),
+                        *thread_index,
+                    ));
+                }
             }
         }
-        page.into()
+        let calendar = crate::ui_controls::Calendar::now();
+        crate::ui_controls::culled_column(keys, move |at| match entries[at] {
+            TimelineEntry::Earlier => {
+                let url = self
+                    .target
+                    .as_ref()
+                    .expect("target present for earlier link")
+                    .pull_request
+                    .url
+                    .clone();
+                crate::ui_controls::button::quiet("Earlier activity on GitHub")
+                    .on_press(super::Action::OpenUrl(url))
+                    .into()
+            }
+            TimelineEntry::Row(row) => conversation_row(
+                &activity.rows[row],
+                &activity.texts,
+                width,
+                &calendar,
+                text_action,
+            ),
+            TimelineEntry::Thread(thread) => self
+                .review_thread(thread)
+                .map(|thread| self.thread_among_what_was_said(thread, &calendar))
+                .unwrap_or_else(|| widget::Space::new().height(0).into()),
+        })
+        .spacing(space::M)
+        .estimate(96.0)
+        .section(0.0)
+        .into()
     }
 
     /// Who is to look at it, and how it is filed, a group for each. While it
@@ -1107,6 +1180,7 @@ pub(super) fn conversation_row<'a>(
     row: &'a Row,
     texts: &'a HashMap<String, Article>,
     width: f32,
+    calendar: &crate::ui_controls::Calendar,
     did_in: fn(String, github_markdown::Action) -> super::Action,
 ) -> Element<'a, super::Action> {
     match row {
@@ -1135,7 +1209,7 @@ pub(super) fn conversation_row<'a>(
                 .push(design::heading(by.as_str()))
                 .push_maybe(answer.map(Answer::view))
                 .push(widget::Space::new().width(Length::Fill))
-                .push_maybe(when(*at).map(|at| {
+                .push_maybe(when(calendar, *at).map(|at| {
                     match url {
                         // Its time leads to it, as on GitHub.
                         Some(url) => widget::button::custom(at)
@@ -1194,7 +1268,7 @@ pub(super) fn conversation_row<'a>(
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .width(Length::Fill),
                 )
-                .push_maybe(when(*at))
+                .push_maybe(when(calendar, *at))
                 .spacing(space::S)
                 .align_y(Alignment::Center);
             match url {
@@ -1642,5 +1716,42 @@ pub(super) mod tests {
         assert!(names_issue("See https://github.com/o/r/issues/41", 41));
         assert!(!names_issue("Closes #412", 41));
         assert!(!names_issue("", 41));
+    }
+
+    #[test]
+    fn long_timeline_only_mounts_visible_window() {
+        let mut state = test_support::state().0.with_descriptions(false);
+        drop(state.update(super::super::Action::Open(test_support::target(1))));
+        let entries: Vec<ActivityEntry> = (0..100)
+            .map(|index| ActivityEntry {
+                at: format!("2026-10-14T10:{:02}:{:02}Z", index / 60, index % 60),
+                ..did(
+                    "ann",
+                    Happened::Commented {
+                        id: format!("IC_{index}"),
+                        body: format!("Marker comment number {index}"),
+                        url: format!("https://github.com/o/r/pull/1#issuecomment-{index}"),
+                        hidden: false,
+                    },
+                )
+            })
+            .collect();
+        state.show_activity_now(PullRequestActivity {
+            entries,
+            ..nothing_said()
+        });
+        let shown = super::super::tests::element_texts(state.timeline(600.0));
+        assert!(
+            shown
+                .iter()
+                .any(|text| text.contains("Marker comment number 0")),
+            "leading comments should be mounted"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text.contains("Marker comment number 99")),
+            "far off-screen comments should be culled rather than built eagerly"
+        );
     }
 }

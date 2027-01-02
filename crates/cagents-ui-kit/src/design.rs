@@ -165,6 +165,15 @@ pub fn scrollbar() -> iced::widget::scrollable::Scrollbar {
     iced::widget::scrollable::Scrollbar::default()
 }
 
+/// [`scrollbar`] along the inside of a bordered frame whose corners have
+/// `radius`: the bar ends where the corners begin to reach over it.
+pub fn scrollbar_in_frame(radius: f32) -> iced::widget::scrollable::Scrollbar {
+    let across = (radius - BORDER_WIDTH - SCROLLBAR_MARGIN).max(0.0);
+    let reach = radius - (radius * radius - across * across).sqrt() - BORDER_WIDTH;
+    #[expect(clippy::disallowed_methods, reason = "its place, not its looks")]
+    scrollbar().padding(reach.max(0.0).ceil())
+}
+
 /// Reserves the vertical scrollbar's rail inside `padding`.
 ///
 /// Every vertical scrollable insets its content this way rather than letting
@@ -176,6 +185,23 @@ pub fn with_vertical_rail(padding: Padding) -> Padding {
         right: padding.right + SCROLLBAR_GUTTER,
         ..padding
     }
+}
+
+/// `content` scrolling up and down, as wide as the area less the scrollbar's
+/// rail: for text or rows with no padding of their own to hold the rail.
+///
+/// It keeps the text color around it, which cosmic's default container would
+/// replace.
+pub fn scrolled<'a, Message: 'a>(
+    content: impl Into<cosmic::Element<'a, Message>>,
+) -> iced::widget::Scrollable<'a, Message, Theme, cosmic::Renderer> {
+    widget::scrollable(
+        widget::container(content)
+            .padding(with_vertical_rail(Padding::ZERO))
+            .width(iced::Length::Fill)
+            .class(transparent()),
+    )
+    .width(iced::Length::Fill)
 }
 
 /// Reserves the horizontal scrollbar's rail inside `padding`.

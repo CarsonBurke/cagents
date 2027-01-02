@@ -668,7 +668,9 @@ impl Runtime {
     /// Whether this conversation's permission settings are read from its
     /// provider: a running Claude conversation's are.
     pub(super) fn reads_permission_settings(&self) -> bool {
-        self.session.launch.provider == Provider::Claude && !self.is_draft()
+        self.session.launch.provider == Provider::Claude
+            && !self.is_draft()
+            && !self.settings_unheard()
     }
 }
 

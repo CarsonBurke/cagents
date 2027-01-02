@@ -153,6 +153,9 @@ pub struct TargetChoice {
     pub project: String,
     /// What tells the directory from the project's others.
     pub label: String,
+    /// Whether that is the project's main checkout, or a folder that is the
+    /// whole project: where its bots work unless someone chose otherwise.
+    pub main: bool,
     pub target: Target,
     /// The account each provider's new work in this directory uses: the
     /// project's own choice, or else the application default. It is what an
@@ -953,9 +956,6 @@ pub struct Draft {
     /// any change in its spelling as a material edit, so the same zone typed
     /// in another case saves this string unchanged.
     loaded_timezone: Option<String>,
-    /// Zones suggested for the typed timezone, or `None` once it resolves;
-    /// recomputed when the timezone changes rather than on every redraw.
-    timezone_matches: Option<Vec<&'static str>>,
     time: String,
     minute: String,
     cron: String,
@@ -985,7 +985,9 @@ pub struct Draft {
     kept_checkout: Option<usize>,
     /// Whether its runs work there while every project's events start it.
     in_kept_checkout: bool,
-    /// The checkout it was saved with, where that is no longer listed.
+    /// The checkout it was saved with, which the form goes on offering.
+    loaded_checkout: Option<usize>,
+    /// The same, where that is no longer listed.
     gone_checkout: Option<usize>,
     pinned: bool,
     extra_triggers: Vec<When>,
@@ -1057,10 +1059,8 @@ impl Draft {
             name: String::new(),
             launch: ModelSelection::default(),
             permission: String::new(),
-            timezone: crate::automations::schedule::system_timezone()
-                .unwrap_or_else(|| "UTC".into()),
+            timezone: own_timezone(),
             loaded_timezone: None,
-            timezone_matches: None,
             time: clock_time(9, 0),
             minute: "0".into(),
             cron: "0 9 * * 1-5".into(),
@@ -1078,6 +1078,7 @@ impl Draft {
             project_agnostic: targets.is_empty(),
             kept_checkout: None,
             in_kept_checkout: false,
+            loaded_checkout: None,
             gone_checkout: None,
             pinned: false,
             extra_triggers: Vec::new(),
@@ -1111,7 +1112,6 @@ impl Draft {
             value.blocked = automation.blocked.is_some();
             value.fill(&automation.definition);
         }
-        value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
     }
@@ -1206,12 +1206,14 @@ impl Draft {
             self.targets.push(TargetChoice {
                 project,
                 label,
+                main: false,
                 target: definition.agent.target.clone(),
                 defaults,
                 own,
                 may_leave,
             });
         }
+        self.loaded_checkout = self.target;
         self.in_kept_checkout = definition.when.scope() == Some(PromptScope::Everywhere)
             && !definition.bot.project_agnostic;
         self.kept_checkout = self.target.filter(|_| self.in_kept_checkout);
@@ -1405,6 +1407,20 @@ impl Draft {
             .collect()
     }
 
+    /// The checkouts to choose from in that project, which are one when there
+    /// is nothing to choose: its main one, and the one this was saved in. In
+    /// a project without a main one, all.
+    fn checkout_choices(&self) -> Vec<usize> {
+        let mut choices = self.project_targets();
+        if choices.iter().any(|index| self.targets[*index].main) {
+            choices.retain(|index| {
+                self.targets[*index].main
+                    || [self.target, self.loaded_checkout].contains(&Some(*index))
+            });
+        }
+        choices
+    }
+
     /// Whether events of projects start it, so that whose do is to be chosen.
     fn watches(&self) -> bool {
         self.answers_prompts() || self.runs_on_merges() || self.stewards()
@@ -1534,9 +1550,14 @@ impl Draft {
             // Offered only where something is watched.
             Place::KeptCheckout => {}
             Place::Project(index) => {
-                // The project it is already in keeps the worktree chosen.
+                // The project it is already in keeps the worktree chosen, and
+                // the one it was saved in has its own again.
                 if !self.project_targets().contains(&index) {
                     self.target = Some(index);
+                    let own = self
+                        .loaded_checkout
+                        .filter(|own| self.project_targets().contains(own));
+                    self.target = own.or(self.target);
                 }
                 if watches {
                     self.scope = PromptScope::Project;
@@ -1873,13 +1894,20 @@ impl Draft {
             || self.changes_devices()
     }
 
-    /// Suggestions for the typed timezone; none once it names a zone.
-    fn refresh_timezone_matches(&mut self) {
-        let query = self.timezone.trim();
-        self.timezone_matches = jiff::tz::db()
-            .get(query)
-            .is_err()
-            .then(|| timezone_matches(query, 6));
+    /// The timezones to choose from, which are one when there is nothing to
+    /// choose: this computer's, then any other that this was saved with or is
+    /// set to and that keeps another clock.
+    fn timezone_choices(&self) -> Vec<String> {
+        let mut choices = vec![own_timezone()];
+        for zone in [self.loaded_timezone.as_deref(), Some(&self.timezone)] {
+            let Some(zone) = zone.filter(|zone| !same_clock(zone, &choices[0])) else {
+                continue;
+            };
+            if !choices.iter().any(|choice| choice == zone) {
+                choices.push(zone.to_owned());
+            }
+        }
+        choices
     }
 
     /// Someone picks `account` here, even the one it already has.
@@ -2063,9 +2091,8 @@ impl Draft {
         self.launch.choose(choice, models);
     }
 
-    /// The schedule as entered, with a timezone the database knows. The daemon
-    /// checks the same again when saving.
-    fn schedule(&self) -> Result<Schedule, String> {
+    /// How often and when it runs, as entered.
+    fn pattern(&self) -> Result<SchedulePattern, String> {
         let time =
             || parse_time(&self.time).ok_or("Enter a time, such as 9:30 or 21:30".to_owned());
         let pattern = match self.schedule {
@@ -2099,6 +2126,13 @@ impl Draft {
             },
         };
         pattern.expression()?;
+        Ok(pattern)
+    }
+
+    /// The schedule as entered, with a timezone the database knows. The daemon
+    /// checks the same again when saving.
+    fn schedule(&self) -> Result<Schedule, String> {
+        let pattern = self.pattern()?;
         let typed = self.timezone.trim();
         // The daemon resolves the zone the same way, ignoring case; the saved
         // name is the database's own spelling of it, except that the saved
@@ -2106,7 +2140,7 @@ impl Draft {
         // not a material edit.
         let zone = jiff::tz::db()
             .get(typed)
-            .map_err(|_| format!("Choose a timezone from the list; {typed:?} is not one"))?;
+            .map_err(|_| format!("This computer doesn’t know the timezone {typed:?}"))?;
         let timezone = match &self.loaded_timezone {
             Some(loaded) if loaded.trim().eq_ignore_ascii_case(typed) => loaded.clone(),
             _ => zone.iana_name().unwrap_or(typed).into(),
@@ -2839,6 +2873,11 @@ impl State {
     /// everything it asked for.
     pub fn summaries(&self) -> &[Summary] {
         &self.rows
+    }
+
+    /// Revision advanced whenever [`Self::summaries`] is mutably modified.
+    pub fn summaries_revision(&self) -> u64 {
+        self.rows.revision()
     }
     pub fn selected_automation(&self) -> Option<&Automation> {
         self.selected.as_ref()
@@ -5543,7 +5582,7 @@ impl State {
                         Some(diagnostic) if firing.waits_for().is_some() => {
                             format!("Run requested. {diagnostic}")
                         }
-                        _ => format!("Run requested: {}", firing.state_label()),
+                        _ => format!("Run requested: {}", cagents_ui_kit::bot::run_label(&firing)),
                     });
                     if let Some(current) = self
                         .history
@@ -5984,9 +6023,6 @@ impl State {
                     if matches!(field, Field::Model) {
                         // It stays typed while it is cleared for another.
                         draft.launch.custom = true;
-                    }
-                    if matches!(field, Field::Timezone) {
-                        draft.refresh_timezone_matches();
                     }
                 }
             }

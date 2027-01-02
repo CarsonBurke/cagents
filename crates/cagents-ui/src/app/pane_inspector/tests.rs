@@ -2102,10 +2102,9 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         (design::PRIMARY_CONTROL_SIZE, design::PRIMARY_CONTROL_SIZE),
         "the toggle is a toolbar control"
     );
-    let card_top = panel.y + CARD_GAP;
     let card_right = panel.x + panel.width - CARD_GAP;
     assert!(
-        (toggle.y - (card_top + CARD_PADDING)).abs() <= 0.5,
+        (toggle.y - (panel.y + TOGGLE_INSET)).abs() <= 0.5,
         "at the card's top padding: {toggle:?} in {panel:?}"
     );
     assert!(

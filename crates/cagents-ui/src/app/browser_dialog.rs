@@ -493,7 +493,7 @@ fn view(card: CardId, asked: &Asked) -> Element<'_, Message> {
     let words = body.unwrap_or(Cow::Borrowed(asked.dialog.message.as_str()));
     if !words.is_empty() {
         rows.push(
-            widget::container(widget::scrollable(
+            widget::container(design::scrolled(
                 design::body(words).wrapping(wrapped).width(Length::Fill),
             ))
             .max_height(MESSAGE_HEIGHT)

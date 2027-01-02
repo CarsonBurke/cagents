@@ -24,6 +24,7 @@ pub struct Setting<'a, Message> {
     label: Cow<'a, str>,
     detail: Cow<'a, str>,
     control: Element<'a, Message>,
+    beside: Vec<Element<'a, Message>>,
     error: Option<&'a str>,
     warning: Option<&'a str>,
     label_in_control: bool,
@@ -72,6 +73,13 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
         self
     }
 
+    /// Puts `control` after the one it has, for two choices that say one thing.
+    /// Those that don't fit on the line go on to the next.
+    pub fn beside(mut self, control: Element<'a, Message>) -> Self {
+        self.beside.push(control);
+        self
+    }
+
     /// Reports why the value last entered was not saved, directly under the
     /// control that holds it.
     pub fn error(mut self, error: Option<&'a str>) -> Self {
@@ -93,6 +101,7 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
             .wrapping(iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
             .into();
+        self.beside.clear();
         self.error = None;
         self.warning = None;
         self.label_in_control = false;
@@ -145,6 +154,7 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
             ));
         } else if self.label_in_control {
             children.push(self.control);
+            children.extend(self.beside);
             if !self.detail.is_empty() {
                 children.push(gap(rhythm::LABEL_TO_DESCRIPTION));
                 children.push(design::description(self.detail).into());
@@ -176,9 +186,12 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
                 children.push(named);
                 children.push(gap(rhythm::LABEL_TO_CONTROL));
                 children.push(self.control);
+                children.extend(self.beside);
             } else {
+                let controls = std::iter::once(self.control).chain(self.beside);
                 children.push(
-                    crate::ui_controls::labeled_controls(named, [self.control])
+                    crate::ui_controls::labeled_controls(named, controls)
+                        .spacing(space::S)
                         .min_label(LABEL_MIN_WIDTH)
                         .label_gap(space::S)
                         .into(),
@@ -300,6 +313,7 @@ pub fn field<'a, Message: Clone + 'a>(
         label,
         detail: detail.into(),
         control,
+        beside: Vec::new(),
         error: None,
         warning: None,
         label_in_control: false,
@@ -577,17 +591,11 @@ pub fn headed<'a, Message: 'a>(
 fn surface<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(content)
         .padding(design::BORDER_WIDTH)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(design::raised(theme).into()),
-                border: iced::Border {
-                    color: design::hairline(theme),
-                    width: design::BORDER_WIDTH,
-                    radius: design::RADIUS_M.into(),
-                },
-                ..Default::default()
-            }
-        }))
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
         .width(Length::Fill)
         .into()
 }

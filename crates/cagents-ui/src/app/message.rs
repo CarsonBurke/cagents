@@ -292,7 +292,7 @@ pub enum Message {
     WorkspaceModelObserved(Box<workspace_model_sync::ModelUpdate>),
     /// The first of the shared model updates waiting for the window. The
     /// update takes the rest from the observer's channel, applies them in
-    /// order and reconciles once; see [`Cagents::apply_workspace_model_updates`].
+    /// order and reconciles once; see [`Cagents::apply_workspace_model_updates_for_update`].
     WorkspaceModelArrived(ingress::Arrival<workspace_model_sync::ModelUpdate>),
     Repository(RepositoryAction),
     OperationRecovery(crate::operation_recovery::Action),
@@ -460,6 +460,9 @@ pub enum Message {
     },
     /// The timer for releasing closed panes' terminals again fired.
     TerminalReleaseDue(Instant),
+    /// A chat's close that its shared views held up is due to be made again,
+    /// after the count of times it was.
+    CloseChatAgain(CardId, usize),
     SaveAndCloseRepository(CardId),
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),

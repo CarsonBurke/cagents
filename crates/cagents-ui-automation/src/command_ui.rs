@@ -1315,12 +1315,14 @@ pub fn account_label<'a>(
 fn run_state(run: &RunSummary) -> &'static str {
     use crate::{agent_execution::State, commands::RunWait};
     match (run.state, run.waits) {
-        (State::Accepted, Some(RunWait::Slot)) => "Waiting for an agent slot",
-        (State::Accepted, Some(RunWait::Agent)) => "Waiting for agent",
-        (State::Accepted, Some(RunWait::Other)) => "Waiting",
+        (State::Accepted, Some(RunWait::Slot)) => crate::automations::AWAITING_AGENT_SLOT,
+        (State::Accepted, Some(RunWait::Agent)) => "Starts when the agent's turn ends",
+        (State::Accepted, Some(RunWait::Other)) => "Not started yet",
         (State::Accepted, None) => "Starting",
         (State::Running, _) => "Running",
-        (State::Waiting, _) => "Waiting for input",
+        (State::Waiting, _) => {
+            cagents_ui_kit::bot::state_label(crate::automations::FiringState::Waiting)
+        }
         (State::Succeeded, _) => "Finished",
         (State::Failed, _) => "Failed",
         (State::Cancelled, _) => "Cancelled",

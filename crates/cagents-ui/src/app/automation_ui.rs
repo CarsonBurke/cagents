@@ -265,6 +265,37 @@ fn automations_tick(reason: &'static str) -> Subscription<Message> {
     .map(Message::AutomationUi)
 }
 
+/// Counts how many non-main directories share each display name.
+fn count_non_main_directory_names<'a>(
+    directories: &[(&'a Path, &'a str)],
+    main: &Path,
+) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::with_capacity(directories.len().saturating_sub(1));
+    for &(directory, name) in directories {
+        if directory != main {
+            *counts.entry(name).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Formats a directory choice label, disambiguating duplicate non-main names
+/// with their display path.
+fn automation_directory_label(
+    directory: &Path,
+    name: &str,
+    main: &Path,
+    name_counts: &HashMap<&str, usize>,
+) -> String {
+    if directory == main {
+        "Main checkout".to_owned()
+    } else if name_counts.get(name).copied().unwrap_or(0) > 1 {
+        format!("{name} ({})", display_path(directory))
+    } else {
+        name.to_owned()
+    }
+}
+
 /// The directories of `project` an automation can run in, each with what the
 /// sidebar calls it.
 fn automation_directories(
@@ -358,16 +389,8 @@ impl Cagents {
             .iter()
             .map(|row| {
                 let news = self.bot_places.news(row.id);
-                // A chat may ask something after the run that began it ended.
-                let end = if news.waits_on_user() {
-                    Some(cagents_ui_kit::bot::End::WaitsForInput)
-                } else {
-                    cagents_ui_kit::bot::End::of(row)
-                };
-                let working = news.activity() == Some(crate::agent::ActivityState::Working)
-                    || row.active_firing.is_some()
-                        && row.waiting.is_none()
-                        && row.last_state != Some(crate::automations::FiringState::Waiting);
+                let running = self.bot_places.running(row.id).map(str::to_owned);
+                let standing = cagents_ui_kit::bot::Standing::of(row, news, running);
                 crate::sidebar::SidebarBot {
                     id: row.id,
                     project: projects.get(&row.id).copied(),
@@ -375,14 +398,14 @@ impl Cagents {
                     name: crate::hidden_text::shown_line(&row.name).into_owned(),
                     pinned: row.pinned,
                     enabled: row.enabled,
-                    working,
                     warning: bot_warning(row),
                     notice: self.notification_ui.automation_notice(row.id).cloned(),
                     unread: news.unread > 0,
                     trigger_summary: cagents_ui_kit::bot::trigger_words(row),
-                    facts: cagents_ui_kit::bot::facts(row, &calendar),
-                    end,
-                    states: cagents_ui_kit::bot::states(row),
+                    facts: cagents_ui_kit::bot::facts(row, &standing, &calendar),
+                    end: standing.end,
+                    doing: standing.doing,
+                    states: cagents_ui_kit::bot::states(row, &standing),
                     offers: cagents_ui_kit::bot::Offers::of(row),
                     builtin_key: row.builtin.as_ref().map(|r| r.key.clone()),
                     selected: here == Some(row.id),
@@ -835,11 +858,7 @@ impl Cagents {
 
     /// Whether the Automations pane is in view, whichever of its tabs it shows.
     fn automations_pane_visible(&self) -> bool {
-        self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Automations
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        })
+        self.utility_pane_visible(&CardKind::Automations)
     }
 
     /// The projects a new automation can run in. Automations run on the
@@ -909,6 +928,9 @@ impl Cagents {
             self.automation_ui.set_models(models.clone());
             self.commands.pane.set_models(models);
         }
+        if unread.is_empty() {
+            return Task::none();
+        }
         let reads: Vec<_> = unread
             .into_iter()
             .map(|(provider, account)| {
@@ -947,20 +969,11 @@ impl Cagents {
             // An automation usually runs in the project itself.
             directories.sort_by_key(|(directory, _)| *directory != main);
             // The main checkout goes by what it is, so its name is free.
-            let names: Vec<_> = directories
-                .iter()
-                .filter(|(directory, _)| *directory != main)
-                .map(|(_, name)| *name)
-                .collect();
+            let name_counts = count_non_main_directory_names(&directories, main);
             targets.extend(directories.iter().map(|(directory, name)| TargetChoice {
                 project: project.name.clone(),
-                label: if *directory == main {
-                    "Main checkout".to_owned()
-                } else if names.iter().filter(|other| *other == name).count() > 1 {
-                    format!("{name} ({})", display_path(directory))
-                } else {
-                    (*name).to_owned()
-                },
+                label: automation_directory_label(directory, name, main, &name_counts),
+                main: *directory == main && !project.lacks_main_checkout(),
                 target: crate::agent_execution::Target {
                     repository: project.repository.clone(),
                     directory: directory.to_path_buf(),
