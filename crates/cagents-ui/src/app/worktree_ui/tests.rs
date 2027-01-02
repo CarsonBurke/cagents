@@ -3791,7 +3791,7 @@ fn returning_to_a_channel_with_an_offscreen_focused_pane_reveals_and_focuses_it(
 
         drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
         assert_eq!(app.durable.active_channel, Some(b));
-        assert_eq!(app.channel_offsets.get(&a).copied(), Some(scroll));
+        assert_eq!(app.channel_places[&a].offset, scroll);
 
         let row_a = sidebar::selection_row_focus_id(sidebar::SelectionRow::Channel(a));
         let mut window = super::super::tests::Keyboard::new(&mut app);
@@ -3921,7 +3921,7 @@ fn unasked_channel_switch_preserves_offscreen_offset_and_sidebar_focus() {
         Some(VisibilityClass::Offscreen)
     );
     drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
-    assert_eq!(app.channel_offsets.get(&a).copied(), Some(2_000.0));
+    assert_eq!(app.channel_places[&a].offset, 2_000.0);
 
     let row_a = sidebar::selection_row_focus_id(sidebar::SelectionRow::Channel(a));
     let mut window = super::super::tests::Keyboard::new(&mut app);
@@ -3961,7 +3961,7 @@ fn a_channel_left_while_its_strip_slides_returns_where_it_was_heading() {
         assert_eq!(app.capture_window_view().channel_offsets[&a], heading);
 
         drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
-        assert_eq!(app.channel_offsets[&a], heading);
+        assert_eq!(app.channel_places[&a].offset, heading);
         for _ in 0..2 {
             assert_eq!(app.workspace.camera().offset(), 0.0);
             assert!(!app.workspace.is_animating());
@@ -3976,6 +3976,76 @@ fn a_channel_left_while_its_strip_slides_returns_where_it_was_heading() {
         assert_eq!(app.workspace.focused(), Some(chosen));
         assert!(app.workspace.rests_in_view(chosen));
     }
+}
+
+/// The window or its sidebar can change width while another channel is shown.
+/// The pane a channel rested on is whole again when it returns, and so it is
+/// in a window that starts at the other width.
+#[test]
+fn a_channel_returns_to_its_pane_at_another_width() {
+    for width in [500.0, 760.0, 1_500.0] {
+        let (mut app, a, b, _) = offscreen_channel_focus_fixture();
+        let chosen = app.workspace.order().nth(2).unwrap();
+        drop(app.update(Message::FocusCard(chosen)));
+        app.workspace.tick(Duration::from_secs(1));
+        assert!(app.workspace.rests_in_view(chosen));
+        let saved = serde_json::to_value(app.capture_window_view()).unwrap();
+
+        drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
+        app.workspace.resize_viewport(width);
+        drop(app.handle_channel_ui(channel_ui::Action::Open(a)));
+        assert!(app.workspace.rests_in_view(chosen), "{width}");
+        assert!(!app.workspace.is_animating(), "{width}");
+        let returned = app.workspace.camera().offset();
+
+        // A window that starts shows no channel until it reads its view.
+        let mut next = super::super::tests::context_inspector_test_app(false);
+        next.durable = app.durable.clone();
+        next.sidebar_model = app.sidebar_model.clone();
+        next.workspace.resize_viewport(width);
+        let view = WindowView::read(saved).unwrap();
+        drop(next.restore_window_view(Some(view), None));
+        assert!(next.workspace.rests_in_view(chosen), "{width}");
+        assert_eq!(next.workspace.camera().offset(), returned, "{width}");
+    }
+}
+
+/// An earlier version moves the offsets and leaves the panes it doesn't know,
+/// so those of another offset are out of date.
+#[test]
+fn a_place_an_earlier_version_moved_is_read_by_its_offset() {
+    let (app, a, _, _) = offscreen_channel_focus_fixture();
+    let mut view = app.capture_window_view();
+    let kept = strip_places(&view.channel_offsets, &view.channel_places)[&a];
+    assert_eq!(kept, app.workspace.resting_place());
+    assert!(kept.pane.is_some());
+
+    view.channel_offsets.insert(a, 420.0);
+    let moved = strip_places(&view.channel_offsets, &view.channel_places)[&a];
+    assert_eq!(
+        moved,
+        StripPlace {
+            offset: 420.0,
+            pane: None
+        }
+    );
+}
+
+/// With reduced motion a strip goes straight to the pane chosen in it.
+#[test]
+fn a_strip_slides_nowhere_with_reduced_motion() {
+    let (mut app, _, _, _) = offscreen_channel_focus_fixture();
+    let far = app.workspace.order().nth(4).unwrap();
+    drop(app.update(Message::FocusCard(far)));
+    assert!(app.workspace.is_animating());
+    assert!(!app.strip_rests_at_once(false, false));
+    assert!(app.strip_rests_at_once(false, true));
+
+    drop(app.rest_strip());
+
+    assert!(!app.workspace.is_animating());
+    assert!(app.workspace.rests_in_view(far) && app.workspace.is_in_viewport(far));
+    assert!(!app.strip_rests_at_once(false, true), "nothing slides");
 }
 
 /// The same for a worktree's own strip.

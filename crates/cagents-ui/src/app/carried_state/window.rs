@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::model::ChannelId;
+use crate::workspace::LeadingPane;
 
 /// A [`Carry`].
 pub(super) const VIEW: &str = "window.view";
@@ -27,6 +28,8 @@ struct Found {
 #[serde(default)]
 pub(super) struct Strip {
     offset: Option<f32>,
+    /// The pane it rests on. See [`StripPlace`].
+    pane: Option<LeadingPane>,
     /// It is the workspace's, and not the channel's or worktree's.
     slots: bool,
 }
@@ -111,7 +114,11 @@ impl State {
             let Place {
                 channel, worktree, ..
             } = &found.place;
-            view.scroll_strip(strip.slots, *channel, worktree.as_deref(), offset);
+            let rests = StripPlace {
+                offset,
+                pane: strip.pane,
+            };
+            view.scroll_strip(strip.slots, *channel, worktree.as_deref(), rests);
         }
         found.place.show(workspace);
         Some(view)
@@ -136,8 +143,10 @@ impl Cagents {
     }
 
     fn carry_view_inner(&mut self, captured: Option<&WindowView>) {
+        let rests = self.workspace.resting_place();
         let strip = Strip {
-            offset: Some(self.workspace.resting_offset()),
+            offset: Some(rests.offset),
+            pane: rests.pane,
             slots: self.slots_ui.installed,
         };
         if self.carried.strip.replace(strip) != Some(strip) {
@@ -251,6 +260,7 @@ pub(super) mod tests {
             view.channel_offsets.get(&channel),
             Some(&app.workspace.camera().offset())
         );
+        assert_eq!(view.channel_places[&channel], app.workspace.resting_place());
 
         // The store has the channel by now, and the window goes on to a
         // worktree.

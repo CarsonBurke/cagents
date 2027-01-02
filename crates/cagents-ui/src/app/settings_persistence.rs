@@ -376,7 +376,7 @@ impl Cagents {
             self.slots_ui.installed,
             self.durable.active_channel,
             self.active_workspace.as_deref(),
-            self.workspace.resting_offset(),
+            self.workspace.resting_place(),
         );
     }
 
@@ -401,8 +401,8 @@ impl Cagents {
             sidebar_binding: Some(WindowSidebarBinding {
                 worktree: self.sidebar_state.active_worktree().cloned(),
             }),
-            worktree_offsets: self.worktree_offsets.clone(),
-            channel_offsets: self.channel_offsets.clone(),
+            worktree_offsets: strip_offsets(&self.worktree_places),
+            channel_offsets: strip_offsets(&self.channel_places),
             settings_category: Some(self.settings_ui.category),
             settings_search: self.settings_ui.search.clone(),
             acknowledged_merged_worktree_notices: self
@@ -414,6 +414,9 @@ impl Cagents {
             put_away: self.put_away.cards().collect(),
             frame: self.window_geometry.frame(),
             slots_offset: None,
+            worktree_places: self.worktree_places.clone(),
+            channel_places: self.channel_places.clone(),
+            slots_place: None,
             unknown: self.settings_persistence.unknown_view.clone(),
         };
         #[cfg(test)]
@@ -454,14 +457,14 @@ impl Cagents {
         self.context_sections.hash(&mut stamp);
         self.sidebar_state.hash_saved_view(&mut stamp);
         self.sidebar_state.active_worktree().hash(&mut stamp);
-        for (path, offset) in &self.worktree_offsets {
+        for (path, place) in &self.worktree_places {
             // The bytes: hashing a path takes it apart first.
             path.as_os_str().hash(&mut stamp);
-            offset.to_bits().hash(&mut stamp);
+            hash_strip_place(place, &mut stamp);
         }
-        for (channel, offset) in &self.channel_offsets {
+        for (channel, place) in &self.channel_places {
             channel.hash(&mut stamp);
-            offset.to_bits().hash(&mut stamp);
+            hash_strip_place(place, &mut stamp);
         }
         self.settings_ui.category.hash(&mut stamp);
         self.settings_ui.search.hash(&mut stamp);
