@@ -11,6 +11,7 @@ mod default_footer;
 mod find_bar;
 mod find_list;
 pub(super) use find_list::height as find_list_height;
+mod last_run;
 mod model_picker;
 mod new_chat_row;
 mod plan;
@@ -23,6 +24,7 @@ mod turn_view;
 use super::history_space::{Cause, HistoryNotice};
 pub(in crate::app) use crate::launch_form::effort_label;
 use composer_view::{SessionControls, send_changes_control};
+pub(in crate::app) use last_run::LastRun;
 use model_picker::*;
 pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
@@ -5367,6 +5369,8 @@ struct ContextMeter {
     /// The tooltip: the figure in words, the counts behind it, and the
     /// conversation's input and output.
     detail: String,
+    /// It is from when the chat last ran, and not from its agent now.
+    past: bool,
 }
 
 impl ContextMeter {
@@ -5427,7 +5431,17 @@ impl ContextMeter {
                 token_count(usage.input_tokens),
                 token_count(usage.output_tokens)
             ),
+            past: false,
         })
+    }
+
+    /// The same, for what was used when the chat last ran.
+    fn when_last_run(self) -> Self {
+        Self {
+            detail: format!("When this chat last ran here: {}", self.detail),
+            past: true,
+            ..self
+        }
     }
 }
 

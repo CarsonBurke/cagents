@@ -284,7 +284,7 @@ pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 pub(in crate::app) mod view;
-pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
+pub(in crate::app) use view::{LastRun, ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
 mod warm;
 mod worked;
@@ -5340,6 +5340,11 @@ pub(super) struct Runtime {
     saved_view: Option<saved_view::SavedView>,
     /// What it last read, and that as the page shows it.
     saved_shown: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
+    /// What the agent ran with when it last said so, for while it doesn't.
+    last_run: Option<LastRun>,
+    /// Whether what the page shows came over the chat's own connection. What a
+    /// page without one offers to choose from is the same for every chat.
+    agent_heard: bool,
     /// How the reader's press to connect it went, until it connects.
     connect: saved_view::Connect,
     /// The start this page last waited for, and how far that wait came.

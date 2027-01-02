@@ -18,6 +18,7 @@ use std::{rc::Rc, sync::Weak};
 mod attachments;
 mod chats;
 mod editors;
+mod last_runs;
 mod looks;
 mod open;
 mod places;
@@ -47,6 +48,7 @@ const FACETS: &[&str] = &[
     looks::PLACES,
     looks::LOOK,
     looks::ROWS,
+    last_runs::LAST_RUN,
     terminals::LOOK,
     open::CLONE,
     open::FILES,
@@ -65,9 +67,9 @@ const UNSENT: &[&str] = &[chats::DRAFT, chats::KEPT, typed::UNSENT];
 /// Those of them that hold what the window saves separately as its view.
 const VIEW_FACETS: &[&str] = &[window::VIEW, window::STRIP];
 /// Those of them that only say how things stood on screen: what was scrolled
-/// where, unfolded or searched for, and what had the keyboard. Each message
-/// that arrives and each scroll can change them. A power cut may take the last
-/// half minute of them.
+/// where, unfolded or searched for, what had the keyboard, and what the agents
+/// ran with. Each message that arrives and each scroll can change them. A power
+/// cut may take the last half minute of them.
 ///
 /// [`editors::PLACE`] isn't one: the window's store has it too, so a save has to
 /// count it, or an older one here would win over the one that was saved.
@@ -77,6 +79,7 @@ const PLACES: &[&str] = &[
     looks::PLACES,
     looks::LOOK,
     looks::ROWS,
+    last_runs::LAST_RUN,
     terminals::LOOK,
 ];
 
@@ -122,6 +125,7 @@ pub(super) struct State {
     /// Where the editors were when that was last handed over.
     editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
     looks: looks::Looks,
+    last_runs: last_runs::LastRuns,
     terminals: terminals::Terminals,
     /// What [`Cagents::window_view_stamp`] was when the window's view was last
     /// handed over.
@@ -302,6 +306,7 @@ impl Cagents {
     pub(super) fn restore_carried(&mut self) {
         self.carried.restore_places();
         self.restore_looks();
+        self.restore_last_runs();
         self.restore_terminals();
     }
 
@@ -310,6 +315,7 @@ impl Cagents {
     /// or the daemon.
     pub(super) fn take_up_carried(&mut self) -> Option<Task<Message>> {
         self.take_up_terminals();
+        self.take_up_last_runs();
         let tasks: Vec<_> = [
             self.take_up_looks(),
             self.relist_resume(),
@@ -384,6 +390,7 @@ impl Cagents {
         self.carry_editor_places();
         self.carry_view();
         self.carry_looks();
+        self.carry_last_runs();
         self.carry_terminals();
         self.carry_open();
         store.release();
