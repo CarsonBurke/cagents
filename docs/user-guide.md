@@ -2859,10 +2859,10 @@ chat** when nothing is open there. Under the message box, choose the model,
 and the permissions and account if there is a choice. Type what you
 want done and press **Enter**. The agent works in the folder you selected.
 
-Under a chat whose agent isn't running, as after an update, the model, the
-permissions and the context used stay as they were when the chat last ran in this
-window. They are plain text then, not menus. Point at one to read that it is from
-before.
+Under a chat whose agent isn't there yet, as after an update, the context used
+stays as it was when the chat last ran in this window. So do the model and the
+permissions while there is no menu for them. Each is muted then. Point at one to
+read that it is from before.
 
 If an agent you installed isn't offered, run `cagents provider status` to see
 which agent CLIs the background service finds; see

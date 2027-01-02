@@ -107,21 +107,32 @@ impl Runtime {
     /// Keeps what the agent ran with where `next`, which takes the place of
     /// what the chat shows, says nothing of it.
     pub(in crate::app::chat_ui) fn keep_last_run(&mut self, next: &Snapshot) {
-        if self.is_draft() || tells(next) {
-            return;
-        }
-        if let Some(run) = LastRun::of(self.session.launch.provider, &self.snapshot) {
+        let heard = self.handle().is_some() && !self.reads_saved_view();
+        if !self.is_draft()
+            && !(heard && tells(next))
+            && let Some(run) = self.heard_run()
+        {
             self.last_run = Some(run);
         }
+        self.agent_heard = heard;
+    }
+
+    /// What the page has the agent itself say that it runs with.
+    fn heard_run(&self) -> Option<LastRun> {
+        if !self.agent_heard {
+            return None;
+        }
+        LastRun::of(self.session.launch.provider, &self.snapshot)
     }
 
     /// What the agent last ran with, while it has yet to say what it runs with.
     pub(super) fn last_run(&self) -> Option<&LastRun> {
         let snapshot = &self.snapshot;
         let thread = (snapshot.session_id.as_ref()).or(self.session.launch.session_id.as_ref());
-        self.last_run.as_ref().filter(|run| {
-            !self.is_draft() && !snapshot.ready && !tells(snapshot) && Some(&run.thread) == thread
-        })
+        let speaks = self.agent_heard && (snapshot.ready || tells(snapshot));
+        self.last_run
+            .as_ref()
+            .filter(|run| !self.is_draft() && !speaks && Some(&run.thread) == thread)
     }
 
     /// The model it last ran on, unless the reader has chosen one since: the
@@ -156,8 +167,7 @@ impl Runtime {
         if self.is_draft() {
             return None;
         }
-        LastRun::of(self.session.launch.provider, &self.snapshot)
-            .or_else(|| self.last_run().cloned())
+        self.heard_run().or_else(|| self.last_run().cloned())
     }
 
     /// Takes over what the window's last process knew, unless this one has
@@ -264,6 +274,38 @@ mod tests {
         });
         assert_eq!(chat_runtime(&app, card).last_run(), None);
         assert_eq!(shown(&app, card), [""; 0]);
+    }
+
+    /// A page that no agent is behind can offer what every chat of its provider
+    /// can choose. That isn't what this one ran with: not while it is shown,
+    /// for the window's next process, or once the agent starts.
+    #[test]
+    fn what_a_page_offers_by_itself_is_not_what_the_chat_ran_with() {
+        let (mut app, card, _, handle) = ran(Provider::Claude);
+        let run = chat_runtime(&app, card).known_run().unwrap();
+        let runtime = chat_runtime_mut(&mut app, card);
+        let page = Snapshot {
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Default::default()
+        };
+        runtime.connection = Connection::Connecting;
+        runtime.disconnected = true;
+        runtime.install_snapshot(Arc::new(page.clone()), None);
+        let offered = Arc::make_mut(&mut runtime.snapshot);
+        offered.capabilities.model_selection = true;
+        offered.capabilities.permission_modes = vec!["default".into()];
+        offered.models = vec![chat::Model {
+            id: "other".into(),
+            label: "Other One".into(),
+            reasoning: Vec::new(),
+        }];
+        assert_eq!(runtime.last_run(), Some(&run), "the context used shows");
+        assert_eq!(runtime.known_run().as_ref(), Some(&run));
+
+        runtime.connection = Connection::Live(handle);
+        runtime.disconnected = false;
+        runtime.install_snapshot(Arc::new(page), None);
+        assert_eq!(runtime.last_run(), Some(&run));
     }
 
     /// A chat that the window's last process saw run shows it too, but not
