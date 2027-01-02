@@ -159,6 +159,10 @@ pub struct Profile {
     /// `run_command` does past its `WaitMsBeforeAsync`. Only then is a
     /// command left running when the agent goes on taken for one.
     pub backgrounds_commands: bool,
+    /// Whether an update of a running command carries only what it wrote since
+    /// the last one, to go after that, as Mistral Vibe 3.2.10's does. In the
+    /// protocol an update's content takes the place of the call's.
+    pub appends_output: bool,
     /// Whether the agent starts subagents with `invoke_subagent` and reports
     /// their steps under `<child session ID>:<call ID>`, as Antigravity
     /// 1.5.17 does.
@@ -993,7 +997,7 @@ impl Acp {
             was_ready: false,
             resumed_in_place: false,
             asking_settings: None,
-            calls: tools::Calls::default(),
+            calls: tools::Calls::new(profile.appends_output),
             timers: timers::Timers::default(),
             subagents: subagents::Subagents::default(),
             published_background: Tasks::default(),
@@ -3033,6 +3037,7 @@ const TEST_PROFILE_INIT: Profile = Profile {
     steers: true,
     cancel_stops_background: true,
     backgrounds_commands: true,
+    appends_output: false,
     subagents: true,
     picks_names: false,
     thoughts_narrate: false,

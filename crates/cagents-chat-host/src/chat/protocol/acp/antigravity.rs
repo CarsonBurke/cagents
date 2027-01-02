@@ -44,6 +44,7 @@ pub static PROFILE: Profile = Profile {
     steers: true,
     cancel_stops_background: true,
     backgrounds_commands: true,
+    appends_output: false,
     subagents: true,
     picks_names: false,
     // Gemini through Antigravity sends no raw reasoning, only short

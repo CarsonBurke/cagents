@@ -149,6 +149,8 @@ pub(super) struct Calls {
     /// Calls with a live start observation and no later stop or approval.
     confirmed_work: usize,
     evicted: bool,
+    /// See [`super::Profile::appends_output`].
+    appends_output: bool,
 }
 
 impl Default for Calls {
@@ -160,11 +162,21 @@ impl Default for Calls {
             bodies: Bodies::new("ACP"),
             confirmed_work: 0,
             evicted: false,
+            appends_output: false,
         }
     }
 }
 
 impl Calls {
+    /// The calls of an agent whose updates of a running command go on from
+    /// its output so far, where it `appends_output`.
+    pub fn new(appends_output: bool) -> Self {
+        Self {
+            appends_output,
+            ..Self::default()
+        }
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.calls.contains_key(id)
     }
@@ -314,6 +326,14 @@ impl Calls {
             call.kind = kind.to_owned();
         }
         call.reviewed |= reviewed(update);
+        // Before the status it reports: its last words come as it ends.
+        let output_so_far = (self.appends_output
+            && call.kind == "execute"
+            && update["sessionUpdate"] == "tool_call_update"
+            && update["content"].is_array()
+            && call.state.status().is_live())
+        .then(|| body.output.take())
+        .flatten();
         if let Some(reported) = update["status"].as_str() {
             let before = usize::from(call.working());
             let correct_parent_reply = observe_start
@@ -339,6 +359,13 @@ impl Calls {
             body.unread = unread;
             body.line_breaks_unseen = unseen_line_breaks(content);
             body_changed = true;
+            if let Some(so_far) = output_so_far {
+                let more = body.output.take().unwrap_or_default();
+                // All that a failed command may have left to say is why, which
+                // stands apart from what it wrote, as it does in a replay.
+                let why_alone = update["status"] == "failed" && content.len() == 1;
+                body.output = Some(continued(so_far, &more, why_alone));
+            }
         }
         if let Some(locations) = update["locations"].as_array() {
             let mut paths = locations
@@ -1480,6 +1507,16 @@ fn exit_code(raw: &Value) -> Option<i32> {
         .iter()
         .find_map(|key| raw[*key].as_i64())
         .and_then(|code| i32::try_from(code).ok())
+}
+
+/// The output `so_far` with `more` after it, on a line of its own where it
+/// `stands_apart`.
+fn continued(mut so_far: String, more: &str, stands_apart: bool) -> String {
+    if stands_apart && !so_far.is_empty() && !more.is_empty() {
+        so_far.push('\n');
+    }
+    so_far.push_str(more);
+    bounded(so_far)
 }
 
 fn bounded(text: String) -> String {

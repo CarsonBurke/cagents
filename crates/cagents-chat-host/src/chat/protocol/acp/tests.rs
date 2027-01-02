@@ -1283,6 +1283,110 @@ fn tool_calls_become_commands_and_diffs_become_file_changes() {
     );
 }
 
+/// Mistral Vibe 3.2.10 sends what a running command wrote since the last
+/// update, and the whole of it when the conversation is loaded again.
+#[test]
+fn a_vibe_command_keeps_the_output_it_sent_bit_by_bit() {
+    let text = |text: &str| json!({"type": "content", "content": {"type": "text", "text": text}});
+    let reason = "Command failed: 'npm test'\nReturn code: 1";
+    // What its last update holds, with the status that comes with it, and the
+    // content a load sends for the same command.
+    let cases = [
+        ("completed", Value::Null, json!([text("one\ntwo\n")])),
+        (
+            "completed",
+            json!([text("three\n")]),
+            json!([text("one\ntwo\nthree\n")]),
+        ),
+        (
+            "failed",
+            json!([text(reason)]),
+            json!([text("one\ntwo\n"), text(reason)]),
+        ),
+        (
+            "failed",
+            json!([text("three\n"), text(reason)]),
+            json!([text("one\ntwo\nthree\n"), text(reason)]),
+        ),
+    ];
+    let mut launch = launch(&[], None);
+    launch.provider = crate::agent::Provider::Vibe;
+    launch.recipe.program = "vibe".into();
+    let output = |item: &Item| match &item.content {
+        ItemContent::Command { output, .. } => output.clone(),
+        other => panic!("{other:?}"),
+    };
+    for (status, last, saved) in cases {
+        let (_, mut acp) = prepare(&vibe::PROFILE, &launch).unwrap();
+        let initialize = acp.initialize().unwrap();
+        let opened = acp
+            .receive(reply(only_write(&initialize), agy_initialize()))
+            .unwrap();
+        acp.receive(reply(only_write(&opened), json!({"sessionId": "s"})))
+            .unwrap();
+        assert!(acp.stage == Stage::Ready);
+        prompt(&mut acp, "Run the tests");
+        let mut receive = |kind: &str, status: &str, content: Value| {
+            let mut call = json!({"sessionUpdate": kind, "toolCallId": "shell-1",
+                "kind": "execute", "status": status});
+            if kind == "tool_call" {
+                call["title"] = "bash: npm test".into();
+                call["rawInput"] = json!({"command": "npm test"});
+            }
+            if !content.is_null() {
+                call["content"] = content;
+            }
+            let step = acp.receive(update("s", call)).unwrap();
+            items(&step)[0].clone()
+        };
+        receive("tool_call", "pending", Value::Null);
+        let begun = receive("tool_call_update", "in_progress", json!([text("one\n")]));
+        assert_eq!(output(&begun), "one\n");
+        let more = receive("tool_call_update", "in_progress", json!([text("two\n")]));
+        assert_eq!(output(&more), "one\ntwo\n");
+        let quiet = receive("tool_call_update", "in_progress", Value::Null);
+        assert_eq!(output(&quiet), "one\ntwo\n");
+        let live = receive("tool_call_update", status, last);
+
+        let (_, mut reopened) = prepare(&vibe::PROFILE, &launch).unwrap();
+        reopened.session = Some("s".into());
+        reopened.replay = Some(history::Replay::default());
+        reopened
+            .receive(update(
+                "s",
+                json!({"sessionUpdate": "tool_call", "toolCallId": "shell-1",
+                    "title": "bash: npm test", "kind": "execute", "status": status,
+                    "rawInput": {"command": "npm test"}, "content": saved}),
+            ))
+            .unwrap();
+        let (loaded, _, _) = reopened.replay.take().unwrap().finish();
+        assert_eq!(live.content, loaded[0].content);
+    }
+}
+
+/// The protocol has an update's content take the place of the call's, as
+/// OpenCode sends all that a running command wrote each time.
+#[test]
+fn another_agents_update_replaces_a_commands_output() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Run the tests");
+    for output in ["one\n", "one\ntwo\n"] {
+        let step = acp
+            .receive(update(
+                &session,
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "run",
+                    "title": "npm test", "kind": "execute", "status": "in_progress",
+                    "content": [{"type": "content", "content": {"type": "text", "text": output}}]}),
+            ))
+            .unwrap();
+        assert!(
+            matches!(&items(&step)[0].content, ItemContent::Command { output: shown, .. }
+                if shown == output)
+        );
+    }
+}
+
 #[test]
 fn an_update_before_its_call_or_a_late_copy_cannot_reopen_a_finished_step() {
     let mut acp = adapter(&[], None);
