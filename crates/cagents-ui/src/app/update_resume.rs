@@ -867,7 +867,7 @@ impl Cagents {
             .unwrap_or_else(|| "A chat".to_owned())
     }
 
-    pub(super) fn update_resume_banner(&self) -> Element<'_, Message> {
+    pub(super) fn update_resume_banner(&self) -> Option<Element<'_, Message>> {
         let cards: Vec<_> = [self.resume_card(), self.look_first_card()]
             .into_iter()
             .flatten()
@@ -879,12 +879,11 @@ impl Cagents {
                     .into()
             })
             .collect();
-        if cards.is_empty() {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        }
-        widget::column::with_children(cards)
-            .spacing(space::XS)
-            .into()
+        (!cards.is_empty()).then(|| {
+            widget::column::with_children(cards)
+                .spacing(space::XS)
+                .into()
+        })
     }
 
     /// The conversations to resume, by what stopped them, which one press

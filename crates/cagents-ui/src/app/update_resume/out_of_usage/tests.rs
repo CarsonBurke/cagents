@@ -44,7 +44,9 @@ fn stopped_by_an_update(app: &mut Cagents, ids: &[TerminalId]) {
 
 /// The names of the banner's buttons.
 fn buttons(app: &Cagents) -> Vec<String> {
-    let mut banner = app.update_resume_banner();
+    let Some(mut banner) = app.update_resume_banner() else {
+        return Vec::new();
+    };
     let renderer = crate::app::tests::headless_renderer();
     let (tree, node) = laid_out(&mut banner, &renderer, BANNER);
     let accessible = banner.as_widget().a11y_nodes(
@@ -73,7 +75,7 @@ fn resume_all_starts_what_was_long_out_of_usage_but_nothing_to_look_at_first() {
     assert_eq!(chats(app.overdue_here()), [overdue]);
     assert_eq!(chats(app.unsure_here()), [unsure]);
 
-    let said = texts(&mut app.update_resume_banner(), BANNER);
+    let said = texts(&mut app.update_resume_banner().unwrap(), BANNER);
     for heading in [
         "The update stopped work in 1 chat",
         "1 chat has had its usage back for over a day",

@@ -273,7 +273,7 @@ impl Cagents {
         }
         Some(Task::none())
     }
-    pub(super) fn daemon_health_banner(&self) -> Element<'_, Message> {
+    pub(super) fn daemon_health_banner(&self) -> Option<Element<'_, Message>> {
         let device = self.device_update_banner();
         // A device window whose daemon speaks another protocol says which
         // side to update, and offers to, in place of the protocol numbers.
@@ -284,11 +284,12 @@ impl Cagents {
             self.own_daemon_health_banner()
         };
         match (device, health) {
-            (Some(device), Some(health)) => widget::column::with_children(vec![device, health])
-                .spacing(space::XS)
-                .into(),
-            (Some(banner), None) | (None, Some(banner)) => banner,
-            (None, None) => iced::widget::Space::new().height(Length::Shrink).into(),
+            (Some(device), Some(health)) => Some(
+                widget::column::with_children(vec![device, health])
+                    .spacing(space::XS)
+                    .into(),
+            ),
+            (device, health) => device.or(health),
         }
     }
 
@@ -1978,7 +1979,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             disk: false,
         };
-        let banner = texts(app.daemon_health_banner());
+        let banner = texts(app.daemon_health_banner().expect("outage banner"));
         assert!(
             banner
                 .iter()

@@ -1105,11 +1105,9 @@ impl Cagents {
     /// A request whose conversation no pane here holds, such as one closed
     /// since it asked: a notice heading the workspace, since there is no
     /// conversation to show it in.
-    pub(super) fn automation_request_notice(&self) -> Element<'_, Message> {
+    pub(super) fn automation_request_notice(&self) -> Option<Element<'_, Message>> {
         let mut requests = self.unplaced_automation_requests();
-        let Some(proposal) = requests.next() else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        };
+        let proposal = requests.next()?;
         let more = requests.count();
         let asked = self.unplaced_request_origin(proposal);
         let severity = NoticeSeverity::Warning;
@@ -1139,7 +1137,7 @@ impl Cagents {
             ),
         };
         let [title, detail, review_name] = [title, detail, review_name].map(shown_line);
-        notice_surface(
+        Some(notice_surface(
             severity,
             widget::column::with_children(vec![notice_body(title), notice_surface_details(detail)])
                 .push_maybe(more_requests(more).map(notice_surface_details))
@@ -1154,7 +1152,7 @@ impl Cagents {
                     .on_press_maybe(self.review_message(proposal))
                     .into(),
             ),
-        )
+        ))
     }
 
     /// The title of the conversation that asked for `proposal`, where this

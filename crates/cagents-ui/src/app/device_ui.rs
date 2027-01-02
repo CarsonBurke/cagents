@@ -3852,10 +3852,8 @@ impl Cagents {
         self.focus_pane_keyboard_on_activation()
     }
 
-    pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
-        let Some(heading) = self.device_switch_heading() else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        };
+    pub(super) fn device_switch_banner(&self) -> Option<Element<'_, Message>> {
+        let heading = self.device_switch_heading()?;
         let opened = self.device_ui.ready_switch.is_some();
         let enabled = !self.device_ui.busy && !self.modal_is_open();
         let held = self.device_switch_held().is_some();
@@ -3894,15 +3892,17 @@ impl Cagents {
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);
-        widget::container(
-            widget::row::with_children(vec![description.into(), controls.into()])
-                .spacing(space::M)
-                .align_y(Alignment::Center),
+        Some(
+            widget::container(
+                widget::row::with_children(vec![description.into(), controls.into()])
+                    .spacing(space::M)
+                    .align_y(Alignment::Center),
+            )
+            .padding(space::M)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::Dialog(false))
+            .into(),
         )
-        .padding(space::M)
-        .width(Length::Fill)
-        .class(cosmic::theme::Container::Dialog(false))
-        .into()
     }
 
     /// The device chooser: every saved device as a row that switches this

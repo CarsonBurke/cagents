@@ -505,6 +505,20 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
     wrap_card_chrome_view(id, &props.chrome, surface)
 }
 
+/// The sides of the strip of panes that end at a banner. A banner comes
+/// between the panes and the bar on that side, and leaves no room of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StripMeets {
+    pub(super) above: bool,
+    pub(super) below: bool,
+}
+
+/// A banner that comes and goes, in the place it always has, so that its coming
+/// and going does not shift the widget state of what it stands beside.
+pub(super) fn in_place(banner: Option<Element<'_, Message>>) -> Element<'_, Message> {
+    banner.unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into())
+}
+
 impl Cagents {
     /// How the strip's panes are tiled, or `None` while one alone fills it.
     pub(super) fn pane_tiling(&self) -> Option<Tiling> {
@@ -517,32 +531,37 @@ impl Cagents {
     }
 
     /// The room around the strip of panes. Panes side by side are a gap from
-    /// each other and from the window's bare edges. The title bar, the sidebar
-    /// and the status bar leave room around what they hold, the same on either
-    /// side of it, so panes meet them without adding to it. Each slot of the
-    /// strip ends in its gap, and a gap narrower than the window's resize
-    /// border leaves the last pane's own resize handle outside that border. A
-    /// pane alone reaches the window's edge, its scrollbar against it: the
-    /// border leaves a scroller its press. Only above the window's own rounded
-    /// corner, with no status bar to hold it, does the pane end short.
-    pub(super) fn strip_padding(&self, tiling: Option<Tiling>) -> Padding {
+    /// each other, from the window's bare edges and from a banner above or
+    /// below them. The title bar, the sidebar and the status bar leave room
+    /// around what they hold, the same on either side of it, so panes meet
+    /// them without adding to it. Each slot of the strip ends in its gap, and a
+    /// gap narrower than the window's resize border leaves the last pane's own
+    /// resize handle outside that border. A pane alone reaches the window's
+    /// edge, its scrollbar against it: the border leaves a scroller its press.
+    /// Only above the window's own rounded corner, with nothing below to hold
+    /// it, does the pane end short.
+    pub(super) fn strip_padding(&self, tiling: Option<Tiling>, meets: StripMeets) -> Padding {
         let inset = self.trailing_edge_inset();
         let alone = || {
-            let rounded = !self.settings.show_status_bar && !self.window_corners_sharp();
+            let rounded = self.strip_ends_in_window_corner(meets);
             Padding::ZERO.bottom(if rounded { inset } else { 0.0 })
         };
         tiling.map_or_else(alone, |tiling| {
             let gap = tiling.gap();
+            let ends_bare = meets.below || !self.settings.show_status_bar;
             Padding {
+                top: if meets.above { gap } else { 0.0 },
                 right: (inset - gap).max(0.0),
-                bottom: if self.settings.show_status_bar {
-                    0.0
-                } else {
-                    gap
-                },
+                bottom: if ends_bare { gap } else { 0.0 },
                 ..Padding::ZERO
             }
         })
+    }
+
+    /// Whether the strip's ground ends in the window's own rounded corner,
+    /// with neither the status bar nor a banner beneath it.
+    pub(super) fn strip_ends_in_window_corner(&self, meets: StripMeets) -> bool {
+        !self.settings.show_status_bar && !meets.below && !self.window_corners_sharp()
     }
 
     /// How wide the strip is with one pane in it, or 0 before it is laid out:
@@ -553,7 +572,7 @@ impl Cagents {
         if width <= 0.0 {
             return width;
         }
-        let padding = self.strip_padding(self.pane_tiling());
+        let padding = self.strip_padding(self.pane_tiling(), StripMeets::default());
         width + padding.left + padding.right - self.trailing_edge_inset()
     }
 
