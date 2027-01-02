@@ -296,6 +296,18 @@ impl Cagents {
         state.draft = draft;
     }
 
+    /// The version of Git on the computer this window works with, when it is
+    /// known to be too old to credit cagents in commits.
+    pub(super) fn outdated_git(&self) -> Option<&str> {
+        let Some(state) = &self.settings_ui.device_daemon_settings else {
+            return self.settings_ui.outdated_git.as_deref();
+        };
+        match &state.asking.shown {
+            Shown::Known(known) => known.outdated_git.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The daemon's settings as the Settings pane shows them.
     pub(super) fn daemon_settings(&self) -> DaemonSettings<'_> {
         let Some(state) = &self.settings_ui.device_daemon_settings else {

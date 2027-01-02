@@ -585,9 +585,7 @@ impl Cagents {
     }
 
     pub(super) fn sync_device_worktree_cleanup(&mut self) -> Task<Message> {
-        let visible = (self.settings_ui.category == SettingsCategory::Projects
-            || !self.settings_ui.search.trim().is_empty())
-            && self.settings_visible();
+        let visible = self.projects_settings_visible();
         let out_of_reach = self.daemon_out_of_reach();
         if let Some(state) = &mut self.settings_ui.device_worktree_cleanup {
             return state.settle(visible, out_of_reach);

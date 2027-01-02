@@ -150,6 +150,45 @@ pub fn enabled() -> bool {
     })
 }
 
+/// The first Git that runs the hook.
+pub const GIT: (u32, u32) = (2, 54);
+
+/// The version of this computer's Git, such as `2.43`, when it is older than
+/// [`GIT`] and the credit does nothing. `None` for one that runs the hook,
+/// and where there is no telling. It asks the Git an agent finds, on the
+/// login shell's `PATH`, so call it only on a thread of its own or in
+/// `spawn_blocking`, as [`ask_shell`](crate::account::probe::ask_shell).
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn outdated_git() -> Option<String> {
+    use crate::{account::probe, process};
+    probe::ask_shell();
+    let git = probe::find_executable("git", probe::current_search_path().as_deref())?;
+    let output = process::SystemProcessExecutor
+        .execute_here(
+            &process::CommandSpec::new(git)
+                .arg("--version")
+                .timeout(std::time::Duration::from_secs(5)),
+        )
+        .ok()?;
+    let (major, minor) = git_version(&String::from_utf8_lossy(&output.stdout))?;
+    ((major, minor) < GIT).then(|| format!("{major}.{minor}"))
+}
+
+/// The major and minor version in what `git --version` prints, which Apple's
+/// Git follows with its own.
+#[cfg(any(test, feature = "ui", feature = "host"))]
+fn git_version(printed: &str) -> Option<(u32, u32)> {
+    let mut parts = printed.trim().strip_prefix("git version ")?.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts
+        .next()?
+        .split(|character: char| !character.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    Some((major, minor))
+}
+
 /// [`change`] applied to an environment held as a string map.
 pub fn apply_to_map(credit: bool, environment: &mut std::collections::BTreeMap<String, String>) {
     match change(credit, environment.get(ENVIRONMENT).map(OsStr::new)) {
