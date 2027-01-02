@@ -8169,6 +8169,50 @@ fn deleting_a_worktree_takes_its_panes_out_of_the_other_windows() {
     });
 }
 
+/// The window that deleted the worktree can't know of edits in this one, and
+/// retires the channel once its view is empty. The editor goes where it can
+/// still be found: the deleted worktree has no row to show it from.
+#[test]
+fn unsaved_edits_stay_in_reach_once_a_deleted_worktrees_channel_goes_too() {
+    use super::super::channel_ui::Removal;
+    removal_callback_test(|| {
+        for shown in [true, false] {
+            let (mut app, _root, target) = removal_lsp_app();
+            let editor = removal_pane(&mut app, &target, true, "main.rs");
+            let channel = ChannelId::new();
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.channels.push(crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: channel,
+                project_id: target.project,
+                title: "feature".into(),
+                ordinal: 1,
+                shared: true,
+                cards: vec![editor],
+                focused: Some(editor),
+                checkout: Some(target.path.clone()),
+            });
+            durable.active_channel = shown.then_some(channel);
+            // As its view's removal of the pane left it.
+            app.retain_local_pane(editor);
+            std::fs::remove_dir(&target.path).unwrap();
+
+            drop(app.retire_registry_removed_channel(channel, Removal::Unused));
+            assert!(app.durable.channels.iter().all(|row| row.id != channel));
+            assert!(app.editor_holds_unsaved_work(editor), "shown: {shown}");
+            assert_eq!(
+                app.durable.card_scopes.get(&editor),
+                Some(&target.repository),
+                "shown: {shown}"
+            );
+            assert!(app.legacy_strip_holds_panes(&target.repository));
+            if shown {
+                assert!(app.workspace.order().any(|id| id == editor));
+            }
+        }
+    });
+}
+
 #[test]
 fn deleting_a_worktree_retires_empty_and_unused_default_chat_worktree_channels() {
     use crate::workspace_model::{
