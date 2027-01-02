@@ -11,7 +11,10 @@
 //! sessions it was turned off for. The file stays where it is, so a downgrade
 //! finds the reviewer as it left it.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -50,6 +53,15 @@ pub(super) fn seed(host: &SharedHost) -> bool {
     seed_from(host, legacy_path().as_deref(), provider)
 }
 
+/// Whether what is left to add only waits for the person's shell to answer,
+/// which wakes nobody.
+static ASKS_SHELL: AtomicBool = AtomicBool::new(false);
+
+/// Whether to look again soon, as the look just done found; see [`ASKS_SHELL`].
+pub(super) fn asks_shell() -> bool {
+    ASKS_SHELL.swap(false, Ordering::AcqRel)
+}
+
 /// Finds the provider a built-in is added on. `None` while it can't be said
 /// yet: what is added stays where it was added.
 type ProviderHere = dyn Fn() -> Result<Option<Provider>, String>;
@@ -61,6 +73,7 @@ fn provider_here() -> Result<Option<Provider>, String> {
         // It may take seconds, which a prompt waiting for an answer doesn't have.
         static ASKING: std::sync::Once = std::sync::Once::new();
         ASKING.call_once(|| drop(std::thread::spawn(probe::ask_shell)));
+        ASKS_SHELL.store(true, Ordering::Release);
         return Ok(None);
     }
     let path = crate::instance::settings_path().ok_or("The settings have no place")?;

@@ -2486,7 +2486,8 @@ Codex if you use it, or else on the provider your new agents start with.
   choose others.
 
 A built-in you haven't edited is improved by later versions of cagents, also with
-another account, reuse time or place to show its runs. So is one with other triggers,
+another account, reuse time or place to show its runs, or moved to another provider with
+what it would be added with there. So is one with other triggers,
 unless the new version lets its agent do more. Edit anything else and it stays as you
 left it. Its page notes when a newer default exists, and **Restore default** in its
 **⋯** menu opens the editor with the default filled in, to review and save. That keeps
