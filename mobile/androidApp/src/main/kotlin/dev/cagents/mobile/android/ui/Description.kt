@@ -113,9 +113,10 @@ private fun firstLine(blocks: List<MarkdownBlock>): String? = blocks.withIndex()
     line?.let(::onOneLine)?.takeIf { it.isNotEmpty() }
 }
 
-/** The line a folded thought is named by: the first it says, its title where it has one, as plain words. */
+/** What a folded thought's row says: its title, or else how it starts, as plain words on one line. */
 internal fun thoughtLine(markdown: String): String =
-    firstLine(markdownBlocks(markdown.take(4 * LINE_CHARS), finished = true)) ?: "Thinking"
+    markdownBlocks(markdown.take(4 * LINE_CHARS), finished = true)
+        .firstNotNullOfOrNull { block -> wordsOf(listOf(block)).ifEmpty { null } } ?: "Thinking"
 
 /**
  * How [markdown] starts, as plain words on one line, as far as a line could
@@ -123,6 +124,16 @@ internal fun thoughtLine(markdown: String): String =
  * agent's report does, it starts with what follows that.
  */
 internal fun openingWords(markdown: String, after: String = ""): String {
+    val said = wordsOf(markdownBlocks(markdown.take(4 * LINE_CHARS), finished = true))
+    val summary = onOneLine(plain(after))
+    val rest = if (summary.isNotEmpty() && said.startsWith(summary)) said.substring(summary.length) else null
+    // Not where the summary is only the start of a longer word.
+    val news = rest?.takeUnless { it.firstOrNull()?.isLetterOrDigit() == true }?.trimStart { it.isWhitespace() || it in ":.,;–—-" }
+    return (news ?: said).take(LINE_CHARS)
+}
+
+/** What [blocks] say, as plain words on one line, as far as a line could show. */
+private fun wordsOf(blocks: List<MarkdownBlock>): String {
     val words = StringBuilder()
     fun read(blocks: List<MarkdownBlock>) {
         for (block in blocks) {
@@ -139,13 +150,8 @@ internal fun openingWords(markdown: String, after: String = ""): String {
             }?.let { words.append(it.take(LINE_CHARS)).append(' ') }
         }
     }
-    read(markdownBlocks(markdown.take(4 * LINE_CHARS), finished = true))
-    val said = onOneLine(words.toString())
-    val summary = onOneLine(plain(after))
-    val rest = if (summary.isNotEmpty() && said.startsWith(summary)) said.substring(summary.length) else null
-    // Not where the summary is only the start of a longer word.
-    val news = rest?.takeUnless { it.firstOrNull()?.isLetterOrDigit() == true }?.trimStart { it.isWhitespace() || it in ":.,;–—-" }
-    return (news ?: said).take(LINE_CHARS)
+    read(blocks)
+    return onOneLine(words.toString())
 }
 
 /** More than one line shows, on a wide screen in small text too. */

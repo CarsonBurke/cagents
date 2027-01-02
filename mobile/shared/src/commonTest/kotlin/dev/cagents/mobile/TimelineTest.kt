@@ -84,6 +84,22 @@ class TimelineTest {
     }
 
     @Test
+    fun theThoughtATurnWithoutAnAnswerEndedOnFollowsItsSteps() {
+        val last = thought("It was the cache")
+        val work = arrayOf(user("Fix it"), run("a"), thought("Maybe the tests"), run("b"), last)
+        val shown = listOf("Prompt", "Steps", "Prose")
+        val stopped = timeline(rows(*work), over = true)
+        assertEquals(shown, stopped.map { it::class.simpleName })
+        assertEquals(TimelineRow.Prose(last), stopped.last())
+        // It stays once the person goes on, and a lone step leaves it out too.
+        assertEquals(shown + "Prompt", conversation(*work, user("Go on")).map { it::class.simpleName })
+        assertEquals(listOf("Step", "Prose"), timeline(rows(run("a"), last), over = true).map { it::class.simpleName })
+        // At work, or answered, it is one of the steps.
+        assertEquals(listOf("Prompt", "Steps"), group(*work).map { it::class.simpleName })
+        assertEquals(4, (timeline(rows(*work, said("Fixed.")), over = true)[1] as TimelineRow.Steps).steps.size)
+    }
+
+    @Test
     fun aLoneStepIsItsOwnRow() {
         val rows = group(run("cargo test"), said("Done."))
         assertIs<TimelineRow.Step>(rows[0])

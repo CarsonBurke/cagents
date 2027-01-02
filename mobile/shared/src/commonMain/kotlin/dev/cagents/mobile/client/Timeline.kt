@@ -130,7 +130,8 @@ fun conversationTimeline(
     sending: Boolean = false,
 ): List<TimelineRow> {
     val helpers = state.subagents.associateBy { it.id }
-    val out = timeline(rows.withFailuresOf(helpers), planShown = state.plan.isNotEmpty()).toMutableList()
+    val atRest = !state.busy && state.requests.isEmpty() && !state.hasLater
+    val out = timeline(rows.withFailuresOf(helpers), planShown = state.plan.isNotEmpty(), over = atRest).toMutableList()
     if (state.hasLater) {
         val left = out.indexOfLast { it is TimelineRow.Prose && it.item.id == NEWER_ITEMS }
         if (left >= 0) out[left] = TimelineRow.Newer
@@ -214,7 +215,7 @@ interface Folds {
  * row, whose own line says as much; nor, while the agent is [working], the exchange
  * before its work when that has no answer: the messages after it may have
  * joined the same work, unless it had stopped or failed, or had folded
- * before.
+ * before. Without an answer, the thought the work ended on stays in view.
  */
 internal fun foldWork(rows: List<TimelineRow>, working: Boolean, helpers: Map<String, Subagent>, folds: Folds): List<TimelineRow> {
     val heads = rows.indices.filter { rows[it].opensExchange }
@@ -240,7 +241,7 @@ private fun fold(prompt: Item, exchange: List<TimelineRow>, mayGoOn: Boolean, he
     val last = exchange.indexOfLast { it.isAnswer }
     val key = workedKey(prompt.id)
     if (last < 0 && mayGoOn && !exchange.ended && !folds.settled(key)) return null
-    val answer = if (last >= 0) wordsFrom(exchange, last) else exchange.indexOfLast { !it.isNotice } + 1
+    val answer = if (last >= 0) wordsFrom(exchange, last) else exchange.indexOfLast { !it.isNotice && !(it is TimelineRow.Prose && isThought(it.item)) } + 1
     val folded = exchange.subList(0, answer)
     // What it answered before something else set it to work again.
     val resumed = folded.indexOfFirst { it.isDelivery }
@@ -431,9 +432,10 @@ enum class StepGlyph { Running, PartlyFailed, Failed, Denied, Stopped, Ended, Wa
 
 /**
  * [rows] as the desktop groups them. [planShown] says the conversation's plan
- * shows above the transcript, which the calls that keep it would repeat.
+ * shows above the transcript, which the calls that keep it would repeat, and
+ * [over] that the last turn has ended.
  */
-fun timeline(rows: List<TranscriptRow>, planShown: Boolean = false): List<TimelineRow> {
+fun timeline(rows: List<TranscriptRow>, planShown: Boolean = false, over: Boolean = false): List<TimelineRow> {
     val out = ArrayList<TimelineRow>(rows.size)
     val group = GroupBuilder(out)
     for (row in rows) {
@@ -446,7 +448,7 @@ fun timeline(rows: List<TranscriptRow>, planShown: Boolean = false): List<Timeli
             is TranscriptRow.Of -> group.add(row.item, planShown)
         }
     }
-    group.close()
+    group.close(over)
     return out
 }
 
@@ -468,7 +470,7 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
         when {
             // Anything from the person that isn't a step is a new instruction.
             item.role == Role.User && !isStep(body) -> {
-                close()
+                close(over = body !is ItemBody.Delivery)
                 out += TimelineRow.Prompt(item)
             }
             // Nothing to read: its time is the group's.
@@ -512,7 +514,18 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
         if (end != null) endedAt = endedAt?.let { maxOf(it, end) } ?: end
     }
 
-    fun close() {
+    /**
+     * Ends the group. Where its turn is [over] without an answer, as when the
+     * person stopped it, the thought it ended on follows its steps instead of
+     * folding with them, as the desktop's `keep_last_thoughts` has it: it is
+     * the last the agent made of its work.
+     */
+    fun close(over: Boolean = false) {
+        if (over && prose.all { it.isNotice } && steps.none { stepStatus(it.body).isAtWork }) {
+            val last = steps.takeLastWhile(::isThought)
+            repeat(last.size) { steps.removeAt(steps.lastIndex) }
+            prose.addAll(0, last.map { TimelineRow.Prose(it) })
+        }
         val work = steps.filter { isStep(it.body) }
         when {
             steps.isEmpty() -> Unit

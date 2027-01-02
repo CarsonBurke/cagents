@@ -12,7 +12,6 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -35,8 +34,6 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Psychology
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -59,7 +56,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.platform.LocalDensity
@@ -73,13 +69,10 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withLink
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -89,7 +82,6 @@ import dev.cagents.mobile.client.fullOutputHint
 import dev.cagents.mobile.client.imageHint
 import dev.cagents.mobile.client.isBlankThinking
 import dev.cagents.mobile.client.stopNotice
-import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.DetailKind
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
@@ -110,7 +102,7 @@ internal fun TranscriptItem(item: Item, context: TimelineContext) {
     when (val body = item.body) {
         is ItemBody.Text -> when {
             item.role == Role.User -> UserMessage(item.id, body.text)
-            body.thinking -> Thinking(item.id, body.text, finished = item.id != context.streaming)
+            body.thinking -> StepRow(item, context)
             item.role == Role.System -> SystemLine(body.text)
             else -> AssistantText(item, body, context)
         }
@@ -651,41 +643,6 @@ private val MarkdownBlock.inList: Boolean
         is MarkdownBlock.Figures -> depth > 0
         else -> false
     }
-
-@Composable
-private fun Thinking(id: String, text: String, finished: Boolean) {
-    var open by rememberSaveable(id) { mutableStateOf(false) }
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clickable { open = !open }
-            .padding(horizontal = 16.dp, vertical = 6.dp)
-            .animateContentSize(),
-    ) {
-        Row(verticalAlignment = if (open) Alignment.Top else Alignment.CenterVertically) {
-            Icon(Icons.Outlined.Psychology, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.width(8.dp))
-            if (open) {
-                MarkdownText(
-                    text,
-                    modifier = Modifier.weight(1f),
-                    finished = finished,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                Text(
-                    remember(text) { thoughtLine(text) },
-                    style = MaterialTheme.typography.bodySmall,
-                    fontStyle = FontStyle.Italic,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
 
 @Composable
 private fun SystemLine(text: String) {

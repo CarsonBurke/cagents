@@ -111,9 +111,9 @@ class InlineRunsTest {
     }
 
     @Test
-    fun aThoughtIsNamedByItsFirstLine() {
+    fun aThoughtIsNamedByItsTitleOrHowItStarts() {
         assertEquals("Checking the cache", thoughtLine("**Checking the cache**\n\nThe key changed with the `toolchain`."))
-        assertEquals("The key changed with the toolchain.", thoughtLine("\nThe key changed with the `toolchain`. So did the cache.\n"))
+        assertEquals("Good. The key needs the toolchain.", thoughtLine("\nGood. The key needs the `toolchain`.\n\nSo does the cache.\n"))
         assertEquals("Thinking", thoughtLine("---"))
     }
 
