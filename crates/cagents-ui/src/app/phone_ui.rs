@@ -1221,6 +1221,10 @@ impl Cagents {
         }
     }
 
+    pub(in crate::app) fn phone_status_props(&self) -> (bool, usize) {
+        (self.phone_ui.pairing.is_some(), self.phone_ui.connected)
+    }
+
     /// The status bar's phone control, with its popover.
     pub(super) fn phone_status_control(&self) -> Element<'_, Message> {
         let state = &self.phone_ui;

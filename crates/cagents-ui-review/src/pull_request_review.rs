@@ -47,7 +47,9 @@ use crate::{
         CheckStatus, FileListMode, WorktreePullRequestState, is_folded, pinning_row_style,
         sidebar_button_style, toggle_folded,
     },
-    ui_controls::{CheckState, Holds, Icon, among_rows, field, file_line, icon_button, leading},
+    ui_controls::{
+        CheckState, Holds, Icon, among_rows, field, file_line, icon_button, leading, row_button,
+    },
 };
 
 type ActionTask = iced::Task<Action>;
@@ -1018,6 +1020,8 @@ pub struct State {
     question_ids: QuestionIds,
     reveal_row: Option<(usize, usize)>,
     rows: Vec<Row>,
+    rows_revision: u64,
+    file_tree_cache: std::cell::RefCell<FileTreeCache>,
     file_list_mode: FileListMode,
     hide_viewed: bool,
     collapsed_directories: BTreeSet<RepoPath>,
@@ -1375,6 +1379,8 @@ impl State {
             question_ids: QuestionIds::default(),
             reveal_row: None,
             rows: Vec::new(),
+            rows_revision: 0,
+            file_tree_cache: std::cell::RefCell::default(),
             file_list_mode: FileListMode::Tree,
             hide_viewed: false,
             collapsed_directories: BTreeSet::new(),
@@ -3225,6 +3231,8 @@ impl State {
         self.reveal_row = None;
         self.files_truncated = false;
         self.rows.clear();
+        self.rows_revision = self.rows_revision.wrapping_add(1);
+        self.file_tree_cache.borrow_mut().clear();
         self.collapsed_directories.clear();
         // The shell's viewer is showing a file of the review that is going
         // away; left alone it would keep rendering a range nothing owns.
@@ -3644,6 +3652,7 @@ impl State {
 
     fn rebuild_rows(&mut self) {
         self.rows = tree_rows(&self.files);
+        self.rows_revision = self.rows_revision.wrapping_add(1);
         if self.file_list_mode == FileListMode::Flat {
             self.rows.retain(|row| row.file.is_some());
             for row in &mut self.rows {
@@ -3795,7 +3804,7 @@ impl State {
         let Some(selected) = &self.selected else {
             return;
         };
-        let displayed = self.displayed_file_rows(&directory_tallies(&self.rows, &self.files));
+        let (_, displayed) = self.cached_file_tree();
         let Some(position) = displayed
             .iter()
             .position(|index| self.rows[*index].path == *selected)
@@ -4344,8 +4353,7 @@ impl State {
     }
 
     fn clamp_file_viewport(&mut self) {
-        let tallies = directory_tallies(&self.rows, &self.files);
-        let displayed = self.displayed_file_rows(&tallies);
+        let (_, displayed) = self.cached_file_tree();
         let max_scroll =
             (displayed.len() as f32 * design::DENSE_ROW_HEIGHT - self.pages.height).max(0.0);
         if self.pages.offset > max_scroll {
@@ -4356,6 +4364,39 @@ impl State {
         {
             self.pages.scroll_seen.set(Some(max_scroll));
         }
+    }
+
+    fn cached_file_tree(&self) -> (Arc<[Tally]>, Arc<[usize]>) {
+        let key = FileTreeCacheKey {
+            rows_revision: self.rows_revision,
+            rows_ptr: self.rows.as_ptr() as usize,
+            rows_len: self.rows.len(),
+            files_ptr: self.files.as_ptr() as usize,
+            files_len: self.files.len(),
+            file_states: file_states_digest(&self.files),
+            hide_viewed: self.hide_viewed,
+            file_list_mode: self.file_list_mode,
+        };
+        let mut cache = self.file_tree_cache.borrow_mut();
+        if let Some(entry) = cache.entry.as_ref()
+            && entry.key == key
+            && entry.collapsed == self.collapsed_directories
+        {
+            return (Arc::clone(&entry.tallies), Arc::clone(&entry.displayed));
+        }
+        let tallies: Arc<[Tally]> = directory_tallies(&self.rows, &self.files).into();
+        let displayed: Arc<[usize]> = self.displayed_file_rows(&tallies).into();
+        #[cfg(test)]
+        {
+            cache.builds += 1;
+        }
+        cache.entry = Some(FileTreeCacheEntry {
+            key,
+            collapsed: self.collapsed_directories.clone(),
+            tallies: Arc::clone(&tallies),
+            displayed: Arc::clone(&displayed),
+        });
+        (tallies, displayed)
     }
 
     fn displayed_file_rows(&self, tallies: &[Tally]) -> Vec<usize> {
@@ -4392,7 +4433,7 @@ impl State {
     pub fn focus_file_row<T: Send + 'static>(&mut self) -> Option<iced::Task<T>> {
         let selected = self.selected.as_ref()?;
         let at = self.rows.iter().position(|row| row.path == *selected)?;
-        let displayed = self.displayed_file_rows(&directory_tallies(&self.rows, &self.files));
+        let (_, displayed) = self.cached_file_tree();
         // Backward, each row less deep than the last is the folder around it.
         let mut depth = usize::MAX;
         let position = (0..=at)
@@ -4426,9 +4467,8 @@ impl State {
         height: f32,
         toggle_viewed: Option<&str>,
     ) -> Element<'_, Action> {
-        let tallies = directory_tallies(&self.rows, &self.files);
+        let (tallies, displayed) = self.cached_file_tree();
         let mut rows: Vec<crate::sticky_tree::Row<'_, Action>> = Vec::new();
-        let displayed = self.displayed_file_rows(&tallies);
         let window = file_pages::window_rows(&self.rows, &displayed, self.pages.offset, height);
         let draft = self.draft_path();
         let mut previous = 0;
@@ -4589,12 +4629,15 @@ impl State {
                 .into()
         };
         let marked = draft || updated;
+        let has_counts = !counts.is_empty();
         let mut trails = Vec::with_capacity(6);
         if marked {
             trails.push(trail(Marks::Words, true, true));
         }
         trails.push(trail(Marks::Glyphs, true, true));
-        trails.push(trail(Marks::Glyphs, false, true));
+        if has_counts {
+            trails.push(trail(Marks::Glyphs, false, true));
+        }
         if comments > 0 {
             trails.push(trail(Marks::Glyphs, false, false));
         }
@@ -4662,13 +4705,10 @@ impl State {
             updated.then(|| "changed since you viewed it".to_owned()),
         ];
         let says: Vec<String> = says.into_iter().flatten().collect();
-        button::custom(row_content(content, mark))
+        row_button(row_content(content, mark))
             .class(sidebar_button_style(selected))
             .name(says.join(", "))
             .selected(selected)
-            .padding([0.0, list::INSET])
-            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-            .width(Length::Fill)
             .on_press_maybe((!modal_open).then(|| Action::SelectFile(row.path.clone())))
             .into()
     }
@@ -4690,19 +4730,17 @@ impl State {
             crate::file_icon::folder(!collapsed),
             crate::ui_controls::file_label(&*row.label).width(Length::Fill),
         )
+        // The list reveals the row by the bounds of what it marks.
         .height(Length::Fill);
         let mark = self.row_mark(row);
-        let folder = button::custom(row_content(content, mark))
+        let folder = row_button(row_content(content, mark))
             .class(pinning_row_style(false))
             .name(format!(
                 "{} folder {}",
                 if collapsed { "Expand" } else { "Collapse" },
                 row.innermost.display()
             ))
-            .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())))
-            .padding([0.0, list::INSET])
-            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-            .width(Length::Fill);
+            .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())));
         let viewed_mark = viewed_control(
             &row.innermost,
             state,
@@ -5808,6 +5846,58 @@ fn change_text_style(kind: &ChangeKind) -> fn(&cosmic::Theme) -> iced::widget::t
         ChangeKind::Deleted => design::removed_text,
         _ => design::muted_text,
     }
+}
+
+/// Cached directory tallies and displayed row indices for the pull-request
+/// file list across `view()` frames.
+#[derive(Default)]
+struct FileTreeCache {
+    entry: Option<FileTreeCacheEntry>,
+    #[cfg(test)]
+    builds: usize,
+}
+
+impl FileTreeCache {
+    fn clear(&mut self) {
+        self.entry = None;
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileTreeCacheKey {
+    rows_revision: u64,
+    rows_ptr: usize,
+    rows_len: usize,
+    files_ptr: usize,
+    files_len: usize,
+    file_states: u64,
+    hide_viewed: bool,
+    file_list_mode: FileListMode,
+}
+
+struct FileTreeCacheEntry {
+    key: FileTreeCacheKey,
+    collapsed: BTreeSet<RepoPath>,
+    tallies: Arc<[Tally]>,
+    displayed: Arc<[usize]>,
+}
+
+fn file_states_digest(files: &[ReviewFile]) -> u64 {
+    // FNV-1a over each file's viewed and sync state: O(N) with zero allocations.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for file in files {
+        let sync = match file.sync {
+            ViewedSync::Unknown => 0u64,
+            ViewedSync::Unlisted => 1,
+            ViewedSync::Settled => 2,
+            ViewedSync::Pending => 3,
+            ViewedSync::Unverified => 4,
+        };
+        let byte = (u64::from(file.viewed) << 3) | sync;
+        hash ^= byte;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 /// How many files are beneath a directory, and how many of them are viewed,

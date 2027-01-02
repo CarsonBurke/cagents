@@ -1213,6 +1213,19 @@ handle_control() {
         if [ -f "$config/fixture-unconfirmed-model" ]; then
             metadata=$(printf '%s' "$metadata" | jq -c 'del(.model)')
         fi
+    elif [ "$subtype" = generate_session_title ]; then
+        # fixture-title holds the title this names the conversation with, and
+        # records as Claude Code does. Without it there is none to give.
+        metadata='{"title":null}'
+        if [ -s "$config/fixture-title" ]; then
+            metadata=$(jq -cn --rawfile title "$config/fixture-title" \
+                '{title:($title | sub("\\s+$"; ""))}')
+            if [ "$(printf '%s' "$frame" | jq -r '.request.persist // false')" = true ] &&
+                [ -f "$history" ]; then
+                printf '%s' "$metadata" | jq -c --arg session "$session" \
+                    '{type:"ai-title",sessionId:$session,aiTitle:.title}' >>"$history"
+            fi
+        fi
     elif [ "$subtype" = get_settings ]; then
         # No permission rule sources or flag overlays are configured in the
         # default fixture. An empty success object is not a settings snapshot.

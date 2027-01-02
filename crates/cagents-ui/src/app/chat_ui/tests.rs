@@ -33006,7 +33006,7 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
             live_chat(&mut app, None)
         };
         assert_eq!(app.chat_switch_label(card), "Open in terminal");
-        assert!(app.chat_switch_ready(card));
+        assert!(app.chat_switch_blocker(card).is_none());
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         assert!(errors(&app).is_empty(), "{:?}", errors(&app));
         let (target, plan) = local_return(&app);
@@ -33028,7 +33028,10 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
                 .map(|name| (*name).to_owned())
                 .collect()
         );
-        assert!(!app.chat_switch_ready(card), "one return at a time");
+        assert!(
+            app.chat_switch_blocker(card).is_some(),
+            "one return at a time"
+        );
 
         // The fresh CLI shares no conversation with the actor, so doubt about the
         // actor does not keep the card a chat; the actor is given up
@@ -33139,7 +33142,10 @@ fn a_codex_chat_whose_cli_still_runs_is_kept_rather_than_killing_it() {
         CardKind::Chat(_)
     ));
     assert_eq!(app.workspace.pending_close(), None);
-    assert!(app.chat_switch_ready(card), "it can be tried again");
+    assert!(
+        app.chat_switch_blocker(card).is_none(),
+        "it can be tried again"
+    );
     assert!(!app.chat_ui.transition_pending());
 }
 
@@ -33271,7 +33277,10 @@ fn a_return_that_cannot_take_the_chats_place_keeps_the_chat() {
             app.card_state(card).unwrap().kind,
             CardKind::Chat(_)
         ));
-        assert!(app.chat_switch_ready(card), "it can be tried again");
+        assert!(
+            app.chat_switch_blocker(card).is_none(),
+            "it can be tried again"
+        );
         assert!(!app.chat_ui.transition_pending());
     }
 }
@@ -40062,7 +40071,7 @@ fn live_codex_app(arguments: &[&str]) -> (Cagents, CardId) {
 fn a_codex_running_on_its_own_stays_in_its_terminal_until_it_ends_for_chat() {
     for arguments in [&[][..], &["resume", KNOWN_THREAD], &["--model", "gpt-5"]] {
         let (mut app, id) = live_codex_app(arguments);
-        assert!(app.chat_switch_ready(id));
+        assert!(app.chat_switch_blocker(id).is_none());
         let before = app.card_state(id).unwrap().clone();
         let CardKind::Terminal(TerminalSession { id: terminal, .. }) = before.kind else {
             unreachable!()
@@ -40093,7 +40102,10 @@ fn a_codex_running_on_its_own_stays_in_its_terminal_until_it_ends_for_chat() {
         app.dialogs.transient_work_close = None;
         assert_eq!(app.card_state(id).unwrap(), &before);
         assert!(app.terminal_switch_progress(id).is_none());
-        assert!(app.chat_switch_ready(id), "it can be switched again");
+        assert!(
+            app.chat_switch_blocker(id).is_none(),
+            "it can be switched again"
+        );
         assert!(errors(&app).is_empty(), "a step to take is no fault");
         assert_eq!(
             attach_failure_details(&app, id).as_deref(),
@@ -40378,9 +40390,9 @@ fn a_codex_ended_for_chat_waits_for_a_person_who_moved_on() {
 #[test]
 fn switching_a_terminal_never_opens_a_conversation_chooser() {
     let (mut app, id) = live_codex_terminal_app();
-    assert!(app.chat_switch_ready(id));
+    assert!(app.chat_switch_blocker(id).is_none());
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
-    assert!(!app.chat_switch_ready(id));
+    assert!(app.chat_switch_blocker(id).is_some());
     assert!(app.chat_switch_blocker(id).unwrap().contains("Connecting"));
     assert!(
         app.notices.entries.is_empty(),
@@ -40409,7 +40421,7 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
     );
     assert!(app.terminal_switch_progress(id).is_none());
     assert!(
-        app.chat_switch_ready(id),
+        app.chat_switch_blocker(id).is_none(),
         "a failed attachment can be retried"
     );
     // Named as its tab names it.
@@ -40504,7 +40516,7 @@ fn a_switch_reports_a_changed_terminal_and_keeps_the_current_pane() {
 
         assert_eq!(app.card_state(card), Some(&current));
         assert!(!app.terminal_switch_pending(card));
-        assert!(app.chat_switch_ready(card));
+        assert!(app.chat_switch_blocker(card).is_none());
         assert_eq!(
             attach_failure_details(&app, card).as_deref(),
             Some("The terminal changed while connecting. Try switching again.")
@@ -40559,7 +40571,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
         .push(malformed_image("/tmp/unsent-attachment.png"));
     let reason = "Send or remove the attached images first.";
     assert_eq!(app.chat_switch_blocker(card).as_deref(), Some(reason));
-    assert!(!app.chat_switch_ready(card));
+    assert!(app.chat_switch_blocker(card).is_some());
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     assert!(!app.chat_start_pending(card));
     assert!(matches!(
@@ -40574,7 +40586,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     );
     let runtime = chat_runtime_mut(&mut app, card);
     runtime.attachments.clear();
-    assert!(app.chat_switch_ready(card));
+    assert!(app.chat_switch_blocker(card).is_none());
 }
 
 #[test]

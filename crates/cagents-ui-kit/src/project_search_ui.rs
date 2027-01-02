@@ -28,12 +28,14 @@ use crate::{
     ui_controls::{self, FindOption, Icon, listbox},
 };
 
-/// The rows of a file or a match.
+/// The rows of a file or a match, closer than other lists' so more lines of
+/// code are in view. They end where the pane's other rows do, so the list's
+/// scrollbar stands in the room each keeps at its end.
 const ROWS: UniformRows = UniformRows {
     height: 24.0,
     gap: 0.0,
     padding: 0.0,
-    rail_in_padding: false,
+    rail_in_padding: true,
 };
 /// The list before it has been drawn is taken to be this tall.
 const FIRST_VIEW: f32 = 720.0;
@@ -865,23 +867,17 @@ impl State {
             words,
         );
         let matches = if file.count == 1 { "match" } else { "matches" };
-        widget::button::custom(
-            widget::container(content)
-                .height(ROWS.height)
-                .align_y(iced::alignment::Vertical::Center)
-                .padding([0.0, design::list::INSET]),
-        )
-        .name(format!(
-            "{}, {} {matches}, {}",
-            file.path.display(),
-            thousands(file.count),
-            if folded { "collapsed" } else { "expanded" }
-        ))
-        .class(crate::sidebar::navigation_row_style(false))
-        .padding(0)
-        .width(Length::Fill)
-        .on_press_maybe(enabled.then(|| Action::Fold(file.path.clone())))
-        .into()
+        ui_controls::row_button(content)
+            .height(ROWS.height)
+            .name(format!(
+                "{}, {} {matches}, {}",
+                file.path.display(),
+                thousands(file.count),
+                if folded { "collapsed" } else { "expanded" }
+            ))
+            .class(crate::sidebar::navigation_row_style(false))
+            .on_press_maybe(enabled.then(|| Action::Fold(file.path.clone())))
+            .into()
     }
 
     fn match_row<'a>(&'a self, index: usize, view: &View, enabled: bool) -> Element<'a, Action> {
@@ -927,19 +923,13 @@ impl State {
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);
-        let button = widget::button::custom(
-            widget::container(content)
-                .height(ROWS.height)
-                .align_y(iced::alignment::Vertical::Center)
-                .padding([0.0, design::list::INSET]),
-        )
-        .id(row_id(&view.scope, index))
-        .name(name)
-        .selected(selected)
-        .class(crate::sidebar::navigation_row_style(selected))
-        .padding(0)
-        .width(Length::Fill)
-        .on_press_maybe(enabled.then_some(Action::Open(index)));
+        let button = ui_controls::row_button(content)
+            .height(ROWS.height)
+            .id(row_id(&view.scope, index))
+            .name(name)
+            .selected(selected)
+            .class(crate::sidebar::navigation_row_style(selected))
+            .on_press_maybe(enabled.then_some(Action::Open(index)));
         listbox::option_of(button, selected, index, self.matches.len())
     }
 }
@@ -970,6 +960,30 @@ mod tests {
         state.update(Action::Found(ticket, matches));
         state.update(Action::Finished(ticket, Ok(Outcome::Complete(summary))));
         state
+    }
+
+    /// However many there are, the rows are as wide as the field over them.
+    #[test]
+    fn matches_end_where_the_field_over_them_does() {
+        for count in [1, 200] {
+            let state = searched(
+                (0..count).map(|line| found("a.rs", line)).collect(),
+                Summary::default(),
+            );
+            let view = state.view_in(View {
+                scope: "pane".into(),
+                worktree: "worktree".into(),
+                modal_open: false,
+                room: 200.0,
+                font: iced::Font::MONOSPACE,
+            });
+            let bounds = ui_controls::accessibility_probe::control_bounds(view, 300.0);
+            let (name, row) = bounds
+                .iter()
+                .find(|(name, _)| name.starts_with("a.rs, "))
+                .expect("the file's row");
+            assert_eq!((row.x, row.width), (0.0, 300.0), "{name}");
+        }
     }
 
     #[test]

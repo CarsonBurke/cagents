@@ -19,7 +19,9 @@ use uuid::Uuid;
 use super::Registry;
 use crate::{
     account::AccountId,
-    automations::{AWAITING_RETRY, AWAITING_SIGN_IN, Firing, SkipReason, WAITED_FOR_ANSWER},
+    automations::{
+        AWAITING_RETRY, AWAITING_SIGN_IN, Firing, SkipReason, WAITED_FOR_ANSWER, WAITED_TO_START,
+    },
 };
 
 /// What opens the key of a refused start. No account's identity does.
@@ -213,6 +215,9 @@ pub(in crate::host) enum Missed {
     Skipped(SkipReason),
     /// It was skipped while the run before it waited for the reader's answer.
     AwaitingAnswer,
+    /// It was skipped while the run before it, which does the same work, had yet
+    /// to start.
+    AwaitingStart,
     /// It failed before it had an agent.
     Failed,
 }
@@ -266,6 +271,10 @@ impl Untold {
 impl Registry {
     /// What to tell the reader of next, at `now_ms`.
     pub(in crate::host) fn untold_wait(&self, now_ms: u64) -> Result<Option<Untold>, String> {
+        let opens_with = |diagnostic: &Option<String>, said: &str| {
+            let diagnostic = diagnostic.as_deref();
+            diagnostic.is_some_and(|diagnostic| diagnostic.starts_with(said))
+        };
         self.db
             .prepare_cached(
                 "SELECT w.account, w.firing, w.since_ms, f.automation,
@@ -306,12 +315,11 @@ impl Registry {
                 |(account, firing, since_ms, automation, sequence, skipped, diagnostic)| {
                     let missed = if account.starts_with(MISSED) {
                         Some(match skipped {
-                            Some(_)
-                                if diagnostic
-                                    .as_deref()
-                                    .is_some_and(|why| why.starts_with(WAITED_FOR_ANSWER)) =>
-                            {
+                            Some(_) if opens_with(&diagnostic, WAITED_FOR_ANSWER) => {
                                 Missed::AwaitingAnswer
+                            }
+                            Some(_) if opens_with(&diagnostic, WAITED_TO_START) => {
+                                Missed::AwaitingStart
                             }
                             Some(reason) => Missed::Skipped(
                                 serde_json::from_value(reason.into())

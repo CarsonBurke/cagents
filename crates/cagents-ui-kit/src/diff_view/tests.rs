@@ -362,7 +362,7 @@ fn ignoring_whitespace_still_knows_every_line_that_was_added() {
     let model = build_unspaced(before, after);
     assert_eq!(added_lines(&model), ["D", "e"]);
     assert_eq!(
-        model.ignored_whitespace.unwrap().added,
+        model.ignored_whitespace.as_ref().unwrap().added,
         diff_added_source_lines(before, after, &CancellationToken::new()).unwrap()
     );
 }
@@ -2986,4 +2986,64 @@ fn benchmark_50k_line_rust_diff_timing_and_memory() {
     drop(cold);
     assert_eq!(warm.additions, 2);
     assert_eq!(warm.deletions, 2);
+}
+
+#[test]
+fn color_diff_shares_rows_allocation_with_plain_diff() {
+    let cancel = CancellationToken::new();
+    let before: Arc<str> = Arc::from("fn a() -> usize { 1 }\nfn b() -> usize { 2 }\n");
+    let after: Arc<str> = Arc::from("fn a() -> usize { 1 }\nfn b() -> usize { 3 }\n");
+    let plain = build_plain_diff(
+        Arc::clone(&before),
+        Arc::clone(&after),
+        AUTO,
+        MONO,
+        false,
+        &cancel,
+    )
+    .expect("plain diff");
+    let colored = color_diff(&plain, Path::new("lib.rs"), MONO, &cancel).expect("colored diff");
+    assert!(
+        Arc::ptr_eq(&plain.rows, &colored.rows),
+        "color_diff should share DiffRows behind Arc without cloning rows"
+    );
+    assert!(Arc::ptr_eq(&plain.before, &colored.before));
+    assert!(Arc::ptr_eq(&plain.after, &colored.after));
+    assert_eq!(colored.measured_font, Some(MONO));
+}
+
+#[test]
+fn wrapped_rows_short_circuits_when_widest_line_fits_and_wraps_when_narrow() {
+    let cancel = CancellationToken::new();
+    let before = "short line\nanother short line\n";
+    let after = "short line\na slightly longer edited line here\n";
+    let model = build_diff(before, after);
+    assert_eq!(model.measured_font, Some(MONO));
+    let wide = model.max_line_width[0] as f32 + 32.0;
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        let none = wrapped_rows(&model, mode, MONO, DIFF_FONT_SIZE, wide, false, &cancel)
+            .expect("not cancelled");
+        assert!(none.is_empty(), "{mode:?} fits within {wide}");
+
+        let narrow = wrapped_rows(&model, mode, MONO, DIFF_FONT_SIZE, 60.0, false, &cancel)
+            .expect("not cancelled");
+        assert!(
+            !narrow.is_empty(),
+            "{mode:?} should wrap lines at 60px width"
+        );
+        // Unmeasured models (like `compare_text`) must still wrap accurately.
+        let unmeasured = compare_text(before, after);
+        assert_eq!(unmeasured.measured_font, None);
+        let unmeasured_narrow = wrapped_rows(
+            &unmeasured,
+            mode,
+            MONO,
+            DIFF_FONT_SIZE,
+            60.0,
+            false,
+            &cancel,
+        )
+        .expect("not cancelled");
+        assert_eq!(unmeasured_narrow, narrow);
+    }
 }

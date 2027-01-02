@@ -245,12 +245,15 @@ impl SidebarState {
         compact: bool,
     ) -> Vec<&'a SidebarWorktree> {
         let nav = &*self.nav;
-        let mut drawn = listed_worktrees(
-            project,
-            nav,
-            &project_filter_query(nav, compact),
-            nav.drawn_worktrees(project, compact),
-        );
+        let query = project_filter_query(nav, compact);
+        let mut drawn = if !query.is_empty() {
+            let prepared = crate::search_match::PreparedQuery::new(&query);
+            let whole = project.search_rank_prepared(&query, &prepared).is_some();
+            nav.drawn_worktrees_ranked_sorted(project, &query, &prepared, whole)
+                .0
+        } else {
+            nav.drawn_unfiltered_worktrees_in_display_order(project)
+        };
         ordered_members(&mut drawn, project, nav, compact, |worktree| {
             SelectionRow::Worktree(project.id, worktree.id)
         });
@@ -961,6 +964,21 @@ impl SidebarState {
         .page_asking(self.page_dialogs.contains(&card))
     }
 
+    /// Every card that currently holds any attention input. Cards absent from
+    /// this iterator are guaranteed to have [`AttentionSummary::default`].
+    /// May yield the same [`CardId`] more than once.
+    pub fn attention_input_cards(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.agent_activity
+            .keys()
+            .chain(self.agent_updates.keys())
+            .chain(self.failures.keys())
+            .chain(self.approval_requests.iter())
+            .chain(self.usage_waits.iter())
+            .chain(self.stopping.iter())
+            .chain(self.page_dialogs.iter())
+            .copied()
+    }
+
     pub(super) fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
         self.agent_activity
             .get(&card)
@@ -1110,6 +1128,62 @@ impl SidebarState {
         !changed.is_empty()
     }
 
+    /// Whether any card currently has recorded failure state.
+    pub fn has_any_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
+    /// Whether any card currently waits for usage.
+    pub fn has_any_usage_waits(&self) -> bool {
+        !self.usage_waits.is_empty()
+    }
+
+    /// Whether any card currently has a recorded schedule.
+    pub fn has_any_schedules(&self) -> bool {
+        !self.card_schedules.is_empty()
+    }
+
+    /// Whether any card or projected row currently has recorded background work.
+    pub fn has_any_backgrounds(&self) -> bool {
+        !self.card_backgrounds.is_empty() || !self.nav.row_backgrounds.is_empty()
+    }
+
+    /// Whether any attention rows are retained in the Attention filter.
+    pub fn has_any_retained_attention(&self) -> bool {
+        !self.nav.retained_attention.is_empty()
+    }
+
+    /// The listed project a loose (non-channeled) chat card currently files
+    /// under, matching [`Self::chat_rows`] placement rules using the cached
+    /// [`ListedRoots`] from the attention projection when available.
+    pub fn loose_chat_project(
+        &self,
+        card: CardId,
+        durable: &crate::model::WorkspaceState,
+        projects: &[SidebarProject],
+    ) -> Option<ProjectId> {
+        let cached = self
+            .attention_projection
+            .as_ref()
+            .map(|projection| &projection.roots)
+            .filter(|roots| roots.describe(projects));
+        let owned;
+        let roots = match cached {
+            Some(roots) => roots,
+            None => {
+                owned = ListedRoots::read(projects);
+                &owned
+            }
+        };
+        let filed = || self.pane_checkouts.get(&card).copied();
+        let placed = match durable.card_scopes.get(&card) {
+            Some(scope) => roots.at(scope).unwrap_or_else(filed),
+            None => self.attention_owner(card).or_else(filed),
+        }
+        .filter(|checkout| roots.has(*checkout));
+        placed.map(|(project, _)| project)
+    }
+
     /// Replaces the cards whose agent was asked to stop the turn it works on.
     pub fn set_stopping(&mut self, cards: BTreeSet<CardId>) {
         let changed: Vec<_> = self
@@ -1126,6 +1200,21 @@ impl SidebarState {
                 }
             });
         }
+    }
+
+    /// Updates whether `card`'s agent was asked to stop without scanning other
+    /// cards.
+    pub fn set_card_stopping(&mut self, card: CardId, stopping: bool) {
+        if self.stopping.contains(&card) == stopping {
+            return;
+        }
+        self.change_attention(card, |state| {
+            if stopping {
+                state.stopping.insert(card);
+            } else {
+                state.stopping.remove(&card);
+            }
+        });
     }
 
     /// Whether a usage limit stops `card`'s agent. A pane reporting no
@@ -1326,11 +1415,43 @@ impl SidebarState {
         true
     }
 
+    /// Updates a single row's schedule entry without rebuilding the map or
+    /// bumping `nav`'s revision when unchanged.
+    pub fn set_row_schedule_entry(&mut self, row: ChatRow, schedule: Option<Arc<str>>) {
+        if self.nav.row_schedules.get(&row) == schedule.as_ref() {
+            return;
+        }
+        match schedule {
+            Some(headline) => {
+                self.nav.row_schedules.insert(row, headline);
+            }
+            None => {
+                self.nav.row_schedules.remove(&row);
+            }
+        }
+    }
+
     /// Replaces what each row outside the channels says its chats left
     /// unfinished, from [`Self::chat_rows`].
     pub fn set_row_unfinished(&mut self, unfinished: BTreeMap<ChatRow, Unfinished>) {
         if self.nav.row_unfinished != unfinished {
             self.nav.row_unfinished = unfinished;
+        }
+    }
+
+    /// Updates a single row's unfinished entry without rebuilding the map or
+    /// bumping `nav`'s revision when unchanged.
+    pub fn set_row_unfinished_entry(&mut self, row: ChatRow, unfinished: Option<Unfinished>) {
+        if self.nav.row_unfinished.get(&row) == unfinished.as_ref() {
+            return;
+        }
+        match unfinished {
+            Some(value) => {
+                self.nav.row_unfinished.insert(row, value);
+            }
+            None => {
+                self.nav.row_unfinished.remove(&row);
+            }
         }
     }
 
@@ -1347,6 +1468,22 @@ impl SidebarState {
     pub fn set_row_last_active(&mut self, last_active: BTreeMap<ChatRow, u64>) {
         if self.nav.row_last_active != last_active {
             self.nav.row_last_active = last_active;
+        }
+    }
+
+    /// Updates a single row's last-active timestamp without rebuilding the map
+    /// or bumping `nav`'s revision when unchanged.
+    pub fn set_row_last_active_entry(&mut self, row: ChatRow, last_active: Option<u64>) {
+        if self.nav.row_last_active.get(&row).copied() == last_active {
+            return;
+        }
+        match last_active {
+            Some(at) => {
+                self.nav.row_last_active.insert(row, at);
+            }
+            None => {
+                self.nav.row_last_active.remove(&row);
+            }
         }
     }
 
@@ -1490,6 +1627,12 @@ impl SidebarState {
         self.nav.channel_offers(channel).closed_tabs
     }
 
+    /// The pane whose row a right click or the Menu key was on. Its menu is its
+    /// tab's, which the application builds, so the list only says whose.
+    pub fn pane_menu(&self) -> crate::interaction::MenuSubject<CardId> {
+        self.nav.pane_menu.clone()
+    }
+
     /// Whether `row` can be opened in a new slot now: a channel or pane,
     /// each of which names the pane the slot would show, while the
     /// workspace shows.
@@ -1596,8 +1739,36 @@ impl SidebarState {
     pub(super) fn mark_attention_projection_dirty(&mut self) {
         if let Some(projection) = &mut self.attention_projection {
             projection.dirty = true;
+            projection.dirty_cards = None;
+            projection.stale_projected = None;
         }
         if self.nav.projected_attention.is_some() {
+            self.nav.projected_attention = None;
+        }
+    }
+
+    fn mark_card_attention_dirty(&mut self, card: CardId) {
+        if let Some(projection) = &mut self.attention_projection {
+            if !projection.dirty {
+                projection.dirty = true;
+                projection.dirty_cards = Some(vec![card]);
+                projection.stale_projected = self.nav.projected_attention.take();
+            } else if let Some(cards) = &mut projection.dirty_cards {
+                if !cards.contains(&card) {
+                    if cards.len() < 8 {
+                        cards.push(card);
+                    } else {
+                        projection.dirty_cards = None;
+                        projection.stale_projected = None;
+                    }
+                }
+                if self.nav.projected_attention.is_some() {
+                    self.nav.projected_attention = None;
+                }
+            } else if self.nav.projected_attention.is_some() {
+                self.nav.projected_attention = None;
+            }
+        } else if self.nav.projected_attention.is_some() {
             self.nav.projected_attention = None;
         }
     }
@@ -1616,7 +1787,7 @@ impl SidebarState {
             .map(|entry| entry.activity.provider);
         if before == after {
             if before_provider != after_provider {
-                self.mark_attention_projection_dirty();
+                self.mark_card_attention_dirty(card);
             }
             return;
         }
@@ -1650,7 +1821,7 @@ impl SidebarState {
                     .add(after.1);
             }
         }
-        self.mark_attention_projection_dirty();
+        self.mark_card_attention_dirty(card);
     }
 
     /// Whether an attention change since the last projection moved a count
@@ -1682,28 +1853,137 @@ impl SidebarState {
         durable: &Arc<crate::model::WorkspaceState>,
         projects: &[SidebarProject],
     ) {
-        let reused_inputs = if let Some(cache) = &mut self.attention_projection {
+        let _ = self.refresh_attention_projection_returning_panes_changed(durable, projects);
+    }
+
+    /// Like [`Self::refresh_attention_projection`], returning `false` when the
+    /// projected pane list (`projected_cards()`) is guaranteed unchanged (either
+    /// because the fold was already current or because only unique channeled
+    /// cards were patched incrementally).
+    pub fn refresh_attention_projection_returning_panes_changed(
+        &mut self,
+        durable: &Arc<crate::model::WorkspaceState>,
+        projects: &[SidebarProject],
+    ) -> bool {
+        enum AttentionPlan {
+            Current,
+            Patch(
+                Vec<(CardId, attention_inputs::Conversation, ProjectId, ChannelId)>,
+                ProjectedAttention,
+            ),
+            Refold(Option<attention_inputs::Inputs>),
+        }
+
+        let plan = if let Some(cache) = &mut self.attention_projection {
             let inputs_ok = cache.reuse_workspace_inputs(durable, &self.bot_places);
-            if !cache.dirty
-                && cache.roots.still_describe(projects)
+            let roots_ok = inputs_ok && cache.roots.still_describe(projects);
+            let retained_ok = roots_ok
                 && cache
                     .retained_cards
                     .iter()
                     .copied()
-                    .eq(retained_cards(&self.nav.retained_attention))
-                && inputs_ok
+                    .eq(retained_cards(&self.nav.retained_attention));
+            if !cache.dirty && retained_ok {
+                AttentionPlan::Current
+            } else if cache.dirty
+                && retained_ok
+                && cache.retained_cards.is_empty()
+                && cache.stale_projected.is_some()
+                && cache.dirty_cards.as_ref().is_some_and(|dirty| {
+                    !dirty.is_empty()
+                        && dirty
+                            .iter()
+                            .all(|card| cache.channeled_unique.contains_key(card))
+                })
             {
+                let dirty_cards = cache.dirty_cards.take().unwrap_or_default();
+                let projected = cache.stale_projected.take().unwrap();
+                let updates = dirty_cards
+                    .iter()
+                    .map(|&card| {
+                        let &(resource, project, channel) =
+                            cache.channeled_unique.get(&card).unwrap();
+                        (card, resource, project, channel)
+                    })
+                    .collect();
+                AttentionPlan::Patch(updates, projected)
+            } else {
+                AttentionPlan::Refold(inputs_ok.then(|| std::mem::take(&mut cache.inputs)))
+            }
+        } else {
+            AttentionPlan::Refold(None)
+        };
+
+        match plan {
+            AttentionPlan::Current => {
                 #[cfg(all(test, debug_assertions))]
                 self.assert_attention_projection_current(durable, projects);
-                return;
+                false
             }
-            inputs_ok.then(|| std::mem::take(&mut cache.inputs))
-        } else {
-            None
-        };
-        let inputs = reused_inputs
-            .unwrap_or_else(|| attention_inputs::Inputs::read(durable, &self.bot_places));
-        self.fold_attention(durable, inputs, projects);
+            AttentionPlan::Patch(updates, mut projected) => {
+                let mut summaries = Vec::with_capacity(updates.len());
+                for (card, resource, project, channel) in updates {
+                    summaries.push((card, resource, project, channel, self.card_attention(card)));
+                }
+                if let Some(cache) = self.attention_projection.as_mut() {
+                    for (card, resource, project, channel, new_summary) in summaries {
+                        let old_summary = projected.channels.get(&channel).and_then(|entries| {
+                            entries
+                                .binary_search_by_key(&resource, |(r, _)| *r)
+                                .ok()
+                                .map(|idx| entries[idx].1)
+                        });
+                        if new_summary == AttentionSummary::default() {
+                            cache.owners.remove(&card);
+                            if let Some(entries) = projected.channels.get_mut(&channel) {
+                                if let Ok(idx) =
+                                    entries.binary_search_by_key(&resource, |(r, _)| *r)
+                                {
+                                    entries.remove(idx);
+                                }
+                                if entries.is_empty() {
+                                    projected.channels.remove(&channel);
+                                }
+                            }
+                            if let Some(old) = old_summary
+                                && let Some(project_summary) = projected.projects.get_mut(&project)
+                            {
+                                project_summary.remove(old);
+                                if *project_summary == AttentionSummary::default() {
+                                    projected.projects.remove(&project);
+                                }
+                            }
+                        } else {
+                            cache.owners.insert(card, None);
+                            let entries = projected.channels.entry(channel).or_default();
+                            match entries.binary_search_by_key(&resource, |(r, _)| *r) {
+                                Ok(idx) => entries[idx].1 = new_summary,
+                                Err(idx) => entries.insert(idx, (resource, new_summary)),
+                            }
+                            let project_summary = projected.projects.entry(project).or_default();
+                            if let Some(old) = old_summary {
+                                project_summary.remove(old);
+                            }
+                            project_summary.add(new_summary);
+                        }
+                    }
+                    cache.dirty = false;
+                }
+                if self.nav.projected_attention.as_ref() != Some(&projected) {
+                    self.nav.projected_attention = Some(projected);
+                }
+                self.follow_projected_card();
+                #[cfg(all(test, debug_assertions))]
+                self.assert_attention_projection_current(durable, projects);
+                false
+            }
+            AttentionPlan::Refold(reused_inputs) => {
+                let inputs = reused_inputs
+                    .unwrap_or_else(|| attention_inputs::Inputs::read(durable, &self.bot_places));
+                self.fold_attention(durable, inputs, projects);
+                true
+            }
+        }
     }
 
     /// Fails unless folding attention again would give what the cache holds:
@@ -2049,6 +2329,23 @@ impl SidebarState {
                 worktrees.entry((owner, worktree)).or_default().add(summary);
             }
         }
+        let mut conversation_counts = HashMap::<attention_inputs::Conversation, usize>::new();
+        for card in &inputs.cards {
+            *conversation_counts.entry(card.conversation).or_insert(0) += 1;
+        }
+        let channeled_unique = inputs
+            .cards
+            .iter()
+            .filter_map(|card| {
+                if conversation_counts.get(&card.conversation) != Some(&1) {
+                    return None;
+                }
+                let &(project, channel) = channels.get(&card.id)?.as_ref()?;
+                roots
+                    .has_project(project)
+                    .then_some((card.id, (card.conversation, project, channel)))
+            })
+            .collect();
         self.attention_projection = Some(AttentionProjection {
             dirty: false,
             owners,
@@ -2058,6 +2355,9 @@ impl SidebarState {
             inputs,
             retained_cards: retained_cards(&self.nav.retained_attention).collect(),
             roots,
+            dirty_cards: None,
+            stale_projected: None,
+            channeled_unique,
         });
         let projected = ProjectedAttention {
             projects: summaries,
@@ -2472,7 +2772,19 @@ impl SidebarState {
             .collect()
     }
 
-    /// Puts back the commit messages a window saved, as it starts.
+    /// Whether nothing is begun for the next commit of the checkout at
+    /// `path`: no message, not even Git's own, and no commit to amend.
+    pub fn commit_is_blank(&self, path: &Path) -> bool {
+        let draft = self
+            .active_worktree
+            .as_ref()
+            .filter(|key| key.canonical_path == path)
+            .map(|_| &self.commit_draft)
+            .or_else(|| self.parked_commit_drafts.get(path));
+        draft.is_none_or(|draft| draft.message.is_empty() && !draft.amend)
+    }
+
+    /// Puts back the commit messages a window saved.
     pub fn restore_unsent_commits(&mut self, unsent: BTreeMap<PathBuf, UnsentCommit>) {
         for (path, unsent) in unsent {
             self.commit_generation = self.commit_generation.wrapping_add(1);

@@ -76,6 +76,7 @@ pub struct Content {
     reparse_items: usize,
     /// How much of a growing message its scope was last read from.
     scoped: usize,
+    scope_tracker: pull_request_links::IncrementalScope,
     #[cfg(any(test, feature = "test-support"))]
     parsed_bytes: usize,
     #[cfg(any(test, feature = "test-support"))]
@@ -178,6 +179,13 @@ impl Content {
         self.state.scope = scope;
     }
 
+    /// Incremental scope state accumulated while rescoping this document,
+    /// shared with [`pull_request_links::NamedLinks::update_with_scope`] so
+    /// repository hints are not scanned twice.
+    pub fn scope_tracker_mut(&mut self) -> &mut pull_request_links::IncrementalScope {
+        &mut self.scope_tracker
+    }
+
     /// Reads references by number from now on in the scope of `body`, the
     /// whole message so far, of which this is the parse. Returns whether
     /// what was parsed already reads otherwise in it, as when a message goes
@@ -200,13 +208,12 @@ impl Content {
             if !has_reference && !changes_markup {
                 return false;
             }
-            if inside_fence {
-                self.state.scope.extend_open_fence(body)
-            } else {
-                pull_request_links::Scope::of(body, true)
-            }
+            self.scope_tracker.update(body, true, inside_fence)
         } else {
-            pull_request_links::Scope::of(body, growing)
+            if body.len() < scoped {
+                self.scope_tracker.reset();
+            }
+            self.scope_tracker.update(body, growing, false)
         };
         if *self.state.scope == scope {
             return false;
@@ -309,6 +316,8 @@ impl Content {
         self.open_plain = false;
         self.open_fence = None;
         self.pending_spaces = 0;
+        self.scoped = 0;
+        self.scope_tracker.reset();
         self.reparse(markdown);
         true
     }
@@ -534,6 +543,8 @@ impl Content {
         self.open_plain = false;
         self.pending_spaces = 0;
         self.reparse_items = 0;
+        self.scoped = 0;
+        self.scope_tracker.reset();
     }
 
     /// A document can own substantial references or unfinished input without
@@ -549,6 +560,7 @@ impl Content {
             || self.state.images.capacity() != 0
             || self.state.pictured.capacity() != 0
             || self.open_fence.is_some()
+            || self.scope_tracker.has_allocations()
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn watch_disposal(&mut self, sender: std::sync::mpsc::Sender<std::thread::ThreadId>) {

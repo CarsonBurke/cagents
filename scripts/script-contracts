@@ -247,6 +247,8 @@ JOBS = (
               syntax=(("sh", "scripts/darwin-cc"),)),
         Suite("docs links", "tests/check_docs_links.py", sources=("scripts/check-docs-links", "scripts/script_loader.py"),
               reads=("docs/*.md", "website/lib/docs.js", "website/lib/docs-tasks.js")),
+        Suite("provider surface", "tests/provider_surface.py",
+              sources=("scripts/provider-surface", "scripts/script_loader.py"), reads=("docs/provider-surface/*",)),
         Suite("GitHub's runs on main", "tests/github_runs.py", sources=("scripts/github_runs.py",),
               reads=(".github/workflows/*.yml",)),
         Suite("release prebuild", "tests/prebuild_release.py",

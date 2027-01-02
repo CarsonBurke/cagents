@@ -18,7 +18,7 @@ fn bot(name: &str) -> Summary {
     row
 }
 
-fn list(app: &mut Cagents, bots: &[Summary]) {
+pub(in crate::app) fn list(app: &mut Cagents, bots: &[Summary]) {
     app.automation_ui.make_way();
     let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::ReadList) else {
         panic!("the list is read");
@@ -547,6 +547,75 @@ fn a_bots_chat_closes_at_the_first_try_after_the_window_started_again() {
     assert!(!open(&app, chat));
     assert!(!app.notice_stands(notices::NoticeKey::CloseKept(chat)));
     assert!(app.terminal_close_state.held_chats.is_empty());
+}
+
+/// What an earlier version took for the title of a chat a bot is asked in.
+const HEADING: &str = "[cagents permission request from session c50f9174]";
+
+#[test]
+fn a_chat_titled_with_what_heads_a_permission_request_goes_by_its_bot() {
+    let (mut app, mut runs, ..) = Runs::new();
+    runs.list(&mut app);
+    let chat = runs.start(&mut app);
+    // As an earlier daemon calls its agent.
+    let id = crate::model::AgentId::from_uuid(chat.as_uuid());
+    let labels = vec![(id, HEADING.to_owned())];
+    let labels = super::super::workspace_model_sync::ModelUpdate::AgentLabels(labels);
+    drop(app.apply_workspace_model_update(labels));
+    app.card_state_mut(chat).unwrap().title = HEADING.into();
+    let shown = |app: &Cagents| {
+        let card = app.card_state(chat).unwrap();
+        app.card_display_title(card).to_owned()
+    };
+    assert_eq!(shown(&app), "WhatsApp");
+    assert_eq!(app.notice_pane_name(chat).as_deref(), Some("“WhatsApp”"));
+    // Closed, or in a window that no longer knows the run's agent.
+    runs.model
+        .agents
+        .retain(|agent| agent.id.as_uuid() != chat.as_uuid());
+    runs.publish(&mut app);
+    assert_eq!(shown(&app), "WhatsApp");
+    // A title of its own stays, and a bot no longer listed has no name.
+    app.card_state_mut(chat).unwrap().title = "Which tests to allow".into();
+    assert_eq!(shown(&app), "Which tests to allow");
+    app.card_state_mut(chat).unwrap().title = HEADING.into();
+    list(&mut app, &[]);
+    assert_eq!(shown(&app), crate::workspace_model::NEW_CHAT);
+}
+
+/// A run goes by what the daemon says it is called, and not by what its
+/// provider makes of it, also in a window that was started again.
+#[test]
+fn a_run_keeps_its_name_when_the_window_is_started_again() {
+    let (mut app, mut runs, ..) = Runs::new();
+    runs.list(&mut app);
+    let chat = runs.start(&mut app);
+    let id = crate::model::AgentId::from_uuid(chat.as_uuid());
+    let label = |app: &mut Cagents| {
+        let labels = vec![(id, "WhatsApp".to_owned())];
+        let labels = super::super::workspace_model_sync::ModelUpdate::AgentLabels(labels);
+        drop(app.apply_workspace_model_update(labels));
+    };
+    label(&mut app);
+    app.card_state_mut(chat).unwrap().title = "Review of a command".into();
+    app.chrome_ui.agent_labels.clear();
+    app.chrome_ui.agent_title_sources.clear();
+    let shown = |app: &Cagents| {
+        let card = app.card_state(chat).unwrap();
+        app.card_display_title(card).to_owned()
+    };
+    assert_eq!(shown(&app), "Review of a command");
+    label(&mut app);
+    app.chrome_ui.agent_title_sources.clear();
+    assert_eq!(shown(&app), "WhatsApp");
+    // Another conversation in its pane has a name of its own.
+    let CardKind::Chat(session) = &mut app.card_state_mut(chat).unwrap().kind else {
+        panic!("a run's chat")
+    };
+    session.id = crate::model::TerminalId::new();
+    session.launch.session_id = Some("another".into());
+    session.proof = None;
+    assert_eq!(shown(&app), "Review of a command");
 }
 
 #[test]
@@ -1226,4 +1295,83 @@ fn a_projects_menu_starts_a_bot_that_works_in_it() {
         assert_eq!(app.automation_ui.draft_project_for_test(), place);
         app.automation_ui.discard_draft_before_close();
     }
+}
+
+#[test]
+fn cached_bot_channel_index_matches_linear_lookup_and_invalidates_on_list_change() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut app, ordinary_channel, _) = on_a_channel(root.path());
+    let own_a = add_channel(&mut app, "Bot A", Vec::new());
+    let own_b = add_channel(&mut app, "Bot B", Vec::new());
+    let chosen_channel = add_channel(&mut app, "Shared channel", Vec::new());
+
+    let mut bot_a = bot("Bot A");
+    bot_a.channel = Some(own_a);
+    bot_a.own_channel = true;
+    let mut bot_b = bot("Bot B");
+    bot_b.channel = Some(own_b);
+    bot_b.own_channel = true;
+    let mut bot_chosen = bot("Bot Chosen");
+    bot_chosen.channel = Some(chosen_channel);
+    bot_chosen.own_channel = false;
+
+    list(
+        &mut app,
+        &[bot_a.clone(), bot_b.clone(), bot_chosen.clone()],
+    );
+
+    assert_eq!(app.channel_bot(ordinary_channel), None);
+    assert_eq!(app.channel_bot(chosen_channel), None);
+    assert_eq!(app.channel_bot(own_a), Some(bot_a.id));
+    assert_eq!(app.channel_bot(own_b), Some(bot_b.id));
+    assert_eq!(app.bot_channel(bot_a.id), Some(own_a));
+    assert_eq!(app.bot_channel(bot_chosen.id), None);
+    assert_eq!(app.bot_channels(), HashSet::from([own_a, own_b]));
+    assert_eq!(app.bot_summary(bot_a.id).map(|row| row.id), Some(bot_a.id));
+
+    // A pane in bot A's channel and a pane in bot B's strip report news only
+    // when open and holding attention.
+    let pane_a = terminal(Path::new("/fixture"));
+    let pane_a_id = pane_a.id;
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(pane_a);
+        durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == own_a)
+            .unwrap()
+            .cards
+            .push(pane_a_id);
+    }
+    let pane_b = add_pane(&mut app, bot_b.id);
+    app.sidebar_state.observe_card_update(pane_a_id);
+    app.sidebar_state.observe_card_update(pane_b);
+    let news = app.bot_news();
+    assert_eq!(news.get(&bot_a.id).map(|n| n.chats.unread), Some(1));
+    assert_eq!(news.get(&bot_b.id).map(|n| n.chats.unread), Some(1));
+
+    // Closing a pane removes it from `bot_news`.
+    Arc::make_mut(&mut app.durable)
+        .cards
+        .iter_mut()
+        .find(|card| card.id == pane_a_id)
+        .unwrap()
+        .existence = crate::model::Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 0,
+            reason: None,
+        },
+    };
+    let news = app.bot_news();
+    assert!(!news.contains_key(&bot_a.id));
+    assert_eq!(news.get(&bot_b.id).map(|n| n.chats.unread), Some(1));
+
+    // Updating the summaries list invalidates the cached index immediately.
+    list(&mut app, &[bot_b.clone()]);
+    assert_eq!(app.channel_bot(own_a), None);
+    assert_eq!(app.channel_bot(own_b), Some(bot_b.id));
+    assert_eq!(app.bot_channels(), HashSet::from([own_b]));
+    assert!(app.bot_summary(bot_a.id).is_none());
 }

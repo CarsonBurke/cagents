@@ -6,7 +6,7 @@
 //! the next save.
 use super::{CACHE_LIMIT, Entry, FileVersion, ReadOutcome, STORE_LIMIT, read_stored};
 use crate::scan::Scan;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
@@ -51,6 +51,10 @@ pub(super) fn classify_file(path: &Path, limit: u64) -> FileKind {
     };
     if !metadata.file_type().is_file() {
         return FileKind::Unsafe;
+    }
+    // Made by another connection that has yet to write its first page.
+    if metadata.len() == 0 {
+        return FileKind::Missing;
     }
     if metadata.len() > limit {
         return FileKind::Oversized;
@@ -122,6 +126,34 @@ fn map_sql(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
 
+/// Whether `error` says the file can only be made again: it is damaged, or in
+/// a format this version doesn't know. Any other failure, such as another
+/// connection's lock or a full disk, says nothing of what the file holds.
+fn needs_replacing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidData
+        || error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error_code)
+            .is_some_and(|code| {
+                matches!(code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            })
+}
+
+fn check_version(conn: &Connection) -> io::Result<()> {
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(map_sql)?;
+    // One that was only just created has no version yet.
+    if version != 0 && version != SQLITE_FORMAT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unsupported catalog schema version {version}"),
+        ));
+    }
+    Ok(())
+}
+
 fn open_read_only(path: &Path, busy_timeout: Duration) -> io::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
@@ -142,11 +174,14 @@ fn open_writable(path: &Path, busy_timeout: Duration) -> io::Result<Connection> 
     )
     .map_err(map_sql)?;
     conn.busy_timeout(busy_timeout).map_err(map_sql)?;
-    // Must be set before journal_mode = WAL initializes page 1 on a brand-new
-    // database, otherwise SQLite locks page 1 to auto_vacuum = NONE.
+    // Before anything is written, so a file of another version is left as it
+    // was.
+    check_version(&conn)?;
     let page_count: i64 = conn
         .pragma_query_value(None, "page_count", |row| row.get(0))
         .map_err(map_sql)?;
+    // Must be set before journal_mode = WAL initializes page 1 on a brand-new
+    // database, otherwise SQLite locks page 1 to auto_vacuum = NONE.
     if page_count == 0 {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(map_sql)?;
@@ -165,15 +200,7 @@ fn open_writable(path: &Path, busy_timeout: Duration) -> io::Result<Connection> 
 }
 
 fn init_schema(conn: &Connection) -> io::Result<()> {
-    let version: i32 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(map_sql)?;
-    if version != 0 && version != SQLITE_FORMAT {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Unsupported catalog schema version {version}"),
-        ));
-    }
+    check_version(conn)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS entries (
              path BLOB PRIMARY KEY,
@@ -332,6 +359,13 @@ fn trim_limits(
             params![max_entries as i64],
         )
         .map_err(map_sql)?;
+    }
+    // SQLite stores `path` and `scan` uncompressed inside database pages, so
+    // `SUM(LENGTH(path) + LENGTH(scan)) <= page_count * page_size`. When the
+    // whole database is already below `max_payload_bytes`, skip the full
+    // B-tree payload scan in O(1).
+    if db_logical_bytes(tx)? <= max_payload_bytes {
+        return Ok(());
     }
     let total_payload: i64 = tx
         .query_row(
@@ -530,7 +564,7 @@ pub(super) fn save_waiting(
 ) -> io::Result<()> {
     let mut legacy_entries = Vec::new();
     match classify_file(path, STORE_LIMIT) {
-        FileKind::Missing => {}
+        FileKind::Missing | FileKind::Sqlite => {}
         FileKind::Unsafe => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -548,36 +582,21 @@ pub(super) fn save_waiting(
             let _ = std::fs::remove_file(path);
             remove_sqlite_sidecars(path);
         }
-        FileKind::Sqlite => {
-            // Verify schema/integrity before mutating; if damaged or foreign
-            // version, recreate cleanly.
-            let ok = open_read_only(path, busy_timeout)
-                .and_then(|conn| {
-                    let version: i32 = conn
-                        .pragma_query_value(None, "user_version", |row| row.get(0))
-                        .map_err(map_sql)?;
-                    if version == SQLITE_FORMAT || version == 0 {
-                        Ok(())
-                    } else {
-                        Err(io::Error::new(io::ErrorKind::InvalidData, "foreign schema"))
-                    }
-                })
-                .is_ok();
-            if !ok {
-                let _ = std::fs::remove_file(path);
-                remove_sqlite_sidecars(path);
-            }
-        }
     }
 
-    let mut conn = open_writable(path, busy_timeout)?;
-    if init_schema(&conn).is_err() {
-        drop(conn);
-        let _ = std::fs::remove_file(path);
-        remove_sqlite_sidecars(path);
-        conn = open_writable(path, busy_timeout)?;
+    let open = || {
+        let conn = open_writable(path, busy_timeout)?;
         init_schema(&conn)?;
-    }
+        Ok(conn)
+    };
+    let mut conn = match open() {
+        Err(error) if needs_replacing(&error) => {
+            let _ = std::fs::remove_file(path);
+            remove_sqlite_sidecars(path);
+            open()?
+        }
+        opened => opened?,
+    };
 
     let tx = conn.transaction().map_err(map_sql)?;
     {

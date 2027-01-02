@@ -186,7 +186,7 @@ impl Launch {
         }
         let mut arguments = Vec::<OsString>::new();
         let mut given = false;
-        for argument in shlex::split(&unescape(&value("Exec")?))? {
+        for argument in external_editor::desktop_command(entry)? {
             match argument.as_str() {
                 "%f" | "%F" => {
                     arguments.push(path.into());
@@ -227,29 +227,6 @@ impl Launch {
             in_terminal: false,
         })
     }
-}
-
-/// Undoes the escapes of a desktop entry's string, which come before the
-/// quoting of its `Exec` key.
-fn unescape(value: &str) -> String {
-    let mut text = String::with_capacity(value.len());
-    let mut characters = value.chars();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            text.push(character);
-            continue;
-        }
-        match characters.next() {
-            Some('s') => text.push(' '),
-            Some('n') => text.push('\n'),
-            Some('t') => text.push('\t'),
-            Some('r') => text.push('\r'),
-            Some('\\') => text.push('\\'),
-            Some(other) => text.extend(['\\', other]),
-            None => text.push('\\'),
-        }
-    }
-    text
 }
 
 /// Starts `application` and leaves it running, or returns false when it isn't

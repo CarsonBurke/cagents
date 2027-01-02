@@ -1728,6 +1728,15 @@ struct Reclaimer {
     wake: std::sync::Condvar,
 }
 static RETIRING: AtomicUsize = AtomicUsize::new(0);
+/// Pending retirement items before workers fence reclamation. Below this
+/// watermark, concurrent streaming parsers and Flow workers do not serialize
+/// behind the single retirement thread on every delta.
+const RETIREMENT_WATERMARK: usize = 32;
+/// Reserved source-byte watermark (half of [`QUEUED_BYTES`]) above which
+/// workers fence reclamation to release queued leases promptly.
+const RETIREMENT_BYTES_WATERMARK: usize = QUEUED_BYTES / 2;
+#[cfg(test)]
+static RETIREMENT_HELD: AtomicUsize = AtomicUsize::new(0);
 fn enqueue_retirement(retired: Retirement) {
     static RETIRE: std::sync::OnceLock<Arc<Reclaimer>> = std::sync::OnceLock::new();
     let reclaimer = RETIRE.get_or_init(|| {
@@ -1762,7 +1771,11 @@ fn enqueue_retirement(retired: Retirement) {
                 Retirement::SharedData(data) => drop(data),
                 Retirement::Barrier(reply) => { let _ = reply.send(std::thread::current().id()); }
                 #[cfg(test)]
-                Retirement::Hold(entered, release) => { let _ = entered.send(()); let _ = release.recv_timeout(Duration::from_secs(10)); }
+                Retirement::Hold(entered, release) => {
+                    let _ = entered.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(10));
+                    RETIREMENT_HELD.fetch_sub(1, Ordering::Release);
+                }
             }
             let remaining = RETIRING.fetch_sub(1, Ordering::AcqRel) - 1;
             tracing::trace!(target: "cagents::memory", owner = "chat_retirement", pending_items = remaining);
@@ -1795,12 +1808,22 @@ fn reclamation_barrier() -> Result<std::thread::ThreadId, String> {
 /// Blocking worker boundary only. Never call this from update/layout/draw or
 /// while holding a parser, reader, font-system or reclaimer lock.
 pub(super) fn reclaim_before_work() -> Result<(), String> {
+    #[cfg(test)]
+    if RETIREMENT_HELD.load(Ordering::Acquire) > 0 {
+        return reclamation_barrier().map(|_| ());
+    }
+    if RETIRING.load(Ordering::Acquire) < RETIREMENT_WATERMARK
+        && reserved().load(Ordering::Relaxed) < RETIREMENT_BYTES_WATERMARK
+    {
+        return Ok(());
+    }
     reclamation_barrier().map(|_| ())
 }
 #[cfg(test)]
 pub(super) fn hold_retirement() -> std::sync::mpsc::Sender<()> {
     let (entered, observed) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
+    RETIREMENT_HELD.fetch_add(1, Ordering::Release);
     enqueue_retirement(Retirement::Hold(entered, held));
     observed
         .recv_timeout(Duration::from_secs(10))
@@ -2207,11 +2230,14 @@ impl Pool {
             arriving: Mutex::default(),
         }
     }
-    /// Two parsers. Ranking, not parallelism, is what shows the reader's rows
-    /// sooner: more parsers only finish off-screen history sooner, while each
-    /// holds its message's working set
-    /// (`frame_cost::measurements::a_cold_open_parses_what_is_read_first`).
-    const PARSERS: usize = 2;
+    /// Scale parser concurrency with available CPU parallelism while keeping
+    /// working sets bounded, and keeping one slot reserved for non-tail work
+    /// (see [`Queue::eligible`]) so multiple streaming chats parse in parallel
+    /// without starving history.
+    fn parsers() -> usize {
+        let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+        (cpus / 2).clamp(2, 6)
+    }
 
     fn sized() -> Self {
         #[cfg(all(test, feature = "measurements"))]
@@ -2221,7 +2247,7 @@ impl Pool {
                 ..Self::new(capacity)
             };
         }
-        Self::new(Self::PARSERS)
+        Self::new(Self::parsers())
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
@@ -2579,12 +2605,35 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             content.len(),
             content.iter_from(unchanged),
             request.theme,
+            request.growing,
             &shared.cancelled,
         )
     };
     if shared.cancelled.load(Ordering::Relaxed) {
         return Err("Message loading was cancelled.".into());
     }
+    // Keep the relabeling index on the same authenticated raw source lineage
+    // as the parser, reusing the parser's incremental scope tracker when both
+    // read the exact same raw body. Coordinated tool messages have their own
+    // parsed fields.
+    let links = if let Some(coordinated) = &coordinated {
+        let mut links = coordinated.links();
+        pull_request_links::deduplicate(&mut links);
+        links.into()
+    } else if let Some(body) = CachedItem::prose(&item.content)
+        && prompt.is_none()
+        && literal.is_none()
+    {
+        if request.prose_start == ProseStart::Markdown {
+            canonical
+                .links
+                .update_with_scope(body, canonical.parsed.markdown.scope_tracker_mut())
+        } else {
+            canonical.links.update(body)
+        }
+    } else {
+        Arc::default()
+    };
     let (mut parsed, fences) = if request.growing {
         (
             Parsed {
@@ -2613,20 +2662,6 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         &Arc::from(item.id.as_str()),
         &super::prose::ROOT,
     );
-    // Keep the relabeling index on the same authenticated raw source lineage
-    // as the parser. Coordinated tool messages have their own parsed fields.
-    let links = if let Some(coordinated) = &coordinated {
-        let mut links = coordinated.links();
-        pull_request_links::deduplicate(&mut links);
-        links.into()
-    } else if let Some(body) = CachedItem::prose(&item.content)
-        && prompt.is_none()
-        && literal.is_none()
-    {
-        canonical.links.update(body)
-    } else {
-        Arc::default()
-    };
     if shared.cancelled.load(Ordering::Relaxed) {
         return Err("Message loading was cancelled.".into());
     }

@@ -21,6 +21,7 @@ mod deliveries;
 mod earlier;
 mod parse;
 use parse::*;
+pub(super) mod saved_history;
 pub(super) mod saved_outcome;
 
 /// The largest image OMP is sent inline; a larger one goes by its path.
@@ -3053,30 +3054,29 @@ impl Omp {
         }
     }
 
-    /// Reads on toward the page someone waits for.
-    fn earlier_page(&mut self, now: Instant) -> Option<Step> {
-        let earlier = self.earlier.as_mut()?;
-        earlier.wanted.take_if(|at| *at <= now)?;
-        let has_earlier = match earlier.read(&self.messages) {
-            Ok(Some(has_earlier)) => has_earlier,
-            Ok(None) => {
-                earlier.wanted = Some(now);
-                return None;
-            }
-            Err(message) => {
-                return Some(Step {
-                    events: vec![Event::HistoryLoading(false), Event::HistoryError(message)],
-                    ..Step::default()
-                });
-            }
-        };
-        let messages = earlier.take_page();
+    /// The items of a page of the session file. A call it has no result for
+    /// is `unanswered`.
+    fn page_items(
+        &mut self,
+        messages: &[earlier::PageMessage],
+        unanswered: ToolStatus,
+    ) -> Vec<Item> {
         // An old page's calls must not push out those still running.
         let calls = std::mem::take(&mut self.calls);
         let call_order = std::mem::take(&mut self.call_order);
         let mut items: Vec<Item> = Vec::new();
         let mut rows = HashMap::new();
-        for (message, key) in &messages {
+        // A reply that failed says why after all that came of it, unless
+        // another followed.
+        let mut error = None;
+        for saved in messages {
+            let (message, key) = (&saved.message, &saved.key);
+            if text(message, "role") == "user" {
+                items.extend(error.take().map(AssistantError::into_item));
+            }
+            if saved.ended {
+                error = AssistantError::saved(message, key);
+            }
             for mut item in self.saved_items(message, key) {
                 // A call's result takes the place of the call, and doesn't
                 // say what it was called with.
@@ -3095,9 +3095,34 @@ impl Omp {
                 *called = item;
             }
         }
+        items.extend(error.map(AssistantError::into_item));
         self.calls = calls;
         self.call_order = call_order;
-        items.iter_mut().for_each(earlier::settle);
+        items
+            .iter_mut()
+            .for_each(|item| earlier::settle(item, unanswered));
+        items
+    }
+
+    /// Reads on toward the page someone waits for.
+    fn earlier_page(&mut self, now: Instant) -> Option<Step> {
+        let earlier = self.earlier.as_mut()?;
+        earlier.wanted.take_if(|at| *at <= now)?;
+        let has_earlier = match earlier.read(&self.messages) {
+            Ok(Some(has_earlier)) => has_earlier,
+            Ok(None) => {
+                earlier.wanted = Some(now);
+                return None;
+            }
+            Err(message) => {
+                return Some(Step {
+                    events: vec![Event::HistoryLoading(false), Event::HistoryError(message)],
+                    ..Step::default()
+                });
+            }
+        };
+        let messages = earlier.take_page();
+        let items = self.page_items(&messages, ToolStatus::Stopped);
         if !has_earlier {
             self.earlier = None;
         } else if items.is_empty() {

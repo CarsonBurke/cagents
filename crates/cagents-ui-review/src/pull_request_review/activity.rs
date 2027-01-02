@@ -545,8 +545,11 @@ pub(super) fn quiet_caption<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'
         .into()
 }
 
-pub(super) fn when<'a>(at: Option<Timestamp>) -> Option<Element<'a, super::Action>> {
-    at.map(|at| crate::ui_controls::time_caption(&crate::ui_controls::Calendar::now(), at))
+pub(super) fn when<'a>(
+    calendar: &crate::ui_controls::Calendar,
+    at: Option<Timestamp>,
+) -> Option<Element<'a, super::Action>> {
+    at.map(|at| crate::ui_controls::time_caption(calendar, at))
 }
 
 pub(super) fn tinted<'a>(
@@ -1013,6 +1016,10 @@ impl State {
         let Some(read) = activity.read.as_ref().filter(|_| !activity.rows.is_empty()) else {
             return self.unread(Icon::Comment, "No comments yet");
         };
+        let calendar = crate::ui_controls::Calendar::now();
+        // All of it is built, though little shows at once: a comment's height
+        // isn't known until then, and the place, a selection, Tab and a screen
+        // reader need every one of them. What is read at a time is bounded.
         let mut page = widget::column::with_capacity(activity.rows.len() + 1).spacing(space::M);
         if read.earlier
             && let Some(target) = &self.target
@@ -1025,12 +1032,18 @@ impl State {
         let mut threads = activity.threads.iter().peekable();
         for shown in 0..=activity.rows.len() {
             if let Some(row) = shown.checked_sub(1).and_then(|row| activity.rows.get(row)) {
-                page = page.push(conversation_row(row, &activity.texts, width, text_action));
+                page = page.push(conversation_row(
+                    row,
+                    &activity.texts,
+                    width,
+                    &calendar,
+                    text_action,
+                ));
             }
             while let Some((_, thread)) = threads.next_if(|(after, _)| *after <= shown) {
                 page = page.push_maybe(
                     self.review_thread(*thread)
-                        .map(|thread| self.thread_among_what_was_said(thread)),
+                        .map(|thread| self.thread_among_what_was_said(thread, &calendar)),
                 );
             }
         }
@@ -1107,6 +1120,7 @@ pub(super) fn conversation_row<'a>(
     row: &'a Row,
     texts: &'a HashMap<String, Article>,
     width: f32,
+    calendar: &crate::ui_controls::Calendar,
     did_in: fn(String, github_markdown::Action) -> super::Action,
 ) -> Element<'a, super::Action> {
     match row {
@@ -1135,7 +1149,7 @@ pub(super) fn conversation_row<'a>(
                 .push(design::heading(by.as_str()))
                 .push_maybe(answer.map(Answer::view))
                 .push(widget::Space::new().width(Length::Fill))
-                .push_maybe(when(*at).map(|at| {
+                .push_maybe(when(calendar, *at).map(|at| {
                     match url {
                         // Its time leads to it, as on GitHub.
                         Some(url) => widget::button::custom(at)
@@ -1194,7 +1208,7 @@ pub(super) fn conversation_row<'a>(
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .width(Length::Fill),
                 )
-                .push_maybe(when(*at))
+                .push_maybe(when(calendar, *at))
                 .spacing(space::S)
                 .align_y(Alignment::Center);
             match url {

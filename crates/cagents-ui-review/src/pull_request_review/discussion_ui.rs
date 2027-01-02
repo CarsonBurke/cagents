@@ -1178,6 +1178,7 @@ impl State {
     pub(super) fn thread_among_what_was_said<'a>(
         &'a self,
         thread: &'a PullRequestReviewThread,
+        calendar: &crate::ui_controls::Calendar,
     ) -> Element<'a, super::Action> {
         let published = || (thread.comments.iter()).filter(|comment| !comment.is_pending());
         let place = match thread.line.filter(|_| !thread.outdated) {
@@ -1218,9 +1219,13 @@ impl State {
                 (comment.author.as_ref()).map_or("Deleted account", |author| author.login.as_str());
             let who = widget::row::with_capacity(2)
                 .push(design::heading(by).width(Length::Fill))
-                .push_maybe(comment.created_at.parse().ok().map(|at| {
-                    crate::ui_controls::time_caption(&crate::ui_controls::Calendar::now(), at)
-                }))
+                .push_maybe(
+                    comment
+                        .created_at
+                        .parse()
+                        .ok()
+                        .map(|at| crate::ui_controls::time_caption(calendar, at)),
+                )
                 .spacing(space::S)
                 .align_y(Alignment::Center);
             card = card.push(
