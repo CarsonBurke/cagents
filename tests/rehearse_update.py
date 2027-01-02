@@ -478,14 +478,18 @@ else:sys.exit(2)
                  {"time": 1798828530000000, "pid": 43, "sig": 11, "exe": f"{self.root}2" + installed},
                  {"time": 1798828531000000, "pid": 44, "sig": 11, "exe": None}]
         env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "TZ": "UTC"}
-        for name, body in (("systemctl", "exit 0"),
+        # One recording of a crash failed once, and is listed from then on.
+        for name, body in (("systemctl", "case \"$*\" in *--state=*active*) ;; "
+                            "*systemd-coredump@*) echo systemd-coredump@0-7-0.service loaded failed failed ;; esac"),
                            ("coredumpctl", f"printf '%s\\n' \"$*\" >{tools}/asked; cat {tools}/dumps")):
             (tools / name).write_text(f"#!/bin/sh\n{body}\n")
             (tools / name).chmod(0o755)
         for command in (("status",), ("desktop", "stop")):
             with self.subTest(command=command):
                 (tools / "dumps").write_text(json.dumps(dumps))
+                asked = time.monotonic()
                 result = self.call(*command, env=env)
+                self.assertLess(time.monotonic() - asked, 9, "nothing is still being recorded")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual([line for line in result.stdout.splitlines() if "crash" in line], [
                     "crashed: cagents-ui of 0.2.26 ended with SIGSEGV at 18:35:28; see `coredumpctl info 41`",

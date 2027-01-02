@@ -903,7 +903,9 @@ await_crashed_windows() {
                 */ceditor | */cagents-ui) ending=1; break ;;
             esac
         done
-        [ -n "$ending" ] || ending=$(systemctl --plain --no-legend --no-pager list-units 'systemd-coredump@*' 2>/dev/null) || :
+        # Not one that failed, which systemd goes on listing.
+        [ -n "$ending" ] || ending=$(systemctl --plain --no-legend --no-pager \
+            --state=activating,active,deactivating list-units 'systemd-coredump@*' 2>/dev/null) || :
         [ -n "$ending" ] || return 0
         sleep 0.5
     done
