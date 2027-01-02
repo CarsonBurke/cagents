@@ -3060,7 +3060,7 @@ Run the same steps locally:
 
 ```sh
 mise run test:scripts                       # verify, then every group of suites
-mise run test:scripts --base origin/main    # what this branch's commits affect
+mise run test:scripts --base origin/main    # what this checkout changes, committed or not
 mise run test:scripts tooling               # one group
 mise run test:scripts --units '[["native evidence", "2/6"]]' # what one CI job ran
 mise run ci                                 # with formatting and the protocol checks

@@ -1529,6 +1529,52 @@ def run(): return WORKERS
             with self.assertRaises(contracts.ContractError):
                 contracts.run_since(repository, "no-such-revision")
 
+    def test_a_branchs_run_has_the_suites_that_uncommitted_changes_affect(self):
+        repository = self.repository("uncommitted")
+        passing = "import unittest\nunittest.main()\n"
+        names = ("one", "two", "three", "four", "guard")
+        self.change(repository, "root", {**{f"tests/{name}.py": passing for name in names}, ".gitignore": "scripts/ignored\n",
+                                         "scripts/a": "", "scripts/b": "", "scripts/c": ""})
+        self.git(repository, "checkout", "-q", "-b", "topic")
+        sources = {"one": ("scripts/a",), "two": ("scripts/b", "scripts/ignored"), "three": ("scripts/c",), "four": ("scripts/new",)}
+        jobs = (Job("group", tuple(Suite(name, f"tests/{name}.py", sources=paths) for name, paths in sources.items())),)
+        with unittest.mock.patch.multiple(contracts, JOBS=jobs, SOURCE_FIXTURES=("tests/guard.py",)), \
+                unittest.mock.patch.object(contracts, "run", return_value=0) as run:
+            def selected():
+                run.reset_mock()
+                with quiet() as printed:
+                    self.assertEqual(contracts.run_since(repository, "main"), 0)
+                    said = printed()
+                return [suite.name for call in run.call_args_list for job in call.kwargs["jobs"] for suite in job.suites], said
+
+            # Before the first commit too, and whether or not it is staged.
+            (repository / "scripts/a").write_text("edited")
+            self.assertEqual(selected(), (["one"], "1 of 4 suites test or read it (1 changed path)\n"))
+            self.git(repository, "add", "scripts/a")
+            self.assertEqual(selected()[0], ["one"])
+            self.change(repository, "first", {})
+            (repository / "scripts/b").unlink()
+            self.assertEqual(selected()[0], ["one", "two"])
+            # One that is taken back is no change.
+            (repository / "scripts/a").write_text("")
+            (repository / "scripts/b").write_text("")
+            (repository / "scripts/new").write_text("")
+            (repository / "scripts/ignored").write_text("")
+            (repository / "notes.txt").write_text("")
+            self.assertEqual(selected()[0], ["four"])
+
+    def test_an_uncommitted_entry_is_what_a_branchs_run_goes_by(self):
+        repository, script = self.repository("uncommitted entry"), contracts.RUNNER[0]
+        text = 'JOBS = (Job("group", (Suite("one", "tests/one.py"), Suite("two", "tests/two.py"))),)\n'
+        base = self.change(repository, "root", {script: text})
+        for edited, expected in ((text.replace("tests/two.py", "tests/second.py"), {"two"}), (text + "WORKERS = 5\n", None)):
+            with self.subTest(edited=edited):
+                (repository / script).write_text(edited)
+                self.assertEqual(contracts.redeclared(repository, base, None), expected)
+                self.assertEqual(contracts.redeclared(repository, base), frozenset())
+        (repository / script).unlink()
+        self.assertIsNone(contracts.redeclared(repository, base, None))
+
     def test_a_push_runs_what_changed_since_the_commit_that_last_passed(self):
         origin = self.repository("origin")
         passed = self.change(origin, "passed", {"src/lib.rs": "", "scripts/doctor": ""})
