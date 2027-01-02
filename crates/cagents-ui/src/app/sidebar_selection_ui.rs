@@ -826,7 +826,7 @@ pub(in crate::app) mod tests {
         );
         drop(app.confirm_sidebar_selection());
         assert!(app.sidebar_selection_ui.dialog.is_none());
-        assert!(app.channel_ui.is_deleting(ids[0]));
+        assert!(app.channel_deletion_started(ids[0]));
     }
 
     /// Cancelling a group's deletion gives the keyboard to the dialog that
