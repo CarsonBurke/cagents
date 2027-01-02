@@ -542,9 +542,9 @@ fn raised(line: &str) -> Cow<'_, str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opening {
     None,
-    /// What to read first.
-    Reading,
-    /// Who it is, and perhaps what to read.
+    /// What to read first, or who it is up to where its task is announced.
+    BeforeTask,
+    /// Who it is. What follows is as often more about its place as its task.
     Role,
 }
 
@@ -556,10 +556,12 @@ fn without_opening(line: &str) -> Option<(Cow<'_, str>, Opening)> {
     let mut opening = Opening::None;
     loop {
         let mut courtesy = false;
+        let mut announced = false;
         loop {
             let unmarked = strip_marks(rest);
             let plain = strip_courtesy(unmarked);
             courtesy |= plain.len() != unmarked.len();
+            announced |= strip_prefix(unmarked, TASK_OPENINGS).len() != unmarked.len();
             if plain.len() == rest.len() {
                 break;
             }
@@ -571,10 +573,13 @@ fn without_opening(line: &str) -> Option<(Cow<'_, str>, Opening)> {
             opening = Opening::Role;
         } else if only_says_what_to_read(sentence) {
             opening = match opening {
-                Opening::None => Opening::Reading,
+                Opening::None => Opening::BeforeTask,
                 said => said,
             };
         } else if opening == Opening::None || !goes_on_about_it(sentence) {
+            if announced && opening == Opening::Role {
+                opening = Opening::BeforeTask;
+            }
             let rest = if courtesy { raised(rest) } else { rest.into() };
             return Some((rest, opening));
         }
@@ -598,9 +603,18 @@ fn sentence_end(text: &str) -> Option<usize> {
 /// showing the old name" is about what it did.
 fn gives_role(sentence: &str) -> bool {
     let sentence = sentence.to_ascii_lowercase();
-    if ["you review ", "you work ", "act as "]
-        .iter()
-        .any(|opening| sentence.starts_with(opening))
+    if [
+        "you review ",
+        "you work as ",
+        "you work at ",
+        "you work for ",
+        "you work in ",
+        "you work on ",
+        "you work with ",
+        "act as ",
+    ]
+    .iter()
+    .any(|opening| sentence.starts_with(opening))
     {
         return true;
     }
@@ -628,20 +642,55 @@ fn gives_role(sentence: &str) -> bool {
         })
 }
 
-/// Whether a sentence after an opening one is still about what that named.
+/// Whether a sentence after an opening one is still about what that named, as
+/// in "It is your brief". "This time skip the tag" is not.
 fn goes_on_about_it(sentence: &str) -> bool {
-    let word = sentence.split([' ', '\'', '\u{2019}']).next();
-    word.is_some_and(|word| {
-        ["it", "its", "that", "this", "they", "these", "those"]
-            .iter()
-            .any(|pronoun| word.eq_ignore_ascii_case(pronoun))
-    })
+    let sentence = sentence.to_ascii_lowercase().replace('\u{2019}', "'");
+    let mut words = sentence.split_whitespace();
+    match words.next() {
+        Some("it's" | "that's" | "they're") => true,
+        Some("it" | "that" | "this" | "they" | "these" | "those") => {
+            words.next().is_some_and(|verb| {
+                [
+                    "is",
+                    "are",
+                    "was",
+                    "were",
+                    "has",
+                    "have",
+                    "says",
+                    "say",
+                    "tells",
+                    "tell",
+                    "gives",
+                    "give",
+                    "holds",
+                    "hold",
+                    "lists",
+                    "list",
+                    "explains",
+                    "explain",
+                    "contains",
+                    "contain",
+                    "describes",
+                    "describe",
+                    "covers",
+                    "cover",
+                    "applies",
+                    "apply",
+                ]
+                .contains(&verb)
+            })
+        }
+        _ => false,
+    }
 }
 
 /// Whether `sentence` only names files to read before the task or to follow in
 /// it, as in "Read first: /srv/brief.md" and "First read CLAUDE.md in full and
-/// follow it". "Read docs/design.md" alone may be all that is asked, and what
-/// else a sentence says, as in "Read notes.md and fix what it lists", is.
+/// follow it". "Read docs/design.md" or "Follow docs/release.md" alone may be
+/// all that is asked, and what else a sentence says, as in "Read notes.md and
+/// fix what it lists", is.
 fn only_says_what_to_read(sentence: &str) -> bool {
     let mut names_file = false;
     let mut is_before_task = false;
@@ -661,7 +710,8 @@ fn only_says_what_to_read(sentence: &str) -> bool {
             }
             _ => return false,
         }
-        is_before_task |= matches!(word, "first" | "before" | "follow" | "obey" | "full");
+        is_before_task |= matches!(word, "first" | "before" | "full")
+            || index > 0 && matches!(word, "follow" | "obey");
         last = word;
     }
     // Cut short at a word that leads on to the task.
@@ -719,15 +769,19 @@ fn strip_marks(line: &str) -> &str {
         .map_or(line, |(_, rest)| rest.trim_start_matches(['*', ' ']))
 }
 
+/// What announces a task.
+const TASK_OPENINGS: &[&str] = &[
+    "task:",
+    "request:",
+    "brief:",
+    "your task is to ",
+    "your job is to ",
+];
+
 fn strip_courtesy(line: &str) -> &str {
     strip_prefix(
-        line,
+        strip_prefix(line, TASK_OPENINGS),
         &[
-            "task:",
-            "request:",
-            "brief:",
-            "your task is to ",
-            "your job is to ",
             "please ",
             "can you ",
             "could you ",
@@ -902,7 +956,11 @@ fn candidate(
         .iter()
         .filter(|word| word.chars().filter(|c| c.is_alphabetic()).count() >= 3)
         .count();
-    if meaningful < 2 && !task && !pull_title && !image_question {
+    // "Land PR 12510" says all there is to say, and so does "Merge it" once who
+    // the agent is has said what.
+    let asks_briefly =
+        asks && (opening != Opening::None || line.contains(|c: char| c.is_ascii_digit()));
+    if meaningful < 2 && !task && !asks_briefly && !pull_title && !image_question {
         return None;
     }
     let text = line.replace('`', "");
@@ -1467,6 +1525,30 @@ mod tests {
                 "Land the paging change",
             ),
             (
+                "You review pull requests for the editor. Land PR 12",
+                "Land PR 12",
+            ),
+            (
+                "Read first: /srv/briefs/gate.md\n\nLand PR 12",
+                "Land PR 12",
+            ),
+            (
+                "You are the gate. Your task is to migrate the saved rows",
+                "Migrate the saved rows",
+            ),
+            (
+                "Read /srv/brief.md first. This time skip the tag",
+                "This time skip the tag",
+            ),
+            (
+                "You work too slowly on large files\nUse the index instead",
+                "You work too slowly on large files",
+            ),
+            (
+                "Follow docs/release.md\nSounds good, go ahead",
+                "Follow docs/release.md",
+            ),
+            (
                 "You are the reviewer. 1. Please read docs/release.md first. Fix the notes",
                 "Fix the notes",
             ),
@@ -1559,6 +1641,7 @@ mod tests {
         assert_eq!(title.as_deref(), Some("Fix the saved rows"));
         // What was asked may be to read.
         assert!(!names_nothing("Read docs/design.md"));
+        assert!(!names_nothing("Follow docs/release.md"));
         // A short form that ends on the way to the task.
         assert!(!names_nothing(
             "Read /srv/project/docs/development.md in full and"
