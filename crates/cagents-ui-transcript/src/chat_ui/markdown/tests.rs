@@ -171,6 +171,12 @@ fn inline_math_is_typeset_in_its_line_and_copies_as_written() {
         .expect("the formula is laid out as a box");
     assert_eq!(formula.text.as_ref(), "E = mc^2");
     assert_eq!(formula.color.map(|color| color.a), Some(0.0));
+    assert!(!formula.strikethrough);
+    let struck = Content::parse("~~$x$~~");
+    let Item::Paragraph(struck) = &struck.items()[0] else {
+        panic!("a paragraph");
+    };
+    assert!(struck.spans(style)[0].strikethrough);
     // A part of the formula selected copies all of it.
     let inlines = text.inlines().expect("formulas");
     assert_eq!(inlines.copy(&text.plain(), 12..14), "$E = mc^2$");

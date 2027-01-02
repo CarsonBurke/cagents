@@ -1794,6 +1794,10 @@ fn paint_shaped(
             let size = span.size.unwrap_or(size);
             let line_height = span.line_height.unwrap_or_default().to_absolute(size).0;
             let baseline = size.0 + (line_height - size.0) / 2.0;
+            let color = match span.inline_box {
+                Some(_) => math::ink(span.color, defaults.text_color),
+                None => span.color.unwrap_or(defaults.text_color),
+            };
             for (draw, shift) in [
                 (span.underline, size.0 * 0.08),
                 (span.strikethrough, size.0 / 2.0),
@@ -1809,7 +1813,7 @@ fn paint_shaped(
                             ),
                             ..Default::default()
                         },
-                        span.color.unwrap_or(defaults.text_color),
+                        color,
                     );
                 }
             }

@@ -236,6 +236,7 @@ fn set_in_line(run: Run, written: &Written) -> Run {
     }
     Run {
         link: run.link,
+        strikethrough: run.strikethrough,
         ..shown(&written.formula.source, written.delimiters, false)
     }
 }
