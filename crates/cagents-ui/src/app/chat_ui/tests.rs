@@ -53305,6 +53305,179 @@ fn chat_discard_clears_all_per_card_side_tables_without_touching_siblings() {
     assert!(app.chat_ui.started_elsewhere.contains(&keep));
 }
 
+/// A long command is prepared on a worker each time it prints more. Opened in
+/// between, it is shown at once. Until the worker finishes the open step still
+/// shows what it had, and the command keeps its colours after.
+#[test]
+fn an_open_step_keeps_its_texts_and_colours_while_it_prints_more() {
+    let theme = crate::settings::SyntaxTheme::Auto;
+    let (mut app, card, target) = live_app(Some("step-prints"));
+    let command = "echo one && echo two\n".repeat(200);
+    let publish = |app: &mut Cagents, command: &str, output: &str, status| {
+        let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+        snapshot.generation += 1;
+        // The step a turn is at is prepared for more to come.
+        snapshot.busy = status == chat::ToolStatus::Running;
+        snapshot.items = vec![
+            item("prompt", chat::Role::User, text("question")),
+            item(
+                "step",
+                chat::Role::Assistant,
+                ItemContent::Command {
+                    label: String::new(),
+                    command: command.into(),
+                    working_directory: String::new(),
+                    action: chat::CommandAction::Run,
+                    status,
+                    exit_code: None,
+                    duration_ms: None,
+                    output: output.into(),
+                },
+            ),
+        ];
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.show(true);
+        runtime
+            .handle()
+            .unwrap()
+            .publish_snapshot_for_test(snapshot);
+        runtime.refresh();
+    };
+    let shown = |app: &Cagents| {
+        let cached = &chat_runtime(app, card).cache["step"];
+        let text =
+            |text: &Option<tool_text::ToolText>| text.as_ref().map(|text| text.text.to_string());
+        (text(&cached.tool_input), text(&cached.tool_output))
+    };
+    let colours = |app: &Cagents| {
+        chat_runtime(app, card).cache["step"]
+            .tool_input
+            .as_ref()
+            .and_then(tool_text::ToolText::colours)
+    };
+    let running = chat::ToolStatus::Running;
+    publish(&mut app, &command, "one\n", running);
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    drop(app.handle_chat_ui(Action::Toggle(target, "step".into())));
+    let first = (Some(command.clone()), Some("one\n".to_owned()));
+    assert_eq!(shown(&app), first, "opened between its prints");
+    let read = |app: &mut Cagents| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let cache = runtime.cache.edit();
+        let cached = cache.get_mut("step").unwrap();
+        cached
+            .tool_texts_mut()
+            .filter_map(|text| text.await_colours(theme))
+            .map(tool_text::Uncoloured::colour)
+            .collect::<Arc<[_]>>()
+    };
+    let coloured = read(&mut app);
+    assert_eq!(coloured.len(), 1);
+
+    // It prints more before its colours are read.
+    publish(&mut app, &command, "one\ntwo\n", running);
+    assert!(chat_runtime(&app, card).preparation.contains("step"));
+    assert_eq!(shown(&app), first, "what it had, until the worker finishes");
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    let second = (Some(command.clone()), Some("one\ntwo\n".to_owned()));
+    assert_eq!(shown(&app), second);
+    drop(app.handle_chat_ui(Action::DetailColoured(target, "step".into(), coloured)));
+    let kept = colours(&app).expect("the colours read for it");
+
+    // And as it ends, after.
+    publish(
+        &mut app,
+        &command,
+        "one\ntwo\nthree\n",
+        chat::ToolStatus::Succeeded,
+    );
+    assert_eq!(shown(&app), second);
+    assert!(Arc::ptr_eq(&kept, &colours(&app).unwrap()));
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    assert_eq!(shown(&app).1.as_deref(), Some("one\ntwo\nthree\n"));
+    assert!(Arc::ptr_eq(&kept, &colours(&app).unwrap()));
+
+    // Another command in its place shows nothing of it.
+    publish(&mut app, &format!("{command}rm three"), "", running);
+    assert_eq!(shown(&app), (None, None));
+}
+
+/// Find opens the step its match is in, also while that step runs.
+#[test]
+fn a_running_step_that_find_opens_shows_its_command() {
+    let (mut app, card, target) = live_app(Some("step-found"));
+    let command = format!("{}echo needle", "echo one && echo two\n".repeat(200));
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.busy = true;
+    snapshot.items = vec![
+        item("prompt", chat::Role::User, text("question")),
+        item(
+            "step",
+            chat::Role::Assistant,
+            ItemContent::Command {
+                label: String::new(),
+                command: command.clone(),
+                working_directory: String::new(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                output: "one\n".into(),
+            },
+        ),
+    ];
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    runtime
+        .handle()
+        .unwrap()
+        .publish_snapshot_for_test(snapshot);
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "echo needle".into(),
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.row_expanded(&runtime.snapshot.items[1]));
+    let cached = &runtime.cache["step"];
+    assert!(
+        cached.preparing,
+        "the worker still forms what it prints next"
+    );
+    assert_eq!(
+        cached.tool_input.as_ref().map(|input| &*input.text),
+        Some(command.as_str())
+    );
+}
+
+/// A row is kept for the call it was formed from, whatever that returned
+/// since, and for no other.
+#[test]
+fn a_row_shows_the_call_it_was_formed_from() {
+    let call = |name: &str, input: &str, output: &str| {
+        item(
+            "call",
+            chat::Role::Assistant,
+            ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status: chat::ToolStatus::Running,
+            },
+        )
+    };
+    let formed = call("lookup", r#"{"q":1}"#, "");
+    let mut row = CachedItem::new(&formed.content, crate::settings::SyntaxTheme::Auto);
+    assert!(!row.shows_call_of(&formed), "not known to be of any item");
+    row.item = Some(formed);
+    assert!(row.shows_call_of(&call("lookup", r#"{"q":1}"#, "found")));
+    assert!(!row.shows_call_of(&call("lookup", r#"{"q":2}"#, "")));
+    assert!(!row.shows_call_of(&call("search", r#"{"q":1}"#, "")));
+}
+
 /// A step opened while the grammars are not loaded is drawn plain, and drawn
 /// again in its colours once a worker has read them.
 #[test]

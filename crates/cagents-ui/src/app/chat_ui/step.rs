@@ -685,8 +685,10 @@ impl Runtime {
         )
         .of(&item.id);
         // Where the detail reads a call's input or result as lines, the JSON
-        // stays a click away, exact.
-        let raw = match (&part, &item.content) {
+        // stays a click away, exact. The detail may still be of what the call
+        // had printed before.
+        let read = cached.item.as_deref().unwrap_or(item);
+        let raw = match (&part, &read.content) {
             (CopyPart::Input, ItemContent::Tool { input: raw, .. }) => Some((
                 raw,
                 CopyPart::Sent,
