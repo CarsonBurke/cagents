@@ -122,22 +122,27 @@ impl overview::Topic for Topic {
     }
 }
 
-/// The candidates of `board`, last touched first.
+/// What there is to go through on `board`, last touched first: its candidates,
+/// and what was left in a project's main checkout.
 fn list(board: &Board, holders: Option<&Holders>, now_unix_ms: u64) -> api::Work {
     let mut items: Vec<_> = board
         .items
         .iter()
-        .filter(|item| {
-            board
+        .filter_map(|item| {
+            let project = board
                 .projects
                 .iter()
-                .find(|project| project.repository == item.project)
-                .is_some_and(|project| item.is_candidate(project))
-        })
-        .map(|item| api::WorkItem {
-            sent_back: holders.and_then(|holders| problems(item, holders)),
-            next_step: holders.and_then(|holders| next(item, holders, now_unix_ms)),
-            ..work_item(item)
+                .find(|project| project.repository == item.project)?;
+            (item.is_candidate(project) || item.is_left_in_main_checkout(project)).then(|| {
+                api::WorkItem {
+                    sent_back: holders.and_then(|holders| problems(item, holders)),
+                    next_step: holders.and_then(|holders| next(item, holders, now_unix_ms)),
+                    ..match landing_branch(item, project) {
+                        Some(branch) => left_on(branch, item),
+                        None => work_item(item),
+                    }
+                }
+            })
         })
         .collect();
     items.sort_by(|a, b| {
@@ -259,6 +264,36 @@ fn says(item: &Item, step: &NextStep) -> bool {
         | NextStep::UnderWay(Going::ChecksRunning(_)) => true,
         // The phone says what isn't pushed last, where a row may cut it off.
         NextStep::NeedsYou(Need::Unpushed | Need::Problem(_)) | NextStep::UnderWay(_) => false,
+    }
+}
+
+/// The branch the project's work lands on, where `item` is what was left on it
+/// in the main checkout. With no default branch known, that checkout is on what
+/// everything else started from.
+pub(super) fn landing_branch<'a>(item: &'a Item, project: &Project) -> Option<&'a str> {
+    item.branch.as_deref().filter(|branch| {
+        item.is_left_in_main_checkout(project)
+            && (project.base.is_none() || project.is_default_branch(branch))
+    })
+}
+
+/// What was left on `branch`, which work lands on, called by its name: what an
+/// agent there or its first commit is about isn't what the branch is.
+fn left_on(branch: &str, item: &Item) -> api::WorkItem {
+    let unpushed = match item
+        .comparison
+        .as_ref()
+        .map_or(0, |compared| compared.ahead)
+    {
+        0 => None,
+        1 => Some("Has 1 commit that isn\u{2019}t pushed.".into()),
+        commits => Some(format!("Has {commits} commits that aren\u{2019}t pushed.")),
+    };
+    api::WorkItem {
+        title: branch.into(),
+        // The phone counts what isn't committed by itself.
+        summary: unpushed,
+        ..work_item(item)
     }
 }
 
@@ -710,6 +745,10 @@ impl<'a, R: Repository> Reader<'a, R> {
     /// its remote last had it or, without one, as it is here.
     fn own_range(&mut self) -> Result<Option<WorkRange>, api::Error> {
         let Some(head) = self.head() else {
+            // A checkout without a commit yet has only what isn't committed.
+            if self.item.worktree.is_some() {
+                return Ok(None);
+            }
             return Err(unavailable("This branch's commits aren't on the computer."));
         };
         self.range_from_base(&head)

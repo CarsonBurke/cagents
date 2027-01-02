@@ -114,6 +114,24 @@ fn an_item_says_how_it_stands_in_the_queue_as_the_desktop_does() {
 }
 
 #[test]
+fn what_was_left_in_the_main_checkout_is_not_offered_to_the_queue() {
+    let computer = Computer::new();
+    let item = Item {
+        key: ItemKey::Branch("main".into()),
+        branch: Some("main".into()),
+        ..computer.item()
+    };
+    let board = computer.board(vec![item.clone()]);
+    for state in [None, Some(State::Done)] {
+        let entries = (state.into_iter())
+            .map(|state| entry(ItemRef::of(&item), state))
+            .collect();
+        let said = stewarding(&Queue { entries }, &item, &board.projects);
+        assert!(!said.can_mark, "the daemon would refuse it");
+    }
+}
+
+#[test]
 fn one_that_will_be_merged_says_so() {
     let merges = read(|item| {
         vec![Entry {

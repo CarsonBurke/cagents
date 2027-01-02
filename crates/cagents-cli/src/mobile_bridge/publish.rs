@@ -381,17 +381,42 @@ impl<R: Repository + Change> Steps<'_, R> {
         }))
     }
 
+    /// Whether the branch is the one the project's work lands on.
+    fn lands_here(&self, standing: &Standing) -> bool {
+        self.reader.project.is_some_and(|project| {
+            project.is_default_branch(standing.branch.as_str())
+                || board::landing_branch(self.reader.item, project).is_some()
+        })
+    }
+
+    /// Whether the branch's pull request was merged or closed with all of its
+    /// commits. The main checkout stays on such a branch until somebody
+    /// switches it.
+    fn is_finished(&self, head: &Oid) -> bool {
+        let item = self.reader.item;
+        let here = item.head.as_ref().map(|here| here.oid.as_str());
+        here == Some(head.as_str())
+            && item.pull_request.as_ref().is_some_and(|pull_request| {
+                pull_request.state != PullRequestState::Open && pull_request.contains_local_head
+            })
+    }
+
     /// The push that would bring the remote's branch up to this one.
     fn push_offer(&mut self, standing: &Standing) -> Result<Offered<Push>, api::Error> {
         let Some(head) = standing.head.clone() else {
             return Ok(Ok(None));
         };
-        if self
-            .reader
-            .project
-            .is_some_and(|project| project.is_default_branch(standing.branch.as_str()))
-        {
-            return Ok(Err(LANDS_HERE.into()));
+        if self.lands_here(standing) {
+            // Where it has nothing to push, nothing is said of pushing it.
+            let own = self.own_range(&head)?;
+            return Ok(if own.is_some_and(|range| range.merge_base != head) {
+                Err(LANDS_HERE.into())
+            } else {
+                Ok(None)
+            });
+        }
+        if self.is_finished(&head) {
+            return Ok(Ok(None));
         }
         let destination = match self.destination(standing, &head)? {
             Ok(destination) => destination,
@@ -607,6 +632,8 @@ impl<R: Repository + Change> Steps<'_, R> {
             return Ok(Ok(None));
         };
         if matches!(project.forge, Forge::NotGitHub)
+            || self.lands_here(standing)
+            || self.is_finished(&head)
             || item
                 .pull_request
                 .as_ref()

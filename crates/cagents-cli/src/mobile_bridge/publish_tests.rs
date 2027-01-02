@@ -7,11 +7,11 @@ use cagents::{
     github_identity::PullRequestKey,
     process::{CancellationToken, CommandSpec, ProcessFailureKind, process_failure},
     repository::{GitHubRead, HeadState, RepositoryReply, RepositoryService, git_failure},
-    work::{Forge, Item},
+    work::{self, Forge, Item},
 };
 
 use super::*;
-use crate::mobile_bridge::board::tests::{Computer, git};
+use crate::mobile_bridge::board::tests::{Computer, git, pull_request};
 
 /// A computer whose `feature` branch can be pushed to a bare repository,
 /// with Git's answers for real and GitHub's given.
@@ -1071,6 +1071,68 @@ fn what_a_phone_cannot_finish_is_said() {
         Some("The worktree is on another branch now.")
     );
     assert_eq!(next.commit, None);
+}
+
+/// The phone commits it and leaves the push of the branch work lands on to the
+/// computer, which it says only once there is something to push.
+#[test]
+fn what_was_left_on_the_default_branch_is_committed_and_not_pushed() {
+    let mut desk = Desk::new();
+    git(desk.root(), &["switch", "--quiet", "main"]);
+    desk.computer.write("count", "1\n2\n3\n");
+    let main = Item {
+        branch: Some("main".into()),
+        ..desk.computer.item()
+    };
+
+    let next = desk.next_of(&main);
+
+    let offer = next.commit.unwrap();
+    assert_eq!(
+        (&*offer.branch, names(&offer.files)),
+        ("main", vec!["count"])
+    );
+    assert_eq!((next.push, next.pull_request), (None, None));
+    assert_eq!(next.blocked, None);
+
+    let done = desk.act(&main, |item| api::Call::CommitWork {
+        item,
+        seen: offer.seen,
+        message: "Say it".into(),
+        staged_only: false,
+    });
+    assert_eq!(
+        done.unwrap().done.unwrap().text,
+        "Committed 1 file to main."
+    );
+    let next = desk.next_of(&main);
+    assert_eq!((next.commit, next.push), (None, None));
+    assert!(next.blocked.unwrap().contains("lands on"));
+}
+
+/// The main checkout stays on a branch that was merged until somebody switches
+/// it, and is listed for what was changed there since.
+#[test]
+fn a_merged_branch_is_neither_pushed_nor_opened_again() {
+    // Without the branch on the remote, as GitHub can delete it, and with it.
+    for mut desk in [Desk::new(), Desk::on_github()] {
+        desk.computer.write("count", "1\n2\n3\n");
+        let merged = Item {
+            pull_request: Some(work::PullRequest {
+                state: PullRequestState::Merged,
+                ..pull_request()
+            }),
+            ..desk.computer.item()
+        };
+
+        let next = desk.next_of(&merged);
+
+        assert!(next.commit.is_some());
+        assert_eq!(
+            (next.push, next.pull_request, next.blocked),
+            (None, None, None)
+        );
+    }
 }
 
 #[test]

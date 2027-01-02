@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::FileChange;
 
 /// What someone could read, change or land: open pull requests, and branches
-/// with commits or uncommitted changes of their own.
+/// with commits or uncommitted changes of their own; and what was left in a
+/// project's main checkout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Work {
     /// Every project the computer follows work in, even with none now.
