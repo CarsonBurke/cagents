@@ -283,6 +283,35 @@ fn begin_recorded(
     }
 }
 
+/// Notes that an external prompt (`cagents send` from the CLI or another
+/// agent) is about to run in `session` if `session` belongs to an automation's
+/// kept chat. Acquires `agent_gate` before `registry` / `host`, matching the
+/// daemon's lock order; the caller holds neither lock.
+fn note_kept_chat_use(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    session: TerminalId,
+    did: crate::host::model::Did,
+) -> Result<(), String> {
+    let agent = || {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(session)
+    };
+    let Some(bound) = agent()?.filter(|bound| matches!(bound.origin, Origin::Automation { .. }))
+    else {
+        return Ok(());
+    };
+    let gate = super::agent_gate(host, bound.id);
+    let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Read under the gate: an adoption may have moved the agent since.
+    match agent()? {
+        Some(agent) if agent.id == bound.id => super::note_use(host, registry, &agent, did, None),
+        _ => Ok(()),
+    }
+}
+
 /// Retires the evidence of a prompt its conversation refused, which never
 /// reached its history.
 fn forget_refused(frames: &DeliveredFrames, session: TerminalId, recorded: Option<[u8; 32]>) {
@@ -1036,6 +1065,9 @@ fn to_agent(
     let (request, ahead, running, waits_for_inbox) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         // The same judgement that orders a follow-up behind this message.
+        // Returns `false` for `Origin::Automation`, so all `cagents send`
+        // prompts from the CLI or another agent route into `to_conversation`
+        // -> `hand_over`, where kept-chat use is recorded.
         if !store.takes_messages_as_runs(&agent)? {
             return Ok(AgentDelivery::Conversation(None));
         }
@@ -4774,6 +4806,25 @@ impl Handle {
                     outcome: ClaimOutcome::ReturnPending,
                 });
                 return Ok((HandOver::Retry, false));
+            }
+        }
+        if let Some(host) = self.0.host.upgrade() {
+            let did = if raw_user_message
+                && messages
+                    .iter()
+                    .any(|message| message.body.trim_start().starts_with('/'))
+            {
+                crate::host::model::Did::Allowed
+            } else {
+                crate::host::model::Did::Wrote
+            };
+            if let Err(error) = note_kept_chat_use(&host, registry, session, did) {
+                work.finish(false);
+                self.settle_claim(ClaimSettlement {
+                    claim: claimed,
+                    outcome: ClaimOutcome::ReturnPending,
+                });
+                return Err(error);
             }
         }
         let subject = claimed.ids.contains(&subject);

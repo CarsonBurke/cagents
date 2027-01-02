@@ -5362,3 +5362,289 @@ fn conversations_only_reads_pane_state_for_lineages_with_waiting_mail() {
     assert!(waiting.has_pane);
     assert!(!idle.has_pane);
 }
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn prompts_from_cli_and_other_agents_are_recorded_as_use_of_a_bots_kept_chat() {
+    use crate::agent_execution::{Destination, HostedSession};
+    use crate::host::model::Did;
+
+    let name = "host::agent_execution::mailbox::tests::prompts_from_cli_and_other_agents_are_recorded_as_use_of_a_bots_kept_chat";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+
+    let (host, mut bot_request, path) = super::super::tests::fixture();
+    let root = path.parent().unwrap().to_owned();
+    let Destination::New(spec) = &mut bot_request.destination else {
+        unreachable!()
+    };
+    spec.provider = crate::agent::Provider::Claude;
+    spec.permission_mode = Some("plan".into());
+    bot_request.prompt = "Read the owned fixture".into();
+
+    let automation = super::super::tests::automation_fixture(&host, &bot_request);
+    let store = registry(&host).unwrap();
+    let claim_bot = || {
+        store
+            .lock()
+            .unwrap()
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                super::super::now(),
+            )
+            .unwrap()
+            .accepted
+            .unwrap()
+    };
+    let release_bot = |run: &crate::agent_execution::Run| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match super::super::reconcile_agent_run_under_control(
+                &host,
+                run,
+                super::super::AutomationRelease::Reuse,
+            )
+            .unwrap()
+            {
+                super::super::Reconciliation::Busy => {
+                    assert!(std::time::Instant::now() < deadline, "provider stayed busy");
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                super::super::Reconciliation::Idle => break,
+                other => panic!("unexpected reconciliation: {other:?}"),
+            }
+        }
+        let mut guard = store.lock().unwrap();
+        let firing = guard
+            .reconcile_automation_run(run.id, super::super::now())
+            .unwrap()
+            .unwrap();
+        let agent = guard.agent(run.agent).unwrap();
+        guard
+            .finish_automation_release(firing.id, &agent, super::super::now())
+            .unwrap();
+    };
+    let prompt_count = || {
+        std::fs::read_to_string(root.join("prompts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let wait_prompts = |expected: usize| {
+        super::super::tests::eventually(
+            || prompt_count() == expected,
+            "expected prompt count never reached",
+        );
+    };
+    let wait_idle = |session: TerminalId| {
+        let handle = host.lock().unwrap().chats[&session].handle();
+        super::super::tests::eventually(
+            || {
+                let _ = handle.refresh_retained_state();
+                handle.is_idle()
+            },
+            "chat never became idle",
+        );
+    };
+
+    // Run 1 establishes the bot's kept Claude chat.
+    let first = claim_bot();
+    super::super::dispatch_accepted(&host, first.clone()).unwrap();
+    let done = super::super::tests::settled(&host, first.run.id);
+    assert_eq!(done.state, crate::agent_execution::State::Succeeded);
+    release_bot(&done);
+    let bot_agent = store.lock().unwrap().agent(first.agent.id).unwrap();
+    let HostedSession::Chat(bot_session) = bot_agent.session.clone().unwrap() else {
+        panic!("expected chat session");
+    };
+    let bot_session_id = bot_session.id;
+
+    // Install a paused courier so `hand` -> `hand_now` -> `hand_over` runs synchronously
+    // without a background loop racing our assertions.
+    let courier = Courier::paused_for_test(&host).unwrap();
+
+    // 1. CLI `cagents send` (`Origin::User`) records `Did::Wrote` and puts the chat back on the next run.
+    let before_prompts = prompt_count();
+    let cli_delivery = hand(
+        &host,
+        &Authority::default(),
+        Outgoing {
+            to: To::Session(first.agent.id.to_string()),
+            body: "From CLI: check docs too".into(),
+            wait_ms: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        cli_delivery.delivery.sent.message.state,
+        crate::agent_execution::mailbox::State::Delivered
+    );
+    wait_prompts(before_prompts + 1);
+    wait_idle(bot_session_id);
+    {
+        let guard = store.lock().unwrap();
+        let agent = guard.agent(first.agent.id).unwrap();
+        assert_eq!(
+            guard.person_did_in_kept_chat(&agent).unwrap(),
+            Some(Did::Wrote)
+        );
+    }
+    let before_prompts = prompt_count();
+    let second = claim_bot();
+    assert_eq!(
+        super::super::start(&host, &second).unwrap(),
+        crate::agent_execution::Start::Sent { resumed: false }
+    );
+    let done = super::super::tests::settled(&host, second.run.id);
+    assert_eq!(done.state, crate::agent_execution::State::Succeeded);
+    release_bot(&done);
+    wait_prompts(before_prompts + 1);
+    assert!(
+        !store
+            .lock()
+            .unwrap()
+            .person_uses_kept_chat(&bot_agent)
+            .unwrap()
+    );
+
+    // 2. Another agent's `cagents send` (`Origin::Child`) also records `Did::Wrote`
+    // (sealed frames wrap leading slashes so Claude does not execute them as commands).
+    let mut other_request = bot_request.clone();
+    other_request.idempotency_key = "other-agent".into();
+    let other_accepted = super::super::submit(&host, &Authority::default(), other_request).unwrap();
+    assert_eq!(
+        super::super::tests::settled(&host, other_accepted.run.id).state,
+        crate::agent_execution::State::Succeeded
+    );
+    let other_session = store
+        .lock()
+        .unwrap()
+        .agent(other_accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let other_authority = store
+        .lock()
+        .unwrap()
+        .retained_agent_authority(other_session)
+        .unwrap();
+    let before_prompts = prompt_count();
+    let agent_delivery = hand(
+        &host,
+        &other_authority,
+        Outgoing {
+            to: To::Session(first.agent.id.to_string()),
+            body: "/permissions allow Bash".into(),
+            wait_ms: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        agent_delivery.delivery.sent.message.state,
+        crate::agent_execution::mailbox::State::Delivered
+    );
+    wait_prompts(before_prompts + 1);
+    wait_idle(bot_session_id);
+    {
+        let guard = store.lock().unwrap();
+        let agent = guard.agent(first.agent.id).unwrap();
+        assert_eq!(
+            guard.person_did_in_kept_chat(&agent).unwrap(),
+            Some(Did::Wrote)
+        );
+    }
+    let before_prompts = prompt_count();
+    let third = claim_bot();
+    assert_eq!(
+        super::super::start(&host, &third).unwrap(),
+        crate::agent_execution::Start::Sent { resumed: false }
+    );
+    let done = super::super::tests::settled(&host, third.run.id);
+    assert_eq!(done.state, crate::agent_execution::State::Succeeded);
+    release_bot(&done);
+    wait_prompts(before_prompts + 1);
+
+    // 3. Raw slash command delivered directly to exact session (`raw_user_message = true`)
+    // records `Did::Allowed` so the next run restarts the process rather than reusing it.
+    let before_prompts = prompt_count();
+    let raw_msg = Message {
+        id: uuid::Uuid::new_v4(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(Lineage(bot_session_id)),
+            session: Some(bot_session_id),
+            title: None,
+            device: None,
+        },
+        reply_to: None,
+        body: " /permissions allow Bash".into(),
+        wait_until_ms: None,
+        state: crate::agent_execution::mailbox::State::Pending,
+        created_ms: super::super::now(),
+    };
+    store.lock().unwrap().post_message(&raw_msg).unwrap();
+    let (chats, lineages) = courier
+        .conversations(&host, Some(&BTreeSet::from([Lineage(bot_session_id)])))
+        .unwrap();
+    let limits = BTreeMap::new();
+    let delivered = courier
+        .to_conversation(
+            &raw_msg,
+            Lineage(bot_session_id),
+            Some(bot_session_id),
+            Some(bot_session_id),
+            None,
+            &chats,
+            &lineages,
+            &limits,
+            Waits::SENDING,
+        )
+        .unwrap();
+    assert!(
+        matches!(delivered, Delivered::Given { .. }),
+        "expected raw slash command delivery, got {delivered:?}"
+    );
+    wait_prompts(before_prompts + 1);
+    wait_idle(bot_session_id);
+    {
+        let guard = store.lock().unwrap();
+        let agent = guard.agent(first.agent.id).unwrap();
+        assert_eq!(
+            guard.person_did_in_kept_chat(&agent).unwrap(),
+            Some(Did::Allowed)
+        );
+    }
+    let fourth = claim_bot();
+    let before_handle = host.lock().unwrap().chats[&bot_session_id].handle();
+    assert_eq!(
+        super::super::start(&host, &fourth).unwrap(),
+        crate::agent_execution::Start::Sent { resumed: true }
+    );
+    let done = super::super::tests::settled(&host, fourth.run.id);
+    assert_eq!(done.state, crate::agent_execution::State::Succeeded);
+    assert!(
+        before_handle.is_completed(),
+        "raw slash command must restart the kept Claude process"
+    );
+
+    for id in [first.agent.id, other_accepted.agent.id] {
+        let _ = super::super::process(
+            &host,
+            Authority::default(),
+            crate::agent_execution::Operation::Close(id),
+        );
+    }
+}
