@@ -2611,12 +2611,13 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 human.push_str(&format!("\nwaiting: {waiting}"));
             }
             if matches!(shutdown, Some(ShutdownState::CleanupFailed { .. })) {
-                human.push_str(
+                let program = format::program();
+                human.push_str(&format!(
                     "\nThe background service still holds the lock that keeps another background service from starting. It could not confirm that every process of its chats and terminals has closed.\n\
-                     On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`.\n\
-                     The background service retries automatically. To retry now, run `cagents daemon stop`.\n\
+                     Run `{program} terminal list` to find open terminals. To close one, run `{program} terminal close <terminal-id>`.\n\
+                     The background service retries automatically. To retry now, run `{program} daemon stop`.\n\
                      Find the log under `daemon-events/` in the directory shown by `cagents diagnostics` on that device.",
-                );
+                ));
             }
             if running {
                 add_connection_diagnostics(&mut data, &mut human);
