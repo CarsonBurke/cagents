@@ -490,7 +490,7 @@ impl Cagents {
         // does once its conversation has reopened.
         if self.terminal_close_state.proven_gone_cards.remove(&id)
             || self.reopen_superseded(id)
-            // Reopened, an install or a clone would run again, unasked.
+            // Reopened, an install, a clone or a sign-in would run again, unasked.
             || matches!(
                 &card.kind,
                 CardKind::Terminal(session) if runs_errand(&session.launch)

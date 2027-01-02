@@ -84,7 +84,7 @@ impl Cagents {
             self.repository_load
                 .github_availability
                 .get(&id)
-                .map(GitHubAvailability::guidance)
+                .map(github_sign_in::guidance)
                 .or_else(|| self.device_outdated_reason(id))
         });
         // Until gh answers, a fork's checkout reads the fork its remote names,
@@ -1107,15 +1107,23 @@ pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> Tr
         };
         return TransientNotice::failure(Raised::Asked, message, failure);
     }
-    if failure.exit_code == Some(4) {
+    if signed_out(failure) {
         TransientNotice::failure(
             Raised::Asked,
-            "Couldn't create the pull request because the GitHub CLI isn't signed in. Run gh auth login, then try again. Your title and description are kept.",
+            format!(
+                "Couldn't create the pull request. {} Sign in, then try again. Your title and description are kept.",
+                github_sign_in::guidance(&GitHubAvailability::Unauthenticated)
+            ),
             failure,
         )
     } else {
         PullRequestNotSent::Refused(failure.to_string()).notice()
     }
+}
+
+/// Whether gh failed for being signed out, which it says with this status.
+pub(super) fn signed_out(failure: &crate::process::ProcessFailure) -> bool {
+    failure.exit_code == Some(4)
 }
 
 /// [`not_created_notice`] once `branch` was published for the pull request.
@@ -1998,7 +2006,9 @@ mod tests {
         };
         let signed_out = not_created_notice(&signed_out_failure());
         assert!(
-            signed_out.message.contains("Run gh auth login"),
+            signed_out
+                .message
+                .contains("Not signed in to GitHub. Sign in, then try again."),
             "{}",
             signed_out.message
         );
@@ -2010,7 +2020,7 @@ mod tests {
                 false,
             ))
             .message
-            .contains("gh auth login")
+            .contains("Not signed in")
         );
 
         let mut refused = signed_out_failure();

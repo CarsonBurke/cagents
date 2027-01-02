@@ -100,6 +100,7 @@ mod file_ui;
 mod fixture_seed;
 mod folder_projects;
 mod git_ui;
+mod github_sign_in;
 mod held_key;
 mod history_ui;
 mod key_filter;
@@ -474,6 +475,7 @@ pub struct Cagents {
     device_ui: device_ui::State,
     device_update_ui: device_update_ui::State,
     device_github: device_github::State,
+    github_sign_in: github_sign_in::State,
     phone_ui: phone_ui::State,
     /// What the workspace shows while no pane is open.
     start_ui: start_ui::State,
@@ -1877,6 +1879,7 @@ impl Application for Cagents {
             device_ui: device_ui::State::default(),
             device_update_ui: device_update_ui::State::default(),
             device_github: device_github::State::default(),
+            github_sign_in: github_sign_in::State::default(),
             phone_ui: phone_ui::State::default(),
             start_ui: start_ui::State::default(),
             account_ui: account_ui::State::installation().into(),

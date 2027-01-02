@@ -1608,7 +1608,7 @@ impl Cagents {
         };
         let channel = &self.durable.channels[index];
         let Some(sign_in) = channel.focused.filter(|card| {
-            self.card_signs_in_to(*card).is_some() && self.ended_terminal(*card).is_some()
+            self.card_signs_in_service(*card).is_some() && self.ended_terminal(*card).is_some()
         }) else {
             return;
         };

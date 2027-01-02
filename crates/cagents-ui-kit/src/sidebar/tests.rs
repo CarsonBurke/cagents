@@ -10649,7 +10649,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     )));
     for github in [
         GitHubOffer::Absent,
-        GitHubOffer::Refused("Sign in with gh auth login"),
+        GitHubOffer::Refused(GitHubRefusal::SignedOut),
         GitHubOffer::Ready,
     ] {
         for row in [worktree, None] {
@@ -10667,7 +10667,15 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
             );
             assert_eq!(
                 offers(ProjectCommand::RepositoryUrl),
-                github == GitHubOffer::Ready,
+                github != GitHubOffer::Absent,
+                "{device:?}"
+            );
+            assert_eq!(
+                device.contains(&(
+                    "Sign in to GitHub on amd".into(),
+                    ProjectCommand::SetUpGitHub
+                )),
+                github == GitHubOffer::Refused(GitHubRefusal::SignedOut),
                 "{device:?}"
             );
             assert!(
@@ -10765,7 +10773,7 @@ fn chosen_in_menu(
 #[test]
 fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
     const PULL_REQUEST: &str = "Open or create pull request";
-    const REASON: &str = "Sign in with gh auth login";
+    const REASON: &str = "GitHub rate limit reached. Waiting until reset.";
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
     let checkout = |has_branch, github, device, known_pull_request| {
         context_controls(
@@ -10785,7 +10793,7 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
             RowOffers::default(),
         )
     };
-    let refused = GitHubOffer::Refused(REASON);
+    let refused = GitHubOffer::Refused(GitHubRefusal::Because(REASON));
     for (device, reason) in [
         (None, REASON.to_owned()),
         (Some("amd"), format!("On amd: {REASON}")),
@@ -10822,6 +10830,70 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
             "{github:?}"
         );
     }
+}
+
+/// A project whose GitHub CLI is signed out or missing keeps what it offers on
+/// GitHub, greyed, beside what puts that right and where.
+#[test]
+fn a_project_without_github_offers_to_set_it_up() {
+    let entry = |refusal, device, label: &str| {
+        chosen_in_menu(
+            context_controls(
+                widget::Space::new().width(900).height(900),
+                project_id(17),
+                None,
+                false,
+                true,
+                true,
+                GitHubOffer::Refused(refusal),
+                ProjectMenus {
+                    device,
+                    ..ProjectMenus::default()
+                },
+                Some(1),
+                RowOffers::default(),
+            ),
+            label,
+        )
+    };
+    for (refusal, device, reason, remedy) in [
+        (
+            GitHubRefusal::SignedOut,
+            None,
+            "Not signed in to GitHub",
+            "Sign in to GitHub",
+        ),
+        (
+            GitHubRefusal::SignedOut,
+            Some("amd"),
+            "Not signed in to GitHub on amd",
+            "Sign in to GitHub on amd",
+        ),
+        (
+            GitHubRefusal::NoCli,
+            Some("amd"),
+            "GitHub CLI isn't installed on amd",
+            "Get GitHub CLI",
+        ),
+    ] {
+        for greyed in ["Pull requests", "Open repository on GitHub", reason] {
+            assert_eq!(entry(refusal, device, greyed), Some(Vec::new()), "{greyed}");
+        }
+        assert_eq!(
+            entry(refusal, device, remedy),
+            Some(vec![SidebarAction::ProjectCommand {
+                project_id: project_id(17),
+                worktree_id: None,
+                command: ProjectCommand::SetUpGitHub,
+            }]),
+            "{remedy}"
+        );
+    }
+    // Waiting is all there is to do about a rate limit.
+    assert_eq!(
+        entry(GitHubRefusal::Because("Later."), None, "Sign in to GitHub"),
+        None
+    );
 }
 
 /// An unborn branch has no commits to start a worktree from, so that entry is

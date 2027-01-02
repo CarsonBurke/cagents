@@ -28,7 +28,7 @@ use url::Url;
 use crate::{
     agent::Provider,
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
-    github::PullRequest,
+    github::{GitHubAvailability, PullRequest},
     model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
@@ -1081,7 +1081,7 @@ pub struct SidebarProject {
     pub github_ready: bool,
     /// Why new pull requests can't be opened, where the project is on GitHub
     /// and the person can fix it or wait it out.
-    pub github_refusal: Option<&'static str>,
+    pub github_refusal: Option<GitHubRefusal>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -1181,17 +1181,75 @@ pub enum GitHubOffer {
     /// It isn't on GitHub, or nothing has said so yet.
     Absent,
     /// It is, but nothing can be opened there now, for this reason.
-    Refused(&'static str),
+    Refused(GitHubRefusal),
     Ready,
 }
 
 impl GitHubOffer {
     /// The reason for a refusal, naming the `device` it is to be fixed on.
     pub fn refusal(self, device: Option<&str>) -> Option<String> {
+        match self {
+            Self::Refused(refusal) => Some(refusal.reason(device)),
+            Self::Absent | Self::Ready => None,
+        }
+    }
+
+    /// What the menu offers to put a refusal right, naming the `device` where
+    /// that happens there.
+    pub fn remedy(self, device: Option<&str>) -> Option<String> {
+        match self {
+            Self::Refused(refusal) => refusal.remedy(device),
+            Self::Absent | Self::Ready => None,
+        }
+    }
+}
+
+/// Why nothing can be opened on GitHub for a project that is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubRefusal {
+    /// The GitHub CLI is signed out.
+    SignedOut,
+    /// There is no GitHub CLI.
+    NoCli,
+    /// The GitHub CLI is older than cagents can use.
+    OldCli,
+    /// Something the menu has no remedy for, in these words.
+    Because(&'static str),
+}
+
+impl GitHubRefusal {
+    /// Why `availability` opens nothing, where the person can fix it or wait
+    /// it out.
+    pub fn of(availability: &GitHubAvailability) -> Option<Self> {
+        match availability {
+            GitHubAvailability::Unauthenticated => Some(Self::SignedOut),
+            GitHubAvailability::MissingCli => Some(Self::NoCli),
+            GitHubAvailability::UnsupportedCli => Some(Self::OldCli),
+            other => other.refusal().map(Self::Because),
+        }
+    }
+
+    /// The reason in words, naming the `device` it is to be fixed on.
+    pub fn reason(self, device: Option<&str>) -> String {
+        let on = device.map_or_else(String::new, |device| format!(" on {device}"));
+        match self {
+            Self::SignedOut => format!("Not signed in to GitHub{on}"),
+            Self::NoCli => format!("GitHub CLI isn't installed{on}"),
+            Self::OldCli => format!("GitHub CLI{on} is too old"),
+            Self::Because(reason) => match device {
+                Some(device) => format!("On {device}: {reason}"),
+                None => reason.to_owned(),
+            },
+        }
+    }
+
+    fn remedy(self, device: Option<&str>) -> Option<String> {
         match (self, device) {
-            (Self::Refused(reason), Some(device)) => Some(format!("On {device}: {reason}")),
-            (Self::Refused(reason), None) => Some(reason.to_owned()),
-            (Self::Absent | Self::Ready, _) => None,
+            (Self::SignedOut, Some(device)) => Some(format!("Sign in to GitHub on {device}")),
+            (Self::SignedOut, None) => Some("Sign in to GitHub".to_owned()),
+            // Its page, which opens on this computer whichever needs it.
+            (Self::NoCli | Self::OldCli, _) => Some("Get GitHub CLI".to_owned()),
+            (Self::Because(_), _) => None,
         }
     }
 }

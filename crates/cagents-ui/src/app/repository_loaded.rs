@@ -649,7 +649,7 @@ impl Cagents {
                         .sidebar_model
                         .project(project_id)
                         .and_then(|project| project.github_refusal),
-                    answered => answered.refusal(),
+                    answered => crate::sidebar::GitHubRefusal::of(answered),
                 };
                 if let GitHubAvailability::Ready { read, .. } = &loaded.github {
                     apply_attached_worktree_prs(&mut sidebar_project, &loaded.worktrees, &[]);

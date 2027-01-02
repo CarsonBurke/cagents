@@ -61,7 +61,7 @@ pub(super) use installs::InstallEnd;
 mod readiness;
 pub(super) mod resets;
 mod sign_in_return;
-pub(super) use sign_in_return::{SignInEnd, sign_in_name};
+pub(super) use sign_in_return::{SignInEnd, sign_in_name, sign_in_service};
 mod status_bar;
 mod table;
 mod views;
@@ -4313,7 +4313,7 @@ fn signs_in(account: &Account, recipe: &LaunchRecipe) -> bool {
 
 /// Whether the sign-in terminal `session` ended with its login finished:
 /// its CLI exited cleanly, rather than being closed or failing.
-fn signed_in(session: &TerminalSession) -> bool {
+pub(super) fn signed_in(session: &TerminalSession) -> bool {
     let exit = match &session.continuity {
         TerminalContinuity::RelaunchAvailable {
             last_exit: Some(exit),

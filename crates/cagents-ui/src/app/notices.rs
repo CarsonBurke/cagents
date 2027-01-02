@@ -187,6 +187,9 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
+    /// Nothing can be done on GitHub for this project, as its CLI isn't there
+    /// or is signed out. GitHub answering for it withdraws this.
+    GitHubMissing(ProjectId),
     /// Creating a pull request, and publishing its branch first: one key per
     /// submission, so the first to be answered withdraws only its own.
     PullRequestCreation(uuid::Uuid),

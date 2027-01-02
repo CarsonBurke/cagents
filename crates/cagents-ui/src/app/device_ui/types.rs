@@ -202,6 +202,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
             // The queue is the daemon's this window works with, on the device.
             | ProjectCommand::Steward(_)
             | ProjectCommand::Delete
+            // Its terminal opens on the device, and the page here.
+            | ProjectCommand::SetUpGitHub
             // They are listed in this window with the device's gh.
             | ProjectCommand::PullRequests
             // The dialog is this window's while the device's Git resolves and
