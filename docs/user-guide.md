@@ -2327,8 +2327,9 @@ decided nothing, such as failed ones, are under **Runs**; **Run history** has
 them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
 answer prompts it left for you or that waited before you turned it on. In a terminal,
 use `cagents bot run-now`. A waiting prompt says whether an automation will
-decide it or has left it for you, and offers **Turn off for this chat**, which also
-holds when you resume it; when no prompt is waiting, use
+decide it, has left it for you, couldn't decide it, or doesn't because it was waiting
+before you turned the automation on or changed it. It also offers **Turn off for this
+chat**, which also holds when you resume it; when no prompt is waiting, use
 `cagents bot session SESSION_ID off` (or `on`). Only you can change these
 settings.
 
