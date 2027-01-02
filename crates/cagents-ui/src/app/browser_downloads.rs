@@ -870,20 +870,25 @@ fn download_row<'a>(download: &'a Download, can_retry_failed: bool) -> Element<'
             children.push(close("Dismiss", Action::Dismiss(id)));
         }
         Stage::Unsaved(..) => {
-            children.push(button("Try again", Action::Retry(id), true));
+            children.push(button(
+                CommonAction::TryAgain.label(),
+                Action::Retry(id),
+                true,
+            ));
             children.push(close("Discard", Action::Dismiss(id)));
         }
         Stage::Failed { retrying, .. } => {
-            let retry_button = crate::ui_controls::button::secondary("Try again")
-                .instead("Retrying…", *retrying)
-                .disabled_reason(if *retrying {
-                    "Starting the download again"
-                } else {
-                    "Open a browser pane to download again"
-                })
-                .on_press_maybe(
-                    (can_retry_failed && !retrying).then_some(message(Action::Retry(id))),
-                );
+            let retry_button =
+                crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
+                    .instead("Retrying…", *retrying)
+                    .disabled_reason(if *retrying {
+                        "Starting the download again"
+                    } else {
+                        "Open a browser pane to download again"
+                    })
+                    .on_press_maybe(
+                        (can_retry_failed && !retrying).then_some(message(Action::Retry(id))),
+                    );
             children.push(retry_button.into());
             children.push(close("Dismiss", Action::Dismiss(id)));
         }

@@ -2,7 +2,7 @@
 """Refuse a saved channel's seed in a native-evidence fixture's real registry.
 
 Run `arm CHANNEL` after closing only the native UI, leaving its daemon alive;
-run `allow` before pressing Retry. Adding a trigger makes the published schema
+run `allow` before pressing Try again. Adding a trigger makes the published schema
 unrecognized, so the real registry refuses admission. This is a global schema
 fault, not a channel-specific daemon write fault; its conditional SQLite body
 is only a fallback. No transport or UI update is replaced.
@@ -94,7 +94,7 @@ def main():
                 )
             reseedable = []
             if "scope_retired_panes" in tables:
-                # The fixture deletes a view so Retry can seed its active
+                # The fixture deletes a view so Try again can seed its active
                 # panes. Preserve prior retirement evidence for every ID.
                 reseedable = db.execute(
                     "SELECT p.id FROM panes p JOIN view_scopes s ON p.scope = s.id "

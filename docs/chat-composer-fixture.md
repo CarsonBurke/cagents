@@ -242,7 +242,7 @@ conversation ID it resumed, or `new`. After pressing **Resume chat**
 on the stopped card, the file ends with exactly one line naming the
 conversation that stopped, and no prompt is sent until you send one.
 To see a resume that fails, create `fixture-fail-resume` too: the next
-resumed start exits before it answers, and the card offers **Retry**. The
+resumed start exits before it answers, and the card offers **Try again**. The
 file is removed first, so pressing it resumes normally.
 
 With `fixture-stop-without-record`, the fixture acknowledges Stop and ends the

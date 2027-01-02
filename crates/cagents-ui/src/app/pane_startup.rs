@@ -516,7 +516,7 @@ impl Cagents {
         if !self.offer_saved_terminal_relaunch(card, &source, directory) {
             self.fail_runtime(
                 card,
-                "This terminal already closed. Use Retry to launch it again.".into(),
+                "This terminal already closed. Press Try again to launch it.".into(),
             );
         }
         self.finish_terminal_start(card)

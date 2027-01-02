@@ -4995,7 +4995,7 @@ impl Cagents {
                     login.phase = LoginPhase::DiscardFailed;
                     self.status = Some(
                         TransientNotice::error(Raised::asked_if(!login.recovered), format!(
-                            "The unfinished {provider} sign-in could not be discarded. Retry from Accounts."
+                            "The unfinished {provider} sign-in could not be discarded. Try again from Accounts."
                         ))
                         .with_details(error.to_string())
                         .with_key(NoticeKey::SignIn(key)),

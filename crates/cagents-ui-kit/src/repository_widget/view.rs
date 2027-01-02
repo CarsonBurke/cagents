@@ -1968,7 +1968,7 @@ pub(super) fn editor_surface<'a>(
             if runtime.files_on_device() {
                 failed
                     .action(
-                        crate::ui_controls::button::secondary("Retry")
+                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                             .description("Read the file again")
                             .on_press(RepositoryAction::ReadAgain { card }),
                     )
@@ -2751,7 +2751,7 @@ fn disk_notice<'a>(
                     .into(),
             ],
             DiskProblem::Unreadable { .. } => {
-                let retry = button::primary("Retry")
+                let retry = button::primary(CommonAction::TryAgain.label())
                     .description("Read the file again")
                     .on_press_maybe(choosable.then_some(RepositoryAction::ReadAgain { card }))
                     .into();
@@ -6627,7 +6627,9 @@ fn comparison_failed<'a>(
         .detail(error)
         .announced();
     if let Some(action) = retry {
-        state = state.action(crate::ui_controls::button::secondary("Try again").on_press(action));
+        state = state.action(
+            crate::ui_controls::button::secondary(CommonAction::TryAgain.label()).on_press(action),
+        );
     }
     state.into()
 }

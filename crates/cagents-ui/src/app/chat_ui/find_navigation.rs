@@ -4561,7 +4561,7 @@ impl Runtime {
             Some(RawFailure::TooLarge) => {
                 Some("Search is too large to finish. Try a shorter query or a smaller chat.")
             }
-            Some(RawFailure::Worker) => Some("Search could not finish. Retry search."),
+            Some(RawFailure::Worker) => Some("Search could not finish. Try again."),
             _ => None,
         }
     }

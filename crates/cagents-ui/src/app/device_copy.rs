@@ -1573,7 +1573,7 @@ impl Cagents {
             ],
             State::Failed { discard: false, .. } => vec![
                 (
-                    "Try again".to_owned(),
+                    CommonAction::TryAgain.label().to_owned(),
                     format!("Save {} to {device} again", copy.name),
                     Message::DeviceCopy(Event::Retry(id)),
                     "retry",

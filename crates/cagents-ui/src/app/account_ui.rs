@@ -5224,7 +5224,7 @@ fn retry_failed_check<'a>(
     account: &AccountState,
     now: Millis,
 ) -> crate::ui_controls::button::Button<'a, Message> {
-    crate::ui_controls::button::quiet("Try again")
+    crate::ui_controls::button::quiet(CommonAction::TryAgain.label())
         .on_press_maybe(
             account
                 .schedule()

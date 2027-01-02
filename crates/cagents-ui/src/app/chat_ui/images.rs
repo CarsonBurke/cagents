@@ -2807,7 +2807,10 @@ impl Runtime {
                         Action::OpenImageExternally(self.target, row),
                     )
                 } else if cached.image_passing {
-                    ("Try again", Action::LoadImage(self.target, row))
+                    (
+                        CommonAction::TryAgain.label(),
+                        Action::LoadImage(self.target, row),
+                    )
                 } else {
                     return caption.into();
                 };

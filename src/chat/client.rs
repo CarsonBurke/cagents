@@ -2920,7 +2920,7 @@ impl ClientHandle {
                         // the same attachment cannot succeed.
                         failure.recovery = super::Recovery::Retry;
                         if intent == Intent::RestoreExisting {
-                            failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Retry only attempts attachment.");
+                            failure.message.push_str(" This recovery pane only attaches existing conversations. Restore its account in Settings if needed, then choose Start or Resume explicitly; Try again only reconnects to it.");
                         }
                     }
                     return Err(failure);

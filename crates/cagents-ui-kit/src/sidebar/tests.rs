@@ -27808,7 +27808,7 @@ fn a_failed_read_is_said_beside_the_bots_loaded_before() {
     let texts = bot_mode_texts(&model, &state);
     for text in [
         "Couldn't refresh bots",
-        "Retry",
+        "Try again",
         "Weekly digest",
         "Built-in",
     ] {
@@ -27824,11 +27824,11 @@ fn a_failed_read_is_said_beside_the_bots_loaded_before() {
         },
     );
     let texts = bot_mode_texts(&model, &state);
-    for text in ["Couldn't load more bots", "Retry", "Weekly digest"] {
+    for text in ["Couldn't load more bots", "Try again", "Weekly digest"] {
         assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
     }
     crate::interaction::outwait_double_click();
-    let sent = bot_mode_presses([(&model, "Retry"), (&model, "Retry")], &state);
+    let sent = bot_mode_presses([(&model, "Try again"), (&model, "Try again")], &state);
     assert!(
         matches!(sent.as_slice(), [SidebarAction::Bots(BotsAction::More)]),
         "{sent:?}"
@@ -27845,7 +27845,7 @@ fn a_failed_read_is_said_beside_the_bots_loaded_before() {
         },
     );
     let texts = bot_mode_texts(&model, &state);
-    assert_eq!(texts.iter().filter(|text| *text == "Retry").count(), 1);
+    assert_eq!(texts.iter().filter(|text| *text == "Try again").count(), 1);
     assert!(!texts.iter().any(|text| text == "Load more"), "{texts:?}");
 }
 

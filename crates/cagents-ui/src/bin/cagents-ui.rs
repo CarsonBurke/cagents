@@ -1,3 +1,4 @@
+use cagents_ui::ui_controls::CommonAction;
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
 
@@ -109,7 +110,7 @@ impl StartupTrouble {
     fn action(self) -> &'static str {
         match self {
             Self::UpdateInterrupted | Self::UpdateFromAnotherBoot => "Open cagents",
-            _ => "Retry",
+            _ => CommonAction::TryAgain.label(),
         }
     }
 
@@ -120,19 +121,19 @@ impl StartupTrouble {
                 "cagents could not start",
                 message.to_owned(),
                 vec![
-                    "Retry starts cagents again. Close leaves no window open.",
+                    "Press Try again to start cagents once more. Close leaves no window open.",
                     "If it keeps happening, report it with this message and what cagents diagnostics prints in a terminal. That includes your home folder's path, but no project names or chats.",
                 ],
             ),
             Self::StillStarting => (
                 "cagents is taking longer than usual to start",
                 sentence(message),
-                vec!["Retry waits for it again; Close leaves no window open."],
+                vec!["Press Try again to wait for it once more. Close leaves no window open."],
             ),
             Self::OpenElsewhere => (
                 "cagents is already open in another session",
                 message.to_owned(),
-                vec!["Retry looks again; Close leaves no window open."],
+                vec!["Press Try again to look once more. Close leaves no window open."],
             ),
             Self::DiskFull => (
                 "cagents needs some disk space to open",
@@ -144,7 +145,7 @@ impl StartupTrouble {
             Self::NewerStore => (
                 "cagents has to be updated to open",
                 "A newer version of cagents saved your projects and chats, and this version can't open them. Nothing was changed.".to_owned(),
-                vec!["Install the latest version of cagents, then choose Retry."],
+                vec!["Install the latest version of cagents, then press Try again."],
             ),
             Self::UpdateInterrupted => (
                 "An update was interrupted",
@@ -1966,7 +1967,7 @@ impl StartupError {
                 StartupTrouble::UpdateInterrupted | StartupTrouble::UpdateFromAnotherBoot => {
                     format!("cagents could not be opened: {error}")
                 }
-                _ => format!("Retry failed: {error}"),
+                _ => format!("cagents still couldn't start: {error}"),
             })
         });
         match started {
@@ -2517,7 +2518,7 @@ mod startup_trouble_tests {
             cagents::terminal::HostedTerminalStartError::NewerStore.into();
         let trouble = StartupTrouble::of(error.as_ref());
         assert_eq!(trouble, StartupTrouble::NewerStore);
-        assert_eq!(trouble.action(), "Retry");
+        assert_eq!(trouble.action(), "Try again");
     }
 
     #[test]
@@ -2537,7 +2538,7 @@ mod startup_trouble_tests {
         let trouble = StartupTrouble::of(error.as_ref());
         assert_eq!(trouble, StartupTrouble::UpdateInterrupted);
         assert_eq!(trouble.action(), "Open cagents");
-        assert_eq!(StartupTrouble::Failed.action(), "Retry");
+        assert_eq!(StartupTrouble::Failed.action(), "Try again");
         // In the same boot some providers' agents wait for the person.
         let (_, _, advice) = trouble.words(&error.to_string());
         assert!(!advice.iter().any(|line| line.contains("by themselves")));

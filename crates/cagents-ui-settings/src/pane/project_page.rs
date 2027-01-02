@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use cagents_ui_kit::{
     code_fence,
     repository_widget::agent_instructions::{Follows, Holds, InstructionFile},
+    ui_controls::CommonAction,
 };
 use cosmic::widget::markdown;
 
@@ -177,9 +178,11 @@ fn instructions<'a>(read: &Instructions<'a>, device: Option<&str>) -> Element<'a
                 design::announced(design::description(format!(
                     "Couldn’t read the project’s folder: {reason}"
                 ))),
-                [ui_controls::button::secondary("Try again")
-                    .on_press(press(Command::ReadAgain))
-                    .into()],
+                [
+                    ui_controls::button::secondary(CommonAction::TryAgain.label())
+                        .on_press(press(Command::ReadAgain))
+                        .into(),
+                ],
             )
             .min_label(PROJECT_LABEL_MIN_WIDTH)
             .label_gap(space::S)

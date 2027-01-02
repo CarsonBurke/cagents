@@ -284,11 +284,11 @@ impl Runtime {
         if let Some(error) = self.find_error() {
             return Some((
                 error.to_owned(),
-                Some(("Try again", Action::FindRetry(target))),
+                Some((CommonAction::TryAgain.label(), Action::FindRetry(target))),
             ));
         }
         let whole = &self.find_navigation.whole;
-        let again = Some(("Try again", Action::FindTryAgain(target)));
+        let again = Some((CommonAction::TryAgain.label(), Action::FindTryAgain(target)));
         if whole.unreached() {
             return Some((
                 "This match couldn't be brought into view.".to_owned(),

@@ -376,7 +376,7 @@ class Ending(unittest.TestCase):
         self.assertEqual(self.after_a_switch(follows=3.5, titles=lambda at: ["a chat"] * (not 2.5 < at < 3.5)), [])
 
     def test_the_chat_in_a_window_is_connected_again_in_the_end(self):
-        gave_up, tries = ["Could not reconnect this chat. Retry to"], ["Reconnecting", "Completed prompt t1"]
+        gave_up, tries = ["Could not reconnect this chat. Try again to"], ["Reconnecting", "Completed prompt t1"]
         self.assertEqual(self.after_a_switch(follows=7.0, says=lambda at: gave_up if at > 9.0 else []),
                          [("chat_not_reconnected", 1), ("chat_not_reconnected", None)])
         for wrong in (tries, ["Message"], []):
@@ -1145,8 +1145,8 @@ class Installed(unittest.TestCase):
                                            (6.0, ["b"])]), 5.0)
 
     def test_what_is_wrong_with_a_chat_is_read_from_the_picture(self):
-        seen = {"t3": "chat-1", "t12": "Could not reconnect this chat. Retry to", "t13": "Retry"}
-        self.assertEqual(proof.chat_trouble(seen, over=False), "says 'Could not reconnect this chat. Retry to'")
+        seen = {"t3": "chat-1", "t12": "Could not reconnect this chat. Try again to", "t13": "Try again"}
+        self.assertEqual(proof.chat_trouble(seen, over=False), "says 'Could not reconnect this chat. Try again to'")
         self.assertEqual(proof.chat_trouble({"t1": "Disconnected"}, over=False), "says 'Disconnected'")
         self.assertIsNone(proof.chat_trouble({"t1": "Reconnecting"}, over=False))
         self.assertIsNone(proof.chat_trouble({"t1": "Reopen chat"}, over=False))

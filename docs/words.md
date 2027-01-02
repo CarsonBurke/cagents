@@ -42,6 +42,7 @@ What several places offer has one name and one picture, both kept in
 | **Copy branch** | Copying a branch's name | Copy branch name |
 | **Open in default app** | Opening a file in whatever this computer opens it with. A file that another computer holds says **Open in this computer's app**. | Open in another app, Open externally |
 | **Delete draft comment** | A comment that wasn't sent | Remove |
+| **Try again** | Doing what failed once more. Where several things can be, **Retry** and what it repeats: **Retry save**. | Retry by itself |
 
 **Show files** is another action: it lists a folder's files in cagents.
 

@@ -508,7 +508,7 @@ pub(super) fn ensure_prior_boot_account_for_start(
     Err(SetupError::Invalid(PRIOR_BOOT_ACCOUNT_CHANGED.to_owned()))
 }
 
-const SURVIVOR: &str = "A process from this conversation's earlier session is still running, so nothing was started in its place. Retry once it has exited";
+const SURVIVOR: &str = "A process from this conversation's earlier session is still running, so nothing was started in its place. Try again once it has exited";
 
 /// An actor that ended without retirement grants disk resume only when no
 /// writer of it can survive: its exact helper and provider are gone in this
@@ -883,7 +883,7 @@ pub(super) enum Unstarted {
     Unrecorded,
 }
 
-const STARTED_HERE: &str = "This pane's earlier process may still be running, so nothing was started in its place. Retry once it has exited";
+const STARTED_HERE: &str = "This pane's earlier process may still be running, so nothing was started in its place. Try again once it has exited";
 
 const OPEN_ELSEWHERE: &str = "Another pane may still be writing to this conversation, so nothing was started. Close that pane, then resume this conversation again";
 

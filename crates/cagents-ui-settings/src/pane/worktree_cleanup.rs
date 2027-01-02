@@ -3,6 +3,7 @@
 //! on demand.
 
 use super::*;
+use cagents_ui_kit::ui_controls::CommonAction;
 
 /// Human-readable wait presets in hours (within `3..=720`).
 const WAIT_PRESETS: &[(u16, &str)] = &[
@@ -511,7 +512,7 @@ fn device_settings<'a>(
     }
     if again {
         lines.push(
-            ui_controls::button::secondary("Try again")
+            ui_controls::button::secondary(CommonAction::TryAgain.label())
                 .on_press(Action::ReadDeviceWorktreeCleanup)
                 .into(),
         );

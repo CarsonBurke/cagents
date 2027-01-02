@@ -16528,7 +16528,7 @@ async fn resource_updates_preserve_cap_refusal_and_retry_after_edit_and_holder_c
     // Even telemetry routed through the now-closed last holder must keep
     // the refused editor's ordinary inspector action available.
     app.apply_lsp_event(LspEvent::Resources { doc: holder.doc });
-    let restart = restart_action(&app).expect("retained refusal offers ordinary Retry");
+    let restart = restart_action(&app).expect("retained refusal offers ordinary Try again");
     drop(app.update(Message::ContextInspector(restart)));
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {

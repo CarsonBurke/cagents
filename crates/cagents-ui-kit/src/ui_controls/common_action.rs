@@ -21,6 +21,9 @@ pub enum CommonAction {
     OpenInThisComputersApp,
     /// Deletes a comment that wasn't sent.
     DeleteDraftComment,
+    /// Does what failed once more. With more than one thing to do again beside
+    /// it, it is Retry and what it repeats: Retry save.
+    TryAgain,
 }
 
 impl CommonAction {
@@ -31,6 +34,7 @@ impl CommonAction {
             Self::OpenInDefaultApp => "Open in default app",
             Self::OpenInThisComputersApp => "Open in this computer's app",
             Self::DeleteDraftComment => "Delete draft comment",
+            Self::TryAgain => "Try again",
         }
     }
 
@@ -40,6 +44,7 @@ impl CommonAction {
             Self::CopyBranch => Icon::Branch,
             Self::OpenInDefaultApp | Self::OpenInThisComputersApp => Icon::PopOut,
             Self::DeleteDraftComment => Icon::Delete,
+            Self::TryAgain => Icon::Refresh,
         }
     }
 

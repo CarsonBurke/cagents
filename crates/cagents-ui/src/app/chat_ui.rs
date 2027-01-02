@@ -5437,7 +5437,7 @@ pub(super) struct Runtime {
     /// kept as `capacity_refusal` is.
     identity_refusal: Option<String>,
     /// A first message came back because the shared workspace refused to
-    /// load this channel or project; Retry loads it and sends again.
+    /// load this channel or project; Try again loads it and sends again.
     view_refused: Option<crate::workspace_model::views::Scope>,
     /// A Close the daemon refused, shown on the pane until it closes.
     close_refusal: Option<close_refusal::CloseRefusal>,
@@ -5626,7 +5626,7 @@ pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
 /// Closing the window, or installing an update, would lose what a chat's
 /// device never received, where nothing carries it to the next process.
 const UNSENT_ATTACHMENT_BLOCKER: &str =
-    "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
+    "An attachment hasn't reached its chat's device. Try again or discard it in that chat first.";
 /// The same of a chat without a connection, whose pane offers neither.
 const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
 /// The same of an answer begun to a question that asks for a secret.

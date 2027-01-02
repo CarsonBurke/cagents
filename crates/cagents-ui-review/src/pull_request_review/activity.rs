@@ -11,7 +11,8 @@ use crate::{
     },
     github_markdown::{self, Article},
     ui_controls::{
-        ChecksSummary, MONOGRAM, ReferenceKind, ReferenceState, badge, list_row, monogram,
+        ChecksSummary, CommonAction, MONOGRAM, ReferenceKind, ReferenceState, badge, list_row,
+        monogram,
     },
     work::{CheckState, IssueState},
 };
@@ -936,7 +937,7 @@ impl State {
                 .icon(icon)
                 .detail(error.as_str())
                 .action(
-                    crate::ui_controls::button::secondary("Try again")
+                    crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                         .instead("Trying…", activity.loading)
                         .on_press_maybe(
                             (!activity.loading).then_some(super::Action::Activity(Action::Retry)),

@@ -895,12 +895,48 @@ fn kept_for_its_agent() -> KeptPane {
 /// this window, so they stay the same until it says so in another way.
 #[test]
 fn a_window_knows_a_devices_answer_about_its_running_agent() {
-    let sent = "This pane's agent may still be working, but its console couldn't reconnect, so the pane was kept. Use Retry on the pane to reconnect it.";
-    assert!(crate::close_proof::kept_for_held_agent(&KeptPane::from(
-        sent
-    )));
+    let kept = "This pane's agent may still be working, but its console couldn't reconnect, so the pane was kept.";
+    for then in [
+        "Use Retry on the pane to reconnect it.",
+        "Press Try again on the pane to reconnect it.",
+    ] {
+        let sent = KeptPane::from(format!("{kept} {then}"));
+        assert!(crate::close_proof::kept_for_held_agent(&sent));
+        assert_eq!(
+            sent.shown(),
+            format!("{kept} Press Try again on the pane to reconnect it.")
+        );
+    }
     let said = kept_for_its_agent().reason;
-    assert!(said.starts_with(sent.trim_end_matches('.')), "{said}");
+    assert!(
+        said.starts_with(&format!("{kept} Press Try again on the pane to")),
+        "{said}"
+    );
+}
+
+/// Windows that were released with these sentences compare them whole, so a
+/// daemon says them word for word; the person reads the button's name.
+#[test]
+fn a_window_of_another_version_knows_a_terminal_that_still_runs() {
+    for (sent, shown) in [
+        (
+            "The daemon still has this terminal, so the pane was kept. Use Retry or Reconnect on the pane to use it.",
+            "The daemon still has this terminal, so the pane was kept. Press Try again or Reconnect on the pane to use it.",
+        ),
+        (
+            "A running terminal continues this one, so the pane was kept. Use Retry or Reconnect on the pane if it offers them, or stop that terminal and close the pane again.",
+            "A running terminal continues this one, so the pane was kept. Press Try again or Reconnect on the pane if it offers them, or stop that terminal and close the pane again.",
+        ),
+    ] {
+        assert!(
+            [
+                crate::close_proof::STILL_HOSTED,
+                crate::close_proof::CONTINUED
+            ]
+            .contains(&sent)
+        );
+        assert_eq!(KeptPane::from(sent).shown(), shown);
+    }
 }
 
 /// #8982: Close asks before it ends an agent that runs on without its

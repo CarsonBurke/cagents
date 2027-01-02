@@ -499,7 +499,7 @@ fn a_run_that_could_not_be_read_is_tried_again_by_its_own_button() {
 
     let names = |state: &State| {
         let mut names = buttons(state, 900.0);
-        names.retain(|(name, _)| name == "Try again" || name == "Retry");
+        names.retain(|(name, _)| name == "Try again");
         names
     };
     let once = [("Try again".to_owned(), true)];
@@ -581,7 +581,7 @@ fn a_run_that_could_not_be_read_is_tried_again_by_its_own_button() {
     fail_read(&mut state, "offline");
     state.update(Action::AllHistory);
     fail_read(&mut state, "offline");
-    assert_eq!(names(&state), [("Retry".to_owned(), true)]);
+    assert_eq!(names(&state), [("Try again".to_owned(), true)]);
 }
 
 #[test]

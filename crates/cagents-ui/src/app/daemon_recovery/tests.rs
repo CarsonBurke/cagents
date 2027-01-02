@@ -846,7 +846,7 @@ fn retry_checks_holders_of_skipped_replacements() {
         if blocks_retry {
             let reason = result
                 .err()
-                .expect("Retry must preserve the skipped holder");
+                .expect("Try again must preserve the skipped holder");
             assert!(reason.contains("PID 4242"), "{reason}");
         } else {
             assert_eq!(result.unwrap().session.id, next);
@@ -1877,7 +1877,7 @@ fn every_path_that_would_rely_on_a_restoring_daemon_says_it_is_restoring() {
     assert_eq!(result.unwrap().session.id, saved.id);
     // The console of a held agent is listed once the press has the daemon
     // reconnect it. When that fails, the pane says what the daemon says.
-    let failure = "Use Retry on its pane to reconnect it: the console did not start";
+    let failure = "Press Try again on its pane to reconnect it: the console did not start";
     for reconnects in [true, false] {
         for retry in [true, false] {
             let directory = tempfile::tempdir().unwrap();

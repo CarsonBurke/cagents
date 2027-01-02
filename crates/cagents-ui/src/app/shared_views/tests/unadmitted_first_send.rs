@@ -516,7 +516,7 @@ fn a_refusal_settled_by_the_workspace_notice_takes_its_retry_off_the_pane() {
     );
     assert!(window.app.chat_error(window.card).is_some());
 
-    // The workspace notice's Retry loads every refused channel.
+    // The workspace notice's Try again loads every refused channel.
     window.app.retry_view_seeds();
     assert!(window.app.shared_views.seeding.contains(&scope));
     assert!(
@@ -795,7 +795,7 @@ fn a_channel_that_stays_blocked_says_why_and_keeps_take_back() {
     for width in [900.0, 360.0] {
         assert!(press(&mut window, "Copy queued message", width).is_some());
         assert!(press(&mut window, "Show", width).is_none());
-        assert!(press(&mut window, "Retry", width).is_none());
+        assert!(press(&mut window, "Try again", width).is_none());
         let pressed = press(&mut window, TAKE_BACK, width).expect("the message can be taken back");
         assert!(pressed.iter().any(|message| matches!(
             message,
@@ -1056,7 +1056,7 @@ fn a_line_held_by_a_refused_channel_retries_it() {
         &mut window,
         "This channel shares a pane with “view”, which couldn't load.",
     );
-    let pressed = press(&mut window, "Retry", 900.0).expect("the line retries the channel");
+    let pressed = press(&mut window, "Try again", 900.0).expect("the line retries the channel");
     assert!(
         pressed
             .iter()
@@ -1070,7 +1070,7 @@ fn a_line_held_by_a_refused_channel_retries_it() {
         &mut window,
         "This channel shares a pane with “view”, which is still loading.",
     );
-    assert!(press(&mut window, "Retry", 900.0).is_none());
+    assert!(press(&mut window, "Try again", 900.0).is_none());
 }
 
 #[test]
