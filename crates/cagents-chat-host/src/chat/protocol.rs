@@ -1977,6 +1977,13 @@ pub fn create_claude_history_pages(
     claude::create_history_pages(launch, ending).map_err(|error| error.to_string())
 }
 
+/// A reader of the pages of a conversation in Oh My Pi's session file.
+pub fn create_omp_history_pages(
+    launch: &Launch,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    omp::saved_history::create_history_pages(launch).map_err(|error| error.to_string())
+}
+
 /// How much of the end of a Claude transcript of `length` bytes to try before
 /// reading all of it, the least first. One that is most of the file saves too
 /// little to be tried.

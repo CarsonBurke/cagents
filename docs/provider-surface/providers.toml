@@ -56,10 +56,6 @@ acp = ["omp", "acp"]
 checked = "18.2.9"
 
 [[omp.gaps]]
-what = "Reading a chat back, though its session file is plain JSON lines"
-where = "crates/cagents-host/src/host/agent_execution/transcript.rs"
-
-[[omp.gaps]]
 what = "Stopping one subagent over RPC"
 where = "crates/cagents-chat-host/src/chat/protocol/omp/adapter.rs, StopSubagent"
 

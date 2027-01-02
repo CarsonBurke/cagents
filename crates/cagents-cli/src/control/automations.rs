@@ -1111,7 +1111,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
         .map_or(detail.definition.agent.provider, |agent| {
             agent.spec.provider
         });
-    let readable_chat = provider != cagents::agent::Provider::Omp
+    let readable_chat = provider.conversation_can_be_read()
         && detail
             .agent
             .as_ref()
@@ -3394,22 +3394,22 @@ mod tests {
         );
         assert!(!unstarted.contains("transcript"), "{unstarted}");
 
-        let mut omp_detail = test_detail(
+        let mut unreadable = test_detail(
             Firing {
                 state: FiringState::Failed,
                 ..base
             },
             None,
         );
-        omp_detail.definition.agent.provider = cagents::agent::Provider::Omp;
-        let omp = detail_human(&omp_detail, 600_000);
+        unreadable.definition.agent.provider = cagents::agent::Provider::Vibe;
+        let unreadable = detail_human(&unreadable, 600_000);
         assert!(
-            omp.ends_with(&format!(
+            unreadable.ends_with(&format!(
                 "\nhint: `cagents agent status {agent_id}` shows its latest status"
             )),
-            "{omp}"
+            "{unreadable}"
         );
-        assert!(!omp.contains("transcript"), "{omp}");
+        assert!(!unreadable.contains("transcript"), "{unreadable}");
     }
 
     /// `automation show` is read before `enable --confirm`.
