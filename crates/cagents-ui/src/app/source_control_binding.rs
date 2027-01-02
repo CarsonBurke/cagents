@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::model::ChannelId;
-use crate::repository::SavedDiscard;
+use crate::repository::{SavedDiscard, ValidatedBranchName};
 use cagents_ui_transcript::chat_ui::text_copy::Intent;
 use cosmic::app::Task;
 
@@ -1907,6 +1907,33 @@ fn read_stashes(key: ActiveWorktreeKey) -> Task<Message> {
         .inspect_err(|error| tracing::debug!(%error, "could not list the stash"))
         .ok();
         Message::Sidebar(SidebarAction::StashesRead { key, stashes })
+    })
+}
+
+/// Reads where the configuration has `branch` pushed, for the form that
+/// publishes it.
+pub(super) fn read_push_remote(
+    key: ActiveWorktreeKey,
+    branch: ValidatedBranchName,
+) -> Task<Message> {
+    cosmic::task::future(async move {
+        let remote = ask_repository(
+            RepositoryRequest::PushRemote {
+                worktree: key.canonical_path.clone(),
+                branch: branch.clone(),
+            },
+            CancellationToken::default(),
+        )
+        .await
+        .and_then(RepositoryReply::into_push_remote)
+        .inspect_err(|error| tracing::debug!(%error, "could not read where a branch is pushed"))
+        .ok()
+        .flatten();
+        Message::Sidebar(SidebarAction::PushRemoteRead {
+            key,
+            branch,
+            remote,
+        })
     })
 }
 

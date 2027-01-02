@@ -108,6 +108,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::CopyGitOutput { key }
         | A::CopyCommand { key, .. }
         | A::OpenPublish { key, .. }
+        | A::PushRemoteRead { key, .. }
         | A::PublishRemoteChanged { key, .. }
         | A::PublishBranchChanged { key, .. }
         | A::LoadMoreHistory { key, .. } => Reach::Project(key.project_id),

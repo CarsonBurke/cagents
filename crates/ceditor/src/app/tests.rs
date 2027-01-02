@@ -988,6 +988,47 @@ fn a_command_on_several_files_reaches_git() {
     assert_eq!(staged(), "new.txt\ntracked.txt");
 }
 
+/// `gh pr checkout` has a fork's branch pushed to the fork's address, which
+/// is no remote. The form doesn't offer `origin` for it by itself.
+#[test]
+fn a_branch_from_a_fork_is_not_offered_to_origin() {
+    let directory = git_fixture();
+    let root = directory.path();
+    git(
+        root,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    git(root, &["checkout", "-b", "topic"]);
+    git(
+        root,
+        &[
+            "config",
+            "branch.topic.pushRemote",
+            "https://github.com/author/r.git",
+        ],
+    );
+    let mut app = editor();
+    let id = open_real_git(&mut app, root, None);
+    let key = app
+        .tab(id)
+        .unwrap()
+        .navigation
+        .active_worktree()
+        .unwrap()
+        .clone();
+    sidebar_action(
+        &mut app,
+        SidebarAction::OpenPublish {
+            key,
+            branch: cagents::repository::ValidatedBranchName::parse("topic").unwrap(),
+            remotes: vec!["origin".into()],
+        },
+    );
+    let draft = app.tab(id).unwrap().navigation.publish_draft().unwrap();
+    assert_eq!(draft.remote, "");
+    assert!(draft.push_action().is_none());
+}
+
 #[test]
 fn git_actions_commit_publish_and_push_through_the_sidebar() {
     let directory = git_fixture();

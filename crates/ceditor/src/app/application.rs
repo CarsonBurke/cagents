@@ -1555,6 +1555,7 @@ impl Application for Editor {
                         | SidebarAction::TogglePullChoice { key }
                         | SidebarAction::Pull { key, .. }
                         | SidebarAction::OpenPublish { key, .. }
+                        | SidebarAction::PushRemoteRead { key, .. }
                         | SidebarAction::PublishRemoteChanged { key, .. }
                         | SidebarAction::PublishBranchChanged { key, .. } => Some(key),
                         _ => None,
@@ -1805,6 +1806,25 @@ impl Application for Editor {
                                 &CancellationToken::default(),
                             )
                         }),
+                        SidebarAction::OpenPublish { key, branch, .. } => {
+                            cosmic::task::future(async move {
+                                let worktree = key.canonical_path.clone();
+                                let pushed = branch.clone();
+                                let remote = tokio::task::spawn_blocking(move || {
+                                    RepositoryService::system("git").push_remote(
+                                        &worktree,
+                                        &pushed,
+                                        &CancellationToken::default(),
+                                    )
+                                })
+                                .await;
+                                Message::Sidebar(SidebarAction::PushRemoteRead {
+                                    key,
+                                    branch,
+                                    remote: remote.ok().and_then(Result::ok).flatten(),
+                                })
+                            })
+                        }
                         SidebarAction::Push { branch, target, .. } => {
                             let Some(worktree) = self.begin_mutation(id, MutationKind::Push) else {
                                 return Task::none();

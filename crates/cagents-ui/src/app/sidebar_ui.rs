@@ -996,6 +996,7 @@ impl Cagents {
             | SidebarAction::CommitEditorCursor { .. }
             | SidebarAction::AmendedMessageRead { .. }
             | SidebarAction::StashesRead { .. }
+            | SidebarAction::PushRemoteRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
             // `apply` already cleared the pending discard, and the
@@ -1413,11 +1414,12 @@ impl Cagents {
             }
             // The publish form opens in the changes list and takes focus, so
             // it is in view.
-            SidebarAction::OpenPublish { key, .. } => {
-                widget::text_input::focus(sidebar::publish_branch_focus_id_for(
+            SidebarAction::OpenPublish { key, branch, .. } => {
+                let focus = widget::text_input::focus(sidebar::publish_branch_focus_id_for(
                     self.inspector_panel_scope(),
                     &key,
-                ))
+                ));
+                Task::batch([focus, source_control_binding::read_push_remote(key, branch)])
             }
             SidebarAction::CancelPublish { key } => crate::ui_controls::return_focus(
                 sidebar::push_focus_id(self.inspector_panel_scope(), &key),

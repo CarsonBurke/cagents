@@ -6,13 +6,19 @@ pub struct PublishDraft {
     pub key: ActiveWorktreeKey,
     pub branch: ValidatedBranchName,
     /// The remote to publish to, chosen by [`Self::new`] wherever choosing one
-    /// is not a guess. Empty only for a repository with several remotes and no
-    /// `origin` among them.
+    /// is not a guess. Empty for a repository with several remotes and no
+    /// `origin` among them, and for a branch pushed to none of them.
     pub remote: String,
     /// Free text, defaulted to the local branch name. Git's own
     /// `check-ref-format` remains the authority; this surface only refuses to
     /// send a name it can already see is not a branch name.
     pub remote_branch: String,
+    remotes: Vec<String>,
+    /// Whether the person chose `remote`.
+    chosen: bool,
+    /// Whether the configuration has the branch pushed to an address that is
+    /// none of the remotes.
+    elsewhere: bool,
 }
 
 impl PublishDraft {
@@ -40,6 +46,32 @@ impl PublishDraft {
             key,
             branch,
             remote,
+            remotes: remotes.to_vec(),
+            chosen: false,
+            elsewhere: false,
+        }
+    }
+
+    /// Selects `remote`, as the person asks.
+    pub(super) fn choose(&mut self, remote: &str) {
+        remote.clone_into(&mut self.remote);
+        self.chosen = true;
+    }
+
+    /// The configuration has the branch pushed to `configured`, which goes
+    /// before `origin` as it does for `git push`. It is the fork's address for
+    /// a pull request that `gh pr checkout` took from one: publishing that to
+    /// `origin` would leave the pull request as it was, and have the branch
+    /// follow the copy from then on, so nothing is selected.
+    pub(super) fn pushed_to(&mut self, configured: &str) {
+        if self.chosen {
+            return;
+        }
+        self.elsewhere = !self.remotes.iter().any(|remote| remote == configured);
+        if self.elsewhere {
+            self.remote.clear();
+        } else {
+            configured.clone_into(&mut self.remote);
         }
     }
 
@@ -70,7 +102,11 @@ impl PublishDraft {
             return Some("A Git command is already running.");
         }
         if self.remote.is_empty() {
-            return Some("Choose a remote to publish to.");
+            return Some(if self.elsewhere {
+                "This branch is pushed to a repository that is none of these remotes, such as a pull request’s fork. To push it there, run git push in a terminal."
+            } else {
+                "Choose a remote to publish to."
+            });
         }
         if ValidatedBranchName::parse(self.remote_branch.trim()).is_err() {
             return Some("Enter a branch name Git will accept.");
