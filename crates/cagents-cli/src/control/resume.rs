@@ -107,7 +107,7 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
         drop(client);
         for result in &mut results {
             if let Outcome::Failed { session, reason } = result {
-                device_handles::elsewhere(reason, std::slice::from_ref(session));
+                device_handles::locate(reason, std::slice::from_ref(session));
             }
         }
     }
