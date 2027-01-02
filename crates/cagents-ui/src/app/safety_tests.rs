@@ -1528,6 +1528,7 @@ fn pending_spawn_close_does_not_remove_card_or_reject_future_completion() {
         boot_id: proof.boot_id,
         host_incarnation: proof.host_incarnation,
     };
+    drop(app.finish_terminal_start(card));
     let _ = app.update(Message::CloseCard(card));
     assert!(app.terminal_close_state.intent.is_some());
     assert_eq!(app.terminal_close_state.attempts.len(), 1);

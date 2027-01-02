@@ -1887,6 +1887,54 @@ fn a_hidden_pane_closed_as_asked_goes_beside_another_dialog() {
     }
 }
 
+/// A hidden pane that began to start while the daemon was asked comes back to
+/// wait for that start, beside another dialog too. Kept until that dialog
+/// closes, the answer would close what the start left. Pressed again, Close
+/// waits still, rather than ask about the terminal from before the start.
+#[tokio::test]
+async fn a_hidden_pane_found_absent_while_it_starts_waits_for_the_start_at_once() {
+    let (mut app, card) = closing_unasked();
+    let _other = queued_terminal(&mut app, card);
+    drop(app.update(Message::FocusCard(card)));
+    drop(app.update(Message::CloseCard(card)));
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
+    assert!(app.workspace.is_hidden(card));
+    app.resume_ui.open = true;
+    app.begin_terminal_start(card);
+    drop(app.update(Message::TerminalCloseFinished {
+        card,
+        terminal: intent.terminal,
+        proof: intent.proof,
+        generation: intent.generation,
+        outcome: Box::new(CloseOutcome::NotHosted),
+    }));
+    assert!(app.terminal_close_state.held_answer.is_none());
+    assert!(app.terminal_close_state.intent.is_none());
+    assert!(app.close_held(card));
+    assert!(!app.workspace.is_hidden(card), "it is back while it starts");
+    assert!(app.terminal_close_dialog().is_none());
+
+    app.resume_ui.open = false;
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.close_held(card));
+    assert!(app.terminal_close_state.intent.is_none());
+
+    drop(app.finish_terminal_start(card));
+    assert!(!app.terminal_close_state.closed_cards.contains(&card));
+    assert_eq!(carry_held_presses(&mut app).await, 1);
+    assert!(
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|again| again.pending && again.generation != intent.generation),
+        "the daemon is asked again"
+    );
+}
+
 /// A pane closed beside an active process, once the person confirmed it,
 /// leaves while its own dialog shows the close under way. A close that
 /// then finds its terminal changed brings it back with the report in that

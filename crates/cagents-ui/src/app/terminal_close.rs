@@ -1243,7 +1243,10 @@ impl Cagents {
             return Task::none();
         }
         // Before its removal is captured, which takes what its start settles.
-        if self.terminal_start_unsettled(card) {
+        // Pressed again while it waits for a start, it still does.
+        if self.terminal_start_unsettled(card)
+            || (self.close_held(card) && self.terminal_start_in_flight(card))
+        {
             self.hold_close(card, CloseWait::Start, unasked);
             return Task::none();
         }
@@ -2247,11 +2250,12 @@ impl Cagents {
         if receipt_refused && !closes_anyway {
             self.shared_removal_refused(card);
         }
-        // A close that ends with nothing to say: every other outcome brings
-        // the pane back with a question or a report.
+        // A close that opens nothing: every other outcome brings the pane back
+        // with a question or a report. One that waits for a start under way
+        // has to begin to now, as this answer says nothing of what runs after.
         let settles_quietly = closes_anyway
             || match outcome {
-                CloseOutcome::NotHosted => identity_matches && still_saved && !starting,
+                CloseOutcome::NotHosted => identity_matches && (still_saved || starting),
                 CloseOutcome::Closed => identity_matches,
                 _ => false,
             };
