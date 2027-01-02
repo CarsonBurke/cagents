@@ -532,12 +532,14 @@ impl State {
     /// needs one Enter, not two. Until the reader looks into the list, Enter
     /// chooses only a name the word opens: a message ending in a bare "/" or
     /// "$", or in "see /docs", is sent as written rather than completed to
-    /// the first name or to one that merely contains the word.
+    /// the first name or to one that merely contains the word. So is one that
+    /// ends in "see @README.", whose dot can be the sentence's own.
     pub fn enter_chooses(&self, token: &Token, highlighted: &Candidate, skills: &[Skill]) -> bool {
         let query = token.query.to_lowercase();
         !token.spells(highlighted, skills)
             && (self.browsed
                 || (!query.is_empty()
+                    && !(token.tail.is_empty() && query.ends_with('.'))
                     && (highlighted
                         .names()
                         .any(|name| name.to_lowercase().starts_with(&query))
@@ -656,9 +658,14 @@ mod tests {
                 "{draft:?}"
             );
         }
-        // Enter sends a path typed in full, and completes one that isn't.
+        // Enter sends a path typed in full, and completes one that isn't. A
+        // dot last may end the sentence, which is sent as it is.
         let paths = paths.map(str::to_owned);
-        for (draft, chooses) in [("see @src/main.rs|", false), ("see @src/main.r|", true)] {
+        for (draft, chooses) in [
+            ("see @src/main.rs|", false),
+            ("see @src/main.r|", true),
+            ("see @Cargo.|", false),
+        ] {
             let (draft, at) = marked(draft);
             let token = token_in(&draft, at, &['/', '@']).expect("a file");
             let rows = files(&paths, &token.query);
