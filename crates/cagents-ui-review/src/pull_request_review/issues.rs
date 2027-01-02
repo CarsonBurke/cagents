@@ -4,7 +4,7 @@
 use super::{
     activity::{
         Row, conversation_row, counted, label_views, listed, names, quiet_caption, read_texts,
-        rows, someone, tinted, unique_timeline_key,
+        rows, someone, tinted,
     },
     discussion_ui::{SEND_KEYS, is_blank, sends},
     *,
@@ -1447,44 +1447,23 @@ impl State {
                 .push(body)
                 .spacing(space::L);
             if detail.earlier || !open.rows.is_empty() {
-                enum IssueEntry {
-                    Earlier,
-                    Row(usize),
-                }
-                let mut entries = Vec::with_capacity(usize::from(detail.earlier) + open.rows.len());
-                let mut keys = Vec::with_capacity(entries.capacity());
-                let mut used = std::collections::HashSet::with_capacity(entries.capacity());
-                if detail.earlier {
-                    entries.push(IssueEntry::Earlier);
-                    keys.push(unique_timeline_key(&mut used, (0u8,), 0));
-                }
-                for (index, row) in open.rows.iter().enumerate() {
-                    entries.push(IssueEntry::Row(index));
-                    keys.push(match row {
-                        Row::Said { id, .. } if !id.is_empty() => {
-                            unique_timeline_key(&mut used, (1u8, id.as_str()), index)
-                        }
-                        _ => unique_timeline_key(&mut used, (2u8, index), index),
-                    });
-                }
                 let calendar = crate::ui_controls::Calendar::now();
-                let said = crate::ui_controls::culled_column(keys, move |at| match entries[at] {
-                    IssueEntry::Earlier => {
+                let mut said = widget::column::with_capacity(1 + open.rows.len()).spacing(space::M);
+                if detail.earlier {
+                    said = said.push(
                         crate::ui_controls::button::quiet("Earlier activity on GitHub")
-                            .on_press(super::Action::Issues(Action::OnGitHub))
-                            .into()
-                    }
-                    IssueEntry::Row(row) => conversation_row(
-                        &open.rows[row],
+                            .on_press(super::Action::Issues(Action::OnGitHub)),
+                    );
+                }
+                for row in &open.rows {
+                    said = said.push(conversation_row(
+                        row,
                         &open.texts,
                         width,
                         &calendar,
                         text_action,
-                    ),
-                })
-                .spacing(space::M)
-                .estimate(96.0)
-                .section(0.0);
+                    ));
+                }
                 page = page.push(design::horizontal_rule()).push(said);
             }
             page.into()
@@ -1968,6 +1947,21 @@ mod tests {
         act(&mut state, Action::AskAgent);
         assert!(state.take_effects().is_empty());
         assert!(api.comments.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_long_issue_holds_its_place_as_it_is_scrolled() {
+        let (mut state, api) = pane("long");
+        *api.issues.lock().unwrap() = vec![IssueDetail {
+            entries: super::super::tests::uneven_comments(),
+            ..detail(9)
+        }];
+        act(&mut state, Action::Open(9));
+        let scroll = state.issues.open.as_ref().unwrap().scroll.clone();
+        super::super::tests::assert_comments_hold_their_place(
+            |width| state.issue_page(width, false).unwrap(),
+            &scroll,
+        );
     }
 
     #[test]
