@@ -118,6 +118,32 @@ impl PullRequestDialog {
         }
     }
 
+    /// What to suggest for the head, of the branches `names`. The checkout's
+    /// own is named as it is pushed, such as `owner:branch` from a fork: by
+    /// its plain name it would be the base repository's, and none of its
+    /// commits would be sent first.
+    pub(super) fn heads(&self, names: Vec<String>) -> Vec<String> {
+        let pushed = match self.reading.as_ref().map(|state| &state.read) {
+            Some(BranchRead::Read(read)) if read.head != self.branch => &read.head,
+            _ => return names,
+        };
+        let typed = self.head.trim();
+        // A name typed in full isn't among `names`.
+        let typed_own = (typed == self.branch).then(|| self.branch.clone());
+        let mut heads = Vec::with_capacity(names.len() + 1);
+        for name in typed_own.into_iter().chain(names) {
+            let head = if name == self.branch {
+                pushed.clone()
+            } else {
+                name
+            };
+            if head != typed && !heads.contains(&head) {
+                heads.push(head);
+            }
+        }
+        heads
+    }
+
     /// Whether Create waits for the read, or has nothing to propose.
     pub(super) fn held(&self) -> bool {
         if self.is_reading() {

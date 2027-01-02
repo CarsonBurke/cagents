@@ -201,6 +201,67 @@ fn a_head_the_person_typed_is_used_as_written() {
     assert_eq!(dialog.branch_line(), None);
 }
 
+/// The branches suggested under the field being typed in.
+fn suggested(app: &Cagents) -> Vec<String> {
+    let mut dialog = app.dialog().unwrap();
+    crate::app::tests::accessible_nodes(
+        &mut dialog,
+        &crate::app::tests::headless_renderer(),
+        iced::Size::new(600.0, 1200.0),
+    )
+    .iter()
+    .map(|node| node.node())
+    .filter(|node| node.role() == iced_accessibility::accesskit::Role::Button)
+    .filter_map(|node| node.label())
+    .filter(|label| label.contains("topic"))
+    .map(str::to_owned)
+    .collect()
+}
+
+/// A checkout of a fork is pushed there, so its branch is `me:topic` to the
+/// repository the pull request is for. `topic` would be that repository's own.
+#[test]
+fn a_forks_branch_is_suggested_with_its_owner() {
+    use crate::repository::test_fixture::git::git;
+    let root = tempfile::tempdir().unwrap();
+    git(root.path(), &["init", "-q", "-b", "main"]);
+    git(
+        root.path(),
+        &["commit", "-q", "--allow-empty", "-m", "Start"],
+    );
+    git(root.path(), &["branch", "topic"]);
+    git(root.path(), &["branch", "topic-two"]);
+    let refs = RepositoryService::system("git")
+        .worktree_refs(root.path(), &CancellationToken::new())
+        .unwrap();
+
+    let (mut app, _) = opened();
+    drop(app.update(Message::PullRequestBranchRefsLoaded {
+        generation: app.dialogs.pull_request_generation,
+        refs: Some(Box::new(refs)),
+    }));
+    let fork = PullRequestBranch {
+        head: "me:topic".into(),
+        ..found(Sends::More(push()), None)
+    };
+    answer(&mut app, Ok(fork));
+    assert_eq!(open(&app).head, "me:topic");
+
+    for typed in ["top", "topic"] {
+        drop(app.update(Message::PullRequestHeadChanged(typed.into())));
+        assert_eq!(suggested(&app), ["me:topic", "topic-two"], "{typed}");
+    }
+    drop(app.update(Message::PickPullRequestBranch(
+        PullRequestBranchField::Head,
+        "me:topic".into(),
+    )));
+    assert_eq!(open(&app).create_label(), "Push and create");
+
+    // A base is a branch of the repository the pull request is for.
+    drop(app.update(Message::PullRequestBaseChanged("top".into())));
+    assert_eq!(suggested(&app), ["topic", "topic-two"]);
+}
+
 #[test]
 fn a_read_fills_only_what_the_person_has_not_written() {
     use iced::widget::text_editor::{Action, Edit};
