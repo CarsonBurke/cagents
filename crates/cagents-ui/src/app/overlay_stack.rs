@@ -13,6 +13,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Dialogs {
     pub(super) worktree: Option<WorktreeDialog>,
+    /// The setup commands a made worktree held back, being read over.
+    pub(super) worktree_setup: Option<worktree_setup_review::Review>,
     /// Routine questions whose open dialog has "Don't ask again" ticked. The
     /// tick is kept in settings only once the action goes ahead.
     pub(super) dont_ask_again: BTreeSet<settings::Confirmation>,
@@ -153,6 +155,7 @@ pub(super) enum ModalLayer {
     SidebarSelection,
     CandidatesSelection,
     MergePullRequest,
+    WorktreeSetup,
     Project,
     Channel,
     Worktree,
@@ -182,6 +185,7 @@ impl ModalLayer {
         Self::SidebarSelection,
         Self::CandidatesSelection,
         Self::MergePullRequest,
+        Self::WorktreeSetup,
         Self::Project,
         Self::Channel,
         Self::Worktree,
@@ -208,6 +212,7 @@ impl ModalLayer {
             | Self::SidebarSelection
             | Self::CandidatesSelection
             | Self::MergePullRequest
+            | Self::WorktreeSetup
             | Self::Project
             | Self::Channel => ModalKind::Blocking,
             #[cfg(target_os = "linux")]
@@ -245,6 +250,7 @@ impl Cagents {
             ModalLayer::SidebarSelection => self.sidebar_selection_ui.dialog.is_some(),
             ModalLayer::CandidatesSelection => self.candidates_selection_ui.dialog.is_some(),
             ModalLayer::MergePullRequest => self.merge_pull_request.is_open(),
+            ModalLayer::WorktreeSetup => self.dialogs.worktree_setup.is_some(),
             ModalLayer::Project => self.project_ui.modal_open(),
             ModalLayer::Channel => self.channel_ui.modal_open(),
             ModalLayer::Worktree => self.dialogs.worktree.is_some(),
@@ -424,6 +430,9 @@ impl Cagents {
             ModalLayer::MergePullRequest => {
                 self.update_merge_pull_request(merge_pull_request::Action::Dismiss)
             }
+            ModalLayer::WorktreeSetup => {
+                self.update_worktree_setup_review(worktree_setup_review::Action::Dismiss)
+            }
             ModalLayer::Project => self.handle_project_action(project_ui::Action::Dismiss),
             ModalLayer::Channel => self.handle_channel_ui(channel_ui::Action::Dismiss),
             ModalLayer::Worktree => {
@@ -574,6 +583,7 @@ impl Cagents {
             ModalLayer::SidebarSelection => self.sidebar_selection_focus(),
             ModalLayer::CandidatesSelection => self.candidates_dismissal_focus(),
             ModalLayer::MergePullRequest => self.merge_pull_request_focus(),
+            ModalLayer::WorktreeSetup => self.worktree_setup_review_focus(),
             ModalLayer::Project => Some(self.project_dialog_focus()),
             ModalLayer::Channel => Some(self.channel_dialog_focus()),
             ModalLayer::Worktree => Some(worktree_dialog_focus_id()),
@@ -640,6 +650,10 @@ impl Cagents {
                     .dirty_repository_close
                     .as_ref()
                     .map(|close| close.card)
+            ),
+            ModalLayer::WorktreeSetup => format!(
+                "dialog.layer.{layer:?}.{:?}",
+                self.worktree_setup_review_asks()
             ),
             _ => format!("dialog.layer.{layer:?}"),
         })
@@ -734,6 +748,15 @@ impl Cagents {
                     surface,
                     Some(Message::MergePullRequest(
                         merge_pull_request::Action::Dismiss,
+                    )),
+                    1.0,
+                )
+            }),
+            ModalLayer::WorktreeSetup => self.worktree_setup_review_dialog().map(|surface| {
+                dialog_ui::overlay(
+                    surface,
+                    Some(Message::WorktreeSetupReview(
+                        worktree_setup_review::Action::Dismiss,
                     )),
                     1.0,
                 )

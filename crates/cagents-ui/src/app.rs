@@ -278,6 +278,7 @@ mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
 mod worktree_restore;
+mod worktree_setup_review;
 mod worktree_ui;
 pub use daemon_stop::run_daemon_stop_confirmation;
 pub use device_reconnect::{Request as DeviceReconnectRequest, run_device_reconnect};

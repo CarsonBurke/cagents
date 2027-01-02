@@ -638,11 +638,15 @@ pub(super) fn notice_open_pane_id(id: u64) -> String {
     format!("chrome.notices.open-pane.{id}")
 }
 
+pub(super) fn notice_setup_id(id: u64) -> String {
+    format!("chrome.notices.setup.{id}")
+}
+
 fn notice_copy_id(id: u64) -> String {
     format!("chrome.notices.copy.{id}")
 }
 
-fn directory_label(path: &Path) -> Cow<'_, str> {
+pub(super) fn directory_label(path: &Path) -> Cow<'_, str> {
     path.file_name()
         .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
 }

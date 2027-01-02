@@ -808,6 +808,7 @@ pub enum Message {
         fingerprint: String,
         result: Result<(), String>,
     },
+    WorktreeSetupReview(worktree_setup_review::Action),
     WorktreeSetupPrepared {
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
