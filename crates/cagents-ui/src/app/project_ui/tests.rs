@@ -8026,6 +8026,149 @@ fn deleting_a_worktree_retires_clean_diff_and_file_panes_but_keeps_unsaved_edito
     });
 }
 
+/// The daemon closes what ran in a deleted worktree, but leaves the panes in
+/// the shared views. Unless this window takes them out, every other window
+/// keeps them, and their channel never retires.
+#[test]
+fn deleting_a_worktree_takes_its_panes_out_of_the_other_windows() {
+    use super::super::{
+        terminal_launch::fresh_terminal_session,
+        terminal_release::ReleaseOutcome,
+        workspace_model_sync::{TestModelRequests, test_model_channel},
+    };
+    use crate::workspace_model::{
+        ModelChannel, ModelEdit, ModelProject, WorkspaceModel,
+        views::{Change, Pane, Scope, TerminalRemovalBasis, View},
+    };
+    fn removals(queued: &TestModelRequests) -> Vec<(Scope, CardId, Option<TerminalRemovalBasis>)> {
+        std::iter::from_fn(|| queued.try_recv().ok())
+            .filter_map(|edit| match edit {
+                ModelEdit::ChangeView {
+                    scope,
+                    change:
+                        Change::RemoveSource {
+                            before, terminal, ..
+                        },
+                    ..
+                } => Some((scope, before.id, terminal)),
+                _ => None,
+            })
+            .collect()
+    }
+    removal_callback_test(|| {
+        let (mut app, _root, target) = removal_lsp_app();
+        let (publish, queued) = test_model_channel();
+        app.workspace_model_tx = publish;
+        let file = removal_pane(&mut app, &target, false, "main.rs");
+        let shell = CardId::new();
+        let session = fresh_terminal_session(LaunchRecipe::shell(target.path.clone()).unwrap());
+        let terminal = session.id;
+        let channel = ChannelId::new();
+        {
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.cards.push(CardState {
+                id: shell,
+                generation: durable.generation,
+                title: "Shell".into(),
+                width_fraction: 0.7,
+                existence: Existence::Open,
+                kind: CardKind::Terminal(session),
+            });
+            durable.card_scopes.insert(shell, target.path.clone());
+            durable.channels.push(crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id: channel,
+                project_id: target.project,
+                title: "feature".into(),
+                ordinal: 1,
+                shared: true,
+                cards: vec![file, shell],
+                focused: Some(file),
+                checkout: Some(target.path.clone()),
+            });
+        }
+        let scope = Scope::Channel(channel);
+        let panes: Vec<_> = [file, shell]
+            .into_iter()
+            .map(|card| {
+                Pane::from_card(app.card_state(card).unwrap(), Some(target.path.clone())).unwrap()
+            })
+            .collect();
+        app.workspace_model = WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            projects: vec![ModelProject {
+                repository: target.repository.clone(),
+                name: "repo".into(),
+                kind: Default::default(),
+                ordinal: 1,
+            }],
+            channels: vec![ModelChannel {
+                id: channel,
+                repository: target.repository.clone(),
+                title: "feature".into(),
+                title_source: crate::model::ChannelTitleSource::Manual,
+                ordinal: 1,
+                checkout: Some(target.path.clone()),
+                internal: false,
+                agent_title: None,
+            }],
+            views: vec![View {
+                panes: panes.clone(),
+                ..View::empty(scope.clone())
+            }],
+            ..Default::default()
+        }
+        .into();
+        app.shared_views.initialize(scope.clone(), panes);
+
+        let capture = app.capture_worktree_removal(&target);
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Ok(Box::default()),
+        }));
+        for card in [file, shell] {
+            assert!(!app.card_state(card).unwrap().existence.is_open());
+        }
+        // The terminal's pane waits for the daemon's word that it is gone.
+        assert_eq!(removals(&queued), vec![(scope.clone(), file, None)]);
+        let receipt = app
+            .durable
+            .releasing_terminals
+            .iter()
+            .find(|release| release.card == shell)
+            .expect("its receipt is asked for")
+            .authority
+            .as_ref()
+            .unwrap()
+            .receipt(TerminalRemovalBasis::Absent {
+                owner: crate::model::HostSessionProof {
+                    host_session_id: "fixture-host".into(),
+                    boot_id: "fixture-boot".into(),
+                    host_incarnation: "fixture-incarnation".into(),
+                },
+                latest_worker: None,
+                history_epoch: 0,
+            });
+        drop(app.terminal_released(
+            shell,
+            terminal,
+            ReleaseOutcome::Released(Some(receipt.clone())),
+        ));
+        assert_eq!(removals(&queued), vec![(scope, shell, Some(receipt.basis))]);
+
+        // With both gone from its view, the channel goes too.
+        app.workspace_model.views[0].panes.clear();
+        app.retire_settled_empty_channels();
+        assert!(
+            std::iter::from_fn(|| queued.try_recv().ok()).any(|edit| matches!(
+                edit,
+                ModelEdit::RetireEmptyChannel { home, .. } if home.channel == channel
+            ))
+        );
+    });
+}
+
 #[test]
 fn deleting_a_worktree_retires_empty_and_unused_default_chat_worktree_channels() {
     use crate::workspace_model::{

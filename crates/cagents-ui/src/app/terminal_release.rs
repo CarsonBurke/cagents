@@ -198,6 +198,26 @@ impl Cagents {
         self.request_card_removal(card)
     }
 
+    /// Owes the daemon's receipt for the terminal of `card`, which it closed
+    /// with the worktree it ran in, when the captured removal of its shared
+    /// pane waits for one. This only proves the terminal gone.
+    pub(super) fn owe_closed_terminal_receipt(&mut self, card: CardId) {
+        if !self.shared_terminal_removal_needs_receipt(card) {
+            return;
+        }
+        let Some(CardKind::Terminal(session)) =
+            self.card_state(card).map(|state| state.kind.clone())
+        else {
+            return;
+        };
+        let proof = session.continuity.live_proof();
+        let mut release = self.owed_release(card, session, proof, false, Vec::new());
+        release.probe_only = release.proof.is_some();
+        self.hold_shared_removal_for_release(card);
+        self.terminal_recovery.releases.unasked.insert(card);
+        self.terminal_recovery.releases.staged.insert(card, release);
+    }
+
     /// Closes `card` here only: the registry keeps what it shows, and the
     /// daemon what it runs, for the windows that show it still.
     pub(super) fn close_pane_here(&mut self, card: CardId) -> Task<Message> {
