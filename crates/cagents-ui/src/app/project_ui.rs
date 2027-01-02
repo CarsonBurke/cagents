@@ -1063,15 +1063,6 @@ impl Cagents {
         })
     }
 
-    /// Why `worktree` stays when its candidate is dismissed, as its last
-    /// review says it.
-    pub(super) fn worktree_kept(&self, worktree: WorktreeId) -> Option<&str> {
-        match self.project_ui.deletion_checks.answer(worktree)? {
-            Answer::Kept(reason) => Some(reason),
-            _ => None,
-        }
-    }
-
     /// Asks the daemon afresh what deleting each worktree would lose. Each
     /// check ends when its handle is dropped, so the question it is for holds
     /// them.
@@ -3933,14 +3924,6 @@ impl Cagents {
         shown.chain(reviewed).collect()
     }
 
-    /// Whether a review of `worktrees` is still on its way.
-    pub(super) fn worktree_deletion_checking(
-        &self,
-        mut worktrees: impl Iterator<Item = WorktreeId>,
-    ) -> bool {
-        worktrees.any(|worktree| self.project_ui.deletion_checks.answer(worktree).is_none())
-    }
-
     /// The check the open question waits for, if Delete may be pressed before
     /// its answer. Not on a second look at a worktree that changed: that one is
     /// for reading.
@@ -4041,7 +4024,7 @@ impl Cagents {
     }
 
     /// What deleting `worktree` saves and loses, for its place in a group's
-    /// list. One that can't go with the group still says why it can't.
+    /// list.
     fn group_member_consequences(&self, worktree: WorktreeId) -> worktree_deletion::Consequences {
         let checks = &self.project_ui.deletion_checks;
         let mut said = checks
@@ -4057,13 +4040,12 @@ impl Cagents {
         said
     }
 
-    /// A worktree in a group's list: `name`, then why it can't go with the
-    /// others, or `detail`, and what deleting it saves, loses and closes.
+    /// A row in a group's list that goes: `name`, `detail`, and what deleting
+    /// its `worktree` saves, loses and closes.
     pub(super) fn group_member_view<'a>(
         &self,
         name: &'a str,
         detail: &'a str,
-        blocker: Option<String>,
         worktree: Option<(WorktreeId, &Path)>,
     ) -> Element<'a, Message> {
         let warning =
@@ -4071,14 +4053,8 @@ impl Cagents {
         let said = worktree
             .map(|(worktree, _)| self.group_member_consequences(worktree))
             .unwrap_or_default();
-        let closes = worktree
-            .filter(|_| blocker.is_none())
-            .and_then(|(worktree, path)| self.group_member_closes(worktree, path));
-        let mut rows = vec![super::notice_body(name)];
-        rows.push(match blocker {
-            Some(blocker) => warning(blocker),
-            None => super::notice_detail(detail),
-        });
+        let closes = worktree.and_then(|(worktree, path)| self.group_member_closes(worktree, path));
+        let mut rows = vec![super::notice_body(name), super::notice_detail(detail)];
         rows.extend(said.lost.into_iter().map(warning));
         rows.extend(closes.map(|closes| group_member_line(closes, cosmic::theme::Text::Default)));
         rows.extend(said.kept.into_iter().map(super::notice_detail));
