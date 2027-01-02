@@ -431,7 +431,6 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         | SettingsField::ShowWorktreeChangesIcons
         | SettingsField::ShowMentionedPullRequests
         | SettingsField::InspectorOpenByDefault
-        | SettingsField::InspectorToggleEveryPane
         | SettingsField::InspectorShowWork
         | SettingsField::RelaunchAgentsOnUpgrade
         | SettingsField::ResumeSessionsAfterReboot
@@ -673,7 +672,6 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::ShowMentionedPullRequests,
         SettingsField::PullRequestCopyFormat,
         SettingsField::InspectorOpenByDefault,
-        SettingsField::InspectorToggleEveryPane,
         SettingsField::InspectorShowWork,
         SettingsField::InspectorWidth,
         SettingsField::RelaunchAgentsOnUpgrade,

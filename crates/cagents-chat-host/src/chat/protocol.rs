@@ -1343,6 +1343,10 @@ pub trait Adapter: Send {
     /// was named. That is no more than its starter had then. Said before the
     /// adapter is initialized.
     fn started_by_agent(&mut self, _mode: Option<&str>) {}
+    /// Somebody named the chat, or it is called after what started it, so the
+    /// provider need not be asked for a title. Said before the adapter is
+    /// initialized.
+    fn already_named(&mut self) {}
     /// Nobody chose the mode just [awaited](Self::await_permission_mode): only
     /// the provider's own record of the conversation names it. So nothing is
     /// refused for want of it, unless the thread allows more than it was opened

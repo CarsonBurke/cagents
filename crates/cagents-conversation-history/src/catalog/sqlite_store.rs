@@ -142,11 +142,23 @@ fn open_writable(path: &Path, busy_timeout: Duration) -> io::Result<Connection> 
     )
     .map_err(map_sql)?;
     conn.busy_timeout(busy_timeout).map_err(map_sql)?;
-    // Must be set before journal_mode = WAL initializes page 1 on a brand-new
-    // database, otherwise SQLite locks page 1 to auto_vacuum = NONE.
+    // Verify schema version before mutating pragmas or journal mode so a
+    // foreign, outdated, or damaged database is cleanly detected and recreated
+    // without a separate read-only open/close round trip.
     let page_count: i64 = conn
         .pragma_query_value(None, "page_count", |row| row.get(0))
         .map_err(map_sql)?;
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(map_sql)?;
+    if page_count > 0 && version != SQLITE_FORMAT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unsupported catalog schema version {version}"),
+        ));
+    }
+    // Must be set before journal_mode = WAL initializes page 1 on a brand-new
+    // database, otherwise SQLite locks page 1 to auto_vacuum = NONE.
     if page_count == 0 {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .map_err(map_sql)?;
@@ -332,6 +344,13 @@ fn trim_limits(
             params![max_entries as i64],
         )
         .map_err(map_sql)?;
+    }
+    // SQLite stores `path` and `scan` uncompressed inside database pages, so
+    // `SUM(LENGTH(path) + LENGTH(scan)) <= page_count * page_size`. When the
+    // whole database is already below `max_payload_bytes`, skip the full
+    // B-tree payload scan in O(1).
+    if db_logical_bytes(tx)? <= max_payload_bytes {
+        return Ok(());
     }
     let total_payload: i64 = tx
         .query_row(
@@ -529,6 +548,7 @@ pub(super) fn save_waiting(
     busy_timeout: Duration,
 ) -> io::Result<()> {
     let mut legacy_entries = Vec::new();
+    let mut existing_sqlite = false;
     match classify_file(path, STORE_LIMIT) {
         FileKind::Missing => {}
         FileKind::Unsafe => {
@@ -549,35 +569,24 @@ pub(super) fn save_waiting(
             remove_sqlite_sidecars(path);
         }
         FileKind::Sqlite => {
-            // Verify schema/integrity before mutating; if damaged or foreign
-            // version, recreate cleanly.
-            let ok = open_read_only(path, busy_timeout)
-                .and_then(|conn| {
-                    let version: i32 = conn
-                        .pragma_query_value(None, "user_version", |row| row.get(0))
-                        .map_err(map_sql)?;
-                    if version == SQLITE_FORMAT || version == 0 {
-                        Ok(())
-                    } else {
-                        Err(io::Error::new(io::ErrorKind::InvalidData, "foreign schema"))
-                    }
-                })
-                .is_ok();
-            if !ok {
-                let _ = std::fs::remove_file(path);
-                remove_sqlite_sidecars(path);
-            }
+            existing_sqlite = true;
         }
     }
 
-    let mut conn = open_writable(path, busy_timeout)?;
-    if init_schema(&conn).is_err() {
-        drop(conn);
-        let _ = std::fs::remove_file(path);
-        remove_sqlite_sidecars(path);
-        conn = open_writable(path, busy_timeout)?;
+    let mut conn = match open_writable(path, busy_timeout).and_then(|conn| {
         init_schema(&conn)?;
-    }
+        Ok(conn)
+    }) {
+        Ok(conn) => conn,
+        Err(_) if existing_sqlite => {
+            let _ = std::fs::remove_file(path);
+            remove_sqlite_sidecars(path);
+            let conn = open_writable(path, busy_timeout)?;
+            init_schema(&conn)?;
+            conn
+        }
+        Err(error) => return Err(error),
+    };
 
     let tx = conn.transaction().map_err(map_sql)?;
     {

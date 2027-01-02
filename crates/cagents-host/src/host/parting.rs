@@ -29,7 +29,7 @@ use crate::{
     model::{HostSessionProof, TerminalId},
     supervisor::{Expected, LetGo, Line, Note, Unwell},
     terminal::{TerminalHandle, stop_reading_output},
-    terminal_ipc::{PROTOCOL_VERSION, ServerEnvelope, ServerMessage, StartupState, named::Leaving},
+    terminal_ipc::{ServerMessage, StartupState, named::Leaving},
 };
 use std::{
     cell::RefCell,
@@ -148,19 +148,14 @@ pub(super) fn shut_out() -> ! {
 /// which earlier daemons also said with work still in hand.
 /// `by_name` is the protocol of a connection whose client knows that name.
 pub(super) fn last_word(proof: HostSessionProof, by_name: Option<u16>) -> Outbound {
+    let proof = Arc::new(proof);
     if let Some(protocol) = by_name {
-        match Leaving::envelope(protocol, proof.clone()) {
-            Ok(leaving) => return Outbound::named(leaving),
+        match Leaving::envelope(protocol, (*proof).clone()) {
+            Ok(leaving) => return Outbound::named(&proof, leaving),
             Err(error) => tracing::warn!(%error, "can't name the last word to a client"),
         }
     }
-    ServerEnvelope {
-        version: PROTOCOL_VERSION,
-        request_id: None,
-        proof,
-        message: ServerMessage::HostShuttingDown,
-    }
-    .into()
+    Outbound::broadcast(&proof, ServerMessage::HostShuttingDown)
 }
 
 /// The launch fence is this daemon's own.
@@ -708,7 +703,9 @@ mod tests {
             client::older_clients::OlderClient, control_gate::ControlGate, delivery::DeliveryQueue,
         },
         model::{BootId, HostIncarnation, HostSessionId},
-        terminal_ipc::{FrameCodec, MAX_FRAME_BYTES, named::Frame},
+        terminal_ipc::{
+            FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope, named::Frame,
+        },
     };
 
     fn queue() -> Arc<DeliveryQueue> {

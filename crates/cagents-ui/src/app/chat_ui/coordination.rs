@@ -2588,7 +2588,6 @@ impl Runtime {
                 Some(part) => self.step_copy(item, part),
                 None => self.message_copy(item),
             },
-            Alignment::Start,
             self.row_copy_state(item, part.as_ref()).is_telling(),
         ))
         .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).bottom(step::DETAIL_FOOT))
@@ -2600,13 +2599,12 @@ impl Runtime {
     /// copy did beside it.
     fn step_copy(&self, item: &chat::Item, part: &CopyPart) -> Element<'static, Message> {
         let state = self.row_copy_state(item, Some(part));
-        let mut controls = vec![small_icon(
+        let copy = small_icon(
             state.icon(),
             state.label("Copy this message"),
             Action::Copy(self.target, self.row_target(item), part.clone()),
-        )];
-        controls.extend(state.said());
-        widget::row::with_children(controls)
+        );
+        widget::row::with_children(state.said().into_iter().chain([copy]).collect::<Vec<_>>())
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)
             .into()

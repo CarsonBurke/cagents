@@ -460,10 +460,8 @@ pub(super) fn list(
                     }
                 }
             }
-            let names = live
-                .iter()
-                .map(|entry| Ok((entry.id, registry.saved_names(entry.id)?)))
-                .collect::<Result<HashMap<_, _>, String>>()?;
+            let ids: Vec<_> = live.iter().map(|entry| entry.id).collect();
+            let names = registry.saved_names_batch(&ids)?;
             let out_of_usage = continuation::out_of_usage(&registry, now)?;
             Ok((
                 model,

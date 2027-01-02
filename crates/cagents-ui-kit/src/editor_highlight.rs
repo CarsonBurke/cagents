@@ -65,16 +65,41 @@ pub(crate) enum Highlighter {
 }
 
 /// A span's highlight, resolved against the theme when it is drawn.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Highlight {
     Code(CodeHighlight),
     Markdown(MarkdownHighlight),
 }
 
+/// Concrete zero-allocation iterator over one highlighted line's spans,
+/// borrowing the highlighter's reusable scratch buffer instead of allocating a
+/// `Vec` and boxing a trait object on every line.
+pub(crate) struct LineHighlights<'a> {
+    inner: std::slice::Iter<'a, (Range<usize>, Highlight)>,
+}
+
+impl Iterator for LineHighlights<'_> {
+    type Item = (Range<usize>, Highlight);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next()
+            .map(|(range, highlight)| (range.clone(), *highlight))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl ExactSizeIterator for LineHighlights<'_> {}
+
 impl text_highlighter::Highlighter for Highlighter {
     type Settings = Settings;
     type Highlight = Highlight;
-    type Iterator<'a> = Box<dyn Iterator<Item = (Range<usize>, Highlight)> + 'a>;
+    type Iterator<'a> = LineHighlights<'a>;
 
     fn new(settings: &Settings) -> Self {
         if settings.markdown {
@@ -104,18 +129,12 @@ impl text_highlighter::Highlighter for Highlighter {
         } else {
             line
         };
-        match self {
-            Self::Code(code) => Box::new(
-                code.highlight_line(line)
-                    .into_iter()
-                    .map(|(range, highlight)| (range, Highlight::Code(highlight))),
-            ),
-            Self::Markdown(markdown) => Box::new(
-                markdown
-                    .highlight_line(line)
-                    .into_iter()
-                    .map(|(range, highlight)| (range, Highlight::Markdown(highlight))),
-            ),
+        let spans = match self {
+            Self::Code(code) => code.highlight_line(line),
+            Self::Markdown(markdown) => markdown.highlight_line(line),
+        };
+        LineHighlights {
+            inner: spans.iter(),
         }
     }
 
@@ -349,6 +368,7 @@ pub(crate) struct CodeHighlighter {
     palette: highlighting::Highlighter<'static>,
     font: Font,
     styles: HashMap<Vec<parsing::Scope>, highlighting::StyleModifier>,
+    scratch: Vec<(Range<usize>, Highlight)>,
 }
 
 impl CodeHighlighter {
@@ -358,22 +378,24 @@ impl CodeHighlighter {
             palette: highlighting::Highlighter::new(settings.code.palette()),
             font: settings.font,
             styles: HashMap::new(),
+            scratch: Vec::new(),
         }
     }
 
-    fn highlight_line(&mut self, line: &str) -> Vec<(Range<usize>, CodeHighlight)> {
+    fn highlight_line(&mut self, line: &str) -> &[(Range<usize>, Highlight)] {
         let Self {
             lines,
             palette,
             font,
             styles,
+            scratch,
         } = self;
-        let mut spans = Vec::new();
+        scratch.clear();
         lines.parse(line, |range, scopes| {
             let style = cached(styles, scopes, || palette.style_mod_for_stack(scopes));
-            spans.push((range, CodeHighlight { style, font: *font }));
+            scratch.push((range, Highlight::Code(CodeHighlight { style, font: *font })));
         });
-        spans
+        scratch.as_slice()
     }
 }
 
@@ -407,6 +429,8 @@ pub(crate) struct MarkdownHighlighter {
     /// Each scope stack's style. Stacks recur throughout a document, and
     /// classifying one builds its scopes' names.
     styles: HashMap<Vec<parsing::Scope>, Style>,
+    raw_scratch: Vec<(Range<usize>, Style)>,
+    scratch: Vec<(Range<usize>, Highlight)>,
 }
 
 impl MarkdownHighlighter {
@@ -416,29 +440,64 @@ impl MarkdownHighlighter {
             code: highlighting::Highlighter::new(settings.code.palette()),
             font: settings.font,
             styles: HashMap::new(),
+            raw_scratch: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 
-    fn highlight_line(&mut self, line: &str) -> Vec<(Range<usize>, MarkdownHighlight)> {
+    fn highlight_line(&mut self, line: &str) -> &[(Range<usize>, Highlight)] {
         let Self {
             lines,
             code,
             styles,
             font,
+            raw_scratch,
+            scratch,
         } = self;
-        let mut spans = Vec::new();
+        raw_scratch.clear();
+        scratch.clear();
         lines.parse(line, |range, scopes| {
-            spans.push((range, cached(styles, scopes, || classify(scopes, code))));
+            raw_scratch.push((range, cached(styles, scopes, || classify(scopes, code))));
         });
-        if let Some(task) = task_box(line) {
-            spans = mark_task_box(spans, task);
-        }
         let font = *font;
-        spans
-            .into_iter()
-            .filter(|(_, style)| *style != Style::TEXT)
-            .map(|(range, style)| (range, MarkdownHighlight { style, font }))
-            .collect()
+        if let Some(task) = task_box(line) {
+            for (range, style) in raw_scratch.drain(..) {
+                let inside = range.start.max(task.start)..range.end.min(task.end);
+                if style.tone != Tone::Text || inside.is_empty() {
+                    if style != Style::TEXT {
+                        scratch.push((
+                            range,
+                            Highlight::Markdown(MarkdownHighlight { style, font }),
+                        ));
+                    }
+                    continue;
+                }
+                let marker = Style {
+                    tone: Tone::Marker,
+                    ..style
+                };
+                for (part, style) in [
+                    (range.start..inside.start, style),
+                    (inside.clone(), marker),
+                    (inside.end..range.end, style),
+                ] {
+                    if !part.is_empty() && style != Style::TEXT {
+                        scratch
+                            .push((part, Highlight::Markdown(MarkdownHighlight { style, font })));
+                    }
+                }
+            }
+        } else {
+            for (range, style) in raw_scratch.drain(..) {
+                if style != Style::TEXT {
+                    scratch.push((
+                        range,
+                        Highlight::Markdown(MarkdownHighlight { style, font }),
+                    ));
+                }
+            }
+        }
+        scratch.as_slice()
     }
 }
 
@@ -468,37 +527,6 @@ fn task_box(line: &str) -> Option<Range<usize>> {
     let mark = words.get(..3)?;
     (matches!(mark, "[ ]" | "[x]" | "[X]") && words[3..].starts_with([' ', '\t']))
         .then_some(at..at + 3)
-}
-
-/// `spans` with the plain words inside `task` drawn as a marker. Only words
-/// the grammar left plain are taken, so a line that merely looks like a task
-/// inside a code block keeps its code style.
-fn mark_task_box(
-    spans: Vec<(Range<usize>, Style)>,
-    task: Range<usize>,
-) -> Vec<(Range<usize>, Style)> {
-    let mut marked = Vec::with_capacity(spans.len() + 2);
-    for (range, style) in spans {
-        let inside = range.start.max(task.start)..range.end.min(task.end);
-        if style.tone != Tone::Text || inside.is_empty() {
-            marked.push((range, style));
-            continue;
-        }
-        let marker = Style {
-            tone: Tone::Marker,
-            ..style
-        };
-        for (part, style) in [
-            (range.start..inside.start, style),
-            (inside.clone(), marker),
-            (inside.end..range.end, style),
-        ] {
-            if !part.is_empty() {
-                marked.push((part, style));
-            }
-        }
-    }
-    marked
 }
 
 /// The style of a span whose scopes, outermost first, are `scopes`.
@@ -1120,5 +1148,49 @@ cargo clean && cargo build --locked
             })
             .collect();
         assert_eq!(again, fresh);
+    }
+
+    #[test]
+    fn highlight_line_reuses_scratch_buffer_across_lines() {
+        let mut code = Highlighter::new(&settings(false, "rs"));
+        for _ in 0..4 {
+            let count = code
+                .highlight_line("pub fn f(x: usize) -> usize { x + 1 }")
+                .len();
+            assert_ne!(count, 0);
+        }
+        let capacity = match &code {
+            Highlighter::Code(inner) => inner.scratch.capacity(),
+            Highlighter::Markdown(_) => unreachable!(),
+        };
+        let ptr = match &code {
+            Highlighter::Code(inner) => inner.scratch.as_ptr(),
+            Highlighter::Markdown(_) => unreachable!(),
+        };
+        let _ = code.highlight_line("let y = 2;");
+        match &code {
+            Highlighter::Code(inner) => {
+                assert_eq!(inner.scratch.capacity(), capacity);
+                assert_eq!(inner.scratch.as_ptr(), ptr);
+            }
+            Highlighter::Markdown(_) => unreachable!(),
+        }
+
+        let mut markdown = Highlighter::new(&settings(true, "md"));
+        for line in ["- [x] done", "**bold** and `code`", "- [ ] next"] {
+            assert_ne!(markdown.highlight_line(line).len(), 0);
+        }
+        let (md_ptr, md_cap) = match &markdown {
+            Highlighter::Markdown(inner) => (inner.scratch.as_ptr(), inner.scratch.capacity()),
+            Highlighter::Code(_) => unreachable!(),
+        };
+        let _ = markdown.highlight_line("- [ ] steady");
+        match &markdown {
+            Highlighter::Markdown(inner) => {
+                assert_eq!(inner.scratch.as_ptr(), md_ptr);
+                assert_eq!(inner.scratch.capacity(), md_cap);
+            }
+            Highlighter::Code(_) => unreachable!(),
+        }
     }
 }

@@ -293,19 +293,66 @@ pub struct CustomTarget<'a> {
     pub exit: Box<dyn Fn(usize, Rectangle, &mut dyn Operation) + 'a>,
 }
 
+/// Reference to a [`TreeIndex`]: borrowed, owned, or shared via [`Arc`].
+pub enum TreeIndexRef<'a> {
+    Borrowed(&'a TreeIndex),
+    Owned(TreeIndex),
+    Shared(std::sync::Arc<TreeIndex>),
+}
+
+impl std::ops::Deref for TreeIndexRef<'_> {
+    type Target = TreeIndex;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(index) => index,
+            Self::Owned(index) => index,
+            Self::Shared(index) => index,
+        }
+    }
+}
+
+impl<'a> From<Cow<'a, TreeIndex>> for TreeIndexRef<'a> {
+    fn from(index: Cow<'a, TreeIndex>) -> Self {
+        match index {
+            Cow::Borrowed(index) => Self::Borrowed(index),
+            Cow::Owned(index) => Self::Owned(index),
+        }
+    }
+}
+
+impl<'a> From<&'a TreeIndex> for TreeIndexRef<'a> {
+    fn from(index: &'a TreeIndex) -> Self {
+        Self::Borrowed(index)
+    }
+}
+
+impl From<TreeIndex> for TreeIndexRef<'_> {
+    fn from(index: TreeIndex) -> Self {
+        Self::Owned(index)
+    }
+}
+
+impl From<std::sync::Arc<TreeIndex>> for TreeIndexRef<'_> {
+    fn from(index: std::sync::Arc<TreeIndex>) -> Self {
+        Self::Shared(index)
+    }
+}
+
 /// Virtualized fixed-height sticky tree.
 ///
 /// Builds and lays out only the rows within an overscan of the visible
 /// viewport, any pinned ancestor folder headers, the focused row with its
 /// immediate neighbours, and any row awaited by a focus operation.
 pub fn culled_rows<'a, Message: 'a>(
-    index: Cow<'a, TreeIndex>,
+    index: impl Into<TreeIndexRef<'a>>,
     row_height: f32,
     mark: Option<impl Fn(usize) -> RowMark + 'a>,
     build: impl Fn(usize) -> Element<'a, Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(CulledTree {
-        index,
+        index: index.into(),
         row_height,
         mark: mark.map(|f| Box::new(f) as Box<dyn Fn(usize) -> RowMark + 'a>),
         custom_target: None,
@@ -317,13 +364,13 @@ pub fn culled_rows<'a, Message: 'a>(
 /// Virtualized fixed-height sticky tree with a [`CustomTarget`] stand-in hook
 /// for operations that identify rows with a custom marker.
 pub fn culled_rows_with_custom_target<'a, Message: 'a>(
-    index: Cow<'a, TreeIndex>,
+    index: impl Into<TreeIndexRef<'a>>,
     row_height: f32,
     custom_target: CustomTarget<'a>,
     build: impl Fn(usize) -> Element<'a, Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(CulledTree {
-        index,
+        index: index.into(),
         row_height,
         mark: None,
         custom_target: Some(custom_target),
@@ -333,7 +380,7 @@ pub fn culled_rows_with_custom_target<'a, Message: 'a>(
 }
 
 struct CulledTree<'a, Message> {
-    index: Cow<'a, TreeIndex>,
+    index: TreeIndexRef<'a>,
     row_height: f32,
     mark: Option<Box<dyn Fn(usize) -> RowMark + 'a>>,
     custom_target: Option<CustomTarget<'a>>,

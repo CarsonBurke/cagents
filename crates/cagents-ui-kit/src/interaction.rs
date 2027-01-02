@@ -999,6 +999,24 @@ pub fn overflow_fade_y<'a, Message: 'a>(
     overflow_fade_y_rounded(content, fill, cosmic::iced::border::Radius::from(0.0))
 }
 
+/// As [`overflow_fade_y`], for content that ends `trailing` short of the
+/// scrollable, farther than its rail: the fade ends with the content, and so
+/// clear of a rounded corner of the surface beside it.
+pub fn overflow_fade_y_short<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
+    trailing: f32,
+) -> Element<'a, Message> {
+    Element::new(OverflowFade {
+        content: content.into(),
+        axis: Axis::Vertical,
+        fill: Box::new(fill),
+        headers: false,
+        rail: trailing.max(crate::design::SCROLLBAR_GUTTER),
+        radius: cosmic::iced::border::Radius::from(0.0),
+    })
+}
+
 /// As [`overflow_fade_y`], shaping the fade's outer corners to `radius` so
 /// fades inside a rounded bordered frame stay inside its inner corner arc.
 pub fn overflow_fade_y_rounded<'a, Message: 'a>(

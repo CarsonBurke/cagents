@@ -264,10 +264,8 @@ impl Cagents {
         agent: &crate::agent_execution::Agent,
     ) -> Option<crate::persistence::SavedConversation> {
         let title = self
-            .chrome_ui
-            .agent_labels
-            .get(&agent.id)
-            .cloned()
+            .agent_name_label(agent.id)
+            .map(str::to_owned)
             .or_else(|| agent.name.clone())
             .unwrap_or_default();
         crate::app::resume_ui::saved_chat_of_agent(agent, title)

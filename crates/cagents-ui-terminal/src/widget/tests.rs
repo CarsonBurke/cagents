@@ -2018,6 +2018,26 @@ fn terminal_link_spans_exclude_prose_and_follow_soft_wraps() {
 }
 
 #[test]
+fn a_link_from_home_leads_into_the_home_of_the_terminals_own_machine() {
+    use std::path::Path;
+    let leads_to = |home: Option<&str>| {
+        links::parse(
+            "~/notes/plan.md:12",
+            Path::new("/srv/work"),
+            home.map(Path::new),
+            false,
+        )
+        .map(|url| url.to_string())
+    };
+    assert_eq!(
+        leads_to(Some("/home/on-the-device")).as_deref(),
+        Some("file:///home/on-the-device/notes/plan.md#L12:1")
+    );
+    // Until a device has said where its home is, no other folder stands in.
+    assert_eq!(leads_to(None), None);
+}
+
+#[test]
 fn terminal_links_validate_explicit_hyperlinks_and_bound_hover_work() {
     let mut line = (*row("label")).clone();
     line.hyperlinks.push(HyperlinkSpan {

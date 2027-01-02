@@ -326,15 +326,218 @@ impl Cagents {
                     .pending_close()
                     .is_none_or(|close| close.unmounting != pane.id));
         if !nothing_lost && shown {
+            let pane = self.notice_pane_subject(change.pane_id());
             self.notices.record(TransientNotice::warning(
                 Raised::Background,
-                if retried_layout {
-                    PANE_CHANGED_ELSEWHERE_KEPT_LAYOUT
-                } else {
-                    PANE_CHANGED_ELSEWHERE
-                },
+                pane_changed_elsewhere(&pane, retried_layout),
             ));
         }
+    }
+
+    /// Makes the name, width or place `operation` gave a pane again, on the
+    /// pane as the registry holds it now, as what refused it may have been
+    /// about what has changed since. Whether that settles it: it is asked for
+    /// once more, or nothing is left to ask for. It isn't if it was refused
+    /// before, or if the pane is gone, has gone elsewhere or has another name
+    /// by now.
+    pub(in crate::app) fn reapply_refused_edit(
+        &mut self,
+        scope: &Scope,
+        operation: uuid::Uuid,
+    ) -> bool {
+        let pending = &self.shared_views.pending;
+        let Some(index) = pending
+            .iter()
+            .position(|(id, owner, _)| *id == operation && owner == scope)
+        else {
+            return false;
+        };
+        let change = &pending[index].2;
+        let card = change.pane_id();
+        if self.shared_views.reapplied.contains(&operation)
+            || self.shared_views.peer_presentation.contains_key(&operation)
+            || self.shared_views.blocked.contains(scope)
+            || self.shared_views.quarantined.contains(&card)
+            || self.pane_transfer_pending(card)
+            || self.is_pending_fresh_chat_edit(card, operation)
+            || self.workspace_write_admission().is_none()
+            || !self
+                .card_state(card)
+                .is_some_and(|card| card.existence.is_open())
+        {
+            return false;
+        }
+        let Some((view, current)) = self
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.scope == *scope && !view.retired.contains(&card))
+            .and_then(|view| Some((view, view.panes.iter().find(|pane| pane.id == card)?)))
+        else {
+            return false;
+        };
+        let again = match change {
+            Change::Update { before, pane }
+                if before.kind == pane.kind && !views::updates_source(before, pane) =>
+            {
+                // A later edit still waiting has the say on what it changes.
+                let superseded = |field: fn(&Pane, &Pane) -> bool| {
+                    pending[index + 1..].iter().any(|(_, _, later)| {
+                        matches!(later, Change::Update { before, pane: after } | Change::UpdateTerminalSource { before, pane: after, .. }
+                            if after.id == card && field(before, after))
+                    })
+                };
+                let mut pane = pane.clone();
+                if superseded(|a, b| a.user_title != b.user_title) {
+                    pane.user_title.clone_from(&before.user_title);
+                }
+                if superseded(|a, b| a.title != b.title) {
+                    pane.title.clone_from(&before.title);
+                }
+                if superseded(|a, b| a.width_fraction != b.width_fraction) {
+                    pane.width_fraction = before.width_fraction;
+                }
+                let wanted = moved_presentation(before, &pane, current);
+                let lost = (before.user_title != pane.user_title
+                    && wanted.user_title != pane.user_title)
+                    || (before.width_fraction != pane.width_fraction
+                        && wanted.width_fraction != pane.width_fraction);
+                if lost {
+                    return false;
+                }
+                (wanted != *current).then(|| Change::Update {
+                    before: current.clone(),
+                    pane: wanted,
+                })
+            }
+            Change::Move { before, .. } => {
+                let moved_since = pending[index + 1..]
+                    .iter()
+                    .any(|(_, _, later)| matches!(later, Change::Move { id, .. } if *id == card));
+                if !moved_since
+                    && before.is_some_and(|next| !view.panes.iter().any(|pane| pane.id == next))
+                {
+                    return false;
+                }
+                (!moved_since).then(|| change.clone())
+            }
+            _ => return false,
+        };
+        let revision = view.revision;
+        let Some(change) = again else {
+            self.refuse_shared_operation(operation);
+            return true;
+        };
+        let retry = uuid::Uuid::new_v4();
+        let edit = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: retry,
+            change: change.clone(),
+        };
+        // Another window may name or resize the pane before this arrives, and
+        // what it did then stands.
+        let asked = if matches!(change, Change::Update { .. }) {
+            self.publish_peer_presentation_retry(edit)
+        } else {
+            self.publish_model_edit(edit)
+        };
+        if !asked {
+            return false;
+        }
+        self.shared_views.pending[index] = (retry, scope.clone(), change);
+        self.shared_views.source_bases.remove(&operation);
+        let waiting: HashSet<_> = self
+            .shared_views
+            .pending
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect();
+        self.shared_views
+            .reapplied
+            .retain(|operation| waiting.contains(operation));
+        self.shared_views.reapplied.insert(retry);
+        true
+    }
+
+    /// What the person is told when the registry won't make `change` to a pane
+    /// of `scope`, which this window then shows as it is saved. Nothing for
+    /// what they didn't ask for, as a page or a session a pane went on to, nor
+    /// for a width, which they see, a pane they have closed or a chat that
+    /// stays, which says so itself. Asked once `change` is refused, but before
+    /// its pane goes.
+    pub(in crate::app) fn refused_change_told(
+        &self,
+        scope: &Scope,
+        change: &Change,
+    ) -> Option<String> {
+        if !self
+            .card_state(change.pane_id())
+            .is_some_and(|card| card.existence.is_open())
+        {
+            return None;
+        }
+        // What a later edit still waiting changes too isn't lost.
+        let superseded = |field: fn(&Pane, &Pane) -> bool| {
+            self.shared_views.pending.iter().any(|(_, _, later)| {
+                matches!(later, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. }
+                    if pane.id == change.pane_id() && field(before, pane))
+            })
+        };
+        let said = match change {
+            Change::Insert { pane, .. } | Change::InsertIfEmpty { pane }
+                if matches!(pane.kind, CardKind::Chat(_))
+                    && (self.durable.local_only_cards.contains(&pane.id)
+                        || self.listed_in_registry(pane.id)) =>
+            {
+                return None;
+            }
+            Change::Insert { pane, .. } | Change::InsertIfEmpty { pane } => format!(
+                "{} couldn't be added to “{}”.",
+                self.notice_pane_subject(pane.id),
+                self.seed_scope_name(scope)
+            ),
+            Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } => {
+                if before.user_title == pane.user_title {
+                    let settings = matches!(pane.kind, CardKind::Chat(_))
+                        && before.kind != pane.kind
+                        && !views::updates_source(before, pane)
+                        && !superseded(|a, b| a.kind != b.kind);
+                    return settings.then(|| {
+                        format!(
+                            "The settings chosen for {} couldn't be saved. Choose them again.",
+                            self.notice_pane_name(pane.id)
+                                .unwrap_or_else(|| "this chat".to_owned())
+                        )
+                    });
+                }
+                if superseded(|a, b| a.user_title != b.user_title) {
+                    return None;
+                }
+                let named = match before.shown_title().trim() {
+                    "" => "This pane".to_owned(),
+                    title => format!("“{title}”"),
+                };
+                match pane.user_title.as_deref() {
+                    Some(title) => format!("{named} couldn't be renamed to “{title}”."),
+                    None => format!("{named} couldn't go back to the name it had by itself."),
+                }
+            }
+            Change::Move { id, .. } => format!(
+                "{} couldn't be moved to its new place.",
+                self.notice_pane_subject(*id)
+            ),
+            Change::Transfer {
+                id, destination, ..
+            } => format!(
+                "{} couldn't be moved to “{}”.",
+                self.notice_pane_subject(*id),
+                self.seed_scope_name(destination)
+            ),
+            // A refused close says what became of its pane.
+            Change::Remove { .. } | Change::RemoveSource { .. } => return None,
+        };
+        Some(format!("{said} Try it again."))
     }
 
     /// Settle what the person is told about a Close the registry refused,
@@ -2549,6 +2752,149 @@ impl Cagents {
             .map(|source| source.shown_in)
     }
 
+    /// Creates a per-frame cache for resolving tab-menu move destinations
+    /// across all shown tabs without rebuilding open-project and duplicate
+    /// title maps per tab.
+    pub(in crate::app) fn pane_move_menu_context(&self) -> PaneMoveMenuContext<'_> {
+        PaneMoveMenuContext {
+            none: std::rc::Rc::new(TabMoveMenuChoice::None),
+            open_projects: None,
+            duplicate_titles: None,
+            cache: Vec::new(),
+        }
+    }
+}
+
+/// Tab context-menu move entries, shared across tabs that have the same
+/// transfer scope, shown project, and cross-project permission.
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::app) enum TabMoveMenuChoice {
+    None,
+    Direct {
+        here: Vec<(crate::model::ChannelId, String)>,
+        elsewhere: bool,
+    },
+    Picker,
+}
+
+/// Per-frame memoization for tab move-menu destinations across shown tabs.
+pub(in crate::app) struct PaneMoveMenuContext<'a> {
+    none: std::rc::Rc<TabMoveMenuChoice>,
+    open_projects: Option<HashMap<&'a Path, &'a str>>,
+    duplicate_titles: Option<HashSet<(&'a Path, &'a str)>>,
+    cache: Vec<(Scope, &'a Path, bool, std::rc::Rc<TabMoveMenuChoice>)>,
+}
+
+impl<'a> PaneMoveMenuContext<'a> {
+    pub(in crate::app) fn for_card(
+        &mut self,
+        app: &'a Cagents,
+        card: CardId,
+    ) -> std::rc::Rc<TabMoveMenuChoice> {
+        if app.workspace_model.channels.is_empty() {
+            return std::rc::Rc::clone(&self.none);
+        }
+        let Some(PaneSource {
+            scope, shown_in, ..
+        }) = app.pane_transfer_source(card)
+        else {
+            return std::rc::Rc::clone(&self.none);
+        };
+        let crosses = app.pane_moves_across_projects(card);
+        if let Some((_, _, _, cached)) = self
+            .cache
+            .iter()
+            .find(|(s, p, c, _)| *s == *scope && *p == shown_in && *c == crosses)
+        {
+            return std::rc::Rc::clone(cached);
+        }
+        let open_projects = self
+            .open_projects
+            .get_or_insert_with(|| app.open_project_names());
+        let mut here: Vec<&crate::workspace_model::ModelChannel> = Vec::new();
+        let mut elsewhere = false;
+        for channel in &app.workspace_model.channels {
+            if !open_projects.contains_key(channel.repository.as_path())
+                || !app.pane_move_destination_allowed_for_open_project(
+                    &scope, shown_in, crosses, channel,
+                )
+            {
+                continue;
+            }
+            if channel.repository.as_path() == shown_in {
+                here.push(channel);
+            } else {
+                elsewhere = true;
+            }
+        }
+        let choice = if here.is_empty() && !elsewhere {
+            std::rc::Rc::clone(&self.none)
+        } else if here.len() > 5 {
+            std::rc::Rc::new(TabMoveMenuChoice::Picker)
+        } else {
+            here.sort_by_key(|channel| (std::cmp::Reverse(channel.ordinal), channel.id));
+            let labeled = if here.is_empty() {
+                Vec::new()
+            } else {
+                let duplicate_titles = self.duplicate_titles.get_or_insert_with(|| {
+                    #[derive(Clone, Copy)]
+                    enum TitleSight {
+                        One(crate::model::ChannelId),
+                        Many,
+                    }
+                    let mut sights: HashMap<(&'a Path, &'a str), TitleSight> =
+                        HashMap::with_capacity(app.workspace_model.channels.len());
+                    for channel in &app.workspace_model.channels {
+                        sights
+                            .entry((channel.repository.as_path(), channel.title.as_str()))
+                            .and_modify(|sight| {
+                                if let TitleSight::One(existing) = *sight
+                                    && existing != channel.id
+                                {
+                                    *sight = TitleSight::Many;
+                                }
+                            })
+                            .or_insert(TitleSight::One(channel.id));
+                    }
+                    sights
+                        .into_iter()
+                        .filter_map(|(key, sight)| matches!(sight, TitleSight::Many).then_some(key))
+                        .collect()
+                });
+                here.into_iter()
+                    .map(|channel| {
+                        let title = if channel.title.is_empty() {
+                            "New channel"
+                        } else {
+                            &channel.title
+                        };
+                        let label = if duplicate_titles
+                            .contains(&(channel.repository.as_path(), channel.title.as_str()))
+                        {
+                            format!("{title} · {}", channel.ordinal)
+                        } else {
+                            title.to_owned()
+                        };
+                        (channel.id, label)
+                    })
+                    .collect()
+            };
+            std::rc::Rc::new(TabMoveMenuChoice::Direct {
+                here: labeled,
+                elsewhere,
+            })
+        };
+        self.cache.push((
+            scope.into_owned(),
+            shown_in,
+            crosses,
+            std::rc::Rc::clone(&choice),
+        ));
+        choice
+    }
+}
+
+impl Cagents {
     /// A destination's name in a move menu or picker: its title, numbered
     /// when another channel of its project shares it, and "in" its project
     /// when that is another than the one the pane is shown in.

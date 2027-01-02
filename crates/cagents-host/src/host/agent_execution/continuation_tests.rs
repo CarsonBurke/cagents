@@ -3244,6 +3244,26 @@ fn idle_on_an_account() -> (Limited, TerminalId, AgentId) {
     (chat, id, run.agent)
 }
 
+#[test]
+fn an_antigravity_chat_is_only_said_to_go_on_in_a_mode_that_is_certain() {
+    let [asks, edits] = ["default", "acceptEdits"];
+    for (saved, left, launched, goes_on_in) in [
+        (Some(asks), None, Some(edits), Some(asks)),
+        // Nothing tells whether the person chose that.
+        (Some(edits), None, Some(asks), None),
+        (Some(edits), Some(edits), Some(asks), Some(edits)),
+        (Some(edits), Some(asks), Some(asks), None),
+        (None, Some(edits), Some(asks), Some(edits)),
+        (None, None, Some(asks), Some(asks)),
+        (None, None, None, None),
+    ] {
+        let [saved, left, launched] = [saved, left, launched].map(|mode| mode.map(str::to_owned));
+        let case = format!("{saved:?} {left:?} {launched:?}");
+        let told = antigravity_goes_on_in(saved, left, launched);
+        assert_eq!(told.as_deref(), goes_on_in, "{case}");
+    }
+}
+
 /// A helper can be killed once its conversation went to a mode that allows less,
 /// before the daemon keeps that of its agent. The conversation's own record
 /// tells, and counts then.
@@ -3286,6 +3306,7 @@ fn a_mode_that_a_killed_helper_saved_counts_before_the_one_kept() {
     handle.command(Command::SetPermissionMode { mode }).unwrap();
     eventually("the mode it goes to", || is_in("default"));
     let helper = handle.actor_identity().unwrap().record;
+    let read = host.lock().unwrap().chats[&id].current_session();
     // SAFETY: the PID names this chat's own helper, which still runs until this
     // signal ends it.
     assert_eq!(unsafe { libc::kill(helper.holder.pid, libc::SIGKILL) }, 0);
@@ -3296,6 +3317,9 @@ fn a_mode_that_a_killed_helper_saved_counts_before_the_one_kept() {
     // A last look at one that was lost tells nothing of its mode.
     last_look(&host, id);
     assert_eq!(kept().as_deref(), Some("acceptEdits"));
+    // Nothing proves how it ended, so a window that only reads the chat
+    // meanwhile isn't told the one that was kept.
+    assert_eq!(goes_on_with(&host, &read).mode, None);
     drop(handle);
     assert!(!crate::host::chat::retained_actor::settle_lost_helpers(
         &host
@@ -12205,8 +12229,15 @@ impl Limited {
         self.scan();
         assert!(self.running().is_empty(), "nothing opens a chat at rest");
         assert_eq!(self.prompts().len(), 1, "nothing is sent to a chat at rest");
+        let told = goes_on_with(&self.host, session).mode;
         let opened = resume::reopen(&self.host, session, resume::Basis::Boot).unwrap();
-        self.goes_on_in(opened.session.id)
+        let goes_on_in = self.goes_on_in(opened.session.id);
+        // Whoever only reads it may not be told, but never another one.
+        assert!(
+            told.as_ref().is_none_or(|told| *told == goes_on_in),
+            "{told:?} instead of {goes_on_in}"
+        );
+        goes_on_in
     }
 }
 
@@ -14205,15 +14236,18 @@ fn a_mode_narrowed_outside_cagents_since_stays_and_the_one_kept_is_offered() {
                 r#"{"type":"thread_settings_applied","#,
             ),
         }
-        let id = chat.opened_from_before(&session);
-        chat.attach(id);
-        chat.settles_in_its_mode(id);
-        let handle = chat.handle(id);
         let has = if narrower {
             "readOnly"
         } else {
             "workspaceWrite"
         };
+        // A window that only reads the chat meanwhile shows the same.
+        let told = goes_on_with(&chat.host, &session).mode;
+        assert_eq!(told.as_deref(), Some(has), "{boot}");
+        let id = chat.opened_from_before(&session);
+        chat.attach(id);
+        chat.settles_in_its_mode(id);
+        let handle = chat.handle(id);
         assert_eq!(chat.mode(id).as_deref(), Some(has), "{boot}");
 
         // What anyone sends goes at once, in that mode.
@@ -14861,6 +14895,9 @@ fn opens_a_fork(mode: &str, approval: &str, sandbox: &str) {
     // Codex writes the kind of a record before its payload.
     let (kind, payload) = first.split_once(r#""payload":{"#).unwrap();
     let meta = format!(r#"{kind}"payload":{{"forked_from_id":"{parent}",{payload}"#);
+    // What it copied is still the parent's.
+    let own = |thread: &str| format!(r#""thread_id":"{thread}""#);
+    let rest = rest.replace(&own(&conversation), &own(&parent));
     std::fs::write(&rollout, format!("{meta}\n{rest}")).unwrap();
     let settings =
         serde_json::json!({"approval_policy": approval, "sandbox_policy": {"type": sandbox}});
@@ -15107,6 +15144,9 @@ fn a_chat_that_loses_a_mode_nobody_is_known_to_have_chosen_says_so_once() {
     chat.accounts.keep(&third, UsageStatus::Ok, 0.1);
     let id = chat.chat.id;
     eventually("Codex becoming ready", || chat.handle(id).is_ready());
+    // Else Codex's own record would tell.
+    let home = chat.accounts.default.resolved_home().unwrap();
+    std::fs::write(home.join("fixture-settings-unrecorded"), "").unwrap();
     chat.takes_mode_unseen("yolo");
     let second = chat.works_then_moves(id, &chat.accounts.other);
     assert_eq!(chat.mode(second).as_deref(), Some("workspaceWrite"));

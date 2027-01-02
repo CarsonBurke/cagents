@@ -161,6 +161,7 @@ impl Draft {
         &'a self,
         models: &'a Models,
         commands: &'a [commands::Summary],
+        accounts: &[AccountChoice],
         turned_off: &BTreeSet<Provider>,
         steward_queue: bool,
         calendar: &Calendar,
@@ -182,7 +183,12 @@ impl Draft {
                 group("", "", rows).view("", ""),
                 self.other_triggers(calendar),
                 Some(self.instructions(commands)),
-                group("Agent", "", self.agent_rows(models, turned_off)).view("", ""),
+                group(
+                    "How it runs",
+                    "",
+                    self.agent_rows(models, accounts, turned_off),
+                )
+                .view("", ""),
             ]
             .into_iter()
             .flatten()
@@ -472,10 +478,8 @@ impl Draft {
                 widget::column::with_capacity(2)
                     .spacing(space::S)
                     .push(
-                        widget::container(
-                            widget::scrollable(whole(revealed.unwrap_or(text))).width(Length::Fill),
-                        )
-                        .max_height(INSTRUCTIONS_MAX_HEIGHT),
+                        widget::container(crate::design::scrolled(whole(revealed.unwrap_or(text))))
+                            .max_height(INSTRUCTIONS_MAX_HEIGHT),
                     )
                     .push_maybe(hides.then(|| crate::design::description(crate::hidden_text::NOTE)))
                     .into()
@@ -818,21 +822,21 @@ impl Draft {
     fn agent_rows<'a>(
         &'a self,
         models: &'a Models,
+        accounts: &[AccountChoice],
         turned_off: &BTreeSet<Provider>,
     ) -> Vec<Setting<'a, Action>> {
         let provider = provider(self.provider);
         let known = models;
         let models = self.models(known);
-        let mut rows = vec![
-            self.account_row(turned_off),
-            field(
-                "Model",
-                "",
-                self.launch
-                    .model_select(models, |id| known.label(provider, id), Action::Model)
-                    .into(),
-            ),
-        ];
+        let mut rows = vec![self.agent_row(turned_off)];
+        rows.extend(self.account_row(accounts));
+        rows.push(field(
+            "Model",
+            "",
+            self.launch
+                .model_select(models, |id| known.label(provider, id), Action::Model)
+                .into(),
+        ));
         if self.launch.custom {
             rows.push(typed_row(
                 "Model ID",
@@ -921,13 +925,48 @@ impl Draft {
         rows
     }
 
-    /// The agent and the account its runs use, as one choice.
-    fn account_row(&self, turned_off: &BTreeSet<Provider>) -> Setting<'_, Action> {
-        let (names, choices): (Vec<_>, Vec<_>) = self.agent_choices(turned_off).into_iter().unzip();
-        let chosen = choices
+    /// The agent its runs use.
+    fn agent_row(&self, turned_off: &BTreeSet<Provider>) -> Setting<'_, Action> {
+        let choices = self.offered_providers(turned_off);
+        let agents: Vec<_> = choices.iter().map(|index| provider(*index)).collect();
+        let select = crate::ui_controls::field::select(
+            agents.iter().map(|agent| agent.label()).collect::<Vec<_>>(),
+            choices.iter().position(|index| *index == self.provider),
+            move |choice| Action::Agent(choices[choice]),
+        )
+        .providers(agents)
+        .name("Agent");
+        field("Agent", "", select.into())
+    }
+
+    /// What each of the accounts `choices` is called, and what it has left as
+    /// `listed` now.
+    pub(super) fn account_options(
+        &self,
+        choices: &[DraftAccount],
+        listed: &[AccountChoice],
+    ) -> (Vec<String>, Vec<String>) {
+        choices
             .iter()
-            .position(|choice| *choice == (self.provider, self.account));
-        let providers = choices.iter().map(|(index, _)| provider(*index)).collect();
+            .map(|choice| {
+                let DraftAccount::Listed(index) = choice else {
+                    return (AUTO.to_owned(), String::new());
+                };
+                let account = &self.accounts[*index];
+                let now = listed.iter().find(|listed| listed.id == account.id);
+                (
+                    account.label.clone(),
+                    now.and_then(|now| now.left.clone()).unwrap_or_default(),
+                )
+            })
+            .unzip()
+    }
+
+    /// Which of that agent's accounts they use, where there is a choice.
+    fn account_row(&self, listed: &[AccountChoice]) -> Option<Setting<'_, Action>> {
+        let choices = self.account_choices()?;
+        let (names, left) = self.account_options(&choices, listed);
+        let chosen = choices.iter().position(|choice| *choice == self.account);
         let detail: Cow<'_, str> = if self.may_leave_account() {
             "Runs may move to another account when this one is out of usage. Choose it again to keep them on it.".into()
         } else if self.account == DraftAccount::Auto {
@@ -941,12 +980,11 @@ impl Draft {
             None
         };
         let select = crate::ui_controls::field::select(names, chosen, move |index| {
-            let (provider, account) = choices[index];
-            Action::Agent(provider, account)
+            Action::Account(choices[index])
         })
-        .providers(providers)
+        .notes(left)
         .name("Account");
-        field("Account", detail, select.into()).error(error)
+        Some(field("Account", detail, select.into()).error(error))
     }
 
     fn knows_timezone(&self) -> bool {

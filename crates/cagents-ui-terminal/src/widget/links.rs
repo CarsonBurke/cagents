@@ -117,7 +117,9 @@ fn safe_url(text: &str) -> Option<url::Url> {
     }
 }
 
-fn parse(text: &str, cwd: &Path, quoted: bool) -> Option<url::Url> {
+/// Where `text` leads, for a command run in `cwd` by someone whose home folder
+/// is `home`. Both are on the terminal's own machine.
+pub(super) fn parse(text: &str, cwd: &Path, home: Option<&Path>, quoted: bool) -> Option<url::Url> {
     if let Some(url) = safe_url(text) {
         return Some(url);
     }
@@ -176,9 +178,7 @@ fn parse(text: &str, cwd: &Path, quoted: bool) -> Option<url::Url> {
         return None;
     }
     let path = if let Some(relative) = path.strip_prefix("~/") {
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)?
-            .join(relative)
+        home?.join(relative)
     } else {
         cwd.join(path)
     };
@@ -248,12 +248,13 @@ fn from_positions(
             }
         }
     }
-    let (trimmed, url) = match parse(trimmed, cwd, quoted) {
+    let home = cagents::device::home_folder();
+    let (trimmed, url) = match parse(trimmed, cwd, home, quoted) {
         Some(url) => (trimmed, url),
         None if quoted => return None,
         None => {
             let place = before_message(trimmed)?;
-            (place, parse(place, cwd, false)?)
+            (place, parse(place, cwd, home, false)?)
         }
     };
     let end = start + trimmed.len();

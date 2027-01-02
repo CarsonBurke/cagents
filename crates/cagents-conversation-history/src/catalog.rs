@@ -2283,4 +2283,64 @@ mod tests {
         assert!(map.contains_key(Path::new("c")));
         assert!(map.contains_key(Path::new("d")));
     }
+
+    #[test]
+    fn sqlite_catalog_trim_fast_path_and_single_open_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trim-and-recover");
+        let make_row = |idx: i64| {
+            (
+                PathBuf::from(format!("/trim/transcript-{idx:04}.jsonl")),
+                Entry {
+                    version: FileVersion {
+                        inode: idx as u64,
+                        len: 2048,
+                        modified: (idx, 0),
+                        changed: (idx, 0),
+                    },
+                    scan: Arc::new(Scan::for_test_with_title(format!(
+                        "entry-{idx:04}-{}",
+                        "p".repeat(320)
+                    ))),
+                },
+            )
+        };
+        // Generous payload limit exercises the O(1) `db_logical_bytes` skip
+        // and preserves every row.
+        let initial: Vec<_> = (1..=30).map(make_row).collect();
+        sqlite_store::save_incremental(&path, &initial, &[], CACHE_LIMIT, STORE_LIMIT, STORE_LIMIT)
+            .unwrap();
+        let restored = Cache::default();
+        restored.restore(&path);
+        assert_eq!(restored.entries.lock().unwrap().len(), 30);
+
+        // Tight payload limit below `db_logical_bytes` exercises the full trim
+        // path and keeps only the newest rows that fit the budget.
+        sqlite_store::save_incremental(&path, &[], &[], CACHE_LIMIT, 2_000, STORE_LIMIT).unwrap();
+        let trimmed = Cache::default();
+        trimmed.restore(&path);
+        let trimmed_entries = trimmed.entries.lock().unwrap();
+        assert!(
+            trimmed_entries.len() < 10 && !trimmed_entries.is_empty(),
+            "expected tight payload limit to trim older entries, got {}",
+            trimmed_entries.len()
+        );
+        assert!(trimmed_entries.contains_key(Path::new("/trim/transcript-0030.jsonl")));
+        assert!(!trimmed_entries.contains_key(Path::new("/trim/transcript-0001.jsonl")));
+        drop(trimmed_entries);
+
+        // Corrupt SQLite file (valid header magic, damaged body) is cleanly
+        // detected and rebuilt by the single-connection `open_writable` path.
+        let mut damaged = b"SQLite format 3\0".to_vec();
+        damaged.extend(std::iter::repeat_n(0xFF_u8, 4096));
+        std::fs::write(&path, damaged).unwrap();
+        let fresh = make_row(99);
+        sqlite_store::save_incremental(&path, &[fresh], &[], CACHE_LIMIT, STORE_LIMIT, STORE_LIMIT)
+            .unwrap();
+        let recovered = Cache::default();
+        recovered.restore(&path);
+        let recovered_entries = recovered.entries.lock().unwrap();
+        assert_eq!(recovered_entries.len(), 1);
+        assert!(recovered_entries.contains_key(Path::new("/trim/transcript-0099.jsonl")));
+    }
 }

@@ -638,7 +638,7 @@ impl Runtime {
             .align_y(Alignment::Center)
             .into(),
             State::Answered { markdown, .. } => widget::container(
-                widget::scrollable(
+                design::scrolled(
                     crate::code_fence::view(markdown, settings, &thread.fences)
                         .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into()))),
                 )
@@ -685,7 +685,7 @@ impl Runtime {
             .into(),
         };
         let question: Element<'_, Message> = widget::container(
-            widget::scrollable(
+            design::scrolled(
                 design::transcript_name(thread.current.question.as_str())
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill),
@@ -754,7 +754,7 @@ impl Runtime {
                 }
                 column.push(
                     widget::container(
-                        widget::scrollable(
+                        design::scrolled(
                             widget::column::with_children(rows)
                                 .spacing(step::GAP_XS)
                                 .width(Length::Fill),

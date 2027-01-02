@@ -191,10 +191,11 @@ impl Runtime {
     /// provider's own that no mode names. For Codex only once its settings
     /// were read, or it reported, and neither told one: until then an unset
     /// draft may still turn out to be read-only, and a last-used mode that
-    /// couldn't be checked isn't replaced by Codex's own.
+    /// couldn't be checked isn't replaced by Codex's own. Nor for any chat whose
+    /// settings nothing has told.
     pub(super) fn keeps_own_permissions(&self) -> bool {
         let launch = &self.session.launch;
-        if self.chosen_permission_mode().is_some() {
+        if self.chosen_permission_mode().is_some() || self.settings_unheard() {
             return false;
         }
         launch.provider != Provider::Codex

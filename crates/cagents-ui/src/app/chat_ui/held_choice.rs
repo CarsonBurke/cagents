@@ -22,7 +22,7 @@ struct HeldChoice {
     terms: Terms,
 }
 
-/// What a permission mode was chosen with.
+/// What a choice was made with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Terms {
     #[default]
@@ -32,6 +32,42 @@ pub(super) enum Terms {
     /// Chosen as "Allow edits", so only where that changes nothing else about
     /// the permissions the chat comes back with.
     OnlyEdits,
+    /// A model chosen before the chat's agent told its settings. What was saved
+    /// of the effort can be wrong, so the agent's own stays, where the model
+    /// offers it.
+    KeepsEffort,
+    /// An effort chosen before the agent told its settings, for the model the
+    /// chat really has, where that offers it.
+    KeepsModel,
+}
+
+impl HeldChoice {
+    /// Fills in what was left as the chat has it, which `snapshot` now tells.
+    fn complete(&mut self, snapshot: &Snapshot) {
+        let Command::SetModel { model, reasoning } = &mut self.command else {
+            return;
+        };
+        match self.terms {
+            Terms::KeepsEffort => {
+                let chosen = snapshot.models.iter().find(|listed| listed.id == *model);
+                reasoning.clone_from(&snapshot.reasoning);
+                reasoning.take_if(|effort| {
+                    chosen.is_none_or(|chosen| !chosen.reasoning.contains(effort))
+                });
+            }
+            Terms::KeepsModel => {
+                let has = ChosenModel::reported(snapshot).model(snapshot);
+                let offers = |has: &&chat::Model| {
+                    (reasoning.as_ref()).is_none_or(|effort| has.reasoning.contains(effort))
+                };
+                if let Some(has) = has.filter(offers) {
+                    model.clone_from(&has.id);
+                }
+            }
+            Terms::Plain | Terms::Remember | Terms::OnlyEdits => return,
+        }
+        self.terms = Terms::Plain;
+    }
 }
 
 impl HeldChoices {
@@ -50,6 +86,22 @@ impl HeldChoices {
             Command::SetModel { model, reasoning } => Some((model.as_str(), reasoning.as_deref())),
             _ => None,
         })
+    }
+
+    /// Whether an effort was chosen, rather than only a model.
+    pub(super) fn names_effort(&self) -> bool {
+        self.sets_model_unless(Terms::KeepsEffort)
+    }
+
+    /// Whether a model was chosen, rather than only an effort.
+    pub(super) fn names_model(&self) -> bool {
+        self.sets_model_unless(Terms::KeepsModel)
+    }
+
+    fn sets_model_unless(&self, terms: Terms) -> bool {
+        self.choices
+            .iter()
+            .any(|held| matches!(held.command, Command::SetModel { .. }) && held.terms != terms)
     }
 
     fn permission_mode(&self) -> Option<&str> {
@@ -116,7 +168,8 @@ impl Runtime {
     /// Whether the chat already has what `command` sets, and nothing on its
     /// way there changes that.
     fn has_choice(&self, command: &Command) -> bool {
-        if self.commands.sets_as(command) {
+        // What is saved of its settings can be older than they are.
+        if self.commands.sets_as(command) || self.settings_unheard() {
             return false;
         }
         let snapshot = &self.snapshot;
@@ -202,11 +255,12 @@ impl Cagents {
                 return Some(Task::none());
             }
             runtime.held_choices.going = None;
-            let held = runtime.held_choices.choices.first()?;
+            let held = runtime.held_choices.choices.first_mut()?;
             if !runtime.snapshot.ready {
                 // The agent's first report that it is ready comes back here.
                 return Some(Task::none());
             }
+            held.complete(&runtime.snapshot);
             let (command, terms) = (held.command.clone(), held.terms);
             runtime.commands.supersede(&command);
             if runtime.has_choice(&command) {

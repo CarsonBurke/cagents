@@ -508,7 +508,7 @@ pub fn when_description(when: &When, calendar: &Calendar) -> String {
 }
 
 pub(super) fn firing_state_label(firing: &Firing, calendar: &Calendar) -> String {
-    let state = firing.state_label();
+    let state = cagents_ui_kit::bot::run_label(firing);
     match &firing.skipped_occurrences {
         Some(skipped) if skipped.count == 1 => format!(
             "{state} · 1 occurrence · {}",

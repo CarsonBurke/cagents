@@ -156,11 +156,26 @@ impl State {
 
 impl Cagents {
     pub(super) fn utility_card(&self, kind: &CardKind) -> Option<CardId> {
-        self.durable
-            .cards
-            .iter()
-            .find(|card| card.existence.is_open() && card.kind == *kind)
-            .map(|card| card.id)
+        self.card_indices.utility_card(&self.durable.cards, kind)
+    }
+
+    /// Whether an open utility pane of `kind` is currently visible on screen.
+    pub(super) fn utility_pane_visible(&self, kind: &CardKind) -> bool {
+        let Some(card) = self.utility_card(kind) else {
+            return false;
+        };
+        if self.workspace.visibility(card) == Some(VisibilityClass::Visible) {
+            return true;
+        }
+        if !self.card_indices.has_duplicate_utility(&self.durable.cards) {
+            return false;
+        }
+        self.workspace.mounted_visibility().any(|(id, class)| {
+            class == VisibilityClass::Visible
+                && self
+                    .card_state(id)
+                    .is_some_and(|state| state.existence.is_open() && state.kind == *kind)
+        })
     }
 
     /// Whether the settings pane is the focused card, and shows the settings.
@@ -846,8 +861,13 @@ impl Cagents {
     }
 
     pub(super) fn refresh_settings_feedback(&mut self) {
+        let on_device = self
+            .settings_ui
+            .device_daemon_settings
+            .as_ref()
+            .is_some_and(|state| state.asking.changing());
         self.settings_ui
-            .refresh_feedback(self.settings_persistence.has_in_flight_save());
+            .refresh_feedback(on_device || self.settings_persistence.has_in_flight_save());
     }
 
     pub(super) fn queue_setting_input(
@@ -855,7 +875,12 @@ impl Cagents {
         field: SettingsField,
         value: String,
     ) -> Task<Message> {
-        self.settings_ui.draft.set(field, value.clone());
+        match &mut self.settings_ui.device_daemon_settings {
+            Some(state) if SettingsField::OF_THE_DAEMON.contains(&field) => {
+                state.draft.set(field, value.clone());
+            }
+            _ => self.settings_ui.draft.set(field, value.clone()),
+        }
         self.settings_ui.generation = self.settings_ui.generation.wrapping_add(1);
         let generation = self.settings_ui.generation;
         self.settings_ui.pending.insert(field, (generation, value));
@@ -932,6 +957,9 @@ impl Cagents {
         let mut pending: Vec<_> = self.settings_ui.pending.drain().collect();
         pending.sort_by_key(|(_, (generation, _))| *generation);
         for (field, (_, value)) in pending {
+            if self.held_by_device(field) {
+                continue;
+            }
             if let SettingsDecision::Persist(settings) =
                 settings_update(&self.settings, field, &value)
             {
@@ -1031,6 +1059,9 @@ impl Cagents {
                 | SettingsField::DeleteFinishedWorktreesAfterHours
         ) && let Some(change) = self.worktree_cleanup_on_device(field, &value)
         {
+            return change;
+        }
+        if let Some(change) = self.change_daemon_setting_on_device(field, &value) {
             return change;
         }
         self.settings_ui.pending.remove(&field);
@@ -1575,9 +1606,8 @@ impl Cagents {
         self.settings_persistence.kept_copy = kept;
         let new_chats = self.new_chat_defaults();
         let previous = std::mem::take(&mut self.settings);
-        // This computer's trusted projects and finished-worktree deletion
-        // settings aren't shown in a device's window, so nothing there may
-        // change them.
+        // What this computer's background service goes by isn't shown in a
+        // device's window, so nothing there may change it.
         if self.settings_ui.device_trust.is_some() {
             self.settings.trust_projects_in_chats = previous.trust_projects_in_chats;
             self.settings
@@ -1586,7 +1616,7 @@ impl Cagents {
             self.settings.delete_finished_worktrees = previous.delete_finished_worktrees;
             self.settings.delete_finished_worktrees_after_hours =
                 previous.delete_finished_worktrees_after_hours;
-            self.settings.managed_worktree_directory = previous.managed_worktree_directory.clone();
+            self.settings.keep_daemon_settings(&previous);
         }
         // A second reset asked for while the first is still being saved goes
         // back to what was there before either.
@@ -1596,6 +1626,7 @@ impl Cagents {
         self.settings_ui.draft = SettingsDraft::from_settings(&self.settings);
         self.settings_ui.pending.clear();
         self.settings_ui.invalid.clear();
+        self.redraft_device_daemon_settings();
         self.settings_ui.close_popups();
         self.settings_write_blocked = false;
         let save = self.save_settings_task(true);

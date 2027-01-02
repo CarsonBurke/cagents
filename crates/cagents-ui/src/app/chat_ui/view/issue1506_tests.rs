@@ -1702,8 +1702,7 @@ fn task_reports_preview_short_and_huge_bodies_without_losing_outcome_or_exact_co
 }
 
 /// A delivery with nothing to open is only its row, so the row itself
-/// offers the message's copy and time on hover, as any message does, and
-/// reserves the room for them in the transcript and in an agent's.
+/// offers the message's copy and time on hover, as any message does.
 #[test]
 fn a_delivery_that_cannot_open_keeps_its_copy_and_time() {
     // Its sender's address is no detail to open: only a body is.
@@ -1727,7 +1726,6 @@ fn a_delivery_that_cannot_open_keeps_its_copy_and_time() {
         "{:?}",
         surface.accessible
     );
-    assert!(runtime.delivery_carries_actions(runtime.active_item("quiet-report").unwrap()));
 }
 
 /// An agent that ended with nothing to report arrives as a notice under a

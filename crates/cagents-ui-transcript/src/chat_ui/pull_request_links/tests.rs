@@ -2416,3 +2416,34 @@ fn find_keeps_references_as_written_and_matches_expanded_addresses() {
     ));
     assert_eq!(rendition("See hashi/hub#3.", &fixture::of(&list)), None);
 }
+
+#[test]
+fn incremental_named_links_with_shared_scope_matches_batch_named_across_fences_and_urls() {
+    let text = concat!(
+        "Root cause #1 and #2, see #20.\n\n",
+        "```sh\n",
+        "# octo/stats#20\n",
+        "gh pr view 21 -R acme/tools\n",
+        "```\n\n",
+        "Also acme/my\\_repo#4 and https://github.com/acme/widgets/pull/22/files\n",
+        "and https://github.com/acme/widgets/issues/23 and #21.\n",
+    );
+    let mut content = super::super::markdown::Content::new();
+    let mut links = NamedLinks::default();
+    let mut prefix = String::new();
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let piece = ch.encode_utf8(&mut buf);
+        prefix.push_str(piece);
+        content.rescope(&prefix, true);
+        content.push_str(piece);
+        let actual = links.update_with_scope(&prefix, content.scope_tracker_mut());
+        let expected = named(&prefix);
+        assert_eq!(&*actual, expected.as_slice(), "prefix={prefix:?}");
+    }
+    content.rescope(&prefix, false);
+    assert_eq!(
+        &*links.update_with_scope(&prefix, content.scope_tracker_mut()),
+        named(&prefix).as_slice()
+    );
+}

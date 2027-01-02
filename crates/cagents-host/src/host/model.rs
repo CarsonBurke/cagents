@@ -71,8 +71,9 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, EndedTurn, Forgone, HeldRun, PromptAtRisk,
-    RESUMED_SIGN_IN_KEY, Selection, UNNAMED_CODEX_TURN, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, AgentSettings, Cause, ConversationTraces, CutRun, EARLIER_MESSAGES,
+    EndedTurn, Forgone, HeldRun, PromptAtRisk, RESUMED_SIGN_IN_KEY, Selection, UNNAMED_CODEX_TURN,
+    UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{
@@ -1173,6 +1174,7 @@ impl Registry {
                 "SELECT id FROM channels
                   WHERE agent_title IS NULL AND internal = 0
                     AND (title = '' OR (title = ?1 AND title_source = ?2)
+                         OR (title GLOB '[[]cagents * from *' AND title_source <> ?5)
                          OR (title_source = ?3 AND EXISTS (
                                SELECT 1 FROM view_scopes s JOIN panes p ON p.scope = s.id
                                 WHERE s.channel = channels.id AND p.kind = 'chat'
@@ -1186,6 +1188,7 @@ impl Registry {
                             ChannelTitleSource::Prompt as i64,
                             ChannelTitleSource::Provider as i64,
                             "Muse",
+                            ChannelTitleSource::Manual as i64,
                         ],
                         |row| row.get::<_, String>(0),
                     )?
@@ -2315,9 +2318,12 @@ impl ChannelColumns {
             _ => return Err("invalid stored channel title source".into()),
         };
         // Builds before a chat could be a new one called one that opened with
-        // nothing to name it "Conversation", which is no name.
+        // nothing to name it "Conversation", which is no name. Nor is the
+        // line cagents heads another chat's message with.
         let unnamed = title_source == ChannelTitleSource::Prompt
-            && self.title == crate::workspace_model::UNNAMED_CONVERSATION;
+            && self.title == crate::workspace_model::UNNAMED_CONVERSATION
+            || title_source != ChannelTitleSource::Manual
+                && crate::agent_execution::mailbox::opens_with_heading(&self.title);
         let mut title = if unnamed { String::new() } else { self.title };
         // Nor did they shorten a prompt as it is shortened now.
         crate::workspace_model::tidy_channel_title(&mut title, title_source);
