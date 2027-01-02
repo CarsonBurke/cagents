@@ -134,6 +134,9 @@ pub enum Outcome {
     /// GitHub was never asked, because the draft couldn't first be saved as
     /// being sent: another window may have sent it.
     Unsent(String),
+    /// GitHub was never asked, because what was sent before may be there, for
+    /// this reason. Only the person can tell.
+    Unclear(String),
     /// A write may have crossed the process boundary. Never automatically
     /// resend it; the UI must reconcile the pending review first.
     Unknown(String),

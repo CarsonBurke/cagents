@@ -129,6 +129,7 @@ pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
 pub mod issues;
+mod lost_answer;
 mod merging;
 mod more_menu;
 mod page_header;
@@ -496,6 +497,7 @@ impl Action {
                 | Self::Discussion(
                     discussion_ui::Action::Loaded { .. }
                         | discussion_ui::Action::Finished { .. }
+                        | discussion_ui::Action::Found { .. }
                         | discussion_ui::Action::Reanchored { .. }
                 )
         ) || matches!(self, Self::Description(action) if action.is_completion())
@@ -1097,6 +1099,7 @@ impl State {
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
         if restores {
             self.claim_drafts(&snapshot.viewer);
+            self.date_lost_write(&snapshot.viewer, snapshot.saved_ms);
         }
         let cached_selection = snapshot.selected;
         self.restore_selection = cached_selection.clone();
@@ -2400,7 +2403,8 @@ impl State {
                             }
                         }
                         self.look_for_pictures_again();
-                        let mut comparing = self.start_comparisons();
+                        let looking = self.look_for_lost_write();
+                        let mut comparing = ActionTask::batch([self.start_comparisons(), looking]);
                         if touched {
                             comparing =
                                 ActionTask::batch([comparing, self.activity_touched(load_started)]);
@@ -6349,6 +6353,11 @@ pub struct ScriptedApi {
     pub viewed_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
     pub conversation: std::sync::Mutex<crate::github::PullRequestConversation>,
     conversation_error: std::sync::Mutex<Option<crate::github::GitHubError>>,
+    /// What each read of the activity answers, the last one from then on.
+    pub(crate) activities: std::sync::Mutex<
+        std::collections::VecDeque<Result<crate::github::PullRequestActivity, String>>,
+    >,
+    pub(crate) activity_calls: std::sync::atomic::AtomicUsize,
     pub submitted: std::sync::Mutex<Vec<crate::github::SubmitReviewRequest>>,
     pub context: std::sync::Mutex<Option<ReviewContext>>,
     pub context_calls: std::sync::atomic::AtomicUsize,
@@ -6381,6 +6390,8 @@ impl ScriptedApi {
             viewed_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
             conversation: std::sync::Mutex::new(Default::default()),
             conversation_error: Default::default(),
+            activities: Default::default(),
+            activity_calls: Default::default(),
             submitted: std::sync::Mutex::new(Vec::new()),
             context: Default::default(),
             context_calls: Default::default(),
@@ -6552,6 +6563,23 @@ impl GitHubReviewApi for ScriptedApi {
             return Err(error);
         }
         Ok(self.conversation.lock().unwrap().clone())
+    }
+
+    fn activity(
+        &self,
+        _key: &PullRequestKey,
+        _cancellation: &CancellationToken,
+    ) -> Result<crate::github::PullRequestActivity, crate::github::GitHubError> {
+        self.activity_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut activities = self.activities.lock().unwrap();
+        let next = if activities.len() > 1 {
+            activities.pop_front()
+        } else {
+            activities.front().cloned()
+        };
+        next.unwrap_or_else(|| Err("Nothing was scripted".into()))
+            .map_err(crate::github::GitHubError::Inspection)
     }
 
     fn start_review(
