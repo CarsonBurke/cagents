@@ -9,6 +9,10 @@
 
 use super::*;
 
+/// What the create pull request dialog says of one GitHub never answered.
+const PULL_REQUEST_MAY_EXIST: &str =
+    "GitHub may have created this already. cagents looks for it first, so there won't be two.";
+
 /// Window-level modal dialog and confirmation state owned by [`Cagents`].
 #[derive(Default)]
 pub(super) struct Dialogs {
@@ -1270,19 +1274,8 @@ impl Cagents {
                 .on_toggle(Message::PullRequestDraftChanged)
                 .into(),
         ];
-        if let Some(confirmed) = dialog.retry_confirmation {
-            rows.push(
-                design::body(
-                    "GitHub may have created this pull request. Check GitHub before retrying to avoid creating a duplicate.",
-                )
-                .into(),
-            );
-            rows.push(
-                crate::ui_controls::field::checkbox(confirmed)
-                    .label("I checked GitHub; no pull request was created")
-                    .on_toggle(Message::PullRequestRetryConfirmed)
-                    .into(),
-            );
+        if dialog.unanswered.is_some() {
+            rows.push(design::body(PULL_REQUEST_MAY_EXIST).into());
         }
         if let Some(mut line) = dialog.branch_line() {
             let uncommitted = self
@@ -1615,7 +1608,7 @@ mod tests {
             title: "Title".into(),
             body: PullRequestDescription(cosmic::widget::text_editor::Content::new()),
             draft: false,
-            retry_confirmation: None,
+            unanswered: None,
             candidate: None,
             edited: false,
             reading: None,

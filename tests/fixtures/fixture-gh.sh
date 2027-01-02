@@ -93,6 +93,9 @@
 #       mark any file viewed or not viewed.
 #   home/.config/fixture-forge-comment-lost  The connection breaks as a comment
 #       on a pull request is sent, and GitHub doesn't get it.
+#   home/.config/fixture-forge-create-lost  The connection breaks as a pull
+#       request is created. With the word "made", GitHub got it first; with
+#       "unread", its branch's pull requests can't be read afterwards.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
@@ -653,6 +656,14 @@ pr_create() {
             "$head" "$base" "$existing" >&2
         exit 1
     fi
+    creation_lost=
+    if [ -f "$config/fixture-forge-create-lost" ]; then
+        creation_lost="lost $(cat -- "$config/fixture-forge-create-lost")"
+        case " $creation_lost " in
+            *' made '*) ;;
+            *) connection_lost ;;
+        esac
+    fi
     # gh runs wherever the app or the daemon started it, which needn't be
     # the checkout, so the branch's commit is known only when it is there.
     oid=$(git rev-parse --verify -q "refs/heads/$head^{commit}" 2>/dev/null) \
@@ -672,7 +683,13 @@ pr_create() {
               headRepositoryOwner: {login: $owner}, headRepository: {name: $name},
               statusCheckRollup: []}]' "$pull_requests" > "$next"
     mv -- "$next" "$pull_requests"
+    [ -z "$creation_lost" ] || connection_lost
     printf '%s\n' "$url"
+}
+
+connection_lost() {
+    printf 'error connecting to api.github.com: connection reset by peer\n' >&2
+    exit 1
 }
 
 review_read() {
@@ -1252,6 +1269,22 @@ api() {
                                 (if (.statusCheckRollup // [] | length) == 0 then null
                                  else {state: (.statusCheckRollup | aggregate)} end)}}
                             | del(.statusCheckRollup)))}}) | from_entries)}}'
+                ;;
+            'query CagentsCreatedPullRequest('*)
+                # The pull requests from one branch, newest first.
+                if grep -qsw unread "$config/fixture-forge-create-lost"; then connection_lost; fi
+                check_seed
+                ! "$include" || headers '200 OK' graphql
+                seeded "$owner/$name" | jq -c --arg head "$merge_head" "$checks_jq"'
+                    {data: {repository: {pullRequests: {nodes: (
+                        map(select(.headRefName == $head))
+                        | sort_by(.createdAt) | reverse
+                        | map(with_entries(select(.key | startswith("fixture") | not))
+                            | .headRepository.owner = .headRepositoryOwner
+                            | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
+                                (if (.statusCheckRollup // [] | length) == 0 then null
+                                 else {state: (.statusCheckRollup | aggregate)} end)}}
+                            | del(.statusCheckRollup)))}}}}'
                 ;;
             'query CagentsAuthoredChecks('*)
                 # The Work board's open pull requests whose checks moved since

@@ -222,8 +222,9 @@ pub struct PullRequestDialog {
     pub(super) title: String,
     pub(super) body: PullRequestDescription,
     pub(super) draft: bool,
-    /// An uncertain remote outcome requires reconciliation before another create.
-    pub(super) retry_confirmation: Option<bool>,
+    /// How it was sent, if GitHub's answer isn't known: it may exist, so
+    /// creating it looks for it first.
+    pub(super) unanswered: Option<crate::github::UnansweredCreation>,
     /// The candidate this pull request is opened from, which becomes it.
     pub(super) candidate: Option<crate::candidates::CandidateId>,
     /// Whether the person changed it, now or before it was put back.
@@ -238,7 +239,6 @@ impl PullRequestDialog {
         !self.title.trim().is_empty()
             && !self.head.trim().is_empty()
             && !self.base.trim().is_empty()
-            && self.retry_confirmation != Some(false)
             && !self.held()
     }
 }

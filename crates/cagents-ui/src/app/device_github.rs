@@ -551,8 +551,8 @@ pub(super) fn create_on_device(
 /// too old to be asked says it should be updated. Any other failure to get
 /// its answer, such as the connection dropping or the wait running out, or
 /// an answer to some other question, may have come after its gh created the
-/// pull request, so the outcome is unknown and the dialog asks before trying
-/// again, rather than inviting a duplicate.
+/// pull request, so the outcome is unknown, and trying again looks for
+/// it first.
 fn device_creation(
     answer: Result<crate::repository::RepositoryReply, String>,
     device: Option<&str>,
@@ -574,7 +574,7 @@ fn device_creation(
             &crate::process::CommandSpec::new("gh"),
             crate::process::ProcessFailureKind::Io,
             &format!(
-                "{} didn't answer whether it created the pull request ({error}). Check GitHub before trying again",
+                "{} didn't answer whether it created the pull request ({error})",
                 device.unwrap_or("The device")
             ),
             true,

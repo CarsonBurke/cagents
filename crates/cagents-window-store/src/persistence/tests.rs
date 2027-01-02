@@ -2229,6 +2229,10 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             draft: true,
             candidate: None,
             sent: true,
+            unanswered: Some(crate::github::UnansweredCreation {
+                sent_at: Some(1_790_000_000),
+                head: Some("topic".into()),
+            }),
         }],
         merges: vec![crate::model::UnsentMerge {
             pull_request: crate::github::PullRequestKey::from_url(

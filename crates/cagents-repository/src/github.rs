@@ -37,6 +37,7 @@ mod conditional;
 mod failing_checks;
 pub mod issue_status;
 mod issues;
+mod lost_creation;
 pub mod merging;
 mod numbered;
 mod objections;
@@ -57,6 +58,7 @@ pub use check_logs::{FailedStep, LogPart, names_a_problem};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
 pub use failing_checks::{BROWSING_CHECKS_WAIT, REFRESH_CHECKS_WAIT};
 pub use issues::{IssueDetail, IssuePage, ListedIssue};
+pub use lost_creation::UnansweredCreation;
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
 pub use objections::{Objection, asked_for_changes};
 pub use review_batches::VIEWED_BATCH_SIZE;
@@ -964,6 +966,11 @@ pub struct CreatePullRequestRequest {
     pub draft: bool,
     pub labels: Vec<String>,
     pub reviewers: Vec<String>,
+    /// An earlier sending GitHub's answer to was lost: what that made is
+    /// looked for first. An older device doesn't look, and GitHub still
+    /// refuses a second open one between the same branches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<UnansweredCreation>,
 }
 
 impl CreatePullRequestRequest {
@@ -1018,8 +1025,9 @@ pub enum PullRequestCreationOutcome {
     },
     NotCreated {
         failure: ProcessFailure,
-        /// The open pull request that was there already, where it could be
-        /// read. An older device never says.
+        /// The pull request that was there already, where it could be read:
+        /// the open one, or one an earlier sending made, maybe merged or
+        /// closed since. An older device never says.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         existing: Option<Box<PullRequest>>,
     },
@@ -2984,7 +2992,35 @@ impl<E: ProcessExecutor> GitHubService<E> {
         Ok(result)
     }
 
+    /// Creates a pull request. When GitHub's answer is lost, the branch's pull
+    /// requests are read to find what became of it, so the outcome is unknown
+    /// only if they can't be read either.
     pub fn create(
+        &self,
+        request: &CreatePullRequestRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestCreationOutcome, GitHubError> {
+        request.validate()?;
+        if let Some(earlier) = &request.unanswered {
+            match self.earlier_creation(request, earlier, cancellation) {
+                Ok(Some(found)) => return Ok(found),
+                Ok(None) => {}
+                Err(failure) => {
+                    return Ok(PullRequestCreationOutcome::OutcomeUnknown { failure });
+                }
+            }
+        }
+        let sent_at = polling::now();
+        match self.send_creation(request, cancellation)? {
+            PullRequestCreationOutcome::OutcomeUnknown { failure } => {
+                Ok(self.settle_creation(request, sent_at, failure, cancellation))
+            }
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// Asks GitHub for a pull request once.
+    fn send_creation(
         &self,
         request: &CreatePullRequestRequest,
         cancellation: &CancellationToken,

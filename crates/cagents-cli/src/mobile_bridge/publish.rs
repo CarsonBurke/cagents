@@ -714,6 +714,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                 draft: false,
                 labels: Vec::new(),
                 reviewers: Vec::new(),
+                unanswered: None,
             },
         ))))
     }
@@ -1100,15 +1101,21 @@ impl<R: Repository + Change> Steps<'_, R> {
                 text: format!("Opened pull request #{}.", key.number),
                 url: Some(url.into()),
             }),
-            PullRequestCreationOutcome::NotCreated { failure, .. } => {
-                Err(refused(match CreationRefusal::of(&failure) {
-                    // gh puts the link on a line of its own, which the detail
-                    // leaves out.
-                    Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
-                        format!("This branch already has an open pull request: {url}")
-                    }
-                    _ => failure.reported_detail(),
-                }))
+            PullRequestCreationOutcome::NotCreated { failure, existing } => {
+                Err(refused(
+                    match CreationRefusal::of(&failure).or_else(|| {
+                        existing.map(|existing| CreationRefusal::AlreadyOpen {
+                            url: Some(existing.url),
+                        })
+                    }) {
+                        // gh puts the link on a line of its own, which the detail
+                        // leaves out.
+                        Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
+                            format!("This branch already has an open pull request: {url}")
+                        }
+                        _ => failure.reported_detail(),
+                    },
+                ))
             }
             PullRequestCreationOutcome::OutcomeUnknown { failure } => {
                 Err(unsure(OPENED, &failure.reported_detail()))

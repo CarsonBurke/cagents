@@ -2990,14 +2990,6 @@ impl Cagents {
                 }
                 self.pull_request_edited()
             }
-            Message::PullRequestRetryConfirmed(confirmed) => {
-                if let Some(dialog) = &mut self.dialogs.pull_request
-                    && dialog.retry_confirmation.is_some()
-                {
-                    dialog.retry_confirmation = Some(confirmed);
-                }
-                Task::none()
-            }
             Message::PullRequestDictate => self.pull_request_dictation_toggle(None),
             Message::PullRequestDictationStop => self.pull_request_dictation_stop_active(),
             Message::PullRequestDictationDiscard => self.pull_request_dictation_discard(),
@@ -3052,6 +3044,17 @@ impl Cagents {
                             ));
                             self.show_pull_request(dialog.project_id, url, Some(&existing))
                         }
+                        Some(existing)
+                            if crate::github::CreationRefusal::of(&failure).is_none()
+                                && !dialog.is_blocked_by(&existing) =>
+                        {
+                            self.status = Some(super::pull_request_cards::created_before_notice(
+                                published.then_some(dialog.branch.as_str()),
+                                &failure,
+                                &existing,
+                            ));
+                            self.restore_pull_request_dialog(dialog, generation)
+                        }
                         _ => {
                             let missing = crate::github::CreationRefusal::of(&failure)
                                 == Some(crate::github::CreationRefusal::HeadMissing);
@@ -3065,6 +3068,7 @@ impl Cagents {
                                 super::pull_request_cards::published_not_created_notice(
                                     &dialog.branch,
                                     &failure,
+                                    existing.as_deref(),
                                 )
                             } else if missing && dialog.lost_branch() {
                                 TransientNotice::failure(
@@ -3076,7 +3080,10 @@ impl Cagents {
                                     failure,
                                 )
                             } else {
-                                super::pull_request_cards::not_created_notice(&failure)
+                                super::pull_request_cards::not_created_notice(
+                                    &failure,
+                                    existing.as_deref(),
+                                )
                             };
                             self.status = Some(notice);
                             Task::batch([
@@ -3088,23 +3095,20 @@ impl Cagents {
                     Task::batch([promoted, shown])
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
-                    self.status = Some(
-                        TransientNotice::warning(
-                            Raised::Asked,
-                            if published {
-                                format!(
-                                    "{} is on GitHub now. {}",
-                                    dialog.branch,
-                                    super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN
-                                )
-                            } else {
-                                super::pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN.to_owned()
-                            },
-                        )
-                        .with_cause(failure),
-                    );
-                    dialog.retry_confirmation = Some(false);
-                    self.restore_pull_request_dialog(dialog, generation)
+                    self.status = Some(super::pull_request_cards::outcome_unknown_notice(
+                        published.then_some(dialog.branch.as_str()),
+                        &failure,
+                    ));
+                    // The form then offers to sign in.
+                    let signed_out = if super::pull_request_cards::signed_out(&failure) {
+                        self.ask_github_again(dialog.project_id)
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([
+                        signed_out,
+                        self.restore_pull_request_dialog(dialog, generation),
+                    ])
                 }
                 Err(not_sent) => {
                     let mut notice = not_sent.notice();

@@ -456,7 +456,6 @@ fn a_lost_device_answer_leaves_a_pull_requests_creation_unknown() {
         Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
             let shown = failure.to_string();
             assert!(shown.contains("lab didn't answer"), "{shown}");
-            assert!(shown.contains("Check GitHub"), "{shown}");
         }
         other => panic!("{other:?}"),
     }
@@ -671,8 +670,8 @@ async fn a_device_project_opens_its_repository_on_github() {
 
 /// Create pull request in a device window asks the device's gh to create
 /// it in the dialog's checkout. When the device's answer is lost, the dialog
-/// comes back saying the outcome is unknown, and nothing is sent again until
-/// the user confirms they've checked GitHub.
+/// comes back saying the outcome is unknown, and creating it again has the
+/// device look for it first.
 #[test]
 fn a_device_window_creates_its_pull_request_on_the_device() {
     use crate::github::CreatePullRequestRequest;
@@ -713,6 +712,7 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
                     base,
                     head,
                     title,
+                    unanswered: None,
                     ..
                 },
         }) => {
@@ -734,7 +734,8 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
         result: device_creation(Err("the connection closed".into()), Some("lab")),
     }));
     let restored = device.app.dialogs.pull_request.as_ref().expect("restored");
-    assert_eq!(restored.retry_confirmation, Some(false));
+    let unanswered = restored.unanswered.clone();
+    assert!(unanswered.is_some());
     // What may have happened leads; the device's own account stays beneath.
     let unknown = device
         .app
@@ -752,7 +753,7 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
     assert!(
         unknown
             .message
-            .starts_with("GitHub may or may not have created")
+            .starts_with("Couldn't find out whether GitHub created")
     );
     assert!(
         unknown
@@ -762,12 +763,12 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
     );
 
     drop(device.app.submit_pull_request(true));
-    assert!(device.app.device_github.created.is_none(), "not confirmed");
-    assert!(device.app.dialogs.pull_request.is_some());
-
-    drop(device.app.update(Message::PullRequestRetryConfirmed(true)));
-    drop(device.app.submit_pull_request(true));
-    assert!(device.app.device_github.created.is_some(), "confirmed");
+    match device.app.device_github.created.take() {
+        Some(RepositoryRequest::CreatePullRequest { request, .. }) => {
+            assert_eq!(request.unanswered, unanswered);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A device window's Create pull request whose project left the window

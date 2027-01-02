@@ -802,7 +802,7 @@ impl Cagents {
                     title: String::new(),
                     body: String::new().into(),
                     draft: false,
-                    retry_confirmation: None,
+                    unanswered: None,
                     candidate: None,
                     edited: false,
                     reading: None,

@@ -1223,6 +1223,7 @@ fn create_command_uses_stdin_and_distinct_arguments() {
         draft: true,
         labels: vec!["priority 1".into()],
         reviewers: vec!["octocat".into()],
+        unanswered: None,
     };
     let command = service.create_command(&request).unwrap();
     assert_eq!(command.program, PathBuf::from("/usr/bin/gh"));
@@ -1284,6 +1285,7 @@ fn create_normalizes_the_returned_url_with_pr_view_json() {
         draft: false,
         labels: Vec::new(),
         reviewers: Vec::new(),
+        unanswered: None,
     };
     let outcome = service.create(&request, &CancellationToken::new()).unwrap();
     assert!(matches!(
@@ -1309,6 +1311,7 @@ fn create_reads_the_pull_request_that_is_open_already() {
         draft: false,
         labels: Vec::new(),
         reviewers: Vec::new(),
+        unanswered: None,
     };
     for (address, read) in [
         ("https://github.com/owner/repo/pull/7", true),
@@ -1359,7 +1362,11 @@ fn started_cancellation_is_an_unknown_create_outcome() {
         message: "cancelled".into(),
         started: true,
     };
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![Err(failure.clone())]));
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![
+        Err(failure.clone()),
+        Err(failure.clone()),
+        Err(failure.clone()),
+    ]));
     let service = GitHubService::new("gh", fake);
     let request = CreatePullRequestRequest {
         repository: repository(),
@@ -1370,6 +1377,7 @@ fn started_cancellation_is_an_unknown_create_outcome() {
         draft: false,
         labels: Vec::new(),
         reviewers: Vec::new(),
+        unanswered: None,
     };
     assert_eq!(
         service.create(&request, &CancellationToken::new()).unwrap(),
@@ -1386,7 +1394,8 @@ fn nonzero_create_after_launch_is_conservatively_unknown() {
         stdout: Vec::new(),
         stderr: b"connection closed after request".into(),
     });
-    let fake = Arc::new(FakeExecutor::with_outputs(vec![output]));
+    let unread = || Err(started_failure(ProcessFailureKind::Cancelled, true));
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![output, unread(), unread()]));
     let service = GitHubService::new("gh", fake);
     let request = CreatePullRequestRequest {
         repository: repository(),
@@ -1397,6 +1406,7 @@ fn nonzero_create_after_launch_is_conservatively_unknown() {
         draft: false,
         labels: Vec::new(),
         reviewers: Vec::new(),
+        unanswered: None,
     };
     assert!(matches!(
         service.create(&request, &CancellationToken::new()).unwrap(),
@@ -1417,6 +1427,7 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
         draft: false,
         labels: Vec::new(),
         reviewers: Vec::new(),
+        unanswered: None,
     };
     let open = "https://github.com/owner/repo/pull/7";
     for (stderr, refusal) in [
@@ -1496,8 +1507,13 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
             stdout: Vec::new(),
             stderr: stderr.into(),
         });
-        // What the one there already says can't be read, which changes nothing.
-        let fake = Arc::new(FakeExecutor::with_outputs(vec![refused, success(b"")]));
+        // GitHub can't be read for what is there, which changes nothing.
+        let unread = || Err(started_failure(ProcessFailureKind::Cancelled, true));
+        let fake = Arc::new(FakeExecutor::with_outputs(vec![
+            refused,
+            unread(),
+            unread(),
+        ]));
         let service = GitHubService::new("gh", fake);
         let outcome = service.create(&request, &CancellationToken::new()).unwrap();
         // A window on another computer reads the same in what it is sent.

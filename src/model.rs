@@ -2512,6 +2512,9 @@ pub struct UnsentPullRequest {
     /// Whether it was sent and GitHub's answer isn't known, so it may exist.
     #[serde(default)]
     pub sent: bool,
+    /// How it was sent then. An older window doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<cagents_repository::github::UnansweredCreation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -319,6 +319,7 @@ mod tests {
                 draft: false,
                 candidate: None,
                 sent: false,
+                unanswered: None,
             }];
             let _ = app.save_unsent_text_soon();
             app.carry_changes();

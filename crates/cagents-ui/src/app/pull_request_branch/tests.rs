@@ -277,14 +277,14 @@ fn what_was_filled_in_is_filled_anew_after_a_failed_press() {
     answer(&mut app, Ok(found(Sends::Publish(push()), None)));
     let sent = open(&app).clone();
     drop(app.update(Message::SubmitPullRequest));
-    // Whatever becomes of cagents now, it asks before a second one.
+    // Whatever becomes of cagents now, it is looked for before a second one.
     assert!(app.unsent_text().pull_requests[0].sent);
     let refused = pull_request_completion(&app, &sent, Err(moved()));
     drop(app.update(refused));
     assert!(app.unsent_text().is_empty());
     drop(app.update(Message::CancelDialog));
     drop(app.open_pull_request_dialog(blank.clone()));
-    assert_eq!(open(&app).retry_confirmation, None);
+    assert_eq!(open(&app).unanswered, None);
     answer(&mut app, Ok(newer()));
     assert_eq!(
         fields(&app),
@@ -507,9 +507,10 @@ fn a_branch_that_was_published_is_said_to_be_when_creating_fails() {
         ),
         (
             Ok(PullRequestCreationOutcome::OutcomeUnknown { failure: failure() }),
-            "topic is on GitHub now. GitHub may or may not have created the pull request. Check \
-             GitHub before creating it again, so it isn't created twice."
-                .to_owned(),
+            format!(
+                "topic is on GitHub now. {}",
+                pull_request_cards::PULL_REQUEST_OUTCOME_UNKNOWN
+            ),
         ),
     ] {
         let (mut app, _) = opened();
@@ -556,7 +557,7 @@ fn a_refused_push_leaves_a_dialog_opened_meanwhile_alone() {
     assert_settled(&app);
     drop(app.open_pull_request_dialog(first));
     assert_eq!(open(&app).title, "Mine");
-    assert_eq!(open(&app).retry_confirmation, None);
+    assert_eq!(open(&app).unanswered, None);
 }
 
 #[test]
