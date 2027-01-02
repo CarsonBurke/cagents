@@ -465,6 +465,8 @@ pub(super) fn moved_presentation(before: &Pane, wanted: &Pane, current: &Pane) -
     let mut pane = current.clone();
     if before.user_title != wanted.user_title && before.user_title == current.user_title {
         pane.user_title.clone_from(&wanted.user_title);
+    }
+    if before.title != wanted.title && before.title == current.title {
         pane.title.clone_from(&wanted.title);
     }
     if before.width_fraction != wanted.width_fraction

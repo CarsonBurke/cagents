@@ -1483,7 +1483,10 @@ impl Cagents {
                 if self.shared_views.is_requested_transfer(operation) {
                     self.reject_pane_transfer(operation, error);
                 } else {
-                    if self.reapply_refused_edit(&scope, operation) {
+                    // One that waited a day is too old to make unasked.
+                    if error != super::PANE_CHANGE_WAITED_TOO_LONG
+                        && self.reapply_refused_edit(&scope, operation)
+                    {
                         return self.reconcile_shared_views();
                     }
                     let Some((_, _, change)) = self
@@ -1509,8 +1512,9 @@ impl Cagents {
                         ) => Some((*channel, pane.id)),
                         _ => None,
                     };
-                    let told = self.refused_change_told(&scope, change);
+                    let change = change.clone();
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
+                    let told = self.refused_change_told(&scope, &change);
                     if let Some((channel, card)) = inserted
                         && let Some(panes) = self.take_refused_strip_move(channel, Some(card))
                     {

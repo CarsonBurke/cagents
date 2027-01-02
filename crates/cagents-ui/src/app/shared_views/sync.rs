@@ -377,8 +377,27 @@ impl Cagents {
             return false;
         };
         let again = match change {
-            Change::Update { before, pane } if !views::updates_source(before, pane) => {
-                let wanted = moved_presentation(before, pane, current);
+            Change::Update { before, pane }
+                if before.kind == pane.kind && !views::updates_source(before, pane) =>
+            {
+                // A later edit still waiting has the say on what it changes.
+                let superseded = |field: fn(&Pane, &Pane) -> bool| {
+                    pending[index + 1..].iter().any(|(_, _, later)| {
+                        matches!(later, Change::Update { before, pane: after } | Change::UpdateTerminalSource { before, pane: after, .. }
+                            if after.id == card && field(before, after))
+                    })
+                };
+                let mut pane = pane.clone();
+                if superseded(|a, b| a.user_title != b.user_title) {
+                    pane.user_title.clone_from(&before.user_title);
+                }
+                if superseded(|a, b| a.title != b.title) {
+                    pane.title.clone_from(&before.title);
+                }
+                if superseded(|a, b| a.width_fraction != b.width_fraction) {
+                    pane.width_fraction = before.width_fraction;
+                }
+                let wanted = moved_presentation(before, &pane, current);
                 let lost = (before.user_title != pane.user_title
                     && wanted.user_title != pane.user_title)
                     || (before.width_fraction != pane.width_fraction
@@ -392,30 +411,42 @@ impl Cagents {
                 })
             }
             Change::Move { before, .. } => {
-                if before.is_some_and(|next| !view.panes.iter().any(|pane| pane.id == next)) {
+                let moved_since = pending[index + 1..]
+                    .iter()
+                    .any(|(_, _, later)| matches!(later, Change::Move { id, .. } if *id == card));
+                if !moved_since
+                    && before.is_some_and(|next| !view.panes.iter().any(|pane| pane.id == next))
+                {
                     return false;
                 }
-                Some(change.clone())
+                (!moved_since).then(|| change.clone())
             }
             _ => return false,
         };
-        // One made since on the same pane says what the person wants now.
-        let again = again.filter(|again| {
-            !pending[index + 1..].iter().any(|(_, _, later)| {
-                later.pane_id() == card
-                    && std::mem::discriminant(later) == std::mem::discriminant(again)
-            })
-        });
         let revision = view.revision;
         let Some(change) = again else {
             self.refuse_shared_operation(operation);
             return true;
         };
         let retry = uuid::Uuid::new_v4();
-        self.shared_views.pending[index] = (retry, scope.clone(), change.clone());
-        if let Some(basis) = self.shared_views.source_bases.remove(&operation) {
-            self.shared_views.source_bases.insert(retry, basis);
+        let edit = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: retry,
+            change: change.clone(),
+        };
+        // Another window may name or resize the pane before this arrives, and
+        // what it did then stands.
+        let asked = if matches!(change, Change::Update { .. }) {
+            self.publish_peer_presentation_retry(edit)
+        } else {
+            self.publish_model_edit(edit)
+        };
+        if !asked {
+            return false;
         }
+        self.shared_views.pending[index] = (retry, scope.clone(), change);
+        self.shared_views.source_bases.remove(&operation);
         let waiting: HashSet<_> = self
             .shared_views
             .pending
@@ -426,18 +457,15 @@ impl Cagents {
             .reapplied
             .retain(|operation| waiting.contains(operation));
         self.shared_views.reapplied.insert(retry);
-        self.publish_model_edit(ModelEdit::ChangeView {
-            scope: scope.clone(),
-            expected_revision: revision,
-            operation: retry,
-            change,
-        })
+        true
     }
 
     /// What the person is told when the registry won't make `change` to a pane
     /// of `scope`, which this window then shows as it is saved. Nothing for
     /// what they didn't ask for, as a page or a session a pane went on to, nor
-    /// for a width, which they see, or a pane they have closed.
+    /// for a width, which they see, a pane they have closed or a chat that
+    /// stays, which says so itself. Asked once `change` is refused, but before
+    /// its pane goes.
     pub(in crate::app) fn refused_change_told(
         &self,
         scope: &Scope,
@@ -450,9 +478,10 @@ impl Cagents {
             return None;
         }
         let said = match change {
-            // A refused chat stays, and says so in its pane.
             Change::Insert { pane, .. } | Change::InsertIfEmpty { pane }
-                if matches!(pane.kind, CardKind::Chat(_)) =>
+                if matches!(pane.kind, CardKind::Chat(_))
+                    && (self.durable.local_only_cards.contains(&pane.id)
+                        || self.listed_in_registry(pane.id)) =>
             {
                 return None;
             }
@@ -463,7 +492,16 @@ impl Cagents {
             ),
             Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. } => {
                 if before.user_title == pane.user_title {
-                    return None;
+                    let settings = matches!(pane.kind, CardKind::Chat(_))
+                        && before.kind != pane.kind
+                        && !views::updates_source(before, pane);
+                    return settings.then(|| {
+                        format!(
+                            "The settings chosen for {} couldn't be saved. Choose them again.",
+                            self.notice_pane_name(pane.id)
+                                .unwrap_or_else(|| "this chat".to_owned())
+                        )
+                    });
                 }
                 let named = match before.shown_title().trim() {
                     "" => "This pane".to_owned(),
