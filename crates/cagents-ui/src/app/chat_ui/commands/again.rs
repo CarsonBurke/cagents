@@ -10,7 +10,8 @@
 //! Once the chat is back, each goes again, once, in the order they were given
 //! and ahead of what was given since. A message goes under the key it had, by
 //! which the service knows one it delivered before. What no longer applies is
-//! let go of without a word. What may have been carried out all the same, and
+//! let go of without a word, but for "Allow edits" in a chat whose permissions
+//! were changed meanwhile. What may have been carried out all the same, and
 //! would be carried out twice, is not repeated: the reader is told instead.
 //! Messages written after one of those are the reader's again: they may rest
 //! on what it said.
@@ -67,6 +68,8 @@ enum Verdict {
     Done,
     /// There is nothing left for it to act on.
     Moot,
+    /// "Allow edits", which would change more than edits by now.
+    Unfit,
     /// It may have been carried out, and would be carried out twice.
     Untold,
     /// A message that a provider which has ended since may have taken. The
@@ -80,6 +83,8 @@ enum LetGo {
     /// The conversation has the command of this ID, which is still in place.
     Done(u64),
     Moot(PendingCommand),
+    /// See [`Verdict::Unfit`].
+    Unfit,
     Untold(Command),
     /// See [`Verdict::Lost`].
     Lost(PendingCommand),
@@ -225,6 +230,19 @@ impl PendingCommand {
         }
     }
 
+    /// What becomes of a change to the permissions in a chat that is in `mode`
+    /// by the time it goes again. Another window can have changed them.
+    fn change_verdict(&self, mode: Option<&str>) -> Verdict {
+        match mode {
+            _ if !self.only_edits => Verdict::Again,
+            Some(EDITING_MODE) => Verdict::Moot,
+            Some(mode) if chat::permission_mode::codex_only_adds_edits(mode, EDITING_MODE) => {
+                Verdict::Again
+            }
+            _ => Verdict::Unfit,
+        }
+    }
+
     /// Whether the turn this Stop was given for still runs, or is still to
     /// come. Has it name what the chat shows now, so that it stops no later
     /// turn.
@@ -307,10 +325,18 @@ impl Commands {
         let provider_ran_on = self.back.is_none_or(|back| back.provider_ran_on);
         let mut let_go = Vec::new();
         let mut opener = None;
+        // With what goes again before the one looked at.
+        let mut mode = snapshot.permission_mode_ahead().map(str::to_owned);
         let mut verdict = |pending: &mut PendingCommand, command: &Command| {
             let awaited =
                 opener.and_then(|(verdict, turns)| (turns == pending.turns).then_some(verdict));
-            let verdict = pending.verdict(command, snapshot, items, provider_ran_on, awaited);
+            let mut verdict = pending.verdict(command, snapshot, items, provider_ran_on, awaited);
+            if let Command::SetPermissionMode { mode: chosen } = command {
+                verdict = pending.change_verdict(mode.as_deref());
+                if verdict == Verdict::Again {
+                    mode = Some(chosen.clone());
+                }
+            }
             if let Some(message) = pending.message().filter(|sent| sent.in_transcript()) {
                 opener = Some((verdict, message.turns));
             }
@@ -330,6 +356,10 @@ impl Commands {
                     let_go.push(LetGo::Done(pending.id));
                 }
                 Verdict::Moot => let_go.extend(sent.take().map(LetGo::Moot)),
+                Verdict::Unfit => {
+                    *sent = None;
+                    let_go.push(LetGo::Unfit);
+                }
                 Verdict::Lost => let_go.extend(sent.take().map(LetGo::Lost)),
                 Verdict::Untold => {
                     *sent = None;
@@ -342,6 +372,10 @@ impl Commands {
                 match verdict(&mut pending, &command) {
                     Verdict::Moot => {
                         let_go.push(LetGo::Moot(pending));
+                        continue;
+                    }
+                    Verdict::Unfit => {
+                        let_go.push(LetGo::Unfit);
                         continue;
                     }
                     Verdict::Lost => {
@@ -503,7 +537,8 @@ impl Cagents {
     }
 
     /// Lets go of what doesn't go again. Where that is a message that is
-    /// [`Verdict::Lost`], none written after it goes by itself.
+    /// [`Verdict::Lost`], none written after it goes by itself. Nor does any
+    /// that waits behind one that is [`Verdict::Unfit`].
     fn sort_out_put_off(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
@@ -512,6 +547,7 @@ impl Cagents {
         let items = runtime.presents();
         let mut tasks = Vec::new();
         let mut lost = false;
+        let mut unfit = false;
         for let_go in runtime.commands.sort_out(&snapshot, items) {
             let Some(runtime) = self.chat_runtime_mut(target) else {
                 break;
@@ -525,6 +561,11 @@ impl Cagents {
                     )));
                 }
                 LetGo::Moot(pending) => runtime.let_go_of_moot(pending),
+                // The reader chose other permissions since, or the choice is
+                // held here and looked at anew before it goes.
+                LetGo::Unfit
+                    if runtime.chosen_permission_mode() != snapshot.permission_mode_ahead() => {}
+                LetGo::Unfit => unfit = true,
                 // Its row says that it isn't confirmed, and offers a copy.
                 LetGo::Lost(mut pending) => {
                     let message = pending.take_unsent().or_else(|| pending.carried.take());
@@ -552,6 +593,24 @@ impl Cagents {
                 runtime.note_attempt(EARLIER_UNCONFIRMED);
             }
             self.persist();
+        }
+        if unfit && let Some(runtime) = self.chat_runtime_mut(target) {
+            // What was written since was to be answered with edits allowed,
+            // also where it waits for the turn to end.
+            let mut unsent = runtime.take_back_waiting();
+            let held = runtime.followups.len();
+            runtime.take_back_lined_up(Vec::new());
+            unsent |= runtime.followups.len() < held;
+            runtime.prepare_local_prompt();
+            runtime.note_attempt(if unsent {
+                format!("{EDITS_NO_LONGER_FIT} Your message wasn't sent.")
+            } else {
+                EDITS_NO_LONGER_FIT.to_owned()
+            });
+            runtime.composer_notes.declined = unsent;
+            if unsent {
+                self.persist();
+            }
         }
         Task::batch(tasks)
     }

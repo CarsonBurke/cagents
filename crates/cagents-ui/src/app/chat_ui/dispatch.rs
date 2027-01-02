@@ -4956,11 +4956,12 @@ impl Cagents {
                     runtime.composer_actions = false;
                     return self.hold_choice(target, command, held_choice::Terms::OnlyEdits);
                 }
-                return self.handle_chat_ui(Action::PermissionMode(
-                    target,
-                    EDITING_MODE.into(),
-                    false,
-                ));
+                let sent =
+                    self.handle_chat_ui(Action::PermissionMode(target, EDITING_MODE.into(), false));
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.commands.pressed_as_edits(runtime.next_command);
+                }
+                return sent;
             }
             Action::PermissionMode(target, mode, remember) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
