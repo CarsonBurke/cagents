@@ -13821,6 +13821,7 @@ mod repository_clone_navigation {
             ))
         );
         app.source_control_mutations.remove(&key.canonical_path);
+        read(&mut app);
         let ended = app.settle_held_presses();
         finish(&mut app, ended).await;
         assert!(!app.presses_held());
@@ -14945,7 +14946,10 @@ mod repository_clone_navigation {
                 "The comparison will open once current.txt is saved."
             );
             if leaves {
-                drop(app.update(Message::FocusCard(second)));
+                // A press on another pane waits for the save too, but a pane
+                // that opens takes the front.
+                drop(app.workspace.focus(second));
+                drop(app.settle_held_presses());
             }
             assert_eq!(app.holds_a_press(), !leaves);
             settle(&mut app, saving).await;
