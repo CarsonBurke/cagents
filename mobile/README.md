@@ -37,8 +37,9 @@ What it does:
   the list with Review or Answer. Tapping a card opens its channel on its
   tab, and Back returns to Attention.
 - **Work.** The pull requests in progress, last touched first, and one
-  press away the branches without one: what each does, how much it
-  changes, and its checks and review. The filter at the top keeps to one
+  press away the branches without one, with what was left in a project's
+  main checkout: what each does, how much it changes, and its checks and
+  review. The filter at the top keeps to one
   project, and work nobody has touched for a while is folded away. Tapping one reads as a page: what the pull
   request or its commits say, its checks, its commits, and the files it
   changes, committed or not, each opening as a patch. **Changes** in a

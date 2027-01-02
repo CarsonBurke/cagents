@@ -264,7 +264,7 @@ fn text(page: &api::DetailPage) -> &str {
 }
 
 #[test]
-fn the_list_is_the_candidates_last_touched_first() {
+fn the_list_is_what_there_is_to_go_through_last_touched_first() {
     let computer = Computer::new();
     let at = |at_unix_ms| {
         Some(Activity {
@@ -305,6 +305,7 @@ fn the_list_is_the_candidates_last_touched_first() {
     let default_branch = Item {
         key: ItemKey::Branch("main".into()),
         branch: Some("main".into()),
+        worktree: None,
         ..computer.item()
     };
     let mut board = computer.board(vec![branch.clone(), default_branch, reviewed.clone()]);
@@ -414,6 +415,91 @@ fn the_list_is_the_candidates_last_touched_first() {
     assert_eq!(work.items[0].branch, None);
     assert_eq!(work.items[0].next_step, None, "nobody said whose it is");
     assert!(work.projects[0].reading, "GitHub hasn't answered yet");
+}
+
+/// What was left in the project's own checkout, where an agent works unless it
+/// has a worktree, is listed as on the desktop, and read like any other work.
+#[test]
+fn what_was_left_in_the_main_checkout_is_listed_and_read() {
+    let mut computer = Computer::new();
+    git(computer.root(), &["switch", "--quiet", "main"]);
+    computer.write("count", "one\n2\n3\n");
+    let left = |ahead, paths| Item {
+        key: ItemKey::Branch("main".into()),
+        branch: Some("main".into()),
+        head: Some(Head {
+            oid: computer.oid("main"),
+            committed_at_unix_ms: None,
+        }),
+        comparison: Some(Comparison {
+            base: "origin/main".into(),
+            ahead,
+            behind: 0,
+        }),
+        dirty: Some(Dirty {
+            paths,
+            ..Dirty::default()
+        }),
+        subject: (ahead > 0).then(|| "Count in digits".into()),
+        summary: (ahead > 0).then(|| "They line up.".into()),
+        ..computer.item()
+    };
+    let listed = |item: &Item, base: Option<&str>| {
+        let mut board = computer.board(vec![item.clone()]);
+        board.projects[0].base = base.map(str::to_owned);
+        list(&board, None, 0).items.pop()
+    };
+    let origin = Some("origin/main");
+
+    assert_eq!(listed(&left(0, 0), origin), None, "there is nothing left");
+    let changed = left(0, 1);
+    for base in [origin, None] {
+        let item = listed(&changed, base).unwrap();
+        assert_eq!((&*item.title, item.uncommitted), ("main", 1));
+        assert_eq!(item.branch.as_deref(), Some("main"));
+        assert_eq!(item.summary, None);
+    }
+    // Called by the branch, and not by what its first commit is about.
+    let committed = |ahead| {
+        let item = listed(&left(ahead, 0), origin).unwrap();
+        (item.title, item.summary.unwrap())
+    };
+    assert_eq!(
+        committed(1),
+        ("main".into(), "Has 1 commit that isn’t pushed.".into())
+    );
+    assert_eq!(committed(2).1, "Has 2 commits that aren’t pushed.");
+
+    let changes = computer.changes(&changed, None);
+    assert!(changes.commits.is_empty() && changes.files.is_empty());
+    let uncommitted: Vec<_> = (changes.uncommitted.iter())
+        .map(|file| &*file.path)
+        .collect();
+    assert_eq!(uncommitted, ["count"]);
+}
+
+#[test]
+fn a_checkout_without_a_commit_yet_lists_what_is_in_it() {
+    let mut computer = Computer::new();
+    git(
+        computer.root(),
+        &["checkout", "--quiet", "--orphan", "fresh"],
+    );
+    let item = Item {
+        key: ItemKey::Branch("fresh".into()),
+        branch: Some("fresh".into()),
+        head: None,
+        comparison: None,
+        ..computer.item()
+    };
+
+    let changes = computer.changes(&item, None);
+
+    assert_eq!((changes.range, changes.commits.len()), (None, 0));
+    let paths: Vec<_> = (changes.uncommitted.iter())
+        .map(|file| &*file.path)
+        .collect();
+    assert_eq!(paths, [".gitignore", "count", "new name"]);
 }
 
 /// The rule itself is tested where it is shared; what a phone is told of it

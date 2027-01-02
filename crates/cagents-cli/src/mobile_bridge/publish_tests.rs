@@ -1073,6 +1073,43 @@ fn what_a_phone_cannot_finish_is_said() {
     assert_eq!(next.commit, None);
 }
 
+/// The phone commits it and leaves the push of the branch work lands on to the
+/// computer, which it says only once there is something to push.
+#[test]
+fn what_was_left_on_the_default_branch_is_committed_and_not_pushed() {
+    let mut desk = Desk::new();
+    git(desk.root(), &["switch", "--quiet", "main"]);
+    desk.computer.write("count", "1\n2\n3\n");
+    let main = Item {
+        branch: Some("main".into()),
+        ..desk.computer.item()
+    };
+
+    let next = desk.next_of(&main);
+
+    let offer = next.commit.unwrap();
+    assert_eq!(
+        (&*offer.branch, names(&offer.files)),
+        ("main", vec!["count"])
+    );
+    assert_eq!((next.push, next.pull_request), (None, None));
+    assert_eq!(next.blocked, None);
+
+    let done = desk.act(&main, |item| api::Call::CommitWork {
+        item,
+        seen: offer.seen,
+        message: "Say it".into(),
+        staged_only: false,
+    });
+    assert_eq!(
+        done.unwrap().done.unwrap().text,
+        "Committed 1 file to main."
+    );
+    let next = desk.next_of(&main);
+    assert_eq!((next.commit, next.push), (None, None));
+    assert!(next.blocked.unwrap().contains("lands on"));
+}
+
 #[test]
 fn a_commit_is_offered_where_the_push_after_it_cannot_be_read() {
     for unreadable in [Unreadable::PushRemote, Unreadable::PushPreview] {

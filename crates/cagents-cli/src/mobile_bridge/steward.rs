@@ -93,9 +93,14 @@ impl Request {
 
 /// How `item` stands in `queue`, in the desktop's words.
 fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewarding {
+    // The daemon refuses what is no work, as what was left in a project's main
+    // checkout isn't.
+    let is_work = projects
+        .iter()
+        .any(|project| project.repository == item.project && item.is_candidate(project));
     let Some(entry) = queue.of(&ItemRef::of(item)) else {
         return api::Stewarding {
-            can_mark: true,
+            can_mark: is_work,
             ..Default::default()
         };
     };
@@ -115,7 +120,7 @@ fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewardi
         }),
         text: steward::line(queue, entry, landing),
         notes,
-        can_mark: ended(entry),
+        can_mark: is_work && ended(entry),
         can_remove: !entry.is_held(),
     }
 }

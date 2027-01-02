@@ -1296,8 +1296,10 @@ oldest.
 
 With the `work` feature, a client can show what the person could read,
 change or land: open pull requests, and branches with commits or uncommitted
-changes of their own. It is the list the desktop's Work shows, named in the
-same words. A phone needs no permission for it beyond being paired.
+changes of their own. What was left in a project's main checkout is listed too:
+changes nobody committed, or commits on its default branch that aren't pushed.
+It is the work that the desktop's Candidates lists, named in the same words. A
+phone needs no permission for it beyond being paired.
 
 ```json
 {"type":"event","event":"work","data":{
@@ -1321,8 +1323,9 @@ or out of date, and `reading` until its branches and pull requests have been
 read once, when none listed doesn't mean there are none. `items` are last touched first. An item keeps its `id` when
 its branch gets a pull request, and names nothing on the computer. `title` is
 the best name there is for the work, and `summary` the first sentence written
-about what it does. `branch` is absent for a pull request whose branch isn't on
-the computer. `size` counts what its commits change, once measured, and
+about what it does. What was left on a project's default branch has the branch's
+name for its `title`, and for its `summary` how many commits aren't pushed, if
+any. `branch` is absent for a pull request whose branch isn't on the computer. `size` counts what its commits change, once measured, and
 `uncommitted` the files changed in its checkout since; `unpushed` says the
 computer has commits the pull request lacks. `touched_at` is Unix
 milliseconds to the minute. A `stale` item is one nothing has touched for as
@@ -1501,6 +1504,7 @@ there and takes it off. All three ops answer with `stewarding`:
   once finished or failed, again. The phone can't ask for the merge, and one
   queued again no longer asks for the merge it had been queued with. An item
   that waits or is worked on already stays as it is, however it was queued.
+  What was left in a project's main checkout can't be queued.
 - `can_remove` says that `work.unsteward` would take it off, which leaves the
   branch and its pull request as they are. While an agent works on it, that is
   refused.
