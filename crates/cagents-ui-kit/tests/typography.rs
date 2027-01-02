@@ -1,5 +1,5 @@
-//! The font settings are the process's, so what changes them runs apart from the
-//! tests that measure text.
+//! The font settings and the theme are the process's, so what changes them runs
+//! apart from the tests that measure text.
 
 use std::{
     cell::Cell,
@@ -21,7 +21,7 @@ use cosmic::{
     },
 };
 
-/// Holds the process's typography for one test at a time.
+/// Holds the process's typography and theme for one test at a time.
 fn typography() -> MutexGuard<'static, ()> {
     static HELD: Mutex<()> = Mutex::new(());
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
@@ -55,6 +55,51 @@ fn a_kept_subtree_is_built_again_in_a_new_typography() {
     tree.diff(view().as_widget_mut());
     assert_eq!(builds.get(), 2);
     design::set_typography(TypographyConfig::DEFAULT);
+}
+
+/// The desktop's density, icons and font are in a kept bar's buttons, whose
+/// dependency doesn't say so.
+#[test]
+fn a_kept_subtree_is_built_again_as_the_desktops_look_changes() {
+    use cosmic::{cosmic_theme, icon_theme, theme};
+    let _held = typography();
+    let (was_theme, was_icons) = (theme::active(), icon_theme::default());
+    let builds = Rc::new(Cell::new(0));
+    let view = || -> Element<'_, ()> {
+        let builds = Rc::clone(&builds);
+        retained_subtree::view((), move || {
+            builds.set(builds.get() + 1);
+            design::body("Kept").into()
+        })
+    };
+    let mut tree = Tree::new(view());
+    let mut built = || {
+        tree.diff(view().as_widget_mut());
+        tree.diff(view().as_widget_mut());
+        builds.replace(0)
+    };
+    assert_eq!(built(), 1);
+
+    let mut desktop = cosmic_theme::Theme::dark_default();
+    theme::start_from(theme::Theme::system(desktop.clone().into()));
+    assert_eq!(built(), 1);
+    desktop.spacing = cosmic_theme::Density::Spacious.into();
+    theme::start_from(theme::Theme::system(desktop.into()));
+    assert_eq!(built(), 1, "the density changed");
+    icon_theme::set_default("Another");
+    assert_eq!(built(), 1, "the icon theme changed");
+    let set_font = |family: String| {
+        let mut toolkit = cosmic::config::COSMIC_TK.write().unwrap();
+        std::mem::replace(&mut toolkit.interface_font.family, family)
+    };
+    let was_font = set_font("Another".into());
+    assert_eq!(built(), 1, "the font changed");
+    icon_theme::set_default("Another");
+    assert_eq!(built(), 0, "nothing changed");
+
+    set_font(was_font);
+    icon_theme::set_default(was_icons);
+    theme::start_from(was_theme);
 }
 
 /// The toolkit's field shapes its value only as the words change, and places

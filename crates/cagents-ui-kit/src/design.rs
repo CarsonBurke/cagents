@@ -11,12 +11,14 @@ mod failure;
 mod layout;
 pub(crate) mod light;
 pub mod list;
+mod look;
 pub mod space;
 mod typography;
 
 pub use color::*;
 pub use failure::*;
 pub use layout::*;
+pub use look::Look;
 pub use typography::*;
 
 use cosmic::{
