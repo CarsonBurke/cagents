@@ -4381,11 +4381,6 @@ fn interrupted_execution_pauses_and_cannot_be_cleared_by_definition_edit() {
     );
     assert!(
         registry
-            .remove_automation(automation.id, paused.revision, 230)
-            .is_err()
-    );
-    assert!(
-        registry
             .claim_automation(
                 automation.id,
                 paused.execution_revision,
@@ -4400,6 +4395,9 @@ fn interrupted_execution_pauses_and_cannot_be_cleared_by_definition_edit() {
             )
             .is_err()
     );
+    registry
+        .remove_automation(automation.id, paused.revision, 230)
+        .unwrap();
 }
 #[test]
 fn automation_lifecycle_audit_is_atomic_revision_fenced_private_and_read_only() {

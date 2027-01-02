@@ -2700,6 +2700,43 @@ fn an_automation_stopped_at_a_run_can_be_removed() {
     assert!(!registry.agent(run.agent).unwrap().closed);
 }
 
+/// So can one that keeps the chat of an earlier run, as when it was the first
+/// command of the next that was cut off.
+#[test]
+fn an_automation_stopped_with_a_chat_it_keeps_can_be_removed() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_stopped_with_a_chat_it_keeps_can_be_removed",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let run = fixture.succeed(200);
+    let mut stopped = fixture.release(run.id);
+    assert_eq!(stopped.reuse_agent, Some(run.agent));
+    stopped.enabled = false;
+    stopped.blocked = Some("Its first command was cut off.".into());
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE automations SET record=?2, enabled=0 WHERE id=?1",
+            [
+                stopped.id.to_string(),
+                serde_json::to_string(&stopped).unwrap(),
+            ],
+        )
+        .unwrap();
+    service::remove(&fixture.host, stopped.id, stopped.revision).unwrap();
+    let registry = fixture.registry.lock().unwrap();
+    assert!(registry.automation(stopped.id).is_err());
+    assert!(registry.automation_chat_detached(run.agent).unwrap());
+    assert!(!registry.agent(run.agent).unwrap().closed);
+}
+
 /// An agent can still be at the work of a run that was lost sight of. Turning
 /// the automation on leaves it at that, and no run starts beside it, also where
 /// the person opened the chat first or turns the automation off in between.

@@ -3581,8 +3581,8 @@ fn let_go_of_chats(tx: &Transaction<'_>, automation: &mut Automation) -> Result<
     Ok(())
 }
 
-/// Lets go of every run of `automation` that is over, whose chats are the
-/// person's from then on. For one that is removed: nothing can start beside an
+/// Lets go of every run of `automation` that is over and of the chat it keeps,
+/// which are the person's from then on. For one that is removed: nothing can start beside an
 /// agent that is still at work.
 fn let_go_of_ended_runs(tx: &Transaction<'_>, automation: &mut Automation) -> Result<(), String> {
     let_go_of_chats(tx, automation)?;
@@ -3597,6 +3597,15 @@ fn let_go_of_ended_runs(tx: &Transaction<'_>, automation: &mut Automation) -> Re
         subagents_done(&mut firing);
         write_firing(tx, &firing)?;
         automation.release(held);
+    }
+    if automation.active_firing.is_none()
+        && let Some(kept) = automation.reuse_agent.take()
+    {
+        let agent = super::execution::read_agent(tx, kept).map_err(|error| error.to_string())?;
+        if !agent.closed && kept_chat::give_away(tx, &agent)? {
+            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }
