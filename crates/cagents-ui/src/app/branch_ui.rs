@@ -61,6 +61,7 @@ pub(super) enum Comparison {
         path: RepoPath,
         old_path: Option<RepoPath>,
         basis: DiffBasis,
+        stash: bool,
         opener: Option<CardId>,
     },
 }
@@ -635,14 +636,48 @@ impl Cagents {
         basis: DiffBasis,
         opener: Option<CardId>,
     ) -> (Task<Message>, Option<CardId>) {
+        self.open_committed_or_stash_comparison(key, path, old_path, basis, false, opener)
+    }
+
+    /// Opens a comparison of a stash's file, preserving stash identity if
+    /// the press has to wait on the file's editor before opening.
+    pub(super) fn open_stash_comparison(
+        &mut self,
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        basis: DiffBasis,
+        opener: Option<CardId>,
+    ) -> (Task<Message>, Option<CardId>) {
+        self.open_committed_or_stash_comparison(key, path, old_path, basis, true, opener)
+    }
+
+    fn open_committed_or_stash_comparison(
+        &mut self,
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        basis: DiffBasis,
+        stash: bool,
+        opener: Option<CardId>,
+    ) -> (Task<Message>, Option<CardId>) {
         let comparison = Comparison::Committed {
             key: key.clone(),
             path: path.clone(),
             old_path: old_path.clone(),
             basis: basis.clone(),
+            stash,
             opener,
         };
-        self.open_diff_card(
+        let stash_oid = if stash {
+            match &basis {
+                DiffBasis::CommitToParent { oid, .. } => Some(oid.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (task, card) = self.open_diff_card(
             comparison,
             key,
             path.clone(),
@@ -655,7 +690,14 @@ impl Cagents {
                 old_path,
                 basis,
             },
-        )
+        );
+        if let Some(oid) = stash_oid
+            && let Some(CardRuntime::Repository(runtime)) =
+                card.and_then(|card| self.cards.get_mut(&card))
+        {
+            runtime.note_stash(oid);
+        }
+        (task, card)
     }
 
     pub(super) fn open_working_change(
@@ -686,8 +728,11 @@ impl Cagents {
                 path,
                 old_path,
                 basis,
+                stash,
                 opener,
-            } => self.open_committed_comparison(key, path, old_path, basis, opener),
+            } => {
+                self.open_committed_or_stash_comparison(key, path, old_path, basis, stash, opener)
+            }
         }
     }
 
@@ -713,6 +758,7 @@ impl Cagents {
                 path,
                 old_path,
                 basis,
+                stash: _,
                 opener,
             } => {
                 let beside = sits_beside_editor(old_path.as_ref());

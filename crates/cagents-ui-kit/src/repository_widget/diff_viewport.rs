@@ -551,6 +551,7 @@ impl RepositoryRuntime {
         // Opened by name, it stays where it is as `HEAD` goes on, even if Last
         // commit meant this one.
         self.last_commit = None;
+        self.pending_basis_choice = None;
         self.followed = None;
         self.departed = None;
         if !follows {
@@ -790,6 +791,8 @@ impl RepositoryRuntime {
             self.push_lsp_close();
         }
         self.committed_selection = None;
+        self.last_commit = None;
+        self.pending_basis_choice = None;
         self.followed = None;
         self.departed = None;
         self.selected = Some(file.clone());
@@ -887,6 +890,8 @@ impl RepositoryRuntime {
         self.pending_editor_focus = None;
         self.restored_navigation = None;
         self.committed_selection = None;
+        self.last_commit = None;
+        self.pending_basis_choice = None;
         self.original_editor_root = None;
         self.original_read_attested = false;
         self.file_histories.clear();

@@ -1159,18 +1159,9 @@ impl Cagents {
                 parent,
             } => {
                 let opener = self.panel_opener();
-                let basis = DiffBasis::CommitToParent {
-                    oid: oid.clone(),
-                    parent,
-                };
-                let (task, card) =
-                    self.open_committed_comparison(key, path, old_path, basis, opener);
-                if let Some(CardRuntime::Repository(runtime)) =
-                    card.and_then(|card| self.cards.get_mut(&card))
-                {
-                    runtime.note_stash(oid);
-                }
-                task
+                let basis = DiffBasis::CommitToParent { oid, parent };
+                self.open_stash_comparison(key, path, old_path, basis, opener)
+                    .0
             }
             SidebarAction::RestoreStash { key, stash } => {
                 let request = RepositoryRequest::RestoreStash {

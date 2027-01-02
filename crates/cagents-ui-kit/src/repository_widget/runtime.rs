@@ -153,6 +153,7 @@ impl RepositoryRuntime {
             diff_mode: DiffMode::Inline,
             diff_basis: DiffBasis::IndexToWorktree,
             last_commit: None,
+            pending_basis_choice: None,
             stash_commits: Vec::new(),
             basis_resolution: None,
             auto_save: true,
