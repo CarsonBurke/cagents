@@ -1247,6 +1247,60 @@ fn the_reset_countdown_names_the_limit_it_is_of() {
     }
 }
 
+/// The list's heading names a limit only where every account's figure is of it.
+/// Each says its own otherwise.
+#[test]
+fn the_list_says_weekly_only_of_weeks() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let week = app.account_ui.add_managed_fixture(Provider::Codex, 11_551);
+    let month = app.account_ui.add_managed_fixture(Provider::Codex, 11_552);
+    let now = unix_seconds(NOW);
+    let limit = |days: i64, kind, label: &str| UsageWindow {
+        key: label.to_lowercase(),
+        kind,
+        label: label.into(),
+        span_secs: Some(days as u64 * 86_400),
+        ..window(0.2, Some(now + 3 * 86_400))
+    };
+    let weekly = limit(7, WindowKind::Weekly, "Weekly");
+    let monthly = limit(30, WindowKind::Other, "Monthly");
+    let listed = |app: &mut Cagents, second: &UsageWindow| {
+        for (id, limit) in [(&week, &weekly), (&month, second)] {
+            app.account_ui
+                .account_mut(id)
+                .unwrap()
+                .usage_for_test()
+                .snapshot = Some(snapshot(vec![limit.clone()], NOW));
+        }
+        let list = app.account_popover_list(PopupScope::All);
+        let texts = crate::app::chat_ui::tests::texts(
+            widget::column::with_children(list).into(),
+            iced::Size::new(360.0, 900.0),
+        );
+        texts
+            .into_iter()
+            .filter(|text| {
+                text.ends_with("left") && text.to_lowercase().contains("limit")
+                    || text.contains("Weekly")
+                    || text.contains("Monthly")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&mut app, &weekly), ["Weekly limit left"]);
+    let mut mixed = listed(&mut app, &monthly);
+    mixed.sort_unstable();
+    assert_eq!(mixed, ["Limit left", "Monthly", "Weekly"]);
+    // Nor of an account that has used up its month.
+    let spent = UsageWindow {
+        used: 1.0,
+        ..monthly
+    };
+    let mut mixed = listed(&mut app, &spent);
+    mixed.sort_unstable();
+    assert_eq!(mixed, ["Limit left", "Monthly", "Weekly"]);
+}
+
 #[test]
 fn an_account_to_choose_says_how_old_its_figure_is_once_it_is_old() {
     let mut app = context_inspector_test_app(false);
