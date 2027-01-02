@@ -345,7 +345,10 @@ fn long_account_labels_give_way_beside_long_ids() {
     }
     // The rows and the account table name the account alike.
     assert!(human.contains("  person0@exa…  \""), "{human}");
-    assert!(human.contains("\nperson0@exa…  0% of Weekly"), "{human}");
+    assert!(
+        human.contains("\nclaude    person0@exa…  0% of Weekly"),
+        "{human}"
+    );
     // Accounts whose cut labels would read alike keep their keys, which
     // differ early, as random ones do.
     for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
@@ -541,14 +544,14 @@ fn rows_name_the_accounts_that_matter() {
         "{differs}"
     );
 
-    // One that is out is named on each of its rows.
+    // One that is out is named on each of its rows, and in the table.
     rows[0].limit = Some(UsageLimit {
         summary: "Claude usage limit reached".into(),
         reset: None,
         resets_at: None,
     });
     let out = listed(&rows);
-    assert_eq!(out.matches("  usual  ").count(), 2, "{out}");
+    assert_eq!(out.matches("  usual  ").count(), 3, "{out}");
     assert!(!out.contains("claude on"), "{out}");
 
     // Nothing is said of the usual one where a row's own is unknown, nor

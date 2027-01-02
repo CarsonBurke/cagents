@@ -408,7 +408,7 @@ mod tests {
         );
         assert_eq!(
             output.data,
-            json!({"accounts": [], "sampled_at": 42, "diagnostics": report.diagnostics})
+            json!({"accounts": [], "sampled_at": 42, "diagnostics": report.diagnostics, "not_installed": []})
         );
     }
 
