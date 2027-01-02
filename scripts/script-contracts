@@ -563,7 +563,8 @@ JOBS = (
               sources=(*CODEX_PEER, "tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-permission-review.py")),
         # The proof's own rules: routes, comparisons, reports. The switches run
         # only on fw16 (see "Proving updates" in docs/development.md).
-        Suite("update proof", "tests/prove_update.py", sources=(*PROOF_SCRIPTS, "scripts/rehearse-update")),
+        Suite("update proof", "tests/prove_update.py",
+              sources=(*PROOF_SCRIPTS, "scripts/rehearse-update", "src/chat/run_again.rs")),
         # Reads the window's source for the names of the controls that a rehearsal presses.
         Suite("update proof controls", "tests/prove_update_controls.py",
               sources=("scripts/prove_update_app.py", "src/chat/permission_mode.rs",
