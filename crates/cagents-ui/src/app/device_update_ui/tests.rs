@@ -553,6 +553,38 @@ fn an_update_does_not_retry_after_the_destination_has_opened() {
     assert!(app.device_update_ui.offer.is_none());
 }
 
+/// A device updated by other means, or one whose update failed here, opens the
+/// next time it is asked to, and nothing says any more that it can't be.
+#[test]
+fn a_device_that_opens_is_no_longer_offered_what_it_lacked() {
+    let mut app = app();
+    let opened = |app: &mut Cagents, device: &str| {
+        drop(app.update_device(device_ui::Action::DeviceOpened {
+            device: device.into(),
+            result: Ok(None),
+            replace: false,
+            source_token: None,
+        }));
+    };
+    offer(&mut app, "rr", Need::Install);
+    opened(&mut app, "other");
+    assert!(app.device_update_banner().is_some(), "rr still lacks it");
+    opened(&mut app, "rr");
+    assert!(app.device_update_banner().is_none());
+
+    offer(&mut app, "rr", Need::Update(None));
+    running(&mut app, "rr", Need::Update(None));
+    drop(app.update_device_update(Action::Finished(Err(Failure {
+        error: "ssh: no route".into(),
+        report: None,
+        unsettled: None,
+    }))));
+    assert!(app.device_update_banner().is_some());
+    opened(&mut app, "rr");
+    assert!(app.device_update_banner().is_none());
+    assert!(app.device_update_ui.run.is_none());
+}
+
 #[test]
 fn a_failed_commands_message_is_what_a_failed_open_reports() {
     assert_eq!(

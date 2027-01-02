@@ -812,6 +812,9 @@ impl Cagents {
         device: String,
         window: DeviceWindow,
     ) -> Task<Message> {
+        if window.0.is_ok() {
+            self.device_window_opened(&device);
+        }
         // Kept here since, or already offered to the window by an earlier
         // answer.
         if !self
