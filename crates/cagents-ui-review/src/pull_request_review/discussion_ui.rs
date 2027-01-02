@@ -3698,7 +3698,7 @@ impl State {
                 .into(),
         ])
         .spacing(space::XS)
-        .padding(Padding::from([space::XS, space::M]))
+        .padding(Padding::from([space::XS, list::icon_x()]))
         .into();
         Some(element.map(|action| self.review_action(action)))
     }

@@ -2,9 +2,11 @@ use super::{
     context_menus::{ChangeEntry, ChangeKey, change_context_controls, file_commands},
     *,
 };
+use crate::design::list;
 use crate::interaction::{
     Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control,
 };
+use crate::ui_controls::among_rows;
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -337,7 +339,9 @@ fn worktree_panel<'a>(
             navigation,
             width,
         ),
-        None => unbound_placeholder(model, state, modal_open),
+        None => widget::container(unbound_placeholder(model, state, modal_open))
+            .padding([0.0, list::GUTTER])
+            .into(),
     };
     let pane = if settings_footer {
         widget::column::with_children(vec![
@@ -407,7 +411,7 @@ fn unbound_placeholder<'a>(
         .spacing(space::S)
         .width(Length::Fill),
     )
-    .padding(space::M)
+    .padding([space::M, list::INSET])
     .width(Length::Fill)
     .into()
 }
@@ -687,26 +691,29 @@ pub(super) fn source_control_header<'a>(
     );
     // Replace the identity glyph in place: neither the title nor the body
     // gives up room when a background read or mutation starts.
+    let glyph = crate::interaction::tooltip(
+        if parts.activity.is_some() {
+            crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
+        } else if source.folder {
+            crate::file_icon::folder(false)
+                .size(design::ROW_ICON_SIZE)
+                .into()
+        } else {
+            worktree_icon().icon().size(design::ROW_ICON_SIZE).into()
+        },
+        parts
+            .activity
+            .unwrap_or(if source.folder { "Folder" } else { "Worktree" }),
+    );
+    let title = widget::container(crate::interaction::tooltip(
+        crate::ui_controls::FadeText::heading(parts.title).width(Length::Fill),
+        parts.tooltip,
+    ))
+    .width(Length::Fill);
     let mut header = widget::row::with_children(vec![
-        crate::interaction::tooltip(
-            widget::container(if parts.activity.is_some() {
-                crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
-            } else if source.folder {
-                crate::file_icon::folder(false).size(ROW_ICON_SIZE).into()
-            } else {
-                worktree_icon().icon().size(ROW_ICON_SIZE).into()
-            })
-            .center(Length::Fixed(ROW_ICON_WIDTH)),
-            parts
-                .activity
-                .unwrap_or(if source.folder { "Folder" } else { "Worktree" }),
-        ),
-        widget::container(crate::interaction::tooltip(
-            crate::ui_controls::FadeText::heading(parts.title).width(Length::Fill),
-            parts.tooltip,
-        ))
-        .width(Length::Fill)
-        .into(),
+        crate::ui_controls::leading(Some(glyph), title)
+            .width(Length::Fill)
+            .into(),
     ]);
     let creates = (file_management
         && view == PanelView::Files
@@ -1447,8 +1454,8 @@ fn inspector_panel<'a>(
         source_control_header_parts_scoped(state, source, worktree, modal_open, view, true, scope);
     let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view, scope);
     let notices = parts.has_notices.then(|| {
-        widget::container(parts.notices)
-            .padding([0.0, 0.0, space::XS, 0.0])
+        among_rows(parts.notices)
+            .padding(Padding::from([0.0, list::INSET]).bottom(space::XS))
             .width(Length::Fill)
             .into()
     });
@@ -1659,7 +1666,11 @@ fn worktree_panel_chrome_with_footer<'a, M: 'a>(
     let mut chrome = widget::column::with_capacity(4);
     chrome = chrome.push(
         widget::container(header)
-            .padding([0.0, space::S])
+            .padding(
+                list::edge_padding(0.0, 0.0)
+                    .left(list::icon_x())
+                    .right(list::GUTTER + list::BUTTON_INSET),
+            )
             .width(Length::Fill),
     );
     chrome = chrome.push(crate::design::horizontal_rule());
@@ -1668,7 +1679,7 @@ fn worktree_panel_chrome_with_footer<'a, M: 'a>(
     chrome = chrome.push(widget::column::with_children(tabs).width(Length::Fill));
     chrome = chrome.push(
         widget::container(notices)
-            .padding([0.0, space::S])
+            .padding([0.0, list::icon_x()])
             .width(Length::Fill),
     );
     match body {
@@ -1764,9 +1775,7 @@ fn panel_section<'a>(
                 |count| crate::ui_controls::count_badge(count.to_string(), Default::default()),
             ),
             widget::Space::new().width(Length::Fill).into(),
-            widget::container(parts.icon.handle().icon().size(ROW_ICON_SIZE))
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .into(),
+            crate::ui_controls::icon_slot(parts.icon.handle().icon().size(design::ROW_ICON_SIZE)),
         ])
         .align_y(Alignment::Center)
         .spacing(space::XS)
@@ -1775,7 +1784,7 @@ fn panel_section<'a>(
     .class(sidebar_button_style(false))
     .id(id)
     .name(parts.title)
-    .padding([0.0, space::XS])
+    .padding([0.0, list::INSET])
     .height(Length::Fixed(PANEL_ROW_HEIGHT))
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
@@ -1793,7 +1802,7 @@ fn panel_section<'a>(
         RowInteraction::actions(
             header,
             widget::container(actions)
-                .padding(Padding::ZERO.right(ROW_ICON_WIDTH + space::XS))
+                .padding(Padding::ZERO.right(list::label_offset()))
                 .align_right(Length::Fill)
                 .into(),
             0.0,
@@ -1927,14 +1936,13 @@ fn files_section_parts<'a>(
             }
             if let Some(error) = source.ignored_directory_errors.get(&row.path) {
                 ignored_errors.push(
-                    widget::container(
+                    among_rows(
                         design::caption(format!(
                             "Could not list {}: {error} Collapse and expand the folder to retry.",
                             row.path.display()
                         ))
                         .wrapping(cosmic::iced::widget::text::Wrapping::Word),
                     )
-                    .padding([0.0, space::S])
                     .width(Length::Fill)
                     .into(),
                 );
@@ -1988,10 +1996,8 @@ fn files_section_parts<'a>(
         let row_button = panel_row(
             &*chrome.accessible_name,
             if flat { 0 } else { row.depth },
-            widget::row::with_children(vec![
-                widget::container(file_icon)
-                    .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                    .into(),
+            file_icon,
+            vec![
                 if flat {
                     flat_file_label(&row.path, row.ignored)
                 } else {
@@ -2008,9 +2014,7 @@ fn files_section_parts<'a>(
                     row.git_status
                         .map(|status| tree_git_mark(status, row.directory)),
                 ),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(space::XS),
+            ],
             Some(action),
             selected,
             modal_open,
@@ -2071,20 +2075,21 @@ fn files_section_parts<'a>(
     list_children.extend(ignored_errors);
     list_children.push(rows);
     list_children.push(slot((flat && hidden > 0).then(|| {
-        design::caption(format!(
-            "{} more {} not shown — narrow the filter.",
-            grouped_count(hidden as u64),
-            if hidden == 1 { "file" } else { "files" }
-        ))
-        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+        among_rows(
+            design::caption(format!(
+                "{} more {} not shown — narrow the filter.",
+                grouped_count(hidden as u64),
+                if hidden == 1 { "file" } else { "files" }
+            ))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+        )
         .into()
     })));
     let list = widget::column::with_children(list_children);
     FilesParts {
         filter: state.worktree_view.files_filter_open.then_some(filter),
         notice: notice.map(|notice| {
-            design::caption(notice)
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            among_rows(design::caption(notice).wrapping(cosmic::iced::widget::text::Wrapping::Word))
                 .into()
         }),
         list: list.into(),
@@ -2140,7 +2145,7 @@ pub(super) fn tree_git_mark<'a>(
     crate::interaction::tooltip(
         // As tall as the row, so its meaning isn't hidden behind a tiny dot.
         widget::container(mark)
-            .center_x(Length::Fixed(ROW_ICON_WIDTH))
+            .center_x(Length::Fixed(list::ICON))
             .center_y(Length::Fixed(PANEL_ROW_HEIGHT)),
         crate::interaction::TipBody::Text(status.describe(directory).into()),
     )
@@ -2654,15 +2659,17 @@ fn changes_section<'a>(
             operation_banner(source, operation, modal_open, scope)
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
-        column = column.push(design::caption(if source.totals.untracked_omitted {
-            "No tracked changes."
-        } else if source.operation.is_some() {
-            // Under a banner that asks for a commit, "clean" would read
-            // as nothing left to do.
-            "No changes in the working tree."
-        } else {
-            "Nothing to commit."
-        }));
+        column = column.push(among_rows(design::caption(
+            if source.totals.untracked_omitted {
+                "No tracked changes."
+            } else if source.operation.is_some() {
+                // Under a banner that asks for a commit, "clean" would read
+                // as nothing left to do.
+                "No changes in the working tree."
+            } else {
+                "Nothing to commit."
+            },
+        )));
         // With nothing to commit the commit box is gone, but the last commit
         // can still be reworded: amending brings the box back for it. Not
         // once it is pushed, where amending would split the branch from its
@@ -2742,9 +2749,9 @@ fn changes_section<'a>(
             actions,
             || {
                 if overflow && group.is_empty() {
-                    design::caption(
+                    among_rows(design::caption(
                         "Too many files to list. If they don't belong in the repository, add their folder to .gitignore.",
-                    )
+                    ))
                     .into()
                 } else if overflow {
                     let plus = if source.untracked_overflow_at_least {
@@ -2760,9 +2767,9 @@ fn changes_section<'a>(
                     );
                     widget::column::with_children(vec![
                         change_group_view(state, source, group, picked, menus, modal_open, scope),
-                        design::caption(notice).into(),
+                        among_rows(design::caption(notice)).into(),
                     ])
-                    .spacing(4)
+                    .spacing(space::XS)
                     .into()
                 } else if group.is_empty() {
                     let noun = match group.area {
@@ -2771,7 +2778,7 @@ fn changes_section<'a>(
                         ChangeArea::Unstaged => "unstaged changes",
                         ChangeArea::Untracked => "untracked files",
                     };
-                    design::caption(format!("No {noun}.")).into()
+                    among_rows(design::caption(format!("No {noun}."))).into()
                 } else {
                     change_group_view(state, source, group, picked, menus, modal_open, scope)
                 }
@@ -2839,6 +2846,11 @@ fn stashes_view<'a>(
             let expandable = stash.parent.is_some();
             let is_expanded =
                 expandable && expanded_stash.is_some_and(|open| open.oid == stash.oid);
+            let marked = |chevron, summary| {
+                widget::container(crate::ui_controls::leading(chevron, summary))
+                    .padding(Padding::from([space::XXS, 0.0]).left(list::INSET))
+                    .width(Length::Fill)
+            };
             let summary = widget::column::with_children(vec![
                 crate::ui_controls::fade_text(&*stash.message)
                     .width(Length::Fill)
@@ -2858,31 +2870,26 @@ fn stashes_view<'a>(
                     .handle(),
                 )
                 .size(design::COMPACT_ICON_SIZE);
-                button::custom(
-                    widget::row::with_children(vec![chevron.into(), summary.into()])
-                        .spacing(space::XS)
-                        .align_y(Alignment::Center)
-                        .width(Length::Fill),
-                )
-                .padding([space::XXS, space::XS])
-                .width(Length::Fill)
-                .class(sidebar_button_style(false))
-                .name(format!(
-                    "{} {}",
-                    if is_expanded { "Collapse" } else { "Inspect" },
-                    stash.message
-                ))
-                .id(scope.entity("panel.stash.toggle", &suffix))
-                .on_press_maybe(gated(
-                    SidebarAction::ToggleStash {
-                        key: source.key.clone(),
-                        stash: stash.clone(),
-                    },
-                    modal_open,
-                ))
-                .into()
+                button::custom(marked(Some(chevron.into()), summary))
+                    .padding(0)
+                    .width(Length::Fill)
+                    .class(sidebar_button_style(false))
+                    .name(format!(
+                        "{} {}",
+                        if is_expanded { "Collapse" } else { "Inspect" },
+                        stash.message
+                    ))
+                    .id(scope.entity("panel.stash.toggle", &suffix))
+                    .on_press_maybe(gated(
+                        SidebarAction::ToggleStash {
+                            key: source.key.clone(),
+                            stash: stash.clone(),
+                        },
+                        modal_open,
+                    ))
+                    .into()
             } else {
-                summary.into()
+                marked(None, summary).into()
             };
             let restore =
                 crate::ui_controls::icon_button(Icon::Undo, format!("Restore {}", stash.message))
@@ -2921,7 +2928,7 @@ fn stashes_view<'a>(
                 ),
             ])
             .spacing(space::XS)
-            .padding([space::XXS, space::XS])
+            .padding([space::XXS, 0.0])
             .align_y(Alignment::Center);
             if !is_expanded {
                 return header.into();
@@ -2929,29 +2936,19 @@ fn stashes_view<'a>(
             let mut body: Vec<Element<'a, SidebarAction>> = vec![header.into()];
             match expanded_stash.and_then(|open| open.result.as_ref()) {
                 None => {
-                    body.push(
-                        widget::container(design::caption("Loading stashed files…"))
-                            .padding([space::XXS, space::L])
-                            .into(),
-                    );
+                    body.push(beneath_stash(design::caption("Loading stashed files…")));
                 }
                 Some(Err(error)) => {
-                    body.push(
-                        widget::container(
-                            design::caption(error)
-                                .class(theme::Text::Custom(design::warning_text))
-                                .width(Length::Fill),
-                        )
-                        .padding([space::XXS, space::L])
-                        .into(),
-                    );
+                    body.push(beneath_stash(
+                        design::caption(error)
+                            .class(theme::Text::Custom(design::warning_text))
+                            .width(Length::Fill),
+                    ));
                 }
                 Some(Ok(entries)) if entries.is_empty() => {
-                    body.push(
-                        widget::container(design::caption("No file changes in this stash."))
-                            .padding([space::XXS, space::L])
-                            .into(),
-                    );
+                    body.push(beneath_stash(design::caption(
+                        "No file changes in this stash.",
+                    )));
                 }
                 Some(Ok(entries)) => {
                     for file in entries {
@@ -2974,8 +2971,8 @@ fn stashes_view<'a>(
                         body.push(panel_row(
                             label.clone(),
                             1,
-                            widget::row::with_children(vec![
-                                crate::file_icon::icon(entry.path.as_path()).into(),
+                            crate::file_icon::icon(entry.path.as_path()),
+                            vec![
                                 crate::ui_controls::file_label(label.clone())
                                     .width(Length::Fill)
                                     .into(),
@@ -2985,9 +2982,7 @@ fn stashes_view<'a>(
                                     entry.removed_lines,
                                 ))
                                 .into(),
-                            ])
-                            .spacing(space::XS)
-                            .align_y(Alignment::Center),
+                            ],
                             Some(SidebarAction::OpenStashFile {
                                 key: source.key.clone(),
                                 path: entry.path.clone(),
@@ -3007,6 +3002,13 @@ fn stashes_view<'a>(
     widget::column::with_children(rows.collect::<Vec<_>>()).into()
 }
 
+/// What an opened stash says instead of its files, under its message.
+fn beneath_stash<'a>(words: impl Into<Element<'a, SidebarAction>>) -> Element<'a, SidebarAction> {
+    among_rows(crate::ui_controls::on_label_column(words))
+        .padding(Padding::from([space::XXS, list::INSET]))
+        .into()
+}
+
 fn branch_changes_section<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
@@ -3017,28 +3019,28 @@ fn branch_changes_section<'a>(
         BranchChanges::Ready(branch) => branch,
         other => {
             return match other {
-                BranchChanges::Unavailable(reason) => column.push(design::caption(*reason)).into(),
+                BranchChanges::Unavailable(reason) => {
+                    column.push(among_rows(design::caption(*reason))).into()
+                }
                 // The view isn't offered; see `PanelView::shown`.
                 BranchChanges::OnBase => column.into(),
                 BranchChanges::Loading(base_ref) => column
-                    .push(
-                        widget::row::with_children(vec![
-                            crate::ui_controls::activity_spinner(14.0, design::muted_icon_color),
-                            design::caption(format!("Comparing with {}…", base_ref.short_name()))
-                                .into(),
-                        ])
-                        .spacing(space::S)
-                        .align_y(Alignment::Center),
-                    )
+                    .push(among_rows(crate::ui_controls::leading(
+                        Some(crate::ui_controls::activity_spinner(
+                            14.0,
+                            design::muted_icon_color,
+                        )),
+                        design::caption(format!("Comparing with {}…", base_ref.short_name())),
+                    )))
                     .into(),
                 BranchChanges::Error { base_ref, message } => column
-                    .push(
+                    .push(among_rows(
                         design::caption(format!(
                             "Could not compare with {}: {message}",
                             base_ref.short_name()
                         ))
                         .wrapping(cosmic::iced::widget::text::Wrapping::Word),
-                    )
+                    ))
                     .push(
                         crate::ui_controls::button::secondary("Try again").on_press_maybe(gated(
                             SidebarAction::RefreshWorktree {
@@ -3054,15 +3056,15 @@ fn branch_changes_section<'a>(
     };
     if branch.rows.is_empty() {
         return column
-            .push(design::caption(format!(
+            .push(among_rows(design::caption(format!(
                 "No committed changes since branching from {}.",
                 branch.base_ref.short_name()
-            )))
+            ))))
             .into();
     }
     // The tab above already names the view and counts its rows; the body
     // says only what the rows were measured against.
-    column = column.push(design::caption(&*branch.base_label));
+    column = column.push(among_rows(design::caption(&*branch.base_label)));
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
     let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
@@ -3098,14 +3100,7 @@ fn branch_changes_section<'a>(
                     panel_folder_row(
                         format!("Folder {}", file.innermost.display()),
                         file.depth,
-                        widget::row::with_children(vec![
-                            crate::file_icon::folder(!folded).into(),
-                            crate::ui_controls::file_label(&*file.chrome.label)
-                                .width(Length::Fill)
-                                .into(),
-                        ])
-                        .spacing(space::XS)
-                        .align_y(Alignment::Center),
+                        crate::ui_controls::file_label(&*file.chrome.label).width(Length::Fill),
                         SidebarAction::ToggleChangeDirectory {
                             key: source.key.clone(),
                             scope,
@@ -3141,8 +3136,8 @@ fn branch_changes_section<'a>(
             let button = panel_row(
                 &*row.label,
                 if flat { 0 } else { file.depth },
-                widget::row::with_children(vec![
-                    crate::file_icon::icon(row.entry.path.as_path()).into(),
+                crate::file_icon::icon(row.entry.path.as_path()),
+                vec![
                     if row.entry.old_path.is_some() {
                         crate::ui_controls::file_label(&*row.label)
                             .width(Length::Fill)
@@ -3156,9 +3151,7 @@ fn branch_changes_section<'a>(
                     },
                     semantic_caption(&*row.status, tone),
                     design::caption(&*row.counts).into(),
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
+                ],
                 Some(SidebarAction::OpenBranchFile {
                     key: source.key.clone(),
                     path: row.entry.path.clone(),
@@ -3239,14 +3232,7 @@ fn change_group_view<'a>(
                     panel_folder_row(
                         format!("Folder {}", file.innermost.display()),
                         file.depth,
-                        widget::row::with_children(vec![
-                            crate::file_icon::folder(!folded).into(),
-                            crate::ui_controls::file_label(&*file.chrome.label)
-                                .width(Length::Fill)
-                                .into(),
-                        ])
-                        .spacing(space::XS)
-                        .align_y(Alignment::Center),
+                        crate::ui_controls::file_label(&*file.chrome.label).width(Length::Fill),
                         SidebarAction::ToggleChangeDirectory {
                             key: source.key.clone(),
                             scope,
@@ -3369,10 +3355,8 @@ fn change_row_view<'a>(
     let identity = panel_row(
         &*chrome.accessible_name,
         depth,
-        widget::row::with_children(vec![
-            widget::container(crate::file_icon::icon(row.entry.path.as_path()))
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .into(),
+        crate::file_icon::icon(row.entry.path.as_path()),
+        vec![
             if row.entry.old_path.is_some() {
                 crate::ui_controls::file_label(&*chrome.label)
                     .width(Length::Fill)
@@ -3388,9 +3372,7 @@ fn change_row_view<'a>(
                 .align_right(CHANGE_STATUS_WIDTH)
                 .center_y(Length::Fill)
                 .into(),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(space::XS),
+        ],
         Some(SidebarAction::OpenChange {
             key: source.key.clone(),
             path: row.entry.path.clone(),
@@ -3490,7 +3472,7 @@ fn change_row_view<'a>(
     });
     let commands = widget::row::with_children(commands).align_y(Alignment::Center);
     let actions = widget::container(commands)
-        .align_right(CHANGE_STATUS_WIDTH + space::XS)
+        .align_right(CHANGE_STATUS_WIDTH + list::INSET)
         .height(PANEL_ROW_HEIGHT)
         .align_y(Alignment::Center)
         .class(theme::Container::Custom(Box::new(move |theme| {
@@ -5049,12 +5031,12 @@ fn changes_footer<'a>(
         )
     };
     if let Some(warning) = warning {
-        column = column.push(
+        column = column.push(among_rows(
             design::caption(warning)
                 .class(theme::Text::Custom(design::warning_text))
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .width(Length::Fill),
-        );
+        ));
     }
     // Amending needs a commit; an unborn branch has none to offer, and Git
     // will not amend while an operation is stopped.
@@ -5159,14 +5141,13 @@ fn publish_picker<'a>(
         confirm = confirm.on_press(push);
     }
     widget::column::with_children(vec![
-        design::caption("Publish to").into(),
+        among_rows(design::caption("Publish to")).into(),
         remotes.into(),
         passing_to_rows(key, branch_input),
         // A permanent slot: the reason comes and goes as the picker is filled
         // in, and the named controls below it must not move when it does.
         slot(blocked.map(|reason| {
-            design::caption(reason)
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            among_rows(design::caption(reason).wrapping(cosmic::iced::widget::text::Wrapping::Word))
                 .into()
         })),
         widget::row::with_children(vec![
@@ -5214,18 +5195,20 @@ fn commit_changes_section<'a>(
                     modal_open,
                 )),
         )
-        .push(design::heading(&*commit.chrome.subject).width(Length::Fill))
-        .push(commit.chrome.byline())
-        .push(design::caption(if commit.parent.is_some() {
+        .push(among_rows(
+            design::heading(&*commit.chrome.subject).width(Length::Fill),
+        ))
+        .push(among_rows(commit.chrome.byline()))
+        .push(among_rows(design::caption(if commit.parent.is_some() {
             "Changes against first parent"
         } else {
             "Initial commit"
-        }));
+        })));
     match &changes.result {
-        None => column = column.push(design::caption("Loading changed files…")),
+        None => column = column.push(among_rows(design::caption("Loading changed files…"))),
         Some(Err(error)) => {
             column = column
-                .push(design::caption(error).width(Length::Fill))
+                .push(among_rows(design::caption(error).width(Length::Fill)))
                 .push(
                     crate::ui_controls::button::secondary("Try again").on_press_maybe(gated(
                         SidebarAction::OpenCommit {
@@ -5237,7 +5220,10 @@ fn commit_changes_section<'a>(
                 );
         }
         Some(Ok(entries)) => {
-            column = column.push(design::caption(format!("{} changed files", entries.len())));
+            column = column.push(among_rows(design::caption(format!(
+                "{} changed files",
+                entries.len()
+            ))));
             let scope = ReviewScope::Commit(commit.oid.clone());
             for entry in entries.iter().take(changes.visible_files) {
                 let label = entry.old_path.as_ref().map_or_else(
@@ -5251,8 +5237,8 @@ fn commit_changes_section<'a>(
                 let button = panel_row(
                     label.clone(),
                     0,
-                    widget::row::with_children(vec![
-                        crate::file_icon::icon(entry.path.as_path()).into(),
+                    crate::file_icon::icon(entry.path.as_path()),
+                    vec![
                         crate::ui_controls::file_label(label.clone())
                             .width(Length::Fill)
                             .into(),
@@ -5262,9 +5248,7 @@ fn commit_changes_section<'a>(
                             entry.removed_lines,
                         ))
                         .into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
+                    ],
                     Some(SidebarAction::OpenCommitFile {
                         key: key.clone(),
                         oid: commit.oid.clone(),
@@ -5286,6 +5270,8 @@ fn commit_changes_section<'a>(
                     entries.len() - changes.visible_files
                 )))
                 .class(sidebar_button_style(false))
+                .padding([0.0, list::INSET])
+                .height(PANEL_ROW_HEIGHT)
                 .on_press_maybe(gated(
                     SidebarAction::ShowMoreCommitFiles {
                         key: key.clone(),
@@ -5335,33 +5321,33 @@ fn history_section_scoped<'a>(
             .as_deref()
             .or_else(|| history_notice(source))
             .map(|notice| {
-                design::caption(notice)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .into()
+                among_rows(
+                    design::caption(notice).wrapping(cosmic::iced::widget::text::Wrapping::Word),
+                )
+                .into()
             }),
     ));
     let mut rows = widget::column::with_capacity(source.history.len());
     for row in &source.history {
         let chrome = &row.chrome;
         let commit = crate::interaction::keyboard_list_row(
-            button::custom(
-                widget::row::with_children(vec![
-                    widget::container(Icon::Commit.handle().icon().size(ROW_ICON_SIZE))
-                        .center_x(Length::Fixed(ROW_ICON_WIDTH))
+            button::custom(crate::ui_controls::leading(
+                Some(
+                    Icon::Commit
+                        .handle()
+                        .icon()
+                        .size(design::ROW_ICON_SIZE)
                         .into(),
-                    widget::column::with_children(vec![
-                        crate::ui_controls::fade_text(&*chrome.subject)
-                            .width(Length::Fill)
-                            .into(),
-                        chrome.byline(),
-                    ])
-                    .width(Length::Fill)
-                    .into(),
+                ),
+                widget::column::with_children(vec![
+                    crate::ui_controls::fade_text(&*chrome.subject)
+                        .width(Length::Fill)
+                        .into(),
+                    chrome.byline(),
                 ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center),
-            )
-            .padding([space::XS, space::XS])
+                .width(Length::Fill),
+            ))
+            .padding([space::XS, list::INSET])
             .class(sidebar_button_style(false))
             .on_press_maybe(gated(
                 SidebarAction::OpenCommit {
@@ -5389,7 +5375,7 @@ fn history_section_scoped<'a>(
                 format!("Load {HISTORY_PAGE_SIZE} more commits")
             }))
             .class(sidebar_button_style(false))
-            .padding([0.0, space::XS])
+            .padding([0.0, list::INSET])
             .height(PANEL_ROW_HEIGHT)
             .id(scope.id(
                 &source.chrome.more_history_id,
@@ -5460,7 +5446,8 @@ pub(super) fn history_notice(source: &SourceControlModel) -> Option<&'static str
     None
 }
 
-/// One selectable panel row, indented by tree depth.
+/// One selectable panel row, indented by tree depth: `icon` in the list
+/// grid's icon column, and `parts`, its label then its marks, after it.
 ///
 /// Rows use positional widget state. Their accessible name labels them, and
 /// no command addresses an individual row through a widget [`Id`]. Keeping
@@ -5468,7 +5455,8 @@ pub(super) fn history_notice(source: &SourceControlModel) -> Option<&'static str
 fn panel_row<'a>(
     name: impl Into<Cow<'a, str>>,
     depth: usize,
-    content: impl Into<Element<'a, SidebarAction>>,
+    icon: widget::Icon,
+    parts: Vec<Element<'a, SidebarAction>>,
     action: Option<SidebarAction>,
     selected: bool,
     modal_open: bool,
@@ -5477,7 +5465,8 @@ fn panel_row<'a>(
     styled_panel_row(
         name,
         depth,
-        content,
+        icon,
+        parts,
         action,
         sidebar_button_style(selected),
         selected,
@@ -5491,7 +5480,7 @@ fn panel_row<'a>(
 fn panel_folder_row<'a>(
     name: impl Into<Cow<'a, str>>,
     depth: usize,
-    content: impl Into<Element<'a, SidebarAction>>,
+    label: impl Into<Element<'a, SidebarAction>>,
     action: SidebarAction,
     open: bool,
     modal_open: bool,
@@ -5500,7 +5489,8 @@ fn panel_folder_row<'a>(
     let row = styled_panel_row(
         name,
         depth,
-        content,
+        crate::file_icon::folder(open),
+        vec![label.into()],
         Some(action),
         pinning_row_style(false),
         false,
@@ -5513,7 +5503,8 @@ fn panel_folder_row<'a>(
 fn styled_panel_row<'a>(
     name: impl Into<Cow<'a, str>>,
     depth: usize,
-    content: impl Into<Element<'a, SidebarAction>>,
+    icon: widget::Icon,
+    parts: Vec<Element<'a, SidebarAction>>,
     // `None` renders an inert hierarchy label.
     action: Option<SidebarAction>,
     style: theme::Button,
@@ -5521,22 +5512,21 @@ fn styled_panel_row<'a>(
     modal_open: bool,
     tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
-    let indent = u16::try_from(depth).unwrap_or(u16::MAX).saturating_mul(12);
     let row: Element<'a, SidebarAction> = button::custom(
-        widget::row::with_children(vec![
-            cosmic::iced::widget::Space::new()
-                .width(Length::Fixed(f32::from(indent)))
-                .into(),
-            content.into(),
-        ])
-        .align_y(Alignment::Center)
+        crate::ui_controls::file_line(
+            depth,
+            icon,
+            widget::row::with_children(parts)
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+        )
         .height(Length::Fill),
     )
     .class(style)
     .name(name)
     .selected(selected)
     .current(selected)
-    .padding([0.0, space::XS])
+    .padding([0.0, list::INSET])
     .height(Length::Fixed(PANEL_ROW_HEIGHT))
     .width(Length::Fill)
     .on_press_maybe(action.and_then(|action| gated(action, modal_open)))

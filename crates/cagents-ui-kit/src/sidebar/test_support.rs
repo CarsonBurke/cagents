@@ -207,6 +207,45 @@ pub fn panel_model() -> SidebarModel {
     .with_source_control(Some(source_control()))
 }
 
+/// A [`panel_model`] that has compared its branch and read its history, with
+/// files in folders.
+pub fn compared_panel_model() -> SidebarModel {
+    let mut model = panel_model();
+    let source = model.source_control.as_mut().expect("a bound worktree");
+    source.branch_changes = BranchChanges::Ready(std::sync::Arc::new(BranchChangesModel::new(
+        crate::repository::BranchComparison {
+            base_ref: ref_name("refs/heads/trunk"),
+            base_oid: oid_of(0x22),
+            head: oid_of(0x11),
+            merge_base: oid_of(0x22),
+            entries: ["README.md", "src/app.rs"]
+                .map(|path| crate::repository::DiffEntry {
+                    path: repo_path(path),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                    added_lines: Some(4),
+                    removed_lines: Some(1),
+                })
+                .into(),
+        },
+    )));
+    let author = crate::repository::CommitIdentity {
+        name: "Author".into(),
+        email: "author@example.com".into(),
+        timestamp: 0,
+        offset_minutes: 0,
+    };
+    source.append_history(&[crate::repository::CommitSummary {
+        oid: oid_of(0x11),
+        parents: vec![oid_of(0x22)],
+        author: author.clone(),
+        committer: author,
+        subject: "Draw the panel".into(),
+        body: String::new(),
+    }]);
+    model
+}
+
 pub fn focus_on(key: &ActiveWorktreeKey) -> SidebarFocus {
     SidebarFocus::Repository {
         worktree: key.canonical_path.clone(),
