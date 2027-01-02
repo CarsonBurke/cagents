@@ -266,9 +266,15 @@ private fun iconOf(item: Item): ImageVector = when (val body = item.body) {
     }
 }
 
-/** A step's verb in the timeline's ink and what it acted on after it. */
+/**
+ * A step's verb in the timeline's ink and what it acted on after it, or a
+ * thought's first line, which an [open] one says beneath.
+ */
 @Composable
-private fun stepText(item: Item): Pair<AnnotatedString, Boolean> {
+private fun stepText(item: Item, open: Boolean): Pair<AnnotatedString, Boolean> {
+    (item.body as? ItemBody.Text)?.let { body ->
+        return remember(body.text, open) { AnnotatedString(if (open) "Thought process" else thoughtLine(body.text)) } to false
+    }
     val line = stepLine(item)
     val code = MaterialTheme.colorScheme.onSurface
     return remember(line, code) {
@@ -300,7 +306,7 @@ internal fun StepRow(item: Item, context: TimelineContext) {
     val body = item.body
     val glyph = if (body is ItemBody.Text) StepGlyph.None else stepStatus(body).glyph()
     val now = rememberTicking(glyph == StepGlyph.Running)
-    val (text, path) = stepText(item)
+    val (text, path) = stepText(item, open)
     val hint = context.updateOn?.takeIf { context.onDetail == null }?.let { updateHint(body, it) }
     Column(Modifier.fillMaxWidth().animateContentSize()) {
         WorkLine(
