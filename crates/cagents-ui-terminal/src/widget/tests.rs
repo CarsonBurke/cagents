@@ -1864,6 +1864,45 @@ fn terminal_links_open_plain_and_quoted_paths_without_filesystem_probes() {
     }
 }
 
+/// A compiler's place ends with a colon before its message, and grep's goes
+/// straight on with the line it found.
+#[test]
+fn terminal_links_open_the_place_a_message_follows() {
+    let link = |text: &str, column: u16| {
+        let snapshot = RenderSnapshot {
+            lines: vec![row(text)].into(),
+            ..RenderSnapshot::empty()
+        };
+        links::at(&snapshot, 0, column, std::path::Path::new("/repo"))
+            .map(|link| (link.url.to_string(), link.spans))
+    };
+    for (text, target, end) in [
+        ("src/a.c:12:5: error: no", "file:///repo/src/a.c#L12:5", 12),
+        ("src/a.rs:42:", "file:///repo/src/a.rs#L42:1", 11),
+        ("src/a.rs:42:fn main()", "file:///repo/src/a.rs#L42:1", 11),
+        ("src/a.rs:42:#[test]", "file:///repo/src/a.rs#L42:1", 11),
+        ("src/a.rs:42:7:mem::take", "file:///repo/src/a.rs#L42:7", 13),
+        ("Makefile:3: recipe", "file:///repo/Makefile#L3:1", 10),
+        ("README.md:", "file:///repo/README.md", 9),
+        ("https://example.org/a: it", "https://example.org/a", 21),
+    ] {
+        assert_eq!(
+            link(text, 4),
+            Some((target.to_owned(), vec![(0, 0, end)])),
+            "{text}"
+        );
+        assert_eq!(link(text, end), None, "{text} is no link past its place");
+    }
+    for text in [
+        "error: no",
+        "std::mem:",
+        "redis:7:alpine",
+        "127.0.0.1:80:tcp",
+    ] {
+        assert_eq!(link(text, 2), None, "{text}");
+    }
+}
+
 /// A range of lines opens the file at the first one. Verses, times, ports and
 /// versions are written with the same signs.
 #[test]
