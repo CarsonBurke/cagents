@@ -797,7 +797,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
             .into(),
     );
     let renderer = crate::app::tests::headless_renderer();
-    let messages = press_text(&renderer, &runtime, &item, "Open in another app");
+    let messages = press_text(&renderer, &runtime, &item, "Open in default app");
     assert!(
         matches!(messages.as_slice(),
             [Message::ChatUi(Action::OpenImageExternally(target, row))]
@@ -815,7 +815,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
             .iter()
             .any(|text| text.contains("stored copy is missing"))
     );
-    assert!(!texts.iter().any(|text| text == "Open in another app"));
+    assert!(!texts.iter().any(|text| text == "Open in default app"));
 
     // Pressed, it reads the stored copy for another app.
     runtime

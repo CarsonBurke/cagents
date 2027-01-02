@@ -861,7 +861,12 @@ fn download_row<'a>(download: &'a Download, can_retry_failed: bool) -> Element<'
         }
         Stage::Saved(_) => {
             children.push(button("Open", Action::Open(id), false));
-            children.push(button("Show in folder", Action::ShowSaved(id), false));
+            children.push(
+                CommonAction::ShowInFileManager
+                    .icon_button()
+                    .on_press(message(Action::ShowSaved(id)))
+                    .into(),
+            );
             children.push(close("Dismiss", Action::Dismiss(id)));
         }
         Stage::Unsaved(..) => {

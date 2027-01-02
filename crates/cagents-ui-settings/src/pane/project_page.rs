@@ -322,10 +322,7 @@ fn setting_row<'a>(
 }
 
 fn location<'a>(page: &Page<'a>) -> Element<'a, Action> {
-    let folder = match page.device {
-        Some(device) => format!("Browse files on {device}"),
-        None => "Show in file manager".to_owned(),
-    };
+    let folder = ui_controls::CommonAction::folder_label(page.device);
     let mut rows = vec![setting_row(
         "Folder",
         Some(page.folder.clone()),

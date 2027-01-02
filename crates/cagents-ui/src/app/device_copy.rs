@@ -1579,7 +1579,7 @@ impl Cagents {
                     "retry",
                 ),
                 (
-                    "Show in file manager".to_owned(),
+                    CommonAction::ShowInFileManager.label().to_owned(),
                     format!(
                         "Show this computer's copy of {} in the file manager",
                         copy.name

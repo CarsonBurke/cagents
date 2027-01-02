@@ -27,8 +27,8 @@ use crate::{
     repository::{ChangeArea, ChangeKind},
     steward_ui,
     ui_controls::{
-        Close, Icon, SCROLLING_FRAME, badge, icon_button, owned, placeholder, pointer_moves_focus,
-        popover, popover_choice, popover_item, popover_part, popover_parts,
+        Close, CommonAction, Icon, SCROLLING_FRAME, badge, icon_button, owned, placeholder,
+        pointer_moves_focus, popover, popover_choice, popover_item, popover_part, popover_parts,
     },
 };
 
@@ -1678,7 +1678,8 @@ impl Page {
                                     .compact()
                                     .on_press_maybe(self.gated(context, Action::EditDraft(index)))
                                     .into(),
-                                icon_button(Icon::Delete, "Remove draft comment")
+                                CommonAction::DeleteDraftComment
+                                    .icon_button()
                                     .compact()
                                     .on_press_maybe(self.gated(context, Action::RemoveDraft(index)))
                                     .into(),

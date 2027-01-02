@@ -248,8 +248,15 @@ impl Cagents {
             PaneAction::Fork(_) => ("Fork chat", Some(Icon::Branch)),
             PaneAction::CopyPath => ("Copy path", Some(Icon::CopyPath)),
             PaneAction::ShowInSidebar => ("Show in sidebar", Some(Icon::Sidebar)),
-            PaneAction::Switch => (self.chat_switch_label(card), None),
-            PaneAction::ReviewChanges(_) => ("Review file changes", None),
+            PaneAction::Switch => (
+                self.chat_switch_label(card),
+                Some(if self.is_chat_card(card) {
+                    Icon::Terminal
+                } else {
+                    Icon::Chat
+                }),
+            ),
+            PaneAction::ReviewChanges(_) => ("Review file changes", Some(Icon::Changes)),
             // Named for where they go, with `named`.
             PaneAction::MoveBack(_) => ("Move back", None),
             PaneAction::MoveTo(_) | PaneAction::MoveToChannel => ("Move to channel", None),

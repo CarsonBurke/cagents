@@ -4855,14 +4855,11 @@ fn a_rows_menu_offers_the_places_its_work_has() {
                 "Open in Code",
                 "Show in file manager"
             ],
-            vec!["Copy branch name", "Copy path"],
+            vec!["Copy branch", "Copy path"],
             vec!["Delete worktree"],
         ]
     );
-    assert_eq!(
-        of(&reviewed),
-        [vec!["Open on GitHub"], vec!["Copy branch name"]]
-    );
+    assert_eq!(of(&reviewed), [vec!["Open on GitHub"], vec!["Copy branch"]]);
     // Another device's folders open in cagents' own browser.
     let device = Folders {
         editors: &[],
@@ -4889,7 +4886,7 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     let mut state = one(&filed);
     let path = filed.worktree.as_ref().expect("a worktree").path.clone();
     state.set_deletions(HashMap::from([(path, RowDeletion::Deleting)]));
-    assert_eq!(menu(&state, folders), [["Copy branch name"]]);
+    assert_eq!(menu(&state, folders), [["Copy branch"]]);
     let card = CardRef::of(&filed);
     for command in [
         RowCommand::OpenWorktree,
@@ -5014,7 +5011,7 @@ fn what_was_left_in_the_main_checkout_is_listed() {
             "Open chat",
             "Open worktree",
             "Show in file manager",
-            "Copy branch name",
+            "Copy branch",
             "Copy path"
         ]
     );
