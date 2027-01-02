@@ -51453,21 +51453,28 @@ fn saved_choices_give_way_where_the_chat_went_on_without_them() {
     let then = [("u-1", "Start")];
     let meanwhile = [("u-1", "Start"), ("u-2", "Plan only, please")];
     let later = [("u-8", "Much later"), ("u-9", "Later still")];
-    for (shown, has_earlier, still_chosen) in [
-        (&then[..], false, true),
-        (&meanwhile[..], false, false),
-        (&later[..], true, false),
+    for (shown, has_earlier, mode, choice, still_chosen) in [
+        (&then[..], false, "workspaceWrite", "yolo", true),
+        (&meanwhile[..], false, "workspaceWrite", "yolo", false),
+        (&later[..], true, "workspaceWrite", "yolo", false),
+        // Only the permissions were changed there. A choice that allows no
+        // more than those stands.
+        (&then[..], false, "readOnly", "yolo", false),
+        (&then[..], false, "yolo", "readOnly", true),
     ] {
+        let case = format!("{shown:?} {mode} {choice}");
         let (mut app, card, target) = live_app(Some("choices"));
         show_said(&mut app, card, &then, |snapshot| {
             snapshot.ready = true;
-            snapshot.permission_mode = Some("plan".into());
-            snapshot.capabilities.permission_modes = vec!["plan".into(), "yolo".into()];
+            snapshot.permission_mode = Some("workspaceWrite".into());
+            snapshot.capabilities.permission_modes =
+                vec!["readOnly".into(), "workspaceWrite".into(), "yolo".into()];
         });
         app.chat_runtime_mut(target).unwrap().disconnected = true;
-        drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into(), true)));
+        drop(app.handle_chat_ui(Action::PermissionMode(target, choice.into(), true)));
         let saved = app.persistent_workspace().chat_next_choices[&card].clone();
         assert_eq!(saved.after.as_deref(), Some("u-1"));
+        assert_eq!(saved.over.as_deref(), Some("workspaceWrite"));
 
         // The next window finds the agent still there for the chat.
         let runtime = app.chat_runtime_mut(target).unwrap();
@@ -51475,16 +51482,18 @@ fn saved_choices_give_way_where_the_chat_went_on_without_them() {
         runtime.held_choices = held_choice::HeldChoices::default();
         show_said(&mut app, card, shown, |snapshot| {
             snapshot.has_earlier = has_earlier;
+            snapshot.permission_mode = Some(mode.into());
         });
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.restore_next_choices(saved);
-        assert_eq!(runtime.held_permission_mode(), Some("yolo"));
+        assert_eq!(runtime.held_permission_mode(), Some(choice));
         drop(app.dispatch_queued(target));
         let runtime = chat_runtime(&app, card);
         let held = runtime.held_permission_mode();
-        assert_eq!(held, still_chosen.then_some("yolo"), "{shown:?}");
-        assert_eq!(runtime.held_choices.being_set().is_some(), still_chosen);
-        assert_eq!(runtime.composer_note().is_none(), still_chosen);
+        assert_eq!(held, still_chosen.then_some(choice), "{case}");
+        let being_set = runtime.held_choices.being_set().is_some();
+        assert_eq!(being_set, still_chosen, "{case}");
+        assert_eq!(runtime.composer_note().is_none(), still_chosen, "{case}");
     }
 }
 

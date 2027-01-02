@@ -3661,6 +3661,7 @@ fn choices_for_a_chats_next_message_are_saved_with_its_conversation() {
                 "another".into()
             },
             after: Some("message".into()),
+            over: Some("manual".into()),
             account: Some(crate::model::ChatNextAccount {
                 account: crate::account::Account::system(crate::agent::Provider::Claude),
                 label: "Work".into(),

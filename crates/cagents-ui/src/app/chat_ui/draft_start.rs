@@ -2065,7 +2065,7 @@ impl Cagents {
         // earlier window saved waits until this chat shows that it still is
         // for the next message, or until one is sent here.
         runtime.leave_outrun_choices(&handle.snapshot());
-        if runtime.held_choices.saved_after().is_none()
+        if runtime.held_choices.saved_at().is_none()
             && let Some(choosing) = self.apply_held_choice(target)
         {
             return choosing;

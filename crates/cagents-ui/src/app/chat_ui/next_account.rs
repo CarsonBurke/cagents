@@ -190,19 +190,24 @@ impl Runtime {
         if account.is_none() && settings.is_empty() {
             return None;
         }
-        let after = if settings.is_empty() {
-            None
-        } else if let Some(last) = self.held_choices.saved_after() {
+        let (after, over) = if settings.is_empty() {
+            (None, None)
+        } else if let Some(saved) = self.held_choices.saved_at() {
             // Not looked at here yet.
-            Some(last.to_owned())
+            (saved.message.clone(), saved.mode.clone())
         } else {
-            self.held_prompt_anchor()
-                .and_then(|anchor| anchor.last_user)
+            let anchor = self.held_prompt_anchor();
+            let mode = self.snapshot.permission_mode_ahead();
+            (
+                anchor.and_then(|anchor| anchor.last_user),
+                mode.map(str::to_owned),
+            )
         };
         Some(ChatNextChoices {
             provider: self.session.launch.provider,
             conversation: self.session.launch.session_id.clone()?,
             after,
+            over,
             account,
             settings,
         })
@@ -221,7 +226,11 @@ impl Runtime {
                 .ok()
                 .filter(|next| next.is_ahead_of(&self.session));
         }
-        self.held_choices.restore(saved.settings, saved.after);
+        let at = held_choice::SavedAt {
+            message: saved.after,
+            mode: saved.over,
+        };
+        self.held_choices.restore(saved.settings, at);
     }
 
     /// Whether nothing is under way, asked or waiting in this conversation,

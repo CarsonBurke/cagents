@@ -2140,6 +2140,9 @@ pub struct ChatNextChoices {
     /// ID. Absent where that wasn't in view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// The permission mode the chat had then. Absent where nothing told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
     /// The account the message takes the chat to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<ChatNextAccount>,
