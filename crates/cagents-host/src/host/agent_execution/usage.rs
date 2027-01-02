@@ -24,6 +24,7 @@ use cagents_conversation_history::usage::{
 use crate::{
     account::{Account, cache::Cache, home::Homes, registry::Store},
     agent::Provider,
+    daemon::holder_registry::Process,
     host::{
         model::{ReadonlyRegistry, usage::Ran},
         service,
@@ -65,6 +66,9 @@ struct Chat {
     launch: crate::chat::Launch,
     account: String,
     seen: Seen,
+    /// Distinguishes consecutive provider process generations for the same
+    /// conversation even within the same millisecond.
+    generation: u64,
     /// When its latest turn ended, in Unix milliseconds.
     finished_ms: Option<i64>,
     now: Live,
@@ -95,9 +99,130 @@ impl Seen {
     }
 }
 
+/// A chat's process, where it is known which, and how it was first seen.
+#[derive(Debug)]
+struct First {
+    process: Option<Process>,
+    seen: Seen,
+    generation: u64,
+}
+
+impl First {
+    /// Whether the chat now runs as another process than this one, whose
+    /// totals begin at nothing again. It can start over between two looks.
+    fn is_over(&self, now: Option<&Process>) -> bool {
+        self.process
+            .as_ref()
+            .zip(now)
+            .is_some_and(|(first, now)| first != now)
+    }
+}
+
+struct ObservedChat<H> {
+    id: TerminalId,
+    session: String,
+    model: String,
+    launch: crate::chat::Launch,
+    process: Option<Process>,
+    finished_ms: Option<i64>,
+    turn_generation: u64,
+    usage: crate::chat::Usage,
+    handle: H,
+}
+
+#[derive(Debug, Default)]
+struct Watcher {
+    accounts: HashMap<TerminalId, String>,
+    seen: HashMap<(TerminalId, String), First>,
+    next_generation: u64,
+}
+
+impl Watcher {
+    fn advance_generation(next_generation: &mut u64) -> u64 {
+        *next_generation = next_generation.wrapping_add(1).max(1);
+        *next_generation
+    }
+
+    fn observe<H>(
+        &mut self,
+        now_ms: i64,
+        running_ids: &HashSet<TerminalId>,
+        observed: Vec<ObservedChat<H>>,
+        mut resolve_account: impl FnMut(&ObservedChat<H>) -> Option<String>,
+        mut began_ms: impl FnMut(&ObservedChat<H>) -> Option<i64>,
+    ) -> Vec<Chat> {
+        self.accounts.retain(|id, _| running_ids.contains(id));
+        let mut chats = Vec::with_capacity(observed.len());
+        for chat in observed {
+            let account = match self.accounts.get(&chat.id) {
+                Some(account) => account.clone(),
+                None => {
+                    let Some(account) = resolve_account(&chat) else {
+                        continue;
+                    };
+                    self.accounts.insert(chat.id, account.clone());
+                    account
+                }
+            };
+            let key = (chat.id, chat.session.clone());
+            let (seen, generation) = if let Some(known) = self.seen.get_mut(&key) {
+                if known.is_over(chat.process.as_ref()) {
+                    // A new provider process started over for this chat; its
+                    // running totals begin from nothing even on turn 2+.
+                    let generation = Self::advance_generation(&mut self.next_generation);
+                    let began = began_ms(&chat);
+                    *known = First {
+                        process: chat.process.clone(),
+                        seen: Seen::first(now_ms, true, began),
+                        generation,
+                    };
+                } else if known.process.is_none() {
+                    known.process.clone_from(&chat.process);
+                }
+                (known.seen, known.generation)
+            } else {
+                let fresh = chat.finished_ms.is_none() && chat.turn_generation <= 1;
+                let generation = Self::advance_generation(&mut self.next_generation);
+                let began = fresh.then(|| began_ms(&chat)).flatten();
+                let entry = First {
+                    process: chat.process.clone(),
+                    seen: Seen::first(now_ms, fresh, began),
+                    generation,
+                };
+                let seen = entry.seen;
+                self.seen.insert(key, entry);
+                (seen, generation)
+            };
+            chats.push(Chat {
+                id: chat.id,
+                session: chat.session,
+                model: chat.model,
+                account,
+                seen,
+                generation,
+                finished_ms: chat.finished_ms,
+                now: Live {
+                    // Omp reports a cost with each response as well, which
+                    // its transcripts have.
+                    cost: chat
+                        .usage
+                        .cost_microusd
+                        .filter(|_| chat.launch.provider != Provider::Omp),
+                    input: chat.usage.input_tokens,
+                    output: chat.usage.output_tokens,
+                    at_ms: chat.finished_ms.unwrap_or(now_ms),
+                },
+                launch: chat.launch,
+            });
+        }
+        self.seen.retain(|(id, _), _| running_ids.contains(id));
+        chats
+    }
+}
+
 /// When the process a chat's provider runs as began, in Unix milliseconds.
-fn began_ms(handle: &crate::chat::runtime::Handle) -> Option<i64> {
-    let process = handle.provider_process()?;
+fn began_ms(process: Option<&Process>) -> Option<i64> {
+    let process = process?;
     let pid = u32::try_from(process.pid).ok()?;
     let began = crate::process::clock::started_at(pid, process.start)?;
     let began = began.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -130,8 +255,7 @@ fn watch(
 ) -> io::Result<()> {
     let host = Arc::downgrade(host);
     let homes = Homes::installation();
-    let mut accounts: HashMap<TerminalId, String> = HashMap::new();
-    let mut seen: HashMap<(TerminalId, String), Seen> = HashMap::new();
+    let mut watcher = Watcher::default();
     let started = Instant::now();
     let mut ran_at: Option<Instant> = None;
     service::periodic("cagents-usage-watch", TICK, move || {
@@ -173,65 +297,51 @@ fn watch(
             None => None,
         };
         let ids: HashSet<TerminalId> = running.iter().map(|(id, ..)| *id).collect();
-        accounts.retain(|id, _| ids.contains(id));
         let mut candidates: Option<Option<Candidates>> = None;
-        let mut chats = Vec::with_capacity(running.len());
-        for (id, mut launch, handle) in running {
-            let Some(session) = handle.session_id() else {
-                continue;
-            };
-            launch.session_id = Some(session.clone());
-            let account = match accounts.get(&id) {
-                Some(account) => account.clone(),
-                None => {
-                    // The registry is read only for a chat not seen before.
-                    let candidates = candidates
-                        .get_or_insert_with(|| known_accounts(homes.as_ref()).map(Candidates::new));
-                    let Some(candidates) = candidates else {
-                        continue;
-                    };
-                    let account = candidates
-                        .select_running(launch.provider, &handle)
+        let observed: Vec<_> = running
+            .into_iter()
+            .filter_map(|(id, mut launch, handle)| {
+                let session = handle.session_id()?;
+                launch.session_id = Some(session.clone());
+                let finished_ms = handle
+                    .finished_at()
+                    .and_then(|finished| i64::try_from(finished).ok());
+                Some(ObservedChat {
+                    id,
+                    session,
+                    model: handle
+                        .active_model()
+                        .1
+                        .map(|model| model.id)
+                        .unwrap_or_default(),
+                    launch,
+                    process: handle.provider_process(),
+                    finished_ms,
+                    turn_generation: handle.turn_generation(),
+                    usage: handle.usage(),
+                    handle,
+                })
+            })
+            .collect();
+        let chats = watcher.observe(
+            now_ms,
+            &ids,
+            observed,
+            |chat| {
+                // The registry is read only for a chat not seen before.
+                let candidates = candidates
+                    .get_or_insert_with(|| known_accounts(homes.as_ref()).map(Candidates::new));
+                let candidates = candidates.as_ref()?;
+                Some(
+                    candidates
+                        .select_running(chat.launch.provider, &chat.handle)
                         .and_then(|account| account.cache_key())
                         // It pays with a key of its own.
-                        .unwrap_or_else(|| format!("{}:", launch.provider.executable()));
-                    accounts.insert(id, account.clone());
-                    account
-                }
-            };
-            let finished_ms = handle
-                .finished_at()
-                .and_then(|finished| i64::try_from(finished).ok());
-            let seen = *seen.entry((id, session.clone())).or_insert_with(|| {
-                let fresh = finished_ms.is_none() && handle.turn_generation() <= 1;
-                Seen::first(now_ms, fresh, began_ms(&handle))
-            });
-            let usage = handle.usage();
-            chats.push(Chat {
-                id,
-                session,
-                model: handle
-                    .active_model()
-                    .1
-                    .map(|model| model.id)
-                    .unwrap_or_default(),
-                account,
-                seen,
-                finished_ms,
-                now: Live {
-                    // Omp reports a cost with each response as well, which
-                    // its transcripts have.
-                    cost: usage
-                        .cost_microusd
-                        .filter(|_| launch.provider != Provider::Omp),
-                    input: usage.input_tokens,
-                    output: usage.output_tokens,
-                    at_ms: finished_ms.unwrap_or(now_ms),
-                },
-                launch,
-            });
-        }
-        seen.retain(|(id, _), _| ids.contains(id));
+                        .unwrap_or_else(|| format!("{}:", chat.launch.provider.executable())),
+                )
+            },
+            |chat| began_ms(chat.process.as_ref()),
+        );
         let mut watched = lock(&watched);
         watched.chats = chats;
         if ran.is_some() {
@@ -248,8 +358,8 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
     let mut counter: Option<Counter> = None;
     let mut roots: Vec<Root> = Vec::new();
     let mut swept: Option<Instant> = None;
-    // The latest turn taken of each chat.
-    let mut taken: HashMap<(TerminalId, String), i64> = HashMap::new();
+    // The latest turn taken of each chat, and the process generation it was of.
+    let mut taken: HashMap<(TerminalId, String), (i64, u64)> = HashMap::new();
     // Sessions already marked hosted in the usage store during this daemon run.
     let mut hosted_seen: HashSet<(Provider, String)> = HashSet::new();
     let mut lowered = false;
@@ -295,32 +405,15 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
             counter.sweep(
                 Sweep {
                     roots: &roots,
-                    running: chats
-                        .iter()
-                        .filter(|chat| chat.launch.provider == Provider::Claude)
-                        .map(|chat| (chat.session.clone(), chat.seen.at_ms))
-                        .collect(),
+                    running: running(&chats).collect(),
                     now_ms,
                 },
                 stopping,
             )?;
             swept = Some(Instant::now());
         }
-        for chat in &chats {
-            let Some(finished_ms) = chat.finished_ms else {
-                continue;
-            };
-            let key = (chat.id, chat.session.clone());
-            if taken.get(&key) == Some(&finished_ms) {
-                continue;
-            }
-            // Its process reports running totals, so only the first turn of
-            // one seen from its start is counted from nothing.
-            let first = chat.seen.fresh && !taken.contains_key(&key);
-            settle(counter, chat, first, &roots, stopping)?;
-            taken.insert(key, finished_ms);
-        }
-        taken.retain(|(id, _), _| chats.iter().any(|chat| chat.id == *id));
+        counter.resumed(running(&chats));
+        settle_finished(counter, &mut taken, &chats, &roots, stopping)?;
         let step = Instant::now();
         Ok(match counter.step(now_ms, stopping)? {
             Some(_) => (step.elapsed() * REST).clamp(SHORTEST_REST, LONGEST_REST),
@@ -339,6 +432,42 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
         service::Next::Continue
     })
     .map(drop)
+}
+
+fn settle_finished(
+    counter: &mut Counter,
+    taken: &mut HashMap<(TerminalId, String), (i64, u64)>,
+    chats: &[Chat],
+    roots: &[Root],
+    stopping: &AtomicBool,
+) -> Result<(), String> {
+    for chat in chats {
+        let Some(finished_ms) = chat.finished_ms else {
+            continue;
+        };
+        let key = (chat.id, chat.session.clone());
+        let before = taken.get(&key).copied();
+        if before.is_some_and(|(taken_ms, _)| taken_ms == finished_ms) {
+            continue;
+        }
+        // Its process reports running totals, so only the first turn of
+        // one seen from its start is counted from nothing.
+        let first =
+            chat.seen.fresh && before.is_none_or(|(_, generation)| generation != chat.generation);
+        settle(counter, chat, first, roots, stopping)?;
+        taken.insert(key, (finished_ms, chat.generation));
+    }
+    taken.retain(|(id, _), _| chats.iter().any(|chat| chat.id == *id));
+    Ok(())
+}
+
+/// Those of `chats` whose cost is reported as their turns end, as
+/// [`Sweep::running`] takes them.
+fn running(chats: &[Chat]) -> impl Iterator<Item = (String, i64)> {
+    chats
+        .iter()
+        .filter(|chat| chat.launch.provider == Provider::Claude)
+        .map(|chat| (chat.session.clone(), chat.seen.at_ms))
 }
 
 fn settle(
@@ -542,6 +671,279 @@ mod tests {
         assert_eq!(seen(true, Some(now - 5_000)), now, "one just started");
         assert_eq!(seen(true, None), now);
         assert_eq!(seen(false, Some(BEGAN)), now, "one past its first turn");
+    }
+
+    #[test]
+    fn a_chat_that_started_over_between_two_looks_is_seen_anew() {
+        let process = |pid, start| Process { pid, start };
+        let first = |process| First {
+            process,
+            seen: Seen::first(BEGAN, true, None),
+            generation: 1,
+        };
+        assert!(first(Some(process(1, 7))).is_over(Some(&process(2, 7))));
+        assert!(first(Some(process(1, 7))).is_over(Some(&process(1, 8))));
+        assert!(!first(Some(process(1, 7))).is_over(Some(&process(1, 7))));
+        // It may be the same one.
+        assert!(!first(None).is_over(Some(&process(1, 7))));
+        assert!(!first(Some(process(1, 7))).is_over(None));
+    }
+
+    #[test]
+    fn watcher_detects_multi_turn_restart_and_counts_new_process_first_turn_in_full() {
+        const CHAT: &str = "33333333-3333-4333-8333-333333333333";
+        let folder = tempfile::tempdir().unwrap();
+        let root_dir = folder.path().canonicalize().unwrap();
+        let claude_home = root_dir.join("claude");
+        let root = Root {
+            provider: Provider::Claude,
+            account: "claude:a".into(),
+            path: claude_home.clone(),
+        };
+        let mut counter = Counter::open(&folder.path().join("usage.sqlite3")).unwrap();
+        let roots = [root];
+        let cancel = AtomicBool::new(false);
+        let mut watcher = Watcher::default();
+        let mut taken = HashMap::new();
+        let chat_id = TerminalId::new();
+        let ids = HashSet::from([chat_id]);
+
+        let launch = crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: PathBuf::from("/shop"),
+                environment: std::collections::BTreeMap::from([(
+                    "CLAUDE_CONFIG_DIR".into(),
+                    claude_home.to_string_lossy().into_owned(),
+                )]),
+                unset_environment: Default::default(),
+            },
+            session_id: Some(CHAT.into()),
+            draft_model: None,
+        };
+        let observe = |watcher: &mut Watcher,
+                       now_ms,
+                       process,
+                       finished_ms,
+                       turn_generation,
+                       cost_microusd| {
+            watcher.observe(
+                now_ms,
+                &ids,
+                vec![ObservedChat {
+                    id: chat_id,
+                    session: CHAT.into(),
+                    model: "claude-opus-5-6".into(),
+                    launch: launch.clone(),
+                    process,
+                    finished_ms,
+                    turn_generation,
+                    usage: crate::chat::Usage {
+                        cost_microusd: Some(cost_microusd),
+                        input_tokens: 10,
+                        output_tokens: 20,
+                        ..Default::default()
+                    },
+                    handle: (),
+                }],
+                |_| Some("claude:a".into()),
+                |_| None,
+            )
+        };
+
+        // Tick 1: initially observed without process (process becomes Some later).
+        let chats = observe(&mut watcher, BEGAN, None, None, 0, 0);
+        settle_finished(&mut counter, &mut taken, &chats, &roots, &cancel).unwrap();
+
+        // Tick 2: process p1 finishes turn 1 (cost 500) and turn 2 (cost 800 -> +300).
+        let p1 = Process { pid: 10, start: 1 };
+        let chats = observe(
+            &mut watcher,
+            BEGAN + 10_000,
+            Some(p1.clone()),
+            Some(BEGAN + 9_000),
+            1,
+            500,
+        );
+        settle_finished(&mut counter, &mut taken, &chats, &roots, &cancel).unwrap();
+        let chats = observe(
+            &mut watcher,
+            BEGAN + 25_000,
+            Some(p1),
+            Some(BEGAN + 24_000),
+            2,
+            800,
+        );
+        settle_finished(&mut counter, &mut taken, &chats, &roots, &cancel).unwrap();
+
+        // Tick 3: provider restarts on turn 2+ (same PID reused with newer start!).
+        // `finished_at` still holds p1's last turn and `turn_generation` is 2.
+        let p2 = Process { pid: 10, start: 2 };
+        let chats = observe(
+            &mut watcher,
+            BEGAN + 30_000,
+            Some(p2.clone()),
+            Some(BEGAN + 24_000),
+            2,
+            0,
+        );
+        assert!(chats[0].seen.fresh);
+        // Already-taken turn 2 must NOT be re-settled.
+        settle_finished(&mut counter, &mut taken, &chats, &roots, &cancel).unwrap();
+
+        // Tick 4: new process finishes its first turn (turn 3 overall) costing 200 (< 800).
+        let chats = observe(
+            &mut watcher,
+            BEGAN + 45_000,
+            Some(p2.clone()),
+            Some(BEGAN + 40_000),
+            3,
+            200,
+        );
+        settle_finished(&mut counter, &mut taken, &chats, &roots, &cancel).unwrap();
+
+        // Tick 5: same process finishes turn 4 costing 350 -> only +150 delta added.
+        let chats = observe(
+            &mut watcher,
+            BEGAN + 60_000,
+            Some(p2),
+            Some(BEGAN + 55_000),
+            4,
+            350,
+        );
+        settle_finished(&mut counter, &mut taken, &chats, &roots, &cancel).unwrap();
+
+        const DAY_MS: i64 = 86_400_000;
+        let recorded = counter
+            .store()
+            .read(BEGAN - DAY_MS, BEGAN + DAY_MS)
+            .unwrap();
+        let mut costs: Vec<_> = recorded
+            .reported
+            .iter()
+            .map(|r| (r.until_ms, r.microusd))
+            .collect();
+        costs.sort_unstable();
+        assert_eq!(
+            costs,
+            [
+                (BEGAN + 9_000, 500),
+                (BEGAN + 24_000, 300),
+                (BEGAN + 40_000, 200),
+                (BEGAN + 55_000, 150),
+            ]
+        );
+    }
+
+    #[test]
+    fn watcher_resolves_each_uncached_chats_own_handle_and_defers_began_ms() {
+        let mut watcher = Watcher::default();
+        let first_id = TerminalId::new();
+        let second_id = TerminalId::new();
+        let launch_for = |session: &str| crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: PathBuf::from("/shop"),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some(session.into()),
+            draft_model: None,
+        };
+        let make_observed =
+            |id, session: &str, pid: i32, start: u64, handle: &'static str| ObservedChat {
+                id,
+                session: session.into(),
+                model: "claude-opus-5-6".into(),
+                launch: launch_for(session),
+                process: Some(Process { pid, start }),
+                finished_ms: None,
+                turn_generation: 0,
+                usage: crate::chat::Usage::default(),
+                handle,
+            };
+
+        // Tick 1: first chat is uncached; both account and began_ms are resolved for it.
+        let ids = HashSet::from([first_id]);
+        let mut resolved = Vec::new();
+        let mut began_calls = Vec::new();
+        let chats = watcher.observe(
+            BEGAN + 120_000,
+            &ids,
+            vec![make_observed(first_id, "s1", 101, 1, "claude:first")],
+            |chat| {
+                resolved.push((chat.id, chat.handle));
+                Some(chat.handle.into())
+            },
+            |chat| {
+                began_calls.push((chat.id, chat.handle));
+                Some(BEGAN)
+            },
+        );
+        assert_eq!(resolved, [(first_id, "claude:first")]);
+        assert_eq!(began_calls, [(first_id, "claude:first")]);
+        assert_eq!(chats[0].account, "claude:first");
+        assert_eq!(chats[0].seen.at_ms, BEGAN);
+
+        // Tick 2: first chat is already cached; second uncached chat follows it.
+        // resolve_account must receive second's own handle, and began_ms must not
+        // be called again for first whose process is unchanged.
+        let ids = HashSet::from([first_id, second_id]);
+        resolved.clear();
+        began_calls.clear();
+        let chats = watcher.observe(
+            BEGAN + 135_000,
+            &ids,
+            vec![
+                make_observed(first_id, "s1", 101, 1, "claude:first"),
+                make_observed(second_id, "s2", 202, 1, "claude:second"),
+            ],
+            |chat| {
+                resolved.push((chat.id, chat.handle));
+                Some(chat.handle.into())
+            },
+            |chat| {
+                began_calls.push((chat.id, chat.handle));
+                Some(BEGAN + 10_000)
+            },
+        );
+        assert_eq!(resolved, [(second_id, "claude:second")]);
+        assert_eq!(began_calls, [(second_id, "claude:second")]);
+        assert_eq!(chats.len(), 2);
+        assert_eq!(chats[0].id, first_id);
+        assert_eq!(chats[0].account, "claude:first");
+        assert_eq!(chats[1].id, second_id);
+        assert_eq!(chats[1].account, "claude:second");
+        assert_eq!(chats[1].seen.at_ms, BEGAN + 10_000);
+
+        // Tick 3: first chat restarts as a new process while second stays unchanged.
+        // Neither account needs re-resolving, and only first queries began_ms.
+        resolved.clear();
+        began_calls.clear();
+        let chats = watcher.observe(
+            BEGAN + 150_000,
+            &ids,
+            vec![
+                make_observed(first_id, "s1", 101, 2, "claude:first"),
+                make_observed(second_id, "s2", 202, 1, "claude:second"),
+            ],
+            |chat| {
+                resolved.push((chat.id, chat.handle));
+                Some(chat.handle.into())
+            },
+            |chat| {
+                began_calls.push((chat.id, chat.handle));
+                Some(BEGAN + 20_000)
+            },
+        );
+        assert!(resolved.is_empty());
+        assert_eq!(began_calls, [(first_id, "claude:first")]);
+        assert_eq!(chats[0].seen.at_ms, BEGAN + 20_000);
+        assert_eq!(chats[1].seen.at_ms, BEGAN + 10_000);
     }
 
     /// The daemon crashed during a chat's first turn, and another took it over.

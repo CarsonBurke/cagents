@@ -440,6 +440,51 @@ fn a_running_chat_is_counted_when_its_turn_ends() {
 }
 
 #[test]
+fn a_chat_resumed_before_its_transcript_is_read_waits_for_its_turn() {
+    let fixture = Fixture::new();
+    let name = format!("{CHAT}.jsonl");
+    fixture.respond(0, &name, "one", 1);
+    let mut counter = fixture.counter();
+    fixture.respond(0, &name, "two", 19);
+    fixture.look(&mut counter, &[], LATER);
+    // It is only now known to run. The first response was there before that.
+    counter.resumed([(CHAT.to_owned(), START + 10_000 + SETTLING_MS)]);
+    read(&mut counter, LATER);
+    assert_eq!(responses(&mut counter), 1);
+
+    let turn = Turn {
+        provider: Provider::Claude,
+        session: CHAT,
+        account: "claude:a",
+        directory: Path::new("/shop"),
+        model: "",
+        counted: true,
+        since: Some(Live {
+            at_ms: START + 10_000,
+            ..Live::default()
+        }),
+        now: Live {
+            cost: Some(1_000),
+            at_ms: START + 20_000,
+            ..Live::default()
+        },
+    };
+    let path = fixture.transcript(0, &name);
+    counter
+        .settle(&turn, Some(&path), &fixture.roots, &AtomicBool::new(false))
+        .unwrap();
+    read(&mut counter, LATER);
+    let recorded = counter.store().read(START - DAY, START + DAY).unwrap();
+    let mut rows: Vec<_> = recorded
+        .rows
+        .iter()
+        .map(|row| (row.reported, row.responses))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [(false, 1), (true, 1)]);
+}
+
+#[test]
 fn a_turn_is_read_when_it_ends_also_through_a_link() {
     for folder in [None, Some("projects")] {
         let fixture = Fixture::new();
