@@ -1291,6 +1291,14 @@ fn the_list_says_weekly_only_of_weeks() {
     let mut mixed = listed(&mut app, &monthly);
     mixed.sort_unstable();
     assert_eq!(mixed, ["Limit left", "Monthly", "Weekly"]);
+    // Nor of an account that has used up its month.
+    let spent = UsageWindow {
+        used: 1.0,
+        ..monthly
+    };
+    let mut mixed = listed(&mut app, &spent);
+    mixed.sort_unstable();
+    assert_eq!(mixed, ["Limit left", "Monthly", "Weekly"]);
 }
 
 #[test]

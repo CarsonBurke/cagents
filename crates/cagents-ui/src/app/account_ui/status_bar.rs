@@ -1613,13 +1613,24 @@ impl Cagents {
     /// Whether every figure the list shows of `accounts` is of a week, which its
     /// heading then says for them all.
     fn lists_weeks(&self, accounts: &[&AccountState]) -> bool {
-        let state = &self.account_ui;
-        let (now, mode) = (state.now_ms, self.settings.account_usage_display);
+        let now = self.account_ui.now_ms;
         accounts
             .iter()
-            .filter(|account| reads(state, account) && state.stopped(account, now).is_none())
-            .filter_map(|account| choice_figure(account, now, mode).0)
-            .all(|window| window == "Weekly")
+            .filter(|account| {
+                let stopped = self.account_ui.stopped(account, now);
+                self.ring_fraction(account, stopped.as_ref()).is_some()
+            })
+            .all(|account| {
+                // One that refilled since it was read has only limits that are over.
+                let refilled = || {
+                    let windows = &account.usage().snapshot.as_ref()?.windows;
+                    windows.iter().max_by_key(|window| window.span_secs)
+                };
+                account
+                    .headline(now)
+                    .or_else(refilled)
+                    .is_none_or(|window| account::summary_label(window) == "Weekly")
+            })
     }
 
     /// Where new chats of `provider` start, and the choice of it: cagents'
@@ -1861,6 +1872,8 @@ impl Cagents {
                     .filter(|shorter| shorter.warns)
                     .map(|shorter| shorter.text),
             );
+        } else if let Some(lead) = lead.filter(|lead| !weekly && lead.used >= 1.0) {
+            notes.push(account::summary_label(lead).to_owned());
         } else if let Some(lead) = lead.filter(|lead| lead.used < 1.0)
             && let Some((spent, account::ShorterState::Out)) = account
                 .usage()
