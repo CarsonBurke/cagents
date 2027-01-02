@@ -118,6 +118,7 @@ impl Registered {
             organization: self.organization.clone(),
             plan: None,
             disputed_by: None,
+            sign_in_name: None,
         }
     }
 

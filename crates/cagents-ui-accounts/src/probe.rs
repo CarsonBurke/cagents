@@ -85,6 +85,12 @@ impl Request {
         self.0.record_finished_login
     }
 
+    /// Whether another login may answer than the one read before, so that
+    /// nothing of an earlier answer stands.
+    pub fn after_sign_in(&self) -> bool {
+        self.0.record_finished_login || self.0.force && self.refresh_profile()
+    }
+
     /// `profile_refreshed` records that the worker invalidated the old
     /// profile or that the selected device verified its replacement.
     pub fn answered(self, outcome: Outcome, profile_refreshed: bool) -> Reply {

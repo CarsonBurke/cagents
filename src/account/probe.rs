@@ -54,6 +54,7 @@ mod reset_consume;
 mod reset_contract_tests;
 mod reset_transport;
 pub mod shell_key;
+mod sign_in;
 pub use reset_consume::consume;
 
 /// The standard deadline for one provider read or a bounded account operation.
@@ -173,24 +174,30 @@ pub async fn run(account: Account, cache: Option<Cache>, force: bool) -> Outcome
 /// A `force`d [`run`] for a login that may have changed. Its answer stands
 /// even without figures, since the earlier ones may be another login's.
 pub async fn run_after_sign_in(account: Account, cache: Option<Cache>) -> Outcome {
+    sign_in::signed_in(&account);
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
     let timeout = probe_timeout(account.provider, Reuse::Never);
     run_forced(account, cache, Reuse::Never, second_home, timeout).await
 }
 
 /// Refreshes one account inside a caller's budget for several account reads.
-/// `sign_in` asks who is signed in, as [`run_after_sign_in`] does.
+/// A `sign_in` that finished is read as by [`run_after_sign_in`]. One that is
+/// only possible keeps nothing of an earlier answer either.
 #[cfg(feature = "host")]
 pub async fn run_with_standard_deadline(
     account: Account,
     cache: Option<Cache>,
-    sign_in: bool,
+    sign_in: crate::terminal_ipc::named::SignIn,
 ) -> Outcome {
+    use crate::terminal_ipc::named::SignIn;
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
-    let reuse = if sign_in {
-        Reuse::Never
-    } else {
-        Reuse::Refresh
+    let reuse = match sign_in {
+        SignIn::Finished => {
+            sign_in::signed_in(&account);
+            Reuse::Never
+        }
+        SignIn::Possible => Reuse::Never,
+        SignIn::Unknown => Reuse::Refresh,
     };
     run_forced(account, cache, reuse, second_home, TIMEOUT).await
 }
@@ -512,6 +519,10 @@ async fn run_reading(
                     &key,
                     entry.snapshot.observed_at,
                     entry.snapshot.plan_display_name.clone(),
+                    entry
+                        .identity
+                        .as_ref()
+                        .and_then(|identity| identity.sign_in_name.clone()),
                     ran.as_deref(),
                     catalog.clone(),
                 )
@@ -551,7 +562,13 @@ async fn run_reading(
         })
         .await;
         if let Ok(Some(error)) = published {
-            return Outcome::Failed(error.detail().into());
+            // The figures keep the login they were read for. A name found
+            // since only names the account.
+            let identity = outcome.identity_mut().map(|identity| Identity {
+                sign_in_name: identity.sign_in_name.take(),
+                ..Identity::default()
+            });
+            return Outcome::Failed(Failure::after(error.detail(), identity, None));
         }
     }
     outcome
@@ -892,11 +909,25 @@ async fn probe_cli(
         }
         Provider::Omp => Err("Omp does not report account usage".into()),
         Provider::Antigravity => {
-            Ok(acp::probe_antigravity(account, program, search_path, deadline).await?)
+            Ok(acp::probe_antigravity(account, program, search_path, cache, deadline).await?)
         }
-        Provider::Muse => Ok(muse::probe_muse(account, program, search_path).await?),
+        Provider::Muse => {
+            let (probed, reading) =
+                muse::probe_muse(account, program, search_path, deadline).await?;
+            Ok(sign_in::name(
+                probed,
+                reading,
+                sign_in::Earlier::read(cache).await,
+            ))
+        }
         Provider::OpenCode | Provider::Vibe => {
-            Ok(acp_account::probe(account, program, search_path).await?)
+            let (probed, reading) =
+                acp_account::probe(account, program, search_path, deadline).await?;
+            Ok(sign_in::name(
+                probed,
+                reading,
+                sign_in::Earlier::read(cache).await,
+            ))
         }
     }
 }
@@ -1998,14 +2029,30 @@ async fn run_json_with_admission(
     admission: AccountAdmission,
     kind: Option<super::login_activity::ProcessKind>,
 ) -> Result<Observed<Value>, String> {
+    run_and_read(command, admission, kind, |output| {
+        observed_json(output, now_ms)
+    })
+    .await
+}
+
+/// Runs a CLI that prints something and exits, and has `read` take what it
+/// printed.
+async fn run_and_read<T>(
+    command: Command,
+    admission: AccountAdmission,
+    kind: Option<super::login_activity::ProcessKind>,
+    read: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
     let mut group = Group::spawn_inner(command, false, false, admission, kind).await?;
     let mut output = Vec::new();
     // The output is dropped once read, so a CLI that writes past the limit
     // meets a closed pipe rather than blocking until the timeout.
-    let read = group.stdout()?.read_to_end(&mut output).await;
-    let result = read
+    let result = group
+        .stdout()?
+        .read_to_end(&mut output)
+        .await
         .map_err(|_| "The CLI's output could not be read".to_owned())
-        .and_then(|_| observed_json(&output, now_ms));
+        .and_then(|_| read(&output));
     after_close(result, group.finish()).await
 }
 

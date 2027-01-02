@@ -147,6 +147,7 @@ pub fn accounts(rows: impl IntoIterator<Item = Row>, now: u64) -> Vec<Brokered> 
                     organization: None,
                     plan: None,
                     disputed_by: None,
+                    sign_in_name: None,
                 },
                 snapshot: snapshot(&reading, newest),
             })

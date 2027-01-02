@@ -14193,6 +14193,7 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
         organization: None,
         plan: None,
         disputed_by: None,
+        sign_in_name: None,
     };
     let request = adapter
         .command(Command::ResumeAfterLogin {
