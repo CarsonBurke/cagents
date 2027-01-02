@@ -3441,8 +3441,13 @@ fn unread_usage(account: &AccountState, now: Millis) -> String {
         _ if snapshot.limited_beyond(snapshot.summary(now).lead, now) => {
             said().unwrap_or_else(|| format!("{name} reports usage is limited"))
         }
-        _ => unread_limits(provider, snapshot)
-            .unwrap_or_else(|| format!("{name} reports no usage limits for this account")),
+        _ => unread_limits(provider, snapshot).unwrap_or_else(|| {
+            if account.shows_limits() {
+                format!("{name} reports no usage limits for this account")
+            } else {
+                unreported_limits(account).1
+            }
+        }),
     }
 }
 
