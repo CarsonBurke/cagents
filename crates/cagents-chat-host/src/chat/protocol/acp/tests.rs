@@ -4053,6 +4053,236 @@ fn a_turn_held_open_by_background_commands_says_so() {
     assert_eq!(statuses(&step), [(false, "Ready")]);
 }
 
+/// Has the running turn say that it waits for a command it started in the
+/// background, as Antigravity reports it.
+fn waits_on_a_command(acp: &mut Acp, session: &str) {
+    let usage = json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576});
+    for frame in [
+        usage.clone(),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "make release", "status": "in_progress"}),
+        json!({"sessionUpdate": "agent_message_chunk", "messageId": "step-3",
+            "content": {"type": "text", "text": "Waiting for the build."}}),
+        usage,
+    ] {
+        acp.receive(update(session, frame)).unwrap();
+    }
+    assert!(acp.turn.as_ref().unwrap().phase == TurnPhase::WaitingOnBackground);
+}
+
+/// What the queue sends into the turn by itself once it is due.
+fn queue_goes(acp: &mut Acp) -> Step {
+    let due = acp.observation_deadline().expect("the queue is to go");
+    assert!(acp.observe(due - Duration::from_millis(1)).is_none());
+    let step = acp.observe(due).unwrap();
+    written(acp, step)
+}
+
+/// Antigravity 1.6.7, recorded: a prompt sent while the turn waits only on a
+/// command in the background gets its answer at once, and the command runs on.
+/// So the queue goes in then, be it written before the wait or during it, and a
+/// run the turn answers still ends once, with the last reply.
+#[test]
+fn the_queue_goes_in_while_the_turn_waits_on_a_background_command() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (run, asked) = run_turn(&mut acp);
+    acp.command(send("status?", PromptMode::Queue)).unwrap();
+    assert_eq!(acp.observation_deadline(), None, "the agent is at work");
+    waits_on_a_command(&mut acp, &session);
+    let first = queue_goes(&mut acp);
+    assert_eq!(prompt_texts(only_write(&first)), ["status?"]);
+    assert_eq!(
+        queue_timing(&first),
+        Some(vec![("status?", chat::QueueDelivery::WithAgent)])
+    );
+    assert_eq!(acp.observation_deadline(), None, "it goes once");
+    let mut steps = vec![
+        acp.receive(reply(&asked, json!({"stopReason": "end_turn"})))
+            .unwrap(),
+    ];
+    let answer = |text: &str, message: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": message,
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 13000, "size": 1048576}),
+        )
+    };
+    let read = acp.receive(answer("Halfway.", "step-5")).unwrap();
+    assert_eq!(user_texts(&read), ["status?"]);
+    let waits = acp.receive(usage()).unwrap();
+    assert_eq!(statuses(&waits), [(true, chat::WAITING_ON_BACKGROUND_WORK)]);
+
+    acp.command(send("and the size?", PromptMode::Queue))
+        .unwrap();
+    let second = queue_goes(&mut acp);
+    assert_eq!(prompt_texts(only_write(&second)), ["and the size?"]);
+    steps.push(
+        acp.receive(reply(only_write(&first), json!({"stopReason": "end_turn"})))
+            .unwrap(),
+    );
+    acp.receive(answer("12 MB.", "step-7")).unwrap();
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "build",
+            "status": "completed"}),
+    ))
+    .unwrap();
+    acp.receive(answer("Built.", "step-9")).unwrap();
+    steps.push(
+        acp.receive(reply(
+            only_write(&second),
+            json!({"stopReason": "end_turn"}),
+        ))
+        .unwrap(),
+    );
+    assert_eq!(
+        run_ends(&steps.iter().collect::<Vec<_>>(), run),
+        [Kind::Succeeded]
+    );
+    assert!(acp.turn.is_none() && queue_texts(&acp).is_empty());
+}
+
+/// A response's calls follow its usage: with a command in the background, the
+/// turn then looks for a moment as if it waited on that alone.
+#[test]
+fn the_queue_stays_while_the_agent_goes_on_beside_a_background_command() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Build it, and lint meanwhile.");
+    acp.command(send("then commit", PromptMode::Queue)).unwrap();
+    waits_on_a_command(&mut acp, &session);
+    assert!(acp.observation_deadline().is_some());
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "lint", "kind": "read",
+            "title": "Read lint.toml", "status": "in_progress"}),
+    ))
+    .unwrap();
+    assert_eq!(acp.observation_deadline(), None);
+    assert_eq!(queue_texts(&acp), ["then commit"]);
+}
+
+/// A message the agent refused goes back to the queue, where it and what is
+/// written since wait for the reader, however long the command runs. A
+/// refusal for an open question holds nothing once the agent has gone on.
+#[test]
+fn a_queue_refused_while_the_turn_waits_is_not_sent_again_by_itself() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (run, asked) = run_turn(&mut acp);
+    acp.command(send("status?", PromptMode::Queue)).unwrap();
+    waits_on_a_command(&mut acp, &session);
+    let sent = queue_goes(&mut acp);
+    let refused = acp
+        .receive(refusal(only_write(&sent), -32603, "Could not steer"))
+        .unwrap();
+    let usage = update(
+        &session,
+        json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+    );
+    assert_eq!(
+        statuses(&refused),
+        [(true, chat::WAITING_ON_BACKGROUND_WORK)],
+        "the turn still waits on the command alone"
+    );
+    acp.command(send("and the size?", PromptMode::Queue))
+        .unwrap();
+    assert_eq!(acp.observation_deadline(), None);
+    assert_eq!(queue_texts(&acp), ["status?", "and the size?"]);
+    let ended = acp
+        .receive(reply(&asked, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(run_ends(&[&refused, &ended], run), [Kind::Succeeded]);
+    assert!(!acp.queued_turn_pending());
+
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Build it.");
+    acp.command(send("status?", PromptMode::Queue)).unwrap();
+    waits_on_a_command(&mut acp, &session);
+    let sent = queue_goes(&mut acp);
+    acp.receive(awaiting_answer(&sent, &session)).unwrap();
+    acp.receive(usage.clone()).unwrap();
+    assert!(acp.queue_goes_at().is_none(), "it waits for an answer");
+    says(&mut acp, &session, "Going on.");
+    acp.receive(usage).unwrap();
+    assert_eq!(prompt_texts(only_write(&queue_goes(&mut acp))), ["status?"]);
+}
+
+/// Messages that may not go to the account stay queued for the reader, and the
+/// turn runs on to its own reply.
+#[test]
+fn a_queue_held_back_while_the_turn_waits_stays_for_the_reader() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (run, asked) = run_turn(&mut acp);
+    acp.command(send("status?", PromptMode::Queue)).unwrap();
+    waits_on_a_command(&mut acp, &session);
+    let due = acp.observation_deadline().unwrap();
+    assert!(!acp.queue_goes_midturn(due - Duration::from_millis(1)));
+    assert!(acp.queue_goes_midturn(due));
+    acp.hold_midturn_queue();
+    assert!(!acp.queue_goes_midturn(due));
+    assert!(acp.observe(due).is_none());
+    assert_eq!(acp.observation_deadline(), None);
+    let ended = acp
+        .receive(reply(&asked, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(run_ends(&[&ended], run), [Kind::Succeeded]);
+    assert_eq!(queue_texts(&acp), ["status?"]);
+    assert!(!acp.queued_turn_pending());
+}
+
+/// The queue stays where it is while the turn is stopped, runs a command or
+/// waits for an answer, and until a mode or model chosen meanwhile is set. An
+/// agent that takes nothing mid-turn is never sent it.
+#[test]
+fn the_queue_waits_where_the_turn_cannot_take_it() {
+    let waiting = || {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "Build it.");
+        waits_on_a_command(&mut acp, &session);
+        acp.command(send("status?", PromptMode::Queue)).unwrap();
+        assert!(acp.queue_goes_at().is_some());
+        (acp, session)
+    };
+    let (mut acp, _) = waiting();
+    acp.command(Command::Interrupt).unwrap();
+    assert!(acp.queue_goes_at().is_none(), "stopping");
+
+    let (mut acp, _) = waiting();
+    acp.turn.as_mut().unwrap().command = true;
+    assert!(acp.queue_goes_at().is_none(), "a slash command");
+
+    let (mut acp, session) = waiting();
+    let call = json!({"toolCallId": "call-1", "title": "Edit config.toml", "kind": "edit"});
+    acp.receive(asks(&session, "9", call)).unwrap();
+    assert!(acp.queue_goes_at().is_none(), "a question");
+
+    let (mut acp, _) = waiting();
+    acp.restart_to = Some(BYPASS.into());
+    assert!(acp.queue_goes_at().is_none(), "a mode for the next turn");
+
+    let (mut acp, _) = waiting();
+    acp.setting_in_flight = true;
+    assert!(acp.queue_goes_at().is_none(), "a model being set");
+    acp.setting_in_flight = false;
+    assert!(acp.queue_goes_at().is_some());
+
+    let (mut acp, _) = waiting();
+    acp.profile = &muse::PROFILE;
+    assert!(acp.queue_goes_at().is_none(), "takes nothing mid-turn");
+}
+
 /// Only an agent whose commands are recorded going on in the background has
 /// its turn read as waiting on them: Muse's model going on beside a command
 /// says nothing of the kind.

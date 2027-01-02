@@ -1386,6 +1386,13 @@ pub trait Adapter: Send {
     fn observe(&mut self, _now: Instant) -> Option<Step> {
         None
     }
+    /// Whether [`observe`](Self::observe) now sends queued messages into the
+    /// running turn.
+    fn queue_goes_midturn(&self, _now: Instant) -> bool {
+        false
+    }
+    /// Keeps those messages in the queue for the reader instead.
+    fn hold_midturn_queue(&mut self) {}
     /// Exact inputs still known to be held, in the order they would run.
     /// `None` means this adapter has no verified recovery queue to report.
     fn recovery_queue(&self) -> Option<Vec<super::QueuedMessage>> {
