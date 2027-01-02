@@ -45,10 +45,17 @@
 //! closes; until then it is shown as written, with its backslash, and when
 //! it closes the caller is told to parse again from where it opened, which
 //! is in the paragraph still being parsed.
+//!
+//! Dollar signs are math to the parser wherever two can pair, and it keeps
+//! what is between them from being read as Markdown. So those that are
+//! [prices or shell variables](Delimiters::hold_math) are escaped, and
+//! "$5 to **$10**" keeps its bold text.
 
 use std::{borrow::Cow, ops::Range};
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
+
+use crate::math::Delimiters;
 
 /// A parse that grows with the text it is handed.
 pub trait Growing {
@@ -209,8 +216,9 @@ impl Source {
         self.literal_tail = body.get(self.consumed..).is_some_and(|raw| {
             raw == self.tail
                 && !raw.contains('\n')
-                // A backslash may yet open math in TeX's delimiters.
-                && !raw.ends_with('\\')
+                // A backslash may yet open math in TeX's delimiters, and what
+                // follows a dollar sign says whether it closes any.
+                && !raw.ends_with(['\\', '$'])
                 && raw.chars().next().is_some_and(char::is_alphabetic)
         });
         match step {
@@ -395,15 +403,53 @@ struct Blocks {
     span: usize,
     /// Display math the paragraph's last line opened and left open.
     display: Option<Display>,
-    /// Whether the paragraph so far has a dollar sign that math written in
-    /// TeX's delimiters, handed over in dollar signs, could pair with.
-    dollars: bool,
+    /// The paragraph's dollar signs so far.
+    dollars: Dollars,
     /// Whether only math is rewritten; see [`rewrite_math`].
     math_only: bool,
     /// When only math is rewritten, where the block of code or front matter
     /// that the line is in starts, from the start of the line, or `None` if
     /// it started on a line before.
     verbatim: Option<Option<usize>>,
+}
+
+/// What a paragraph's dollar signs so far leave for the text after them.
+#[derive(Debug, Default, Clone)]
+struct Dollars {
+    /// Whether one is left that may yet pair with another.
+    open: bool,
+    /// How many of those to come belong to math that one of them opened.
+    within: usize,
+    /// Whether one was escaped. Those after it that open nothing are too, so
+    /// that none of them pairs with math after it in their place.
+    escaped: bool,
+    /// When only math is rewritten, where those that open nothing were written.
+    /// They stay as they are unless math is handed over after them.
+    text: Vec<usize>,
+}
+
+impl Dollars {
+    /// Whether math written in TeX's delimiters, handed over in dollar signs,
+    /// could pair with one of them.
+    fn pair(&self) -> bool {
+        self.open || self.within > 0
+    }
+
+    /// Escapes those in `out` that open nothing, so that none of them pairs
+    /// with the dollar sign that math is about to be handed over in.
+    fn escape(&mut self, out: &mut String) {
+        let Some(&first) = self.text.first() else {
+            return;
+        };
+        let rest = out.split_off(first);
+        let mut copied = 0;
+        for sign in self.text.drain(..).map(|sign| sign - first) {
+            out.push_str(&rest[copied..sign]);
+            out.push('\\');
+            copied = sign;
+        }
+        out.push_str(&rest[copied..]);
+    }
 }
 
 /// Display math that runs on over the lines after the one that opened it.
@@ -439,7 +485,7 @@ impl Default for Blocks {
             quote: 0,
             span: 0,
             display: None,
-            dollars: false,
+            dollars: Dollars::default(),
             math_only: false,
             verbatim: None,
         }
@@ -501,7 +547,7 @@ impl Blocks {
             }
             self.blank = true;
             self.span = 0;
-            self.dollars = false;
+            self.dollars = Dollars::default();
             return Read::Final;
         }
         let indent = indentation(text);
@@ -519,7 +565,7 @@ impl Blocks {
             out.push_str(line);
             self.blank = false;
             self.span = 0;
-            self.dollars = false;
+            self.dollars = Dollars::default();
             return Read::Final;
         }
         if self.math_only {
@@ -583,13 +629,18 @@ impl Blocks {
             self.blank = false;
             self.ended_block = None;
             self.span = 0;
+            self.dollars = Dollars::default();
             out.push_str(text);
             out.push_str(ending);
             return Read::Final;
         }
         if !continues(text) {
             self.span = 0;
-            self.dollars = false;
+            // A quote's next line may go on with its paragraph all the same.
+            self.dollars = Dollars {
+                text: std::mem::take(&mut self.dollars.text),
+                ..Dollars::default()
+            };
         }
         let trailing_indent = if quoted > 0 && text.as_bytes().get(content) == Some(&b'\t') {
             // A quote marker can consume the first column of a tab, with
@@ -612,6 +663,7 @@ impl Blocks {
             .unwrap_or(0);
         let item_indent = tracked.max(previous);
         let can_open_block = trailing_indent.saturating_sub(item_indent) < 4;
+        let paragraph = (!trimmed.starts_with('#')).then_some(beyond.following);
         let prose = Prose {
             complete,
             open: beyond.open,
@@ -624,10 +676,11 @@ impl Blocks {
             },
             // A heading is one line, and a table's cells are read apart, so
             // a code span left open in either does not run on.
-            following: (!trimmed.starts_with('#') && !text.contains('|'))
-                .then_some(beyond.following),
+            following: paragraph.filter(|_| !text.contains('|')),
+            paragraph,
             quote,
             content_start: Some(text.len() - trimmed.len()),
+            code: !can_open_block,
             math_only: self.math_only,
         };
         self.blank = false;
@@ -709,8 +762,10 @@ impl Blocks {
             open: beyond.open,
             block_start: None,
             following: Some(beyond.following),
+            paragraph: Some(beyond.following),
             quote,
             content_start: None,
+            code: false,
             math_only: self.math_only,
         };
         if !display.closed {
@@ -722,12 +777,16 @@ impl Blocks {
             } else {
                 inner.trim_end()
             };
+            let mut dollars = Dollars {
+                open: true,
+                ..Dollars::default()
+            };
             if let Some(at) = block_marker(inner) {
                 out.push_str(&inner[..at]);
                 out.push('\\');
-                inline(&inner[at..], &mut 0, &mut true, &mut None, prose, out);
+                inline(&inner[at..], &mut 0, &mut dollars, &mut None, prose, out);
             } else {
-                inline(inner, &mut 0, &mut true, &mut None, prose, out);
+                inline(inner, &mut 0, &mut dollars, &mut None, prose, out);
             }
             self.display = Some(display);
             out.push_str(ending);
@@ -895,7 +954,9 @@ fn single_line_block(content: &str) -> bool {
 fn continues(line: &str) -> bool {
     let content = line.trim_start();
     !(content.is_empty()
-        || content.starts_with(['#', '>', '|', '='])
+        || content.starts_with(['#', '>', '|'])
+        // A heading's underline. "= mc^2" goes on with its paragraph.
+        || content.trim_end().bytes().all(|byte| byte == b'=')
         || list_prefix(line).0
         || fence_opener(content).is_some()
         || rule(line))
@@ -1000,12 +1061,18 @@ struct Prose<'a> {
     /// The lines after this one, where a code span or display math it leaves
     /// open could run on into them.
     following: Option<&'a str>,
+    /// Those lines, also where a `|` says that this one may be a table's row.
+    /// It may as well be an absolute value, whose formula runs on.
+    paragraph: Option<&'a str>,
     /// How many block quotes the line is in.
     quote: usize,
     /// Where the line's text starts, after its quote and list markers, if
     /// this is the whole line. Display math opened there with `$$` may run on
     /// over the lines after it.
     content_start: Option<usize>,
+    /// Whether the line is indented as code in a list item or a quote is. Its
+    /// dollar signs are left as they are, since an escape would show there.
+    code: bool,
     /// Whether only math is rewritten; see [`rewrite_math`].
     math_only: bool,
 }
@@ -1019,7 +1086,7 @@ struct Prose<'a> {
 fn inline(
     text: &str,
     span: &mut usize,
-    dollars: &mut bool,
+    dollars: &mut Dollars,
     display: &mut Option<Display>,
     prose: Prose<'_>,
     out: &mut String,
@@ -1047,19 +1114,21 @@ fn inline(
                 } else {
                     Closer::Bracket
                 };
-                match math(text, at, closer, prose, *dollars) {
+                match math(text, at, closer, prose, dollars.pair()) {
                     Math::Inline(end) => {
                         // `$\(…\)$` or `$$\[…\]$$`: math, which the parser
                         // knows was written in TeX's delimiters.
-                        let dollars = if closer == Closer::Bracket { "$$" } else { "$" };
+                        let signs = if closer == Closer::Bracket { "$$" } else { "$" };
                         out.push_str(&text[copied..at]);
-                        out.push_str(dollars);
+                        dollars.escape(out);
+                        out.push_str(signs);
                         out.push_str(&text[at..end]);
-                        out.push_str(dollars);
+                        out.push_str(signs);
                         (at, copied) = (end, end);
                     }
                     Math::Lines => {
                         out.push_str(&text[copied..at]);
+                        dollars.escape(out);
                         out.push_str("$$");
                         out.push_str(&text[at..]);
                         *display = Some(Display {
@@ -1087,38 +1156,66 @@ fn inline(
                     Math::Not => at += 2,
                 }
             }
-            b'$' if prose.content_start == Some(at)
-                && bytes.get(at + 1) == Some(&b'$')
-                && bytes.get(at + 2) != Some(&b'$') =>
-            {
-                match math(text, at, Closer::Dollars, prose, *dollars) {
-                    Math::Lines => {
-                        out.push_str(&text[copied..]);
-                        *display = Some(Display {
-                            closer: Closer::Dollars,
-                            quote: prose.quote,
-                            closed: true,
-                        });
-                        return read;
-                    }
-                    Math::Unknown => {
-                        read = Read::Open;
-                        *display = Some(Display {
-                            closer: Closer::Dollars,
-                            quote: prose.quote,
-                            closed: false,
-                        });
-                        at += 2;
-                    }
-                    Math::Inline(_) | Math::Not => at += 2,
-                }
-            }
             b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => at += 2,
             b'$' => {
-                *dollars = !*dollars;
+                if dollars.within == 0
+                    && prose.content_start == Some(at)
+                    && bytes.get(at + 1) == Some(&b'$')
+                    && bytes.get(at + 2) != Some(&b'$')
+                {
+                    match math(text, at, Closer::Dollars, prose, dollars.pair()) {
+                        Math::Lines => {
+                            out.push_str(&text[copied..]);
+                            *display = Some(Display {
+                                closer: Closer::Dollars,
+                                quote: prose.quote,
+                                closed: true,
+                            });
+                            return read;
+                        }
+                        Math::Unknown => {
+                            read = Read::Open;
+                            *display = Some(Display {
+                                closer: Closer::Dollars,
+                                quote: prose.quote,
+                                closed: false,
+                            });
+                            at += 2;
+                            continue;
+                        }
+                        Math::Inline(_) | Math::Not => {}
+                    }
+                }
+                if dollars.within > 0 {
+                    dollars.within -= 1;
+                } else if prose.math_only {
+                    match dollar(text, at, prose) {
+                        (Dollar::Opens(signs), _) => dollars.within = signs,
+                        _ => dollars.text.push(out.len() + at - copied),
+                    }
+                } else if !prose.code {
+                    let (sign, known) = dollar(text, at, prose);
+                    if !known {
+                        read = Read::Open;
+                    }
+                    if let Dollar::Opens(signs) = sign {
+                        dollars.within = signs;
+                    } else if sign == Dollar::Text || dollars.escaped {
+                        out.push_str(&text[copied..at]);
+                        out.push('\\');
+                        copied = at;
+                        dollars.escaped = true;
+                    } else if bytes
+                        .get(at + 1)
+                        .is_some_and(|next| !next.is_ascii_whitespace())
+                    {
+                        // One before white space, as of "5 $", opens nothing.
+                        dollars.open = true;
+                    }
+                }
                 at += 1;
             }
-            b'`' => {
+            b'`' if dollars.within == 0 => {
                 let run = run_length(&bytes[at..], b'`');
                 if let Some(end) = closing_run(bytes, at + run, run) {
                     at = end;
@@ -1141,7 +1238,7 @@ fn inline(
                 *span = run;
                 at = bytes.len();
             }
-            b'<' => {
+            b'<' if dollars.within == 0 => {
                 let before = text[..at].trim_end();
                 if before.ends_with("](") || before.ends_with("]:") {
                     // A link destination in angle brackets.
@@ -1185,6 +1282,93 @@ fn inline(
     }
     out.push_str(&text[copied..]);
     read
+}
+
+/// What a dollar sign in a line of prose is to the parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dollar {
+    /// Opens math, which has this many more dollar signs, its closing ones
+    /// among them.
+    Opens(usize),
+    /// Opens none, though another follows: a price or a shell variable.
+    Text,
+    /// Has no other after it that it could pair with.
+    Alone,
+}
+
+/// What the dollar sign at `at` in `text` is, and whether that is known
+/// whatever arrives next. Until it is, it is taken to open no math, as TeX's
+/// delimiters are.
+///
+/// The parser pairs it with the next one within the same braces, if that one
+/// closes what this one opens: `$` has no white space on its inside, and `$$`
+/// is closed by `$$`.
+fn dollar(text: &str, at: usize, prose: Prose<'_>) -> (Dollar, bool) {
+    // Read no further than the longest formula typeset.
+    const LIMIT: usize = 4096;
+    let bytes = text.as_bytes();
+    let display = bytes.get(at + 1) == Some(&b'$');
+    if bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace) {
+        return (Dollar::Alone, true);
+    }
+    let start = at + 1 + usize::from(display);
+    let (mut signs, mut depth, mut read) = (usize::from(display), 0usize, 0);
+    let (mut line, mut complete) = (&text[start..], prose.complete);
+    let mut following = prose.paragraph.unwrap_or_default();
+    loop {
+        let bytes = line.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if read + index > LIMIT {
+                return (Dollar::Alone, true);
+            }
+            match bytes[index] {
+                b'\\' if bytes.get(index + 1).is_some_and(u8::is_ascii_punctuation) => index += 1,
+                b'{' => depth += 1,
+                b'}' if depth == 0 => return (Dollar::Alone, true),
+                b'}' => depth -= 1,
+                b'$' => {
+                    signs += 1;
+                    let after = line[index + 1..].chars().next();
+                    // What decides has not arrived.
+                    let known = after.is_some() || complete || !prose.open;
+                    if depth > 0 {
+                        // Within the math's braces, as in `\text{$5}`.
+                    } else if display {
+                        return match after {
+                            Some('$') => (Dollar::Opens(signs + 1), true),
+                            _ => (Dollar::Text, known),
+                        };
+                    } else if index == 0 || bytes[index - 1].is_ascii_whitespace() {
+                        return (Dollar::Text, true);
+                    } else {
+                        let first = read == 0;
+                        let tex = if first { &line[..index] } else { "" };
+                        let (delimiters, tex) = Delimiters::of(tex, false);
+                        return if known && delimiters.hold_math(tex, after) {
+                            (Dollar::Opens(signs), true)
+                        } else {
+                            (Dollar::Text, known)
+                        };
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        read += line.len() + 1;
+        // The next line of the paragraph.
+        let next = following.split_inclusive('\n').next().unwrap_or_default();
+        following = &following[next.len()..];
+        if !complete || next.is_empty() {
+            return (Dollar::Alone, prose.paragraph.is_none() || !prose.open);
+        }
+        complete = next.ends_with('\n');
+        line = next.trim_end_matches(['\r', '\n']);
+        if !continues(line) {
+            return (Dollar::Alone, complete || !prose.open);
+        }
+    }
 }
 
 /// What a math delimiter in a line of prose opens.

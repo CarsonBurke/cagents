@@ -158,6 +158,75 @@ fn text_between_prices_is_still_markdown() {
     assert_eq!(lines.as_ref(), [1..=1, 3..=5, 7..=7]);
 }
 
+/// `\(` after a price stayed as Markdown reads it, without its backslash, and
+/// a price before a bracket could pair with the dollar sign it is handed over in.
+#[test]
+fn formulas_in_tex_delimiters_are_read_beside_prices() {
+    for (source, expected) in [
+        ("$5 to \\(x\\) and $10.", "$5 to [\\(x\\)] and $10."),
+        ("$5-$10 (\\(x\\)).", "$5-$10 ([\\(x\\)])."),
+        ("Only $5 (\\(x\\)).", "Only $5 ([\\(x\\)])."),
+        ("$5 or `$6`\n(\\(x\\))", "$5 or {$6} ([\\(x\\)])"),
+        ("> $5 or\n> (\\(x\\))", "$5 or ([\\(x\\)])"),
+        (
+            "$5-$x$ (\\(y\\)), $6 (\\(z\\))",
+            "$5-[$x$] ([\\(y\\)]), $6 ([\\(z\\)])",
+        ),
+        (
+            "$PATH:$HOME is \"\\(x\\)\".",
+            "$PATH:$HOME is \"[\\(x\\)]\".",
+        ),
+    ] {
+        assert_eq!(parsed(source), [expected], "{source:?}");
+        assert_eq!(shown(&parse_with_lines(source).0), [expected]);
+    }
+    let (items, lines) = parse_with_lines("It costs $5:\n\\[\na\n\\]\nin all.");
+    assert_eq!(
+        shown(&items),
+        ["It costs $5:", "[[\\[\na\n\\]]]", "in all."]
+    );
+    assert_eq!(lines.as_ref(), [1..=1, 2..=4, 5..=5]);
+    for (source, expected) in [
+        // A price with no math after it is left as it was written.
+        ("$5 \\(x\\) at $6", "\\$5 $\\(x\\)$ at $6"),
+        // Within a formula the delimiters are its own.
+        ("$a \\(b\\) c$ at $5", "$a \\(b\\) c$ at $5"),
+    ] {
+        assert_eq!(readable(source, markdown::OPTIONS), expected);
+    }
+}
+
+/// The chat reads an answer's dollar signs a line at a time, before there is
+/// anything for the parser to read, and finds the same math in it.
+#[test]
+fn the_chat_pairs_dollar_signs_as_the_parser_does() {
+    const CHARACTERS: &[u8] = b"$5x -{}";
+    let options = markdown::OPTIONS | Options::ENABLE_MATH;
+    let math = |text: &str| -> Vec<String> {
+        Parser::new_ext(text, options)
+            .filter_map(|event| match event {
+                Event::InlineMath(tex) => Some(format!("${tex}$")),
+                Event::DisplayMath(tex) => Some(format!("$${tex}$$")),
+                _ => None,
+            })
+            .collect()
+    };
+    for length in 1..=5 {
+        for index in 0..CHARACTERS.len().pow(length) {
+            let signs: String = (0..length)
+                .map(|place| index / CHARACTERS.len().pow(place) % CHARACTERS.len())
+                .map(|character| char::from(CHARACTERS[character]))
+                .collect();
+            let body = format!("a {signs}$x$ b");
+            assert_eq!(
+                math(&markdown_source::rewrite(&body)),
+                math(&readable(&body, markdown::OPTIONS)),
+                "{body:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_formula_that_cannot_be_drawn_shows_its_tex_and_no_other_is_affected() {
     assert_eq!(
