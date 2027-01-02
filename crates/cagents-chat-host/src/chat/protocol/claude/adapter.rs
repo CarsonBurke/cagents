@@ -144,15 +144,15 @@ impl Adapter for Claude {
         !self.deferred_attention.is_empty()
     }
     fn control_pending(&self) -> bool {
-        // A title only adds to what the chat shows.
-        !self.controls.values().all(naming::is_title_request)
+        // A title only adds to what the chat shows, and a mode change that
+        // went unanswered at rest no longer holds the chat open.
+        self.controls.values().any(|request| {
+            !naming::is_title_request(request)
+                && (request["subtype"] != "set_permission_mode" || self.mode_reply_pending())
+        })
     }
     fn mode_pending(&self) -> bool {
-        self.bypass_awaited
-            || self
-                .controls
-                .values()
-                .any(|request| request["subtype"] == "set_permission_mode")
+        self.bypass_awaited || self.mode_reply_pending()
     }
     fn mode_wait(&self) -> Option<String> {
         (!self.activity.is_busy() && self.restart_holders() > 0)
@@ -181,6 +181,7 @@ impl Adapter for Claude {
             .chain(self.send_now_deadline())
             .chain(self.command_move_deadline())
             .chain(self.restart_deadline())
+            .chain(self.stale_mode_deadline())
             .min()
     }
     fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
@@ -197,6 +198,12 @@ impl Adapter for Claude {
             let mut step = Step::default();
             self.retire_permission_requests(&mut step);
             return Some(step);
+        }
+        if self.stale_mode_deadline().is_some_and(|at| at <= now) {
+            self.controls
+                .retain(|_, request| request["subtype"] != "set_permission_mode");
+            self.mode_asked = None;
+            return Some(Step::default());
         }
         if self.background_reported.is_some_and(|at| at <= now) {
             // The restart goes ahead from here.
@@ -981,18 +988,21 @@ impl Adapter for Claude {
                 if !MODES.contains(&mode.as_str()) {
                     return Err("Unsupported Claude permission mode".into());
                 }
-                if mode == BYPASS {
+                let step = if mode == BYPASS {
                     // Marked as the person's own choice, the one thing that
                     // may restart the process.
                     let mut step = self.control(json!({
                         "subtype":"set_permission_mode", "mode":mode, (restart::CHOSEN):true,
                     }))?;
                     self.mode_chosen(&mode, &mut step);
-                    return Ok(step);
-                }
-                let mut step =
-                    self.control(json!({"subtype":"set_permission_mode", "mode":mode}))?;
-                self.mode_chosen(&mode, &mut step);
+                    step
+                } else {
+                    let mut step =
+                        self.control(json!({"subtype":"set_permission_mode", "mode":mode}))?;
+                    self.mode_chosen(&mode, &mut step);
+                    step
+                };
+                self.note_mode_asked(&mode);
                 Ok(step)
             }
             Command::DismissPermissionDenial { tool_use_id } => {

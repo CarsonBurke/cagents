@@ -25365,3 +25365,62 @@ fn a_patient_check_does_not_delay_one_due_soon_after_it() {
         assert_eq!(wake.at + wake.slack, soon.at + soon.slack);
     }
 }
+
+#[test]
+fn an_unanswered_permission_mode_does_not_hold_the_chat_open_for_good() {
+    let mut adapter = Claude::default();
+    adapter.ready = true;
+    adapter
+        .command(Command::SetPermissionMode {
+            mode: "plan".into(),
+        })
+        .unwrap();
+    assert!(adapter.control_pending());
+    assert!(adapter.mode_pending());
+
+    // Repeated retries of the same mode keep the original grace window.
+    let first = adapter.mode_asked.as_ref().unwrap().1;
+    let expired_reply = Instant::now() - MODE_REPLY_GRACE - Duration::from_millis(1);
+    adapter.mode_asked = Some(("plan".into(), expired_reply));
+    adapter
+        .command(Command::SetPermissionMode {
+            mode: "plan".into(),
+        })
+        .unwrap();
+    assert_eq!(adapter.mode_asked.as_ref().unwrap().1, expired_reply);
+    assert!(!adapter.control_pending());
+    assert!(!adapter.mode_pending());
+    assert!(first >= expired_reply);
+
+    // A busy turn keeps waiting until the turn finishes, then refreshes grace.
+    adapter.activity.begin_turn();
+    assert!(adapter.control_pending());
+    assert!(adapter.mode_pending());
+    assert_eq!(adapter.outcome_deadline(), None);
+    adapter.activity.end_turn();
+    adapter.refresh_mode_asked();
+    assert!(adapter.control_pending());
+    assert!(adapter.mode_pending());
+
+    // Ending an unreported turn (e.g. idle without result) also refreshes grace.
+    adapter.activity.begin_turn();
+    adapter.turn_prompt = Some("turn-1".into());
+    adapter.mode_asked = Some(("plan".into(), expired_reply));
+    assert!(adapter.expire_idle_prompt().is_some());
+    assert!(adapter.control_pending());
+    assert!(adapter.mode_pending());
+
+    // After PERMISSION_READ_GRACE at rest, stale requests are pruned.
+    let stale = Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1);
+    adapter.mode_asked = Some(("plan".into(), stale));
+    let deadline = adapter.outcome_deadline().unwrap();
+    assert!(deadline <= Instant::now());
+    assert!(adapter.expire_outcome(Instant::now()).is_some());
+    assert!(
+        !adapter
+            .controls
+            .values()
+            .any(|r| r["subtype"] == "set_permission_mode")
+    );
+    assert_eq!(adapter.outcome_deadline(), None);
+}

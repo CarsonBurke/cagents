@@ -496,6 +496,7 @@ impl Claude {
             self.naming.unanswered();
         }
         self.controls.clear();
+        self.mode_asked = None;
         // Nothing fallible follows it.
         let mut initial = self.handshake()?;
         let remove = self
