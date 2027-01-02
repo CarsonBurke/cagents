@@ -119,7 +119,7 @@ DIR holds one private user. Its path must be short (sockets live below it).
   desktop start [--limit SECONDS]
                        Start a headless desktop (KWin virtual + nested niri)
                        in one of the host's native slots, for at most --limit
-                       seconds (default 900, at most 1800). Windows open there.
+                       seconds (default 900, at most 2400). Windows open there.
   desktop stop         End the desktop; the daemon and sessions keep running.
   env CMD...           Run CMD as the private user, without the desktop.
   app CMD...           Run CMD as the private user inside the desktop.
@@ -624,8 +624,8 @@ desktop_start() {
     done
     [[ $limit =~ ^[1-9][0-9]*$ ]] || die 'the desktop limit must be a whole number of seconds' 2
     # It holds one of the host's few native slots, which evidence sessions share.
-    [ "$limit" -le 1800 ] ||
-        die "a desktop may hold a native slot for at most 1800 seconds, so it cannot keep other sessions waiting; --limit $limit is longer" 2
+    [ "$limit" -le 2400 ] ||
+        die "a desktop may hold a native slot for at most 2400 seconds, so it cannot keep other sessions waiting; --limit $limit is longer" 2
     desktop_live && die 'the desktop is already running'
     rm -rf -- "$desktop"
     mkdir -p -- "$desktop"/{home,config,data,cache,state}
@@ -1016,12 +1016,21 @@ cmd_stop() {
 
 cmd_stop_daemon() {
     require_init
-    local prefix=$install_prefix cli capability
+    local prefix=$install_prefix cli capability left said status
     cli=$(resolve_path "$user_home/.local/bin/cagents")
     [[ $cli == "$prefix"/versions/*/bin/cagents ]] || die 'private daemon stop requires its installed CLI' 2
     [ "$cli" = "$(resolve_path "$prefix/current/bin/cagents")" ] || die 'private daemon stop requires the current build' 2
-    capability=$(user_env_timeout 5 20 "$cli" --no-start daemon preflight) || return
-    user_env_timeout 5 30 "$cli" --no-start --json daemon stop --confirm "$capability"
+    # What runs may change between the two, as when a window that was just closed lets go of its chats. The service
+    # then refuses, to be asked anew.
+    for left in 4 3 2 1 0; do
+        capability=$(user_env_timeout 5 20 "$cli" --no-start daemon preflight) || return
+        status=0
+        said=$(user_env_timeout 5 30 "$cli" --no-start --json daemon stop --confirm "$capability" 2>&1) || status=$?
+        [ "$status" -ne 0 ] && [ "$left" -gt 0 ] && [[ $said == *'"outcome":"inventory_changed"'* ]] || break
+        sleep 0.5
+    done
+    if [ "$status" -eq 0 ]; then printf '%s\n' "$said"; else printf '%s\n' "$said" >&2; fi
+    return "$status"
 }
 
 cmd_status() {

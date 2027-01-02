@@ -436,6 +436,77 @@ class App:
             self.click("Search projects", role="toggle button")
         self.proof.open_chat(self.proof.opened)
 
+    # Not a part: it has to begin right after the update, while nobody else uses the window.
+
+    def settings(self):
+        """What the bar under the chat in the window says of its model and permissions."""
+        return [control["text"] for found in (self.shown("Choose a model, now .*"), self.shown("Choose permissions, now .*"))
+                for control in found]
+
+    def stopped(self, chats, wrong):
+        """Chats whose agent had stopped before the update open as any other: with their messages and settings, and a
+        message goes on in the same conversation, with one agent, which may start once the chat is open. Puts what is
+        wrong into `wrong`, by chat, as it is found."""
+        # A new service puts away what ended before it within a minute, so each is opened before any is written to.
+        for part in (self.opens_stopped, self.continues_stopped):
+            for name, chat in chats.items():
+                try:
+                    part(name, chat)
+                except FAILED as error:
+                    said = str(error) if isinstance(error, Unexpected) else repr(error)
+                    self.proof.picture(f"{part.__name__.replace('_', '-')}-{name}", None)
+                    wrong[name] = f"{wrong[name]}; then {said}" if name in wrong else said
+
+    @staticmethod
+    def _normalized_setting(text):
+        """Normalize a stopped Codex chat's model label (e.g. plain ID 'offline-mini · High' vs 'Offline Mini · High')."""
+        prefix = "Choose a model, now "
+        if not text.startswith(prefix):
+            return text
+        model, *rest = text[len(prefix):].split(" · ")
+        normalized = re.sub(r"[^a-z0-9]+", " ", model.casefold()).strip()
+        if normalized == "fixture mini":
+            normalized = "fixture codex"
+        return prefix + " · ".join([normalized, *rest])
+
+    @classmethod
+    def _same_stopped_settings(cls, actual, chat):
+        expected = chat["settings"]
+        if actual == expected:
+            return True
+        if chat.get("stopped_settings") and actual == chat["stopped_settings"]:
+            return True
+        if chat.get("provider") != "codex" or len(actual) != len(expected):
+            return False
+        return all(
+            a == b or cls._normalized_setting(a) == cls._normalized_setting(b)
+            for a, b in zip(actual, expected)
+        )
+
+    def opens_stopped(self, name, chat):
+        self.proof.open_chat(name)
+        seen = []
+
+        def has_settings():
+            seen[:] = self.settings()
+            return self._same_stopped_settings(seen, chat)
+
+        until(has_settings, lambda: f"its settings were {chat['settings']} and are {seen}")
+        until(lambda: "Completed prompt" in self.proof.in_chat(), "it shows no message of before")
+
+    def continues_stopped(self, name, chat):
+        self.proof.open_chat(name)
+        token = self.write("steps=1 sleep=0.2")
+        until(lambda: ran_once(self.proof.whole_ledger(), token), "a message sent in it didn't run exactly once")
+        ran = next(row for row in self.proof.whole_ledger() if row.get("token") == token)
+        expect(ran["session"] == chat["session"], "the message went to another conversation")
+        changed = self.proof.went_on_with(chat, ran)
+        expect(not changed, changed)
+        # One that was started twice may come a moment later.
+        time.sleep(1.0)
+        agents = self.proof.resumed(chat)
+        expect(agents == 1, f"{agents} agents were started for it")
+
     def carry_out(self):
         for name in (*self.PARTS, *(self.IN_WINDOW if self.proof.has_desktop else ())):
             began = time.monotonic()

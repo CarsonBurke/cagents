@@ -13,7 +13,9 @@ A prompt may hold any number of
     [torture-prompt: TOKEN steps=N sleep=S approve=bash]
     [torture-mail: TOKEN]
 
-and a turn works through each in order: N commands of S seconds, whose output
+(Codex also takes `cache=5m`, to say that the prompt is cached, after which the
+service stops it once it is idle for five minutes, and `then=exit`, to end by
+itself after the turn) and a turn works through each in order: N commands of S seconds, whose output
 is `step-1-TOKEN` to `step-N-TOKEN`, the permission it asks for, if any, and
 the message `Completed prompt TOKEN in N steps.` A prompt with neither counts
 as `other`, as in torture-restart. One starting with a slash is the peer's.
@@ -122,6 +124,8 @@ class Work:
     reply_msg_id: str | None = None
     reply_token: str | None = None
     side_effect_done: bool = False
+    cached: bool = False
+    exits: bool = False
 
     def label(self, step):
         return f"step-{step}-{self.token or 'turn'}"
@@ -188,6 +192,8 @@ def asked_work(text):
                 options.get("approve"),
                 send_mail_to=options.get("send-mail-to"),
                 mail_token=options.get("mail-token"),
+                cached=options.get("cache") == "5m",
+                exits=options.get("then") == "exit",
             ))
     return work
 
@@ -623,6 +629,7 @@ def codex_scenario(base, review, desk, cwd, rollout):
         def __init__(self, scenario, turn, publish, request_lock, generations):
             self.scenario, self.turn, self.publish = scenario, turn, publish
             self.request_lock, self.generations = request_lock, generations
+            self.exits = False
 
         def send(self, method, **params):
             """Sends a frame and enters it in history, unless the turn ended.
@@ -641,8 +648,12 @@ def codex_scenario(base, review, desk, cwd, rollout):
             try:
                 while (work := self.next()) is not None:
                     self.perform(work)
+                    self.exits |= work.exits
             except TurnEnded:
-                pass
+                return
+            if self.exits:
+                time.sleep(0.5)  # until its clients have read the turn's end
+                os._exit(0)
 
         def next(self):
             """The turn's next work, or None once it has completed: a message
@@ -694,6 +705,13 @@ def codex_scenario(base, review, desk, cwd, rollout):
             if work.asks:
                 self.ask(work)
             with self.request_lock:
+                if work.cached:
+                    used = {"inputTokens": 4200, "cachedInputTokens": 0, "outputTokens": 20, "totalTokens": 4220}
+                    self.send("thread/tokenUsage/updated", turnId=self.turn,
+                              tokenUsage={"total": used, "last": used, "modelContextWindow": 200000})
+                    # Codex isn't stopped before it said that no goal goes on. Asked for only then, it takes the
+                    # service five minutes more.
+                    self.send("thread/goal/cleared")
                 self.item("item/completed", {"id": f"answer-{uuid.uuid4()}", "type": "agentMessage",
                                              "text": work.reply, "phase": None})
                 desk.finished(scenario.thread, work)

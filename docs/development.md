@@ -4820,6 +4820,13 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   you rename one; `tests/prove_update_controls.py` says which. Each part looks at what
   became of it: in the service's answers, the provider's ledger, on disk or in the window.
   `--app FILE` takes that script from another commit, whose app is the one updated to.
+  With `--windows` it also starts, for Claude and for Codex if `--providers` names it, a
+  chat whose agent ends by itself, one that the service stops for being idle and one whose
+  agent is killed right before the update. The update begins once all are stopped. That
+  takes five to six minutes from their start, taken off what the update may wait for a
+  quiet computer. Right after the update the window opens each, which must show its
+  messages and settings as before. A message sent there must go on in the same
+  conversation with exactly one agent, told to use the same model and permissions.
 - `--restart` closes the window in the end, stops the service and starts both again, as
   after a reboot. The bots and channels from before must all be there and every chat's
   conversation whole. Terminals end with a service that is stopped, so a new one must
@@ -4854,7 +4861,8 @@ was told to try again shortly, or whose service had just gone, is sent again.
 `--report FILE` keeps every number, with the share of a switch in which something on the
 computer waited for a CPU, the disk or memory (`cpu_stalled`, `io_stalled`,
 `memory_stalled`) and the CPU time used by everybody (`cpu_s`) and by anybody but this proof and
-its private user (`others_cpu_s`). A busy computer takes up to three times as long for the
+its private user (`others_cpu_s`). `stalled_meanwhile` has the same shares for only the
+longest time without a service, where a short wait for the disk shows. A busy computer takes up to three times as long for the
 same switch. The limits stay the same, but a failure that took too long says `too_busy` if
 it met its limit without the time others can have cost it: `cpu_stalled` times their share
 of the CPU time, for as much of the wait as was measured, until the new version

@@ -231,6 +231,34 @@ else:sys.exit(2)
         finally:
             peer.terminate();peer.wait(timeout=HANG_GUARD)
 
+    def test_a_daemon_stop_is_confirmed_anew_only_if_what_runs_changed(self):
+        self.assertEqual(self.call("init").returncode, 0)
+        prefix = self.root / "home/.local/share/cagents-install"
+        cli = prefix / "versions/new/bin/cagents"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("""#!/bin/sh
+cd "$CAGENTS_REHEARSAL_ROOT/logs" || exit 2
+case "$*" in
+*preflight) echo asked >>asked; wc -l <asked ;;
+*--confirm*)
+    outcome=$(sed -n "$(wc -l <asked)p" outcomes)
+    [ "$outcome" != accepted ] || { echo '{"ok":true}'; exit 0; }
+    printf '{"error":{"details":{"outcome":"%s"}},"ok":false}\\n' "$outcome" >&2; exit 1 ;;
+esac
+""")
+        cli.chmod(0o755)
+        (prefix / "current").symlink_to("versions/new")
+        (self.root / "home/.local/bin/cagents").symlink_to(prefix / "current/bin/cagents")
+        for outcomes, asked, status in ((["inventory_changed", "accepted"], 2, 0), (["expired", "accepted"], 1, 1),
+                                        (["inventory_changed"] * 9, 5, 1)):
+            with self.subTest(outcomes=outcomes):
+                (self.root / "logs/asked").unlink(missing_ok=True)
+                (self.root / "logs/outcomes").write_text("\n".join(outcomes) + "\n")
+                result = self.call("stop-daemon")
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(len((self.root / "logs/asked").read_text().split()), asked)
+                self.assertIn('"ok":true' if status == 0 else outcomes[0], result.stderr if status else result.stdout)
+
     def test_init_records_root_and_cleanup_refuses_mismatched_or_symlink_marker(self):
         result = self.call("init")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -612,6 +640,19 @@ else:sys.exit(2)
                           "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"})
         self.assertEqual(environment["HOME"], str(desktop / "home"))
         self.assertEqual(environment["PATH"], str(desktop / "tools")+":/usr/local/bin:/usr/bin:/bin")
+
+    @unittest.skipIf(sys.platform == "darwin", "desktop is Linux-only")
+    def test_desktop_limit_allows_up_to_2400_seconds(self):
+        self.assertEqual(self.call("init").returncode, 0)
+        desktop = self.root / "desktop"
+        desktop.mkdir()
+        (desktop / "pid").write_text(f"{os.getpid()}\n")
+        rejected = self.call("desktop", "start", "--limit", "2401")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("at most 2400 seconds", rejected.stderr)
+        accepted = self.call("desktop", "start", "--limit", "2400")
+        self.assertEqual(accepted.returncode, 1)
+        self.assertIn("desktop is already running", accepted.stderr)
 
 
 class DarwinRehearsalShell(unittest.TestCase):

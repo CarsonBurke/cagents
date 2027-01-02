@@ -31,6 +31,9 @@ import uuid
 sys.dont_write_bytecode = True
 
 FIXTURE_VERSION = "0.162.0"
+# What a client asks the agent to work with, by the names Codex gives it.
+SETTINGS = ("model", "modelProvider", "effort", "approvalPolicy", "approvalsReviewer", "sandbox", "sandboxPolicy",
+            "permissions", "config")
 
 
 def private_directory(path):
@@ -285,6 +288,8 @@ def answering_peer(review):
             if method is None and identifier is not None:
                 if self.approval is not None and identifier == self.approval[0]:
                     return self._answered(identifier, frame)
+            elif method == "thread/start":
+                return self._started(frame, base.Scenario._request(self, frame, codex_home))
             elif method == "turn/interrupt":
                 return review.Scenario._request(self, frame, codex_home)
             elif method == "turn/start":
@@ -384,6 +389,7 @@ def main():
                 record("request", method=frame.get("method"), request_id=frame.get("id"),
                        socket=str(path), parent=params.get("threadId") == self.thread,
                        thread_id=params.get("threadId"), turn_id=params.get("turnId"),
+                       settings={name: params[name] for name in SETTINGS if name in params},
                        errors=[response["error"] for response in responses if "error" in response])
                 return responses
 

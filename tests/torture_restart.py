@@ -1398,6 +1398,31 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(child_sent[0]["token"], "otok-1")
             self.assertEqual(child_sent[0]["child_run_id"], "run-owner-1")
 
+    def test_an_agent_says_its_prompt_is_cached_and_ends_only_when_asked(self):
+        def frames(step, options):
+            with tempfile.TemporaryDirectory(prefix="tr", dir="/var/tmp") as folder:
+                (Path(folder) / ".cagents-fixture-root").write_text("fixture\n", encoding="utf-8")
+                home = Path(folder) / "home"
+                config = home / ".claude"
+                config.mkdir(parents=True)
+                with (
+                    unittest.mock.patch.dict(torture.os.environ, {
+                        "HOME": str(home), "CLAUDE_CONFIG_DIR": str(config), "XDG_RUNTIME_DIR": str(home)}),
+                    unittest.mock.patch.object(torture.sys, "stdin",
+                                               io.StringIO(f"Work [torture-prompt: t steps=1 sleep=0{options}]")),
+                    unittest.mock.patch("sys.stdout", new=io.StringIO()) as said,
+                ):
+                    self.assertEqual(torture.run_provider_work(str(config / "sess-1.jsonl"), "1", step), 0)
+                return [json.loads(line) for line in said.getvalue().splitlines()]
+
+        cached = [frame["event"]["message"]["usage"]["cache_creation"]["ephemeral_5m_input_tokens"]
+                  for frame in frames("1", " cache=5m") if frame.get("type") == "stream_event"]
+        self.assertEqual(len(cached), 1)
+        self.assertGreater(cached[0], 0)
+        self.assertFalse([frame for frame in frames("1", "") if frame.get("type") == "stream_event"])
+        self.assertEqual(frames("2", " then=exit")[-1], {"_exit": 0})
+        self.assertEqual(frames("2", "")[-1], {"_end": True})
+
 
 class EndingProcessesTests(unittest.TestCase):
     def signals(self, *searches):

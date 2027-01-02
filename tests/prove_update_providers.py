@@ -844,6 +844,19 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
         self.client.request({"method": "turn/interrupt",
                              "params": {"threadId": self.session, "turnId": self.turn}})
 
+    def test_a_thread_keeps_the_permissions_it_was_started_with(self):
+        self.serve()
+        self.connect()
+        started = self.client.request({"method": "thread/start", "params": {
+            "cwd": str(self.root / "home/proj"), "approvalPolicy": "never", "sandbox": "danger-full-access"}})["result"]
+        self.session = started["thread"]["id"]
+        self.assertEqual(self.prompt("Work [torture-prompt: A steps=1 sleep=0.05]")(), "completed")
+        self.cut()
+        self.serve()
+        self.connect()
+        for answer in (started, self.resume()):
+            self.assertEqual((answer["approvalPolicy"], answer["sandbox"]), ("never", {"type": "dangerFullAccess"}))
+
     def items(self, kind):
         return [frame["params"]["item"] for frame in list(self.client.frames)
                 if frame.get("method") == "item/completed" and frame["params"]["item"]["type"] == kind]
@@ -934,6 +947,25 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
         self.answer(again, True)
         self.client.wait(lambda frame: frame.get("method") == "turn/completed")
         self.check_approval("allow", ["prompt_done"])
+
+    def test_says_that_a_prompt_is_cached_only_when_asked(self):
+        self.open()
+        for asked, said in (("", 0), (" cache=5m", 1)):
+            self.assertEqual(self.prompt(f"Work [torture-prompt: A{said} steps=1 sleep=0{asked}]")(), "completed")
+            usage = [frame["params"] for frame in self.client.frames if frame.get("method") == "thread/tokenUsage/updated"]
+            self.assertEqual(len(usage), said)
+        self.assertEqual(usage[0]["turnId"], self.turn)
+        self.assertGreater(usage[0]["tokenUsage"]["total"]["inputTokens"], 0)
+
+    def test_ends_by_itself_after_a_turn_and_its_conversation_goes_on_in_the_next(self):
+        self.open()
+        self.assertEqual(self.prompt("Work [torture-prompt: A steps=1 sleep=0 then=exit]")(), "completed")
+        self.assertEqual(self.server.wait(timeout=10), 0)
+        self.serve()
+        self.connect()
+        self.assertEqual([turn["status"] for turn in self.resume()["initialTurnsPage"]["data"]], ["completed"])
+        self.assertEqual(self.prompt("Work [torture-prompt: B steps=1 sleep=0]")(), "completed")
+        self.assertIsNone(self.server.poll())
 
     def test_mail_steered_into_a_turn_is_read_by_that_turn(self):
         self.open()
