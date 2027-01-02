@@ -48,6 +48,8 @@ struct Tail {
     text: String,
     /// How many of each palette's runs draw them.
     runs: [usize; 2],
+    /// Incremental fingerprint hashers at the end of those settled runs.
+    hashers: [cagents_ui_kit::fingerprint::Hasher; 2],
 }
 
 /// One palette's highlighting of a block: where each token of its text ends
@@ -113,7 +115,7 @@ impl PartialEq for Highlight {
 impl Highlight {
     /// Draws each line of `text` whole, in the colour `tone` gives it.
     pub fn lines(text: &str, tone: impl Fn(&str) -> Option<iced::Color>) -> Self {
-        let mut writer = Writer::default();
+        let mut writer = Writer::new();
         let mut end = 0;
         for line in text.split_inclusive('\n') {
             end += line.len();
@@ -146,13 +148,53 @@ impl Highlight {
                 ..
             } = &*self.0;
             let mut hasher = cagents_ui_kit::fingerprint::hasher();
-            (highlighted, runs.len()).hash(&mut hasher);
+            highlighted.hash(&mut hasher);
             for run in runs {
                 let Style { color, font } = styles[usize::from(run.style)];
                 (run.end, color.map(iced::Color::into_rgba8), font).hash(&mut hasher);
             }
+            runs.len().hash(&mut hasher);
             hasher.finish()
         })
+    }
+
+    /// A hash of how this highlight draws `text[range]` alone, independent of
+    /// lines outside `range`. Appending new lines to a growing code block
+    /// leaves earlier settled lines' fingerprints unchanged.
+    pub fn line_fingerprint(&self, text: &str, range: std::ops::Range<usize>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let Runs {
+            highlighted,
+            runs,
+            styles,
+            ..
+        } = &*self.0;
+        let source = &text[range.clone()];
+        let line = source
+            .strip_suffix("\r\n")
+            .or_else(|| source.strip_suffix('\n'))
+            .unwrap_or(source);
+        let content_end = range.start + line.len();
+        let mut hasher = cagents_ui_kit::fingerprint::hasher();
+        (*highlighted, source).hash(&mut hasher);
+        if *highlighted && range.start < content_end {
+            let mut at = runs.partition_point(|run| (run.end as usize) <= range.start);
+            while let Some(run) = runs.get(at) {
+                let style = styles[usize::from(run.style)];
+                let end = (run.end as usize).min(content_end);
+                (
+                    end - range.start,
+                    style.color.map(iced::Color::into_rgba8),
+                    style.font,
+                )
+                    .hash(&mut hasher);
+                if (run.end as usize) >= content_end {
+                    break;
+                }
+                at += 1;
+            }
+        }
+        hasher.finish()
     }
 
     fn retained_bytes(&self) -> usize {
@@ -244,24 +286,45 @@ impl Highlight {
     }
 }
 
+fn highlighted_hasher() -> cagents_ui_kit::fingerprint::Hasher {
+    use std::hash::Hash;
+    let mut hasher = cagents_ui_kit::fingerprint::hasher();
+    true.hash(&mut hasher);
+    hasher
+}
+
 /// A palette's runs as a block is written: the runs and the styles they
 /// name, each style once.
-#[derive(Default)]
 struct Writer {
     runs: Vec<Run>,
     styles: Vec<Style>,
+    hasher: cagents_ui_kit::fingerprint::Hasher,
 }
 
 impl Writer {
-    fn resume(highlight: &Highlight, runs: usize) -> Self {
+    fn new() -> Self {
+        Self {
+            runs: Vec::new(),
+            styles: Vec::new(),
+            hasher: highlighted_hasher(),
+        }
+    }
+
+    fn resume(
+        highlight: &Highlight,
+        runs: usize,
+        hasher: &cagents_ui_kit::fingerprint::Hasher,
+    ) -> Self {
         Self {
             runs: highlight.0.runs[..runs].to_vec(),
             styles: highlight.0.styles.to_vec(),
+            hasher: hasher.clone(),
         }
     }
 
     /// Ends the run `span` starts at `end`, a byte of the block.
     fn push(&mut self, end: usize, span: &Span<'_>) {
+        use std::hash::Hash;
         let style = Style {
             color: span.color,
             font: span.font,
@@ -274,23 +337,27 @@ impl Writer {
                 self.styles.push(style);
                 self.styles.len() - 1
             });
+        let end = u32::try_from(end).expect("a highlighted block is within the highlight limit");
         self.runs.push(Run {
-            end: u32::try_from(end).expect("a highlighted block is within the highlight limit"),
+            end,
             style: u16::try_from(index).expect("a theme has fewer styles than a block has bytes"),
         });
+        (end, style.color.map(iced::Color::into_rgba8), style.font).hash(&mut self.hasher);
     }
 
-    fn finish(self) -> Highlight {
-        let highlight = Highlight(Arc::new(Runs {
+    fn finish(mut self) -> Highlight {
+        use std::hash::{Hash, Hasher};
+        self.runs.len().hash(&mut self.hasher);
+        let value = self.hasher.finish();
+        let fingerprint = std::sync::OnceLock::new();
+        let _ = fingerprint.set(value);
+        Highlight(Arc::new(Runs {
             highlighted: true,
             runs: self.runs.into(),
             styles: self.styles.into(),
             all: Default::default(),
-            fingerprint: Default::default(),
-        }));
-        // Where the highlighting is done, off the UI thread for a worker's.
-        highlight.fingerprint();
-        highlight
+            fingerprint,
+        }))
     }
 }
 
@@ -330,9 +397,34 @@ impl CodeBlock {
 
     /// A block that will not change.
     pub fn new(language: Option<&str>, code: &str, theme: SyntaxTheme) -> Self {
-        let mut block = Self::open(language, code, theme);
-        block.settle();
-        block
+        let Some(language) = language.filter(|_| Self::highlighted(code)) else {
+            return Self {
+                palettes: Default::default(),
+                tail: None,
+            };
+        };
+        let mut highlighter = crate::diff_view::SnippetHighlighter::new(language, theme);
+        let mut palettes = [Writer::new(), Writer::new()];
+        let mut start = 0;
+        for source in code.split_inclusive('\n') {
+            let syntax = highlighter.line(source);
+            let line = source
+                .strip_suffix("\r\n")
+                .or_else(|| source.strip_suffix('\n'))
+                .unwrap_or(source);
+            for (writer, syntax) in palettes.iter_mut().zip(&syntax) {
+                let mut end = start;
+                for span in crate::diff_view::syntax_spans(line, syntax) {
+                    end += span.text.len();
+                    writer.push(end, &span);
+                }
+            }
+            start += source.len();
+        }
+        Self {
+            palettes: palettes.map(Writer::finish),
+            tail: None,
+        }
     }
 
     /// A block that more text may be [added to](Self::extend).
@@ -346,10 +438,16 @@ impl CodeBlock {
                     .map(|language| crate::diff_view::SnippetHighlighter::new(language, theme)),
                 text: String::new(),
                 runs: [0; 2],
+                hashers: [highlighted_hasher(), highlighted_hasher()],
             }),
         };
         block.write(code);
         block
+    }
+
+    /// Bytes already committed as whole lines in this block's continuation.
+    fn settled_bytes(&self) -> usize {
+        self.tail.as_ref().map_or(0, |tail| tail.text.len())
     }
 
     /// Whether a block holding `code` is small enough to highlight.
@@ -395,8 +493,13 @@ impl CodeBlock {
             self.palettes = Default::default();
             return;
         };
-        let mut palettes =
-            [0, 1].map(|index| Writer::resume(&self.palettes[index], tail.runs[index]));
+        let mut palettes = [0, 1].map(|index| {
+            Writer::resume(
+                &self.palettes[index],
+                tail.runs[index],
+                &tail.hashers[index],
+            )
+        });
         let mut start = tail.text.len();
         for source in code[start..].split_inclusive('\n') {
             let whole = source.ends_with('\n');
@@ -420,6 +523,7 @@ impl CodeBlock {
             if whole {
                 tail.text.push_str(source);
                 tail.runs = [palettes[0].runs.len(), palettes[1].runs.len()];
+                tail.hashers = [palettes[0].hasher.clone(), palettes[1].hasher.clone()];
             }
         }
         self.palettes = palettes.map(Writer::finish);
@@ -501,11 +605,19 @@ pub struct Fences {
     published: Option<Arc<PublishedBlocks>>,
 }
 
-/// The worker retains only finished blocks between publications.
+/// The worker retains finished blocks plus an optional open continuation for
+/// the last growing fence. Published snapshots share only settled blocks.
 #[derive(Default)]
 pub struct WorkerFences {
     blocks: Arc<PublishedBlocks>,
     index: Option<FenceIndex>,
+    open: Option<WorkerTail>,
+}
+
+struct WorkerTail {
+    key: u64,
+    theme: SyntaxTheme,
+    block: CodeBlock,
 }
 
 #[derive(Default)]
@@ -523,7 +635,7 @@ impl WorkerFences {
         theme: SyntaxTheme,
         cancelled: &AtomicBool,
     ) -> Work {
-        self.refresh(0, items, theme, cancelled)
+        self.refresh(0, items, theme, false, cancelled)
     }
 
     /// Update from an exact unchanged prefix and the new items after it.
@@ -534,9 +646,10 @@ impl WorkerFences {
         total: usize,
         changed: impl IntoIterator<Item = &'a markdown::Item>,
         theme: SyntaxTheme,
+        growing: bool,
         cancelled: &AtomicBool,
     ) -> Work {
-        let work = self.refresh(unchanged, changed, theme, cancelled);
+        let work = self.refresh(unchanged, changed, theme, growing, cancelled);
         debug_assert!(
             cancelled.load(Ordering::Relaxed)
                 || self
@@ -552,6 +665,7 @@ impl WorkerFences {
         unchanged: usize,
         items: impl IntoIterator<Item = &'a markdown::Item>,
         theme: SyntaxTheme,
+        growing: bool,
         cancelled: &AtomicBool,
     ) -> Work {
         // Reusing a published map seeds the drawing cache without asserting
@@ -560,6 +674,7 @@ impl WorkerFences {
             .index
             .is_none()
             .then(|| std::mem::take(&mut self.blocks));
+        let mut open = self.open.take().filter(|tail| tail.theme == theme);
         let index = self.index.get_or_insert_with(FenceIndex::default);
         debug_assert!(unchanged <= index.items);
         index.items = unchanged;
@@ -577,37 +692,62 @@ impl WorkerFences {
             }
         }
         let mut work = Work::default();
-        // A worker's blocks drop their grammar state immediately. Keep one
-        // lazy job owner so adjacent fences can still share it.
+        // Keep one lazy job owner so adjacent fences share the grammar lease.
         let mut syntax_job = None;
-        for item in items {
+        let mut items = items.into_iter().peekable();
+        let mut saw_item = false;
+        let mut last_fence_key = None;
+        while let Some(item) = items.next() {
             if cancelled.load(Ordering::Relaxed) {
                 break;
             }
+            saw_item = true;
+            last_fence_key = None;
+            let is_last_item = items.peek().is_none();
             let mut keys = Vec::new();
             for_each_fence([item], &mut |language, code| {
                 if cancelled.load(Ordering::Relaxed) || code.len() > MAX_BYTES {
                     return;
                 }
                 let key = fence_key(language, code);
+                last_fence_key = Some(key);
                 keys.push(key);
                 let count = index.occurrences.entry(key).or_default();
                 *count += 1;
                 if *count != 1 || self.blocks.contains_key(&key) {
                     return;
                 }
-                let block = seed
-                    .as_ref()
-                    .and_then(|blocks| blocks.get(&key))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let language = language.and_then(fence_language);
-                        if language.is_some() {
-                            syntax_job.get_or_insert_with(crate::diff_view::syntax_lease);
-                        }
-                        work.prepared(code.len());
-                        Arc::new(CodeBlock::new(language, code, theme))
+                if let Some(block) = seed.as_ref().and_then(|blocks| blocks.get(&key)).cloned() {
+                    Arc::make_mut(&mut self.blocks).insert(key, block);
+                    return;
+                }
+                let language = language.and_then(fence_language);
+                if language.is_some() {
+                    syntax_job.get_or_insert_with(crate::diff_view::syntax_lease);
+                }
+                let prev_settled = open.as_ref().map_or(0, |tail| tail.block.settled_bytes());
+                if let Some(tail) = &mut open
+                    && tail.block.extend(language, code)
+                {
+                    work.prepared(code.len().saturating_sub(prev_settled));
+                    tail.key = key;
+                    Arc::make_mut(&mut self.blocks)
+                        .insert(key, Arc::new(tail.block.settled_clone()));
+                    return;
+                }
+                work.prepared(code.len());
+                let block = if growing && is_last_item {
+                    let opened = CodeBlock::open(language, code, theme);
+                    let settled = Arc::new(opened.settled_clone());
+                    open = Some(WorkerTail {
+                        key,
+                        theme,
+                        block: opened,
                     });
+                    settled
+                } else {
+                    Arc::new(CodeBlock::new(language, code, theme))
+                };
                 Arc::make_mut(&mut self.blocks).insert(key, block);
             });
             if !keys.is_empty() {
@@ -623,6 +763,17 @@ impl WorkerFences {
                 Arc::make_mut(&mut self.blocks).remove(&key);
             }
         }
+        self.open = if growing && !cancelled.load(Ordering::Relaxed) {
+            if saw_item {
+                open.filter(|tail| last_fence_key == Some(tail.key))
+            } else if removed.is_empty() {
+                open
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         work
     }
 
@@ -631,6 +782,7 @@ impl WorkerFences {
         Self {
             blocks: self.blocks.clone(),
             index: None,
+            open: None,
         }
     }
 
@@ -719,6 +871,7 @@ impl Fences {
         WorkerFences {
             blocks,
             index: None,
+            open: None,
         }
     }
 
@@ -920,12 +1073,12 @@ mod tests {
         ));
         assert_eq!(first.items().len(), 3);
         let mut cache = WorkerFences::default();
-        let cold = cache.prepare_publication(0, 3, first.items(), THEME, &cancelled);
+        let cold = cache.prepare_publication(0, 3, first.items(), THEME, true, &cancelled);
         assert_eq!(cold.counts(), (2, FIXED.len() + OLD.len()));
         let before = cache.snapshot().publish().palette(true);
 
         let replacement = markdown::Content::parse(&format!("```rust\n{NEW}```\n"));
-        let grown = cache.prepare_publication(1, 2, replacement.items(), THEME, &cancelled);
+        let grown = cache.prepare_publication(1, 2, replacement.items(), THEME, true, &cancelled);
         assert_eq!(grown.counts(), (1, NEW.len()));
         let after = cache.snapshot().publish().palette(true);
         assert!(after.get(Some("rust"), OLD).is_none());
@@ -940,11 +1093,11 @@ mod tests {
         );
 
         let prose = markdown::Content::parse("More prose.");
-        let edited = cache.prepare_publication(2, 3, prose.items(), THEME, &cancelled);
+        let edited = cache.prepare_publication(2, 3, prose.items(), THEME, true, &cancelled);
         assert_eq!(edited.counts(), (0, 0));
         assert!(after.ptr_eq(&cache.snapshot().publish().palette(true)));
 
-        let truncated = cache.prepare_publication(1, 1, [], THEME, &cancelled);
+        let truncated = cache.prepare_publication(1, 1, [], THEME, false, &cancelled);
         assert_eq!(truncated.counts(), (0, 0));
         let final_fences = cache.publish();
         assert_eq!(final_fences.len(), 1);
@@ -1386,6 +1539,129 @@ mod tests {
             "{} bytes kept for {} bytes of code; {drawn} bytes drawn in {spans} spans",
             block.retained_bytes(),
             code.len()
+        );
+    }
+
+    #[test]
+    fn worker_fences_extend_growing_code_block_incrementally_with_exact_equivalence() {
+        let theme = SyntaxTheme::Mocha;
+        let cancelled = AtomicBool::new(false);
+        let mut lines = vec![
+            "/* multi-line comment\n".to_owned(),
+            "   still inside comment */\n".to_owned(),
+        ];
+        for i in 0..80 {
+            lines.push(format!(
+                "fn step_{i}(value: usize) -> usize {{ value.wrapping_add({i}) }}\n"
+            ));
+        }
+        lines.push("let tail = \"unfinished".to_owned());
+        let full_code: String = lines.concat();
+        assert!(full_code.len() > 2 * 1024);
+
+        let mut worker = WorkerFences::default();
+        let mut content = markdown::Content::new();
+        content.push_str("```rust\n");
+        let mut total_work_bytes = 0usize;
+        let mut built_code = String::new();
+        for (idx, chunk) in lines.iter().enumerate() {
+            built_code.push_str(chunk);
+            content.push_str(chunk);
+            let unchanged = content.take_unchanged_prefix();
+            let growing = idx + 1 < lines.len();
+            let work = worker.prepare_publication(
+                unchanged,
+                content.len(),
+                content.iter_from(unchanged),
+                theme,
+                growing,
+                &cancelled,
+            );
+            total_work_bytes += work.counts().1;
+            let published = worker.snapshot().publish();
+            assert!(published.is_settled());
+            let block = published
+                .block(Some("rust"), &built_code)
+                .expect("published growing fence");
+            let fresh = CodeBlock::new(Some("rust"), &built_code, theme);
+            for dark in [false, true] {
+                assert_eq!(
+                    block.highlight(dark).fingerprint(),
+                    fresh.highlight(dark).fingerprint(),
+                    "fingerprint mismatch at chunk {idx}, dark={dark}"
+                );
+            }
+            if idx == lines.len() - 1 {
+                assert_draws(
+                    block,
+                    &built_code,
+                    &reference(Some("rust"), &built_code, theme),
+                    "final worker incremental fence",
+                );
+            }
+        }
+        // O(N) incremental work rather than O(N^2) re-highlighting from byte 0.
+        assert!(
+            total_work_bytes <= full_code.len() + 256,
+            "expected O(N) work (~{} bytes), got {total_work_bytes} bytes",
+            full_code.len()
+        );
+        // Settled lines (including empty lines) keep identical line_fingerprint
+        // regardless of what line or token follows them.
+        let base_code = "let settled = 1;\n\n\r\n";
+        let with_fn = format!("{base_code}fn alpha() {{}}\n");
+        let with_comment = format!("{base_code}// comment line\n");
+        let with_string = format!("{base_code}\"string literal\"\n");
+        let blocks = [
+            base_code,
+            with_fn.as_str(),
+            with_comment.as_str(),
+            with_string.as_str(),
+        ]
+        .map(|src| (src, CodeBlock::new(Some("rust"), src, theme)));
+        let settled_range = 0.."let settled = 1;\n".len();
+        let empty_lf = settled_range.end..settled_range.end + 1;
+        let empty_crlf = empty_lf.end..empty_lf.end + 2;
+        for dark in [false, true] {
+            let (first_src, first_block) = &blocks[0];
+            for (src, block) in &blocks[1..] {
+                for range in [settled_range.clone(), empty_lf.clone(), empty_crlf.clone()] {
+                    assert_eq!(
+                        first_block
+                            .highlight(dark)
+                            .line_fingerprint(first_src, range.clone()),
+                        block.highlight(dark).line_fingerprint(src, range.clone()),
+                        "line_fingerprint must not bleed into next line's token (dark={dark}, range={range:?})"
+                    );
+                }
+            }
+        }
+
+        // Closing a fence and appending prose in the same delta drops `open`.
+        let mut closed_worker = WorkerFences::default();
+        let open_doc = markdown::Content::parse("```rust\nlet x = 1;\n");
+        closed_worker.prepare_publication(
+            0,
+            open_doc.len(),
+            open_doc.items(),
+            theme,
+            true,
+            &cancelled,
+        );
+        assert!(closed_worker.open.is_some());
+        let closed_with_prose =
+            markdown::Content::parse("```rust\nlet x = 1;\n```\n\nTrailing prose.");
+        closed_worker.prepare_publication(
+            0,
+            closed_with_prose.len(),
+            closed_with_prose.items(),
+            theme,
+            true,
+            &cancelled,
+        );
+        assert!(
+            closed_worker.open.is_none(),
+            "closing a fence followed by prose in the same delta must drop the open tail"
         );
     }
 }
