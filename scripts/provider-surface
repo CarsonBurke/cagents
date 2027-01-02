@@ -1,4 +1,4 @@
-#!/usr/bin/env -S python3 -I -B
+#!/usr/bin/python3 -IB
 """Shows what the installed providers can do that cagents hasn't looked at yet.
 
 docs/provider-surface/ has, for each provider, the names of what it offered
@@ -28,6 +28,8 @@ import tomllib
 ROOT = Path(__file__).resolve().parent.parent
 RECORDS = ROOT / "docs" / "provider-surface"
 SECONDS = 60
+# What a provider writes may be large, and /tmp is often memory.
+HOMES = "/var/tmp"
 # Where a provider finds its home, which is all it can write to for good.
 INSIDE = Path("/tmp/home")
 SANDBOX = ("bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/",
@@ -175,8 +177,7 @@ def schema_names(arguments, home, extra):
 def surface(installed, kind):
     """The version of the provider `kind` at `installed`, and the names of all it offers."""
     extra = kind.get("environment", {})
-    # What it writes may be large, and /tmp is often memory.
-    with tempfile.TemporaryDirectory(prefix="provider-surface-", dir="/var/tmp") as home:
+    with tempfile.TemporaryDirectory(prefix="provider-surface-", dir=HOMES) as home:
         home = Path(home)
         version = VERSION.search(run([installed, "--version"], home, extra))
         if version is None:
@@ -185,7 +186,10 @@ def surface(installed, kind):
         if not names:
             raise Unreadable("its help lists nothing")
         if "acp" in kind:
-            names |= acp_names([program(kind["acp"][0]), *kind["acp"][1:]], home, extra)
+            server = program(kind["acp"][0])
+            if server is None:
+                raise Unreadable(f"{kind['acp'][0]}, its ACP server, isn't installed")
+            names |= acp_names([server, *kind["acp"][1:]], home, extra)
         if "schema" in kind:
             names |= schema_names([installed, *kind["schema"]], home, extra)
     return version[0], names
@@ -237,12 +241,12 @@ def main():
             print(f"{name}: can't be checked: {error}")
             differs = True
             continue
+        if checked and older(version, checked):
+            print(f"{name}: {version}, {installed}, is older than {checked}, which was gone through")
+            continue
         if arguments.record:
             record(name, version, names)
             print(f"{name}: recorded {len(names)} names of {version}, {installed}")
-            continue
-        if checked and older(version, checked):
-            print(f"{name}: {version}, {installed}, is older than {checked}, which was gone through")
             continue
         path = RECORDS / f"{name}.txt"
         before = set(path.read_text().splitlines()) if path.exists() else set()

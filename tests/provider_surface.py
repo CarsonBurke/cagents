@@ -35,16 +35,20 @@ where = "src/fork.rs"
 '''
 FAKE = '''\
 #!/bin/sh
-echo written > "$HOME/mine"; echo written > /tmp/provider-surface-left
-echo written > "$(dirname "$0")/beside" 2>/dev/null
-sleep 86399 &
 case $1 in
 --version) echo "fake v1.1.0 (build 3)" ;;
 --help) [ "$FAKE_HELP" = no ] && { echo "no help today" >&2; exit 3; }
   printf '%s\\n' "Commands:" "  run|r  Runs --nothing" "Options:" "  -m, --model <M>  Not --this" ;;
-acp) read -r line; echo "starting"; echo '{"id":0,"result":{"agentCapabilities":{"load":true,"image":false,"session":{"fork":{}}}}}'; sleep 60 ;;
+acp) read -r line; echo "starting"; echo '{"id":0,"result":{"agentCapabilities":{"load":true,"image":false,"session":{"fork":{}}}}}'; exec sleep 60 ;;
 schema) echo '{"$defs":{"ForkParams":{"properties":{"method":{"const":"session/fork"}}}}}' > "$3/a.json" ;;
 esac
+'''
+# What a provider might do beside answering. The process is told from others' by its time.
+STRAYS = f'''\
+#!/bin/sh
+echo written > "$HOME/mine"; echo written > /tmp/provider-surface-left-{os.getpid()}
+echo written > "$(dirname "$0")/beside" 2>/dev/null
+sleep {10_000_000 + os.getpid()} &
 '''
 OFFERED = ["acp load", "acp session", "acp session.fork", "command r", "command run",
            "method session/fork", "option --model", "type ForkParams"]
@@ -57,7 +61,6 @@ def confines():
         return False
 
 
-@unittest.skipUnless(confines(), "bubblewrap can't confine anything here")
 class ProviderSurface(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(dir="/var/tmp")
@@ -69,12 +72,27 @@ class ProviderSurface(unittest.TestCase):
         self.fake.write_text(FAKE)
         self.fake.chmod(0o755)
         (self.records / "providers.toml").write_text(LISTING)
+        self.homes = self.records / "homes"
+        self.homes.mkdir()
         for patch in (mock.patch.object(surface, "RECORDS", self.records),
+                      mock.patch.object(surface, "HOMES", self.homes),
                       mock.patch.dict(os.environ, {"PATH": f"{self.programs}:/usr/bin:/bin"})):
             patch.start()
             self.addCleanup(patch.stop)
 
     def run_script(self, *arguments):
+        """Runs it without confining the provider, which CI's machines can't."""
+        inside = self.records / "inside"
+
+        def unconfined(home):
+            inside.unlink(missing_ok=True)
+            inside.symlink_to(home)
+            return ["env"]
+
+        with mock.patch.object(surface, "INSIDE", inside), mock.patch.object(surface, "sandboxed", unconfined):
+            return self.run_confined(*arguments)
+
+    def run_confined(self, *arguments):
         said = io.StringIO()
         with mock.patch.object(sys, "argv", ["provider-surface", *arguments]), contextlib.redirect_stdout(said):
             code = surface.main()
@@ -99,14 +117,15 @@ class ProviderSurface(unittest.TestCase):
         self.assertEqual(listing, LISTING.replace('"1.0.0"', '"1.1.0"'))
         self.assertEqual(self.run_script("fake"), (0, f"fake: 1.1.0, {self.fake}, last gone through with 1.1.0: the same names\n"))
 
+    @unittest.skipUnless(confines(), "bubblewrap can't confine anything here")
     def test_a_provider_writes_to_its_passing_home_only_and_leaves_nothing_running(self):
-        left = Path("/tmp/provider-surface-left")
-        before = {path.name for path in Path("/var/tmp").glob("provider-surface-*")}
-        self.run_script("--record", "fake")
-        self.assertFalse(left.exists())
+        self.fake.write_text(FAKE.replace("#!/bin/sh\n", STRAYS))
+        self.assertEqual(self.run_confined("--record", "fake")[0], 0)
+        self.assertEqual((self.records / "fake.txt").read_text().splitlines(), OFFERED)
+        self.assertFalse(Path(f"/tmp/provider-surface-left-{os.getpid()}").exists())
         self.assertEqual([path.name for path in self.programs.iterdir()], ["fake"])
-        self.assertEqual({path.name for path in Path("/var/tmp").glob("provider-surface-*")} - before, set())
-        running = subprocess.run(["pgrep", "-f", "^sleep 86399$"], capture_output=True, text=True)
+        self.assertEqual(list(self.homes.iterdir()), [])
+        running = subprocess.run(["pgrep", "-f", f"^sleep {10_000_000 + os.getpid()}$"], capture_output=True, text=True)
         self.assertEqual(running.stdout, "")
 
     def test_help_that_fails_records_nothing(self):
@@ -117,10 +136,18 @@ class ProviderSurface(unittest.TestCase):
         self.assertFalse((self.records / "fake.txt").exists())
         self.assertEqual((self.records / "providers.toml").read_text(), listing)
 
-    def test_an_older_one_than_was_gone_through_is_not_compared(self):
+    def test_an_older_one_than_was_gone_through_is_neither_compared_nor_recorded(self):
         (self.records / "providers.toml").write_text(LISTING.replace('"1.0.0"', '"1.10.0"'))
+        for arguments in (["fake"], ["--record", "fake"]):
+            with self.subTest(arguments):
+                self.assertEqual(self.run_script(*arguments), (
+                    0, f"fake: 1.1.0, {self.fake}, is older than 1.10.0, which was gone through\n"))
+        self.assertFalse((self.records / "fake.txt").exists())
+
+    def test_a_missing_acp_server_is_said(self):
+        (self.records / "providers.toml").write_text(LISTING.replace('["fake", "acp"]', '["fake-acp"]'))
         self.assertEqual(self.run_script("fake"), (
-            0, f"fake: 1.1.0, {self.fake}, is older than 1.10.0, which was gone through\n"))
+            1, "fake: can't be checked: fake-acp, its ACP server, isn't installed\n"))
 
 
 class KeptListing(unittest.TestCase):
