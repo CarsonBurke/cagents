@@ -366,6 +366,19 @@ pub(in crate::host) fn hosted_project(
     Ok((model, repository))
 }
 
+/// Why an agent with no live session here is refused this computer's bots: it
+/// runs on a linked computer, or has none that it can prove.
+pub(in crate::host) fn no_session(
+    host: &SharedHost,
+    authority: &crate::agent_execution::Authority,
+) -> &'static str {
+    if crate::host::device_trust::peer_origin(host, authority).is_some() {
+        "An agent can't use another computer's bots. Ask the person instead."
+    } else {
+        "An agent can use bots only from a chat or terminal that is open in cagents"
+    }
+}
+
 /// Inspection and proposal ownership follow authenticated session lineage.
 /// A plain token, stale session or delegated child never gains scheduler
 /// mutation authority through this path.
@@ -376,8 +389,8 @@ fn process_hosted(
 ) -> Result<crate::automations::Response, Error> {
     use crate::automations::{Request, Response};
     let (owner, source) = agent_execution::checked_caller(host, authority)?;
-    let source = source
-        .ok_or_else(|| Error::PermissionDenied("A live hosted conversation is required".into()))?;
+    let source =
+        source.ok_or_else(|| Error::PermissionDenied(no_session(host, authority).into()))?;
     let registry = agent_execution::registry(host)?;
     // Waiters need only their lineage's immutable receipt. Avoid loading the
     // project model on every poll, and let a retry recover its saved decision
@@ -473,7 +486,7 @@ fn process_hosted(
             require_scope(&automation.definition.agent.target.repository)?;
             Ok(Response::Automation(Box::new(automation)))
         }
-        Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
+        Request::History { id, before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
             .project_automation_history(&repository, id, before, limit).map(Response::History).map_err(Into::into),
         Request::Audit { id, before, limit } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -489,7 +502,6 @@ fn process_hosted(
             require_scope(&detail.definition.agent.target.repository)?;
             Ok(Response::Detail(Box::new(detail)))
         }
-        Request::History { id: None, .. } => Err("Choose an automation ID for scoped run history".into()),
         _ => Err(Error::PermissionDenied("An agent's child-execution capability does not grant automation management. Prepare a proposal for explicit user approval.".into())),
     }
 }
@@ -1939,6 +1951,28 @@ mod tests {
                 [arrived_own, departed_own],
             )
         };
+        // Without an ID it reads what ran in its project, and nothing else.
+        let Response::History(page) = process_under_control(
+            &host,
+            authority.clone(),
+            Request::History {
+                id: None,
+                before: None,
+                limit: 2,
+            },
+        )
+        .unwrap() else {
+            panic!("expected history");
+        };
+        let [arrived_own, departed_own] = own_firings;
+        assert_eq!(
+            page.firings
+                .iter()
+                .map(|firing| firing.id)
+                .collect::<Vec<_>>(),
+            [departed_own, arrived_own]
+        );
+        assert_eq!(page.next, None, "the page boundary ignores other projects");
         for (id, own_firing) in [arrived, departed].into_iter().zip(own_firings) {
             let Response::History(page) = process_under_control(
                 &host,

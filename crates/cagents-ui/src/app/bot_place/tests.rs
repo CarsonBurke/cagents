@@ -1296,3 +1296,82 @@ fn a_projects_menu_starts_a_bot_that_works_in_it() {
         app.automation_ui.discard_draft_before_close();
     }
 }
+
+#[test]
+fn cached_bot_channel_index_matches_linear_lookup_and_invalidates_on_list_change() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut app, ordinary_channel, _) = on_a_channel(root.path());
+    let own_a = add_channel(&mut app, "Bot A", Vec::new());
+    let own_b = add_channel(&mut app, "Bot B", Vec::new());
+    let chosen_channel = add_channel(&mut app, "Shared channel", Vec::new());
+
+    let mut bot_a = bot("Bot A");
+    bot_a.channel = Some(own_a);
+    bot_a.own_channel = true;
+    let mut bot_b = bot("Bot B");
+    bot_b.channel = Some(own_b);
+    bot_b.own_channel = true;
+    let mut bot_chosen = bot("Bot Chosen");
+    bot_chosen.channel = Some(chosen_channel);
+    bot_chosen.own_channel = false;
+
+    list(
+        &mut app,
+        &[bot_a.clone(), bot_b.clone(), bot_chosen.clone()],
+    );
+
+    assert_eq!(app.channel_bot(ordinary_channel), None);
+    assert_eq!(app.channel_bot(chosen_channel), None);
+    assert_eq!(app.channel_bot(own_a), Some(bot_a.id));
+    assert_eq!(app.channel_bot(own_b), Some(bot_b.id));
+    assert_eq!(app.bot_channel(bot_a.id), Some(own_a));
+    assert_eq!(app.bot_channel(bot_chosen.id), None);
+    assert_eq!(app.bot_channels(), HashSet::from([own_a, own_b]));
+    assert_eq!(app.bot_summary(bot_a.id).map(|row| row.id), Some(bot_a.id));
+
+    // A pane in bot A's channel and a pane in bot B's strip report news only
+    // when open and holding attention.
+    let pane_a = terminal(Path::new("/fixture"));
+    let pane_a_id = pane_a.id;
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(pane_a);
+        durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == own_a)
+            .unwrap()
+            .cards
+            .push(pane_a_id);
+    }
+    let pane_b = add_pane(&mut app, bot_b.id);
+    app.sidebar_state.observe_card_update(pane_a_id);
+    app.sidebar_state.observe_card_update(pane_b);
+    let news = app.bot_news();
+    assert_eq!(news.get(&bot_a.id).map(|n| n.chats.unread), Some(1));
+    assert_eq!(news.get(&bot_b.id).map(|n| n.chats.unread), Some(1));
+
+    // Closing a pane removes it from `bot_news`.
+    Arc::make_mut(&mut app.durable)
+        .cards
+        .iter_mut()
+        .find(|card| card.id == pane_a_id)
+        .unwrap()
+        .existence = crate::model::Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 0,
+            reason: None,
+        },
+    };
+    let news = app.bot_news();
+    assert!(!news.contains_key(&bot_a.id));
+    assert_eq!(news.get(&bot_b.id).map(|n| n.chats.unread), Some(1));
+
+    // Updating the summaries list invalidates the cached index immediately.
+    list(&mut app, &[bot_b.clone()]);
+    assert_eq!(app.channel_bot(own_a), None);
+    assert_eq!(app.channel_bot(own_b), Some(bot_b.id));
+    assert_eq!(app.bot_channels(), HashSet::from([own_b]));
+    assert!(app.bot_summary(bot_a.id).is_none());
+}

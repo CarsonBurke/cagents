@@ -29,7 +29,7 @@ use cagents_ui_kit::{
         SidebarWorktree, SourceControlModel, WorktreePanel,
     },
     splitter::{self, Splitter},
-    ui_controls::{self, Icon, icon_button, popover, toolbar_actions},
+    ui_controls::{self, Icon, icon_button, toolbar_actions},
     workspace_widget,
 };
 use cagents_ui_review::pull_request_review::{self, ReviewSource};
@@ -49,6 +49,8 @@ use std::{
 
 /// The toolbar control that opens the notices.
 const NOTICES_CONTROL_ID: &str = "ceditor.notices";
+/// How far what the notices popover says is from its frame.
+const NOTICES_INSET: f32 = design::space::L;
 /// The notices popover's own close button, where the keyboard goes when the
 /// command it was on goes away.
 const NOTICES_CLOSE_ID: &str = "ceditor.notices.close";

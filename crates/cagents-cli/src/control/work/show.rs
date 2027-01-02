@@ -490,15 +490,15 @@ fn next_step(shown: &Shown, program: &str, length: usize) -> Option<(String, &'s
             format!("{program} agent requests {id}"),
             "lists what its holder asks",
         )),
-        Standing::Exited | Standing::Failed | Standing::Crashed | Standing::CutOff => {
-            // Omp conversations cannot be read back yet.
-            (holder.provider != Some(Provider::Omp)).then(|| {
+        Standing::Exited | Standing::Failed | Standing::Crashed | Standing::CutOff => holder
+            .provider
+            .is_none_or(Provider::conversation_can_be_read)
+            .then(|| {
                 (
                     format!("{program} transcript {id}"),
                     "reads its holder's chat",
                 )
-            })
-        }
+            }),
         _ => Some((
             format!("{program} send {id} MESSAGE"),
             "messages its holder",

@@ -25,6 +25,41 @@ use super::{Cagents, Message, NoticeSeverity};
 /// full projection, so a new or changed handler is correct before it is
 /// fast. Tests check every narrower declaration against the full projection
 /// (`projection_oracle`).
+/// Which cards' sidebar status changed when [`Projection::SidebarStatus`] is
+/// owed. Naming the affected card(s) lets the sidebar refresh only the owning
+/// channel and project row when workspace structure is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidebarStatusScope {
+    Card(CardId),
+    Cards(Vec<CardId>),
+    All,
+}
+
+impl SidebarStatusScope {
+    pub(super) fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::Card(left), Self::Card(right)) if left == right => Self::Card(left),
+            (Self::Card(left), Self::Card(right)) => Self::Cards(vec![left, right]),
+            (Self::Cards(mut cards), Self::Card(card))
+            | (Self::Card(card), Self::Cards(mut cards)) => {
+                if !cards.contains(&card) {
+                    cards.push(card);
+                }
+                Self::Cards(cards)
+            }
+            (Self::Cards(mut left), Self::Cards(right)) => {
+                for card in right {
+                    if !left.contains(&card) {
+                        left.push(card);
+                    }
+                }
+                Self::Cards(left)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Projection {
     /// Nothing any projection reads changed: grid output, repaint ticks.
@@ -46,7 +81,7 @@ pub(super) enum Projection {
     /// decision count changed. Sidebar channel/worktree/chat rows and an
     /// open palette reflect it; worktree protections, ownership, source
     /// control, chrome, inspectors and probes do not.
-    SidebarStatus,
+    SidebarStatus(SidebarStatusScope),
     /// Anything else, including every user action.
     Full,
 }
@@ -60,7 +95,7 @@ impl Projection {
             Self::ScopedChrome(_) => "ScopedChrome",
             Self::TranscriptProbes => "TranscriptProbes",
             Self::SourceControl => "SourceControl",
-            Self::SidebarStatus => "SidebarStatus",
+            Self::SidebarStatus(_) => "SidebarStatus",
             Self::Full => "Full",
         }
     }
@@ -71,6 +106,9 @@ impl Projection {
     pub(super) fn widen(self, other: Self) -> Self {
         match (self, other) {
             (Self::Unchanged, projection) | (projection, Self::Unchanged) => projection,
+            (Self::SidebarStatus(left), Self::SidebarStatus(right)) => {
+                Self::SidebarStatus(left.merge(right))
+            }
             (projection, other) if projection == other => projection,
             _ => Self::Full,
         }
@@ -213,6 +251,17 @@ impl SharedProjection {
     }
 }
 
+/// Classification of high-frequency conversation-local messages whose
+/// `Projection::Unchanged` steady-state updates can skip no-op postlude scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HotChatMessage {
+    /// Hidden or metadata-only wakes (`Observed`, `AgentAddresses`,
+    /// `HiddenBodyGrew`) that do not touch visible chats, drafts, or labels.
+    QuietWake,
+    /// `Action::Composer(..)` typing or caret movement in a chat composer.
+    Composer,
+}
+
 /// What `update` notes before dispatching its message, for the projection
 /// and the postlude that follow it.
 pub(super) struct UpdateEntry {
@@ -225,6 +274,10 @@ pub(super) struct UpdateEntry {
     /// projection times its phases too.
     pub(super) timed: bool,
     pub(super) settled_projection: Task<Message>,
+    /// `Some` when the update's message was a hot conversation-local message
+    /// that left workspace structure, focus, visibility, notices, accounts,
+    /// projects, and pull-request label inputs untouched (`Projection::Unchanged`).
+    pub(super) hot_unchanged: Option<HotChatMessage>,
     #[cfg(any(test, feature = "development"))]
     pub(super) oracle_message: Option<Box<str>>,
 }

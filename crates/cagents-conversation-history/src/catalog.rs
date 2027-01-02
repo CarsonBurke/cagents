@@ -569,19 +569,13 @@ impl Cache {
             let Ok(mut dirty) = self.dirty.lock() else {
                 return Ok(());
             };
-            let mut pruned = Vec::new();
-            if let Some(live) = live {
-                entries.retain(|entry_path, _| {
-                    if live.contains(entry_path.as_path()) {
-                        true
-                    } else {
-                        pruned.push(entry_path.clone());
-                        false
-                    }
-                });
-                for entry_path in &pruned {
-                    dirty.remove(entry_path);
-                }
+            let pruned: Vec<(PathBuf, Entry)> = live.map_or_else(Vec::new, |live| {
+                entries
+                    .extract_if(|entry_path, _| !live.contains(entry_path.as_path()))
+                    .collect()
+            });
+            for (entry_path, _) in &pruned {
+                dirty.remove(entry_path);
             }
             let needs_rewrite = self.needs_rewrite.swap(false, Ordering::Relaxed);
             if dirty.is_empty() && pruned.is_empty() && !needs_rewrite {
@@ -598,12 +592,13 @@ impl Cache {
                 .collect::<Vec<_>>();
             (upserts, pruned, needs_rewrite)
         };
+        let deletes: Vec<_> = pruned.iter().map(|(path, _)| path.clone()).collect();
         let result = (|| -> io::Result<()> {
             let _lock = CatalogLock::acquire(path, libc::LOCK_EX)?;
             sqlite_store::save_incremental(
                 path,
                 &upserts,
-                &pruned,
+                &deletes,
                 CACHE_LIMIT,
                 STORE_LIMIT * 3 / 4,
                 STORE_LIMIT,
@@ -612,6 +607,13 @@ impl Cache {
         if let Err(error) = result {
             if needs_rewrite {
                 self.needs_rewrite.store(true, Ordering::Relaxed);
+            }
+            // Known again, so the next save finds them gone and deletes their
+            // rows.
+            if let Ok(mut entries) = self.entries.lock() {
+                for (entry_path, entry) in pruned {
+                    entries.entry(entry_path).or_insert(entry);
+                }
             }
             if let Ok(mut dirty) = self.dirty.lock() {
                 for (entry_path, _) in upserts {
@@ -2282,5 +2284,186 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert!(map.contains_key(Path::new("c")));
         assert!(map.contains_key(Path::new("d")));
+    }
+
+    #[test]
+    fn sqlite_catalog_trim_fast_path_and_single_open_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trim-and-recover");
+        let make_row = |idx: i64| {
+            (
+                PathBuf::from(format!("/trim/transcript-{idx:04}.jsonl")),
+                Entry {
+                    version: FileVersion {
+                        inode: idx as u64,
+                        len: 2048,
+                        modified: (idx, 0),
+                        changed: (idx, 0),
+                    },
+                    scan: Arc::new(Scan::for_test_with_title(format!(
+                        "entry-{idx:04}-{}",
+                        "p".repeat(320)
+                    ))),
+                },
+            )
+        };
+        // Generous payload limit exercises the O(1) `db_logical_bytes` skip
+        // and preserves every row.
+        let initial: Vec<_> = (1..=30).map(make_row).collect();
+        sqlite_store::save_incremental(&path, &initial, &[], CACHE_LIMIT, STORE_LIMIT, STORE_LIMIT)
+            .unwrap();
+        let restored = Cache::default();
+        restored.restore(&path);
+        assert_eq!(restored.entries.lock().unwrap().len(), 30);
+
+        // Tight payload limit below `db_logical_bytes` exercises the full trim
+        // path and keeps only the newest rows that fit the budget.
+        sqlite_store::save_incremental(&path, &[], &[], CACHE_LIMIT, 2_000, STORE_LIMIT).unwrap();
+        let trimmed = Cache::default();
+        trimmed.restore(&path);
+        let trimmed_entries = trimmed.entries.lock().unwrap();
+        assert!(
+            trimmed_entries.len() < 10 && !trimmed_entries.is_empty(),
+            "expected tight payload limit to trim older entries, got {}",
+            trimmed_entries.len()
+        );
+        assert!(trimmed_entries.contains_key(Path::new("/trim/transcript-0030.jsonl")));
+        assert!(!trimmed_entries.contains_key(Path::new("/trim/transcript-0001.jsonl")));
+        drop(trimmed_entries);
+
+        // Corrupt SQLite file (valid header magic, damaged body) is cleanly
+        // detected and rebuilt by the single-connection `open_writable` path.
+        let mut damaged = b"SQLite format 3\0".to_vec();
+        damaged.extend(std::iter::repeat_n(0xFF_u8, 4096));
+        std::fs::write(&path, damaged).unwrap();
+        let fresh = make_row(99);
+        sqlite_store::save_incremental(&path, &[fresh], &[], CACHE_LIMIT, STORE_LIMIT, STORE_LIMIT)
+            .unwrap();
+        let recovered = Cache::default();
+        recovered.restore(&path);
+        let recovered_entries = recovered.entries.lock().unwrap();
+        assert_eq!(recovered_entries.len(), 1);
+        assert!(recovered_entries.contains_key(Path::new("/trim/transcript-0099.jsonl")));
+    }
+
+    /// Another connection may be between creating the file and writing its
+    /// tables, or hold a lock: its file is neither refused nor removed.
+    #[test]
+    fn sqlite_catalog_in_use_by_another_connection_is_never_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("in-use");
+        let save = |name: &str| {
+            let row = (
+                PathBuf::from(name),
+                Entry {
+                    version: FileVersion {
+                        inode: 1,
+                        len: 1,
+                        modified: (1, 0),
+                        changed: (1, 0),
+                    },
+                    scan: Arc::new(Scan::default()),
+                },
+            );
+            sqlite_store::save_waiting(
+                &path,
+                &[row],
+                &[],
+                CACHE_LIMIT,
+                STORE_LIMIT,
+                STORE_LIMIT,
+                std::time::Duration::from_millis(20),
+            )
+        };
+        let inode = || std::fs::metadata(&path).unwrap().ino();
+
+        // Created, and nothing written to it yet.
+        std::fs::write(&path, b"").unwrap();
+        let created = inode();
+        save("first").unwrap();
+        assert_eq!(inode(), created);
+
+        // Its first page is written, its tables and version are not.
+        std::fs::remove_file(&path).unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;")
+            .unwrap();
+        let count = || -> i64 {
+            other
+                .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        let created = inode();
+        save("first").unwrap();
+        assert_eq!(inode(), created);
+        assert_eq!(count(), 1);
+
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(save("second").is_err());
+        assert_eq!(inode(), created);
+        other.execute_batch("COMMIT").unwrap();
+        save("second").unwrap();
+        assert_eq!(inode(), created);
+        assert_eq!(count(), 2);
+
+        // A format this version doesn't know is still made again.
+        other
+            .pragma_update(None, "user_version", sqlite_store::SQLITE_FORMAT + 1)
+            .unwrap();
+        drop(other);
+        save("third").unwrap();
+        let replaced = rusqlite::Connection::open(&path).unwrap();
+        let paths: Vec<u8> = replaced
+            .query_row("SELECT path FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(paths, b"third");
+    }
+
+    /// What a deleted conversation left in the catalog is not kept because one
+    /// save failed.
+    #[test]
+    fn a_row_a_failed_save_could_not_delete_goes_with_the_next() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("failed-delete");
+        let (kept, deleted) = (Path::new("/kept.jsonl"), Path::new("/deleted.jsonl"));
+        let cache = Cache::default();
+        for transcript in [kept, deleted] {
+            cache.entries.lock().unwrap().insert(
+                transcript.to_owned(),
+                Entry {
+                    version: FileVersion {
+                        inode: 1,
+                        len: 1,
+                        modified: (1, 0),
+                        changed: (1, 0),
+                    },
+                    scan: Arc::new(Scan::default()),
+                },
+            );
+            cache.dirty.lock().unwrap().insert(transcript.to_owned());
+        }
+        cache.save(&path, None).unwrap();
+        let rows = || {
+            let restored = Cache::default();
+            restored.restore(&path);
+            let entries = restored.entries.lock().unwrap();
+            let mut paths: Vec<_> = entries.keys().cloned().collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(rows(), [deleted, kept]);
+
+        let aside = directory.path().join("aside");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let live = HashSet::from([kept]);
+        assert!(cache.save(&path, Some(&live)).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        cache.save(&path, Some(&live)).unwrap();
+        assert_eq!(rows(), [kept]);
     }
 }

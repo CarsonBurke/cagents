@@ -222,6 +222,28 @@ impl Cagents {
         self.candidates_ui.set_halts(halts);
     }
 
+    /// Incremental [`Self::refresh_candidate_halts`] for `cards` alone when no
+    /// unfinished or daemon-waiting chats exist and none of `cards` holds or
+    /// previously held a usage-limit halt.
+    pub(super) fn refresh_candidate_halts_for_cards(&mut self, cards: &[CardId]) {
+        if self.notification_ui.unfinished.is_empty()
+            && !self.has_usage_waits()
+            && cards.iter().all(|card| match self.cards.get(card) {
+                Some(CardRuntime::Chat(runtime)) => {
+                    runtime.out_of_usage().is_none()
+                        && !self
+                            .candidates_ui
+                            .halted()
+                            .contains_key(&runtime.session.id)
+                }
+                _ => false,
+            })
+        {
+            return;
+        }
+        self.refresh_candidate_halts();
+    }
+
     /// Takes the window's settings again, and its projects while a pane lists
     /// the candidates.
     pub(super) fn refresh_candidates_pane(&mut self) {
@@ -322,11 +344,7 @@ impl Cagents {
     /// Whether an open Candidates pane is on screen, the only place that lists
     /// candidates.
     pub(super) fn work_pane_visible(&self) -> bool {
-        self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Work
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        })
+        self.utility_pane_visible(&CardKind::Work)
     }
 
     /// Whether what a branch changes is on screen.
@@ -703,7 +721,7 @@ impl Cagents {
                 if self.repository_load.read_repository(project).is_none() =>
             {
                 let why = (self.repository_load.github_availability.get(&project))
-                    .map(GitHubAvailability::guidance)
+                    .map(github_sign_in::guidance_elsewhere)
                     .unwrap_or_else(|| "Its project is still loading.".into());
                 format!("Pull request #{number} can’t be opened yet. {why}")
             }

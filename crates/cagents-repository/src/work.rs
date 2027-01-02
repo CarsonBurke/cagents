@@ -796,6 +796,21 @@ impl<S> Item<S> {
             .or(self.size)
     }
 
+    /// The name of this work in Git: its branch, else the folder of a linked
+    /// checkout whose HEAD is detached. `None` for a detached primary checkout,
+    /// whose folder is only the project's own name.
+    pub fn git_name(&self) -> Option<&str> {
+        if let Some(branch) = &self.branch {
+            return Some(branch);
+        }
+        self.worktree
+            .as_ref()
+            .filter(|worktree| !worktree.primary)?
+            .path
+            .file_name()?
+            .to_str()
+    }
+
     /// The text that names this card on the command line. A second checkout
     /// of a branch is named by its worktree, as it is for any other branch.
     pub fn label(&self) -> String {

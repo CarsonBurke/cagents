@@ -157,6 +157,7 @@ pub enum Capability {
     DeviceDraftCommands,
     DeviceAnswerers,
     WorktreeCleanup,
+    DaemonSettings,
     RenameProject,
 }
 
@@ -280,6 +281,7 @@ impl Capability {
         Self::DeviceDraftCommands,
         Self::DeviceAnswerers,
         Self::WorktreeCleanup,
+        Self::DaemonSettings,
         Self::RenameProject,
     ];
 
@@ -407,6 +409,7 @@ impl Capability {
             Self::DeviceDraftCommands => "device.draft_commands.v2",
             Self::DeviceAnswerers => "device.answerers.v1",
             Self::WorktreeCleanup => "worktree.cleanup.v1",
+            Self::DaemonSettings => "settings.daemon.v1",
             Self::RenameProject => "workspace.project.rename.v1",
         }
     }

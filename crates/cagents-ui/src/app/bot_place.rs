@@ -65,6 +65,17 @@ struct News {
     running: Option<String>,
 }
 
+/// O(1) lookup tables derived from `automation_ui.summaries()`, refreshed only
+/// when `automation_ui.summaries_revision()` advances.
+#[derive(Debug, Default)]
+struct SummariesIndex {
+    revision: Option<u64>,
+    /// First index in `automation_ui.summaries()` for each bot ID.
+    by_id: HashMap<Uuid, usize>,
+    /// First bot claiming each channel as its own (`row.own_channel`).
+    own_channel_to_bot: HashMap<ChannelId, Uuid>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct State {
     /// Where the window was when the last update ended.
@@ -97,9 +108,38 @@ pub(super) struct State {
     /// The run last opened in its bot's place, and the bot; see
     /// [`Cagents::unread_run_here`].
     unread_run: Option<(crate::model::RunId, Uuid)>,
+    /// Cached lookup tables over `automation_ui.summaries()`.
+    summaries_index: std::cell::RefCell<SummariesIndex>,
 }
 
 impl State {
+    fn summaries_index(
+        &self,
+        automation_ui: &crate::automation_ui::State,
+    ) -> std::cell::Ref<'_, SummariesIndex> {
+        let revision = automation_ui.summaries_revision();
+        let stale = self.summaries_index.borrow().revision != Some(revision);
+        if stale {
+            let summaries = automation_ui.summaries();
+            let mut by_id = HashMap::with_capacity(summaries.len());
+            let mut own_channel_to_bot = HashMap::new();
+            for (index, row) in summaries.iter().enumerate() {
+                by_id.entry(row.id).or_insert(index);
+                if row.own_channel
+                    && let Some(channel) = row.channel
+                {
+                    own_channel_to_bot.entry(channel).or_insert(row.id);
+                }
+            }
+            *self.summaries_index.borrow_mut() = SummariesIndex {
+                revision: Some(revision),
+                by_id,
+                own_channel_to_bot,
+            };
+        }
+        self.summaries_index.borrow()
+    }
+
     pub(super) fn news(&self, bot: Uuid) -> crate::sidebar::AttentionSummary {
         self.news
             .get(&bot)
@@ -115,10 +155,13 @@ impl State {
 
 impl Cagents {
     pub(super) fn bot_summary(&self, id: Uuid) -> Option<&crate::automations::Summary> {
-        self.automation_ui
-            .summaries()
-            .iter()
-            .find(|row| row.id == id)
+        let index = self
+            .bot_places
+            .summaries_index(&self.automation_ui)
+            .by_id
+            .get(&id)
+            .copied()?;
+        self.automation_ui.summaries().get(index)
     }
 
     /// What the bot `id` is called, if it is listed and its name says anything.
@@ -146,20 +189,22 @@ impl Cagents {
         self.bot_name(crate::automations::folder_bot(directory)?)
     }
 
+    /// Whether `id` is a live, non-checkout channel in a loaded project that is
+    /// not being deleted.
+    fn valid_own_channel(&self, id: ChannelId) -> bool {
+        !self.channel_ui.is_deleting(id)
+            && self.durable.channels.iter().any(|channel| {
+                channel.id == id
+                    && channel.checkout.is_none()
+                    && self.sidebar_model.project(channel.project_id).is_some()
+            })
+    }
+
     /// The channel that is `row`'s place: the one made for its runs. One the
     /// person chose for them, or a worktree's, stays an ordinary channel.
     fn own_channel(&self, row: &crate::automations::Summary) -> Option<ChannelId> {
         let id = row.channel.filter(|_| row.own_channel)?;
-        self.durable
-            .channels
-            .iter()
-            .find(|channel| channel.id == id)
-            .filter(|channel| {
-                channel.checkout.is_none()
-                    && self.sidebar_model.project(channel.project_id).is_some()
-                    && !self.channel_ui.is_deleting(id)
-            })
-            .map(|channel| channel.id)
+        self.valid_own_channel(id).then_some(id)
     }
 
     pub(super) fn bot_channel(&self, bot: Uuid) -> Option<ChannelId> {
@@ -168,19 +213,31 @@ impl Cagents {
 
     /// The bot whose place `channel` is.
     pub(super) fn channel_bot(&self, channel: ChannelId) -> Option<Uuid> {
-        self.automation_ui
-            .summaries()
-            .iter()
-            .find(|row| row.channel == Some(channel) && self.own_channel(row).is_some())
-            .map(|row| row.id)
+        let bot = self
+            .bot_places
+            .summaries_index(&self.automation_ui)
+            .own_channel_to_bot
+            .get(&channel)
+            .copied()?;
+        self.valid_own_channel(channel).then_some(bot)
     }
 
     /// The channels that are bots' places. The sidebar lists their bots.
     pub(super) fn bot_channels(&self) -> HashSet<ChannelId> {
-        self.automation_ui
-            .summaries()
+        let index = self.bot_places.summaries_index(&self.automation_ui);
+        if index.own_channel_to_bot.is_empty() {
+            return HashSet::new();
+        }
+        self.durable
+            .channels
             .iter()
-            .filter_map(|row| self.own_channel(row))
+            .filter(|channel| {
+                index.own_channel_to_bot.contains_key(&channel.id)
+                    && channel.checkout.is_none()
+                    && self.sidebar_model.project(channel.project_id).is_some()
+                    && !self.channel_ui.is_deleting(channel.id)
+            })
+            .map(|channel| channel.id)
             .collect()
     }
 
@@ -647,26 +704,72 @@ impl Cagents {
     /// What the chats in each bot's place have to say, as a channel's row
     /// says it of the channel's. Few panes have anything to.
     fn bot_news(&self) -> HashMap<Uuid, News> {
+        if self.automation_ui.summaries().is_empty() {
+            return HashMap::new();
+        }
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for card_id in self.sidebar_state.attention_input_cards() {
+            if !seen.insert(card_id) {
+                continue;
+            }
+            let Some(index) = self.card_indices.position(&self.durable.cards, card_id) else {
+                continue;
+            };
+            if !self.durable.cards[index].existence.is_open() {
+                continue;
+            }
+            let summary = self.sidebar_state.card_attention(card_id);
+            if summary != crate::sidebar::AttentionSummary::default() {
+                candidates.push((index, card_id, summary));
+            }
+        }
+        if candidates.is_empty() {
+            return HashMap::new();
+        }
+        candidates.sort_unstable_by_key(|&(index, _, _)| index);
+        // Resolve channel ownership for the few cards with attention in one
+        // pass over `durable.channels` instead of one scan per card.
+        let candidate_ids: HashSet<CardId> = candidates.iter().map(|&(_, id, _)| id).collect();
+        let mut card_channel: HashMap<CardId, ChannelId> =
+            HashMap::with_capacity(candidate_ids.len());
+        for channel in &self.durable.channels {
+            for &card_id in &channel.cards {
+                if candidate_ids.contains(&card_id) {
+                    card_channel.entry(card_id).or_insert(channel.id);
+                }
+            }
+        }
         let mut news = HashMap::<_, News>::new();
-        for card in &self.durable.cards {
-            let summary = self.sidebar_state.card_attention(card.id);
-            if card.existence.is_open()
-                && summary != crate::sidebar::AttentionSummary::default()
-                && let Some(bot) = self.card_bot_place(card.id)
-            {
-                let news = news.entry(bot).or_default();
-                news.chats.add(summary);
-                if let Some((state, background)) = self.sidebar_state.card_background(card.id) {
-                    let now = crate::chat::now_ms().unwrap_or_default();
-                    let brief = background.brief(state, now);
-                    let brief = crate::hidden_text::shown_line(&brief);
-                    match &mut news.running {
-                        Some(running) => {
-                            running.push_str(" · ");
-                            running.push_str(&brief);
-                        }
-                        none => *none = Some(brief.into_owned()),
+        let mut now = None;
+        for (_, card_id, summary) in candidates {
+            let bot = match card_channel.get(&card_id).copied() {
+                Some(channel) => self.channel_bot(channel),
+                None => self
+                    .durable
+                    .card_scopes
+                    .get(&card_id)
+                    .and_then(|scope| BotPlace::at(scope))
+                    .and_then(|place| match place {
+                        BotPlace::Bot(id) => Some(id),
+                        BotPlace::Shared => None,
+                    }),
+            };
+            let Some(bot) = bot else {
+                continue;
+            };
+            let news = news.entry(bot).or_default();
+            news.chats.add(summary);
+            if let Some((state, background)) = self.sidebar_state.card_background(card_id) {
+                let now = *now.get_or_insert_with(|| crate::chat::now_ms().unwrap_or_default());
+                let brief = background.brief(state, now);
+                let brief = crate::hidden_text::shown_line(&brief);
+                match &mut news.running {
+                    Some(running) => {
+                        running.push_str(" · ");
+                        running.push_str(&brief);
                     }
+                    none => *none = Some(brief.into_owned()),
                 }
             }
         }

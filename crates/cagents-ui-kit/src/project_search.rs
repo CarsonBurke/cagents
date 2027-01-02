@@ -153,15 +153,21 @@ fn search_with_limits(
     if query.is_empty() {
         return Ok(Outcome::Complete(Summary::default()));
     }
-    let escaped;
-    let expression = if options.find.regex {
-        query
+    let matcher = if !options.find.regex && options.find.case_sensitive && !options.find.whole_word
+    {
+        Matcher::Literal(query)
     } else {
-        escaped = regex::escape(query);
-        &escaped
+        let escaped;
+        let expression = if options.find.regex {
+            query
+        } else {
+            escaped = regex::escape(query);
+            &escaped
+        };
+        let pattern = editor_search::pattern(expression, options.find)?;
+        let by_file = !options.find.regex || reads_the_same_across_lines(query);
+        Matcher::Regex { pattern, by_file }
     };
-    let pattern = editor_search::pattern(expression, options.find)?;
-    let by_file = !options.find.regex || reads_the_same_across_lines(query);
     let only = path_patterns(&options.only)?;
     let except = path_patterns(&options.except)?;
     let directory = Root::open(root)
@@ -179,8 +185,7 @@ fn search_with_limits(
                 root: &directory,
                 buffers,
                 halt,
-                pattern: pattern.clone(),
-                by_file,
+                matcher: matcher.clone(),
                 limits,
                 bytes: Vec::new(),
             };
@@ -321,18 +326,42 @@ impl Walk<'_> {
         if self.halt.is_set() {
             return Ok(());
         }
-        if !self.options.include_ignored {
-            self.rules
-                .push(IgnoreRules::load(directory, self.halt.cancellation)?);
-        }
-        // By name, so results arrive in the order they are listed in.
+        // Read directory entries first so `.git`, `.ignore`, and `.gitignore`
+        // are only probed when present in this directory (saving 3 syscalls per
+        // ordinary directory).
+        let mut has_git = false;
+        let mut has_ignore = false;
+        let mut has_gitignore = false;
         let mut names: Vec<OsString> = Vec::new();
         let read = fs_safety::any_entry_within(directory, |name| {
-            if !name.as_encoded_bytes().eq_ignore_ascii_case(b".git") {
+            let bytes = name.as_encoded_bytes();
+            if bytes.eq_ignore_ascii_case(b".git") {
+                has_git = true;
+            } else {
+                if bytes.eq_ignore_ascii_case(b".ignore") {
+                    has_ignore = true;
+                } else if bytes.eq_ignore_ascii_case(b".gitignore") {
+                    has_gitignore = true;
+                }
                 names.push(name.to_owned());
             }
             self.halt.is_set()
         });
+        if self.halt.is_set() {
+            return read.map(|_| ()).map_err(|error| error.to_string());
+        }
+        let pushed_rules =
+            !self.options.include_ignored && (has_git || has_ignore || has_gitignore);
+        if pushed_rules {
+            self.rules.push(IgnoreRules::load(
+                directory,
+                has_git,
+                has_ignore,
+                has_gitignore,
+                self.halt.cancellation,
+            )?);
+        }
+        // By name, so results arrive in the order they are listed in.
         names.sort_unstable();
         for name in names {
             if self.halt.is_set() {
@@ -342,7 +371,7 @@ impl Walk<'_> {
             self.entry(directory, path, depth);
             path.pop();
         }
-        if !self.options.include_ignored {
+        if pushed_rules {
             self.rules.pop();
         }
         read.map(|_| ()).map_err(|error| error.to_string())
@@ -421,15 +450,26 @@ impl Walk<'_> {
     }
 }
 
+#[derive(Clone)]
+enum Matcher<'a> {
+    /// Fast path for plain case-sensitive literal queries without whole-word
+    /// boundaries: avoids regex compilation and scans directly with substring
+    /// search, skipping non-matching lines and exiting after the last match.
+    Literal(&'a str),
+    Regex {
+        pattern: regex::Regex,
+        /// Whether a file without a match of the pattern in its whole text has
+        /// none in its lines, so most files needn't be read by the line.
+        by_file: bool,
+    },
+}
+
 /// Reads the files listed, one at a time.
 struct Reader<'a> {
     root: &'a Root,
     buffers: &'a Buffers,
     halt: &'a Halt<'a>,
-    pattern: regex::Regex,
-    /// Whether a file without a match of the pattern in its whole text has
-    /// none in its lines, so most files needn't be read by the line.
-    by_file: bool,
+    matcher: Matcher<'a>,
     limits: Limits,
     bytes: Vec<u8>,
 }
@@ -493,38 +533,91 @@ impl Reader<'_> {
     }
 
     fn scan(&self, path: &Path, text: &str, scanned: &mut Scanned) {
-        if self.by_file && !self.pattern.is_match(text) {
-            return;
-        }
-        let mut lines = LineIter::new(text)
-            .map(|(range, _)| &text[range])
-            .enumerate()
-            .peekable();
-        let mut before = "";
-        while let Some((line, text)) = lines.next() {
-            if self.halt.is_set() {
-                return;
-            }
-            let after = lines.peek().map_or("", |(_, text)| *text);
-            let mut around = None;
-            for matched in self.pattern.find_iter(text) {
-                if scanned.matches.len() == self.limits.matches_per_file {
-                    scanned.truncated = true;
+        match &self.matcher {
+            Matcher::Literal(needle) => {
+                if needle.contains(['\n', '\r']) {
                     return;
                 }
-                let start = text.ceil_char_boundary(matched.start().saturating_sub(80));
-                let end = text.floor_char_boundary((start + SNIPPET_BYTES).min(text.len()));
-                scanned.matches.push(Match {
-                    path: path.to_owned(),
-                    line,
-                    range: matched.range(),
-                    snippet: text[start..end].to_owned(),
-                    snippet_start: start,
-                    to_line_end: end == text.len(),
-                    neighbours: *around.get_or_insert_with(|| neighbours(before, after)),
-                });
+                let Some(mut next_match) = text.find(*needle) else {
+                    return;
+                };
+                let mut lines = LineIter::new(text).enumerate().peekable();
+                let mut before = "";
+                while let Some((line, (range, _))) = lines.next() {
+                    if self.halt.is_set() {
+                        return;
+                    }
+                    let line_text = &text[range.clone()];
+                    if range.end <= next_match {
+                        before = line_text;
+                        continue;
+                    }
+                    let after = lines
+                        .peek()
+                        .map_or("", |(_, (next_range, _))| &text[next_range.clone()]);
+                    let mut around = None;
+                    for (offset, matched) in line_text.match_indices(*needle) {
+                        if scanned.matches.len() == self.limits.matches_per_file {
+                            scanned.truncated = true;
+                            return;
+                        }
+                        let match_range = offset..offset + matched.len();
+                        let start =
+                            line_text.ceil_char_boundary(match_range.start.saturating_sub(80));
+                        let end = line_text
+                            .floor_char_boundary((start + SNIPPET_BYTES).min(line_text.len()));
+                        scanned.matches.push(Match {
+                            path: path.to_owned(),
+                            line,
+                            range: match_range,
+                            snippet: line_text[start..end].to_owned(),
+                            snippet_start: start,
+                            to_line_end: end == line_text.len(),
+                            neighbours: *around.get_or_insert_with(|| neighbours(before, after)),
+                        });
+                    }
+                    before = line_text;
+                    match text[range.end..].find(*needle) {
+                        Some(offset) => next_match = range.end + offset,
+                        None => return,
+                    }
+                }
             }
-            before = text;
+            Matcher::Regex { pattern, by_file } => {
+                if *by_file && !pattern.is_match(text) {
+                    return;
+                }
+                let mut lines = LineIter::new(text)
+                    .map(|(range, _)| &text[range])
+                    .enumerate()
+                    .peekable();
+                let mut before = "";
+                while let Some((line, text)) = lines.next() {
+                    if self.halt.is_set() {
+                        return;
+                    }
+                    let after = lines.peek().map_or("", |(_, text)| *text);
+                    let mut around = None;
+                    for matched in pattern.find_iter(text) {
+                        if scanned.matches.len() == self.limits.matches_per_file {
+                            scanned.truncated = true;
+                            return;
+                        }
+                        let start = text.ceil_char_boundary(matched.start().saturating_sub(80));
+                        let end = text.floor_char_boundary((start + SNIPPET_BYTES).min(text.len()));
+                        scanned.matches.push(Match {
+                            path: path.to_owned(),
+                            line,
+                            range: matched.range(),
+                            snippet: text[start..end].to_owned(),
+                            snippet_start: start,
+                            to_line_end: end == text.len(),
+                            neighbours: *around.get_or_insert_with(|| neighbours(before, after)),
+                        });
+                    }
+                    before = text;
+                }
+            }
         }
     }
 }
@@ -585,12 +678,29 @@ struct IgnoreRules {
 }
 
 impl IgnoreRules {
-    fn load(directory: &Root, cancellation: &CancellationToken) -> Result<Self, String> {
-        let git_root = fs_safety::metadata_beneath(directory, Path::new(".git"))
-            .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file());
+    fn load(
+        directory: &Root,
+        has_git: bool,
+        has_ignore: bool,
+        has_gitignore: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<Self, String> {
+        let git_root = has_git
+            && fs_safety::metadata_beneath(directory, Path::new(".git"))
+                .is_ok_and(|metadata| metadata.is_dir() || metadata.is_file());
+        let ordinary = if has_ignore {
+            Self::matcher(directory, Path::new(".ignore"), cancellation)?
+        } else {
+            Gitignore::empty()
+        };
+        let git = if has_gitignore {
+            Self::matcher(directory, Path::new(".gitignore"), cancellation)?
+        } else {
+            Gitignore::empty()
+        };
         Ok(Self {
-            ordinary: Self::matcher(directory, Path::new(".ignore"), cancellation)?,
-            git: Self::matcher(directory, Path::new(".gitignore"), cancellation)?,
+            ordinary,
+            git,
             git_root,
         })
     }

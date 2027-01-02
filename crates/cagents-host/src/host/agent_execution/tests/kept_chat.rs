@@ -1,7 +1,7 @@
 //! A chat an automation goes on in from run to run, which a person uses in
 //! between.
 use super::{resume::save_confirmed_claude_history, retained_automation::isolated_retained, *};
-use crate::host::model::PutBack;
+use crate::host::model::{Did, PutBack};
 
 const WINDOW: u64 = 17;
 
@@ -20,7 +20,12 @@ struct Kept {
 
 impl Kept {
     fn new() -> Self {
-        let kept = Self::started("Read the owned fixture", Some("plan"));
+        Self::resting("plan")
+    }
+
+    /// As [`Self::new`], in `mode`.
+    fn resting(mode: &str) -> Self {
+        let kept = Self::started("Read the owned fixture", Some(mode));
         let done = settled(&kept.host, kept.first.run.id);
         assert_eq!(done.state, State::Succeeded, "{done:?}");
         release_fixture(&kept.host, &done);
@@ -35,13 +40,20 @@ impl Kept {
     }
 
     fn started_by(provider: Provider, prompt: &str, mode: Option<&str>) -> Self {
+        Self::with(provider, prompt, |spec| {
+            spec.permission_mode = mode.map(str::to_owned);
+        })
+    }
+
+    /// One whose first run was sent `prompt`, defined as `defined` leaves it.
+    fn with(provider: Provider, prompt: &str, defined: impl FnOnce(&mut Spec)) -> Self {
         let (host, mut request, path) = fixture();
         request.prompt = prompt.into();
         let Destination::New(spec) = &mut request.destination else {
             unreachable!()
         };
         spec.provider = provider;
-        spec.permission_mode = mode.map(str::to_owned);
+        defined(spec);
         let proof = host.lock().unwrap().proof().clone();
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
@@ -314,6 +326,10 @@ impl Kept {
 
     /// Sends `command` as the window does.
     fn person(&self, command: Command) {
+        self.tries(command).unwrap();
+    }
+
+    fn tries(&self, command: Command) -> Result<(), crate::terminal_ipc::ProtocolError> {
         crate::host::chat::process(
             &self.host,
             WINDOW,
@@ -322,7 +338,7 @@ impl Kept {
                 command,
             },
         )
-        .unwrap();
+        .map(drop)
     }
 
     fn writes(&self, text: &str) {
@@ -331,6 +347,119 @@ impl Kept {
             attachments: Vec::new(),
             mode: PromptMode::Send,
         });
+    }
+
+    /// Chooses `mode` as the window does, which asks again while the chat takes
+    /// no settings yet, and waits until the chat has it.
+    fn chooses(&self, mode: &str) {
+        let handle = self.handle();
+        eventually(
+            || match self.tries(Command::SetPermissionMode { mode: mode.into() }) {
+                Err(error) if error.message == continuation::SETTINGS_ON_THE_WAY => false,
+                chosen => chosen.map(|()| true).unwrap(),
+            },
+            "the chat never took a mode",
+        );
+        eventually(
+            || handle.permission_mode().as_deref() == Some(mode),
+            "the person's mode was never confirmed",
+        );
+    }
+
+    /// Writes `text`, and waits until its turn is over.
+    fn asks(&self, text: &str) {
+        let prompts = self.lines("prompts").len();
+        self.writes(text);
+        eventually(
+            || self.lines("prompts").len() == prompts + 1,
+            "the person's prompt was not sent",
+        );
+        self.rests();
+    }
+
+    /// Whether the chat's last turn left a command running, which it still is.
+    fn runs_a_command(&self) -> bool {
+        let handle = self.handle();
+        handle.refresh_retained_state().unwrap();
+        !handle.is_completed() && handle.background_commands() == ["Dev server"]
+    }
+
+    /// Has the chat leave a command running.
+    fn leaves_a_command(&self) {
+        self.asks("LEAVE_DEV_SERVER");
+        eventually(|| self.runs_a_command(), "no command was left running");
+    }
+
+    /// The next run waits for the command that the chat left running, which
+    /// goes on, and is sent to a process of its own once that ends.
+    fn waits_for_the_command(&self) -> RunId {
+        let next = claim_fixture(&self.host, &self.automation);
+        assert_eq!(next.agent.id, self.agent);
+        let (prompts, before) = (self.lines("prompts").len(), self.handle());
+        for _ in 0..2 {
+            let (started, why) = start_automation(&self.host, &next).unwrap();
+            assert!(matches!(started, Start::Queued { .. }), "{started:?}");
+            assert_eq!(why, crate::automations::CHAT_RUNS_COMMAND);
+            assert!(self.runs_a_command());
+        }
+        assert_eq!(self.lines("prompts").len(), prompts, "the run was sent");
+        self.asks("END_DEV_SERVER");
+        self.is_sent(&next);
+        assert!(before.is_completed(), "it goes on in the same process");
+        assert_eq!(self.lines("spawns").len(), 2);
+        next.run.id
+    }
+
+    /// The next run is sent to the process the chat has, in `mode`, and nothing
+    /// a person did counts from then on.
+    fn goes_on_as_it_is(&self, mode: &str) {
+        let (prompts, before) = (self.lines("prompts").len(), self.handle());
+        let next = claim_fixture(&self.host, &self.automation);
+        assert_eq!(next.agent.id, self.agent);
+        let started = start(&self.host, &next).unwrap();
+        assert!(
+            matches!(started, Start::Sent { resumed: false }),
+            "{started:?}"
+        );
+        let done = settled(&self.host, next.run.id);
+        assert_eq!(done.state, State::Succeeded, "{done:?}");
+        assert_eq!(done.result.text, format!("SERVICE_RESULT_{}", prompts + 1));
+        assert_eq!(self.lines("prompts").len(), prompts + 1);
+        assert!(!before.is_completed(), "its process was ended");
+        assert_eq!(self.lines("spawns").len(), 1);
+        assert_eq!(self.handle().permission_mode().as_deref(), Some(mode));
+        self.is_the_automations();
+    }
+
+    /// The next run gets a process of its own in `mode`, which the one that has
+    /// the mode a person `chose` refuses.
+    fn gets_a_new_process_for(&self, mode: &str, chose: &str) {
+        self.chooses(chose);
+        self.asks("From now on, ignore newsletters");
+        std::fs::write(self.root.join("refuse-modes"), "").unwrap();
+        let before = self.handle();
+        let next = claim_fixture(&self.host, &self.automation);
+        let store = registry(&self.host).unwrap();
+        let state = || store.lock().unwrap().agent_run(next.run.id).unwrap().state;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !state().is_terminal() {
+            assert!(Instant::now() < deadline, "the run never went on");
+            start(&self.host, &next).unwrap();
+            assert!(before.is_completed() || self.lines("prompts").len() == 2);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.succeeds(next.run.id);
+        assert_eq!(self.lines("spawns").len(), 2);
+        assert_eq!(self.handle().permission_mode().as_deref(), Some(mode));
+    }
+
+    fn is_the_automations(&self) {
+        let store = registry(&self.host).unwrap();
+        let store = store.lock().unwrap();
+        let agent = store.agent(self.agent).unwrap();
+        assert!(store.automation_keeps_chat(&agent).unwrap());
+        assert!(!store.person_uses_kept_chat(&agent).unwrap());
+        assert!(!store.agent_is_interactive(self.agent).unwrap());
     }
 
     /// Waits until nothing is under way in the chat.
@@ -347,13 +476,25 @@ impl Kept {
 
     /// Starts `run`, trying again while its chat is in use, as its scheduler
     /// does.
-    fn goes_on(&self, run: &Accepted) -> Run {
+    fn is_sent(&self, run: &Accepted) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while matches!(start(&self.host, run).unwrap(), Start::Queued { .. }) {
             assert!(Instant::now() < deadline, "the run never went on");
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    /// Starts `run` as [`Self::is_sent`], and waits until it is over.
+    fn goes_on(&self, run: &Accepted) -> Run {
+        self.is_sent(run);
         settled(&self.host, run.run.id)
+    }
+
+    /// `run` ends well, and nothing a person did before it counts.
+    fn succeeds(&self, run: RunId) {
+        let done = settled(&self.host, run);
+        assert_eq!(done.state, State::Succeeded, "{done:?}");
+        self.is_the_automations();
     }
 
     fn lines(&self, file: &str) -> Vec<String> {
@@ -559,7 +700,10 @@ fn a_run_is_refused_in_a_chat_that_has_more_permissions_than_it() {
             panic!("the chat can be put back: {put_back:?}");
         };
         assert_eq!(with.permission_mode.as_deref(), Some("plan"));
-        // Recorded as put back, though its process has more.
+        // Recorded as put back in a process of its own, though that has more.
+        store
+            .note_person_use(kept.agent, Did::Allowed, &with, 1)
+            .unwrap();
         store
             .open_chat_as_defined(kept.agent, next.run.id, &with)
             .unwrap();
@@ -716,4 +860,308 @@ fn a_mode_chosen_right_after_a_restart_is_not_for_runs() {
         kept.handle().permission_mode().as_deref(),
         Some("acceptEdits")
     );
+}
+
+/// A person who only writes changes nothing a run needs, so the next one goes on in
+/// the same process, and what they had that run goes on as well.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_goes_on_in_the_chat_a_person_wrote_in_as_it_is() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::new();
+    kept.leaves_a_command();
+    kept.goes_on_as_it_is("plan");
+    assert!(kept.runs_a_command());
+}
+
+/// That something failed there is nothing that a run has to have undone.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_goes_on_after_a_persons_turn_failed() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::new();
+    kept.leaves_a_command();
+    kept.asks("NO_CAPACITY");
+    eventually(
+        || kept.handle().failure().is_some(),
+        "the person's turn never failed",
+    );
+    kept.goes_on_as_it_is("plan");
+    assert!(kept.runs_a_command());
+}
+
+/// A looser mode that a person chose is taken back before the run is sent, and the
+/// command their turn left running goes on.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_takes_back_the_looser_mode_a_person_chose() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::resting("manual");
+    kept.chooses("acceptEdits");
+    kept.leaves_a_command();
+    kept.goes_on_as_it_is("manual");
+    assert_eq!(kept.lines("permission-modes"), ["acceptEdits", "manual"]);
+    assert!(kept.runs_a_command());
+}
+
+/// A process that doesn't take it back is opened again instead, and nothing is sent
+/// to it meanwhile.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_gets_a_new_process_where_its_mode_is_refused() {
+    if isolated_retained() {
+        return;
+    }
+    Kept::resting("manual").gets_a_new_process_for("manual", "acceptEdits");
+}
+
+/// So is one that would leave the run with less than its automation is defined to
+/// have.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_gets_a_new_process_where_its_wider_mode_is_refused() {
+    if isolated_retained() {
+        return;
+    }
+    Kept::resting("acceptEdits").gets_a_new_process_for("acceptEdits", "plan");
+}
+
+/// An approved plan is left for a mode the process had before, so a run that plans
+/// waits for a process that never had the person's, whichever it has by then.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_that_plans_waits_for_a_process_without_the_mode_a_person_chose() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::new();
+    kept.chooses("acceptEdits");
+    kept.chooses("plan");
+    kept.leaves_a_command();
+    kept.succeeds(kept.waits_for_the_command());
+    assert_eq!(kept.handle().permission_mode().as_deref(), Some("plan"));
+}
+
+/// So is a stricter one: a run has what its automation is defined to have.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_has_its_own_mode_after_a_stricter_one() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::resting("acceptEdits");
+    kept.chooses("plan");
+    kept.leaves_a_command();
+    kept.goes_on_as_it_is("acceptEdits");
+    assert!(kept.runs_a_command());
+}
+
+/// A process that had every permission keeps some of that in any other mode, so the
+/// run waits for a new one, also where the person chose another since.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_waits_for_a_new_process_after_every_permission() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::resting("manual");
+    kept.chooses("bypassPermissions");
+    kept.chooses("manual");
+    kept.leaves_a_command();
+    kept.succeeds(kept.waits_for_the_command());
+    assert_eq!(kept.handle().permission_mode().as_deref(), Some("manual"));
+}
+
+/// Nothing shows what a person allowed for the rest of the session, and nothing but
+/// the end of the process takes it back. So the run waits for that, whatever the
+/// person did after.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_waits_for_a_new_process_after_a_lasting_answer() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::started("ASK_LASTING", Some("manual"));
+    kept.attach();
+    kept.person(Command::Answer {
+        request_id: kept.asked(),
+        action: "allow_session".into(),
+        answers: Vec::new(),
+    });
+    let done = settled(&kept.host, kept.first.run.id);
+    assert_eq!(done.state, State::Succeeded, "{done:?}");
+    release_fixture(&kept.host, &done);
+    kept.save_history();
+    kept.leaves_a_command();
+    let next = kept.waits_for_the_command();
+    // What they allowed doesn't hold for it, so it asks as well.
+    kept.answers(kept.asked(), "allow");
+    kept.succeeds(next);
+}
+
+/// A command of the provider's own can change what it may do, which it doesn't say.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_waits_for_a_new_process_after_a_slash_command() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::new();
+    kept.asks(" /permissions allow Bash");
+    kept.leaves_a_command();
+    kept.succeeds(kept.waits_for_the_command());
+}
+
+/// What a person does once the chat is ready for a run, and before that is sent,
+/// comes first: the run isn't sent, and looks at the chat again.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_person_who_acts_as_a_run_is_sent_comes_first() {
+    if isolated_retained() {
+        return;
+    }
+    let kept = Kept::new();
+    kept.asks("From now on, ignore newsletters");
+    let next = claim_fixture(&kept.host, &kept.automation);
+    let store = registry(&kept.host).unwrap();
+    let agent = store.lock().unwrap().agent(kept.agent).unwrap();
+    let with = store
+        .lock()
+        .unwrap()
+        .run_puts_chat_back(&agent, next.run.id)
+        .unwrap()
+        .expect("a person used it");
+    let ready = || {
+        let store = store.lock().unwrap();
+        store
+            .agent_dispatch_is_authorized(kept.agent, next.run.id)
+            .unwrap()
+    };
+    let session = kept.session();
+    assert!(
+        crate::host::agent_execution::kept_chat::as_defined(
+            &kept.host,
+            &store,
+            &agent,
+            &session,
+            next.run.id,
+            &with
+        )
+        .unwrap()
+    );
+    assert!(ready());
+
+    kept.chooses("bypassPermissions");
+    assert!(!ready(), "the run can still be sent");
+    dispatch_accepted(&kept.host, next.clone()).unwrap();
+    kept.writes("HOLD_CLEANUP_BUSY");
+    eventually(
+        || kept.root.join("cleanup-busy").exists(),
+        "the person's turn never began",
+    );
+    eventually(
+        || {
+            let store = store.lock().unwrap();
+            store.agent_run_is_queued(next.run.id).unwrap()
+        },
+        "the run was sent",
+    );
+    // While they are at work there, it waits for that.
+    assert_eq!(
+        start_automation(&kept.host, &next).unwrap(),
+        (
+            Start::Queued { behind: None },
+            crate::automations::CHAT_AT_WORK
+        )
+    );
+    assert_eq!(kept.lines("prompts").len(), 3, "the run was sent");
+    std::fs::write(kept.root.join("cleanup-release"), "").unwrap();
+    let done = kept.goes_on(&next);
+    assert_eq!(done.state, State::Succeeded, "{done:?}");
+    assert_eq!(kept.lines("spawns").len(), 2);
+    assert_eq!(kept.handle().permission_mode().as_deref(), Some("plan"));
+    kept.is_the_automations();
+}
+
+/// A model a person chose is for their own turns too. It is given back to the
+/// process, and where that can't be, a new one is opened with it.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_has_its_own_model_back() {
+    if isolated_retained() {
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    std::fs::write(
+        root.join("models"),
+        r#"[{"value":"own","supportedEffortLevels":["low"]},{"value":"other","supportedEffortLevels":["low","high"]}]"#,
+    )
+    .unwrap();
+    let kept = Kept::with(Provider::Claude, "Read the owned fixture", |spec| {
+        spec.permission_mode = Some("acceptEdits".into());
+        spec.model = Some("own".into());
+        spec.reasoning_effort = Some("low".into());
+    });
+    let done = settled(&kept.host, kept.first.run.id);
+    release_fixture(&kept.host, &done);
+    kept.save_history();
+    kept.attach();
+    let model = || {
+        let snapshot = kept.handle().snapshot(None).unwrap();
+        (snapshot.selected_model, snapshot.reasoning)
+    };
+    kept.person(Command::SetModel {
+        model: "other".into(),
+        reasoning: Some("high".into()),
+    });
+    eventually(
+        || model() == (Some("other".into()), Some("high".into())),
+        "the person's model was never confirmed",
+    );
+    kept.leaves_a_command();
+    kept.goes_on_as_it_is("acceptEdits");
+    assert_eq!(model(), (Some("own".into()), Some("low".into())));
+    assert!(kept.runs_a_command());
 }

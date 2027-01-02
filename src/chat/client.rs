@@ -3606,6 +3606,27 @@ impl ClientHandle {
         session.learn_native_continuity(&snapshot.native_continuity);
         session
     }
+
+    /// Updates `target` with any session identity or native continuity learned
+    /// since attachment, without cloning the full [`Session`] and its launch
+    /// environment.
+    pub fn refresh_session_into(&self, target: &mut Session) {
+        let snapshot = self.snapshot();
+        let observed_id =
+            snapshot
+                .session_id
+                .as_deref()
+                .or(self.inner.session.launch.session_id.as_deref());
+        if let Some(id) = observed_id
+            && target.launch.session_id.as_deref() != Some(id)
+        {
+            target.launch.session_id = Some(id.to_owned());
+        }
+        if target.same_continuity_identity(&self.inner.session) {
+            target.learn_native_continuity(&self.inner.session.native_continuity);
+            target.learn_native_continuity(&snapshot.native_continuity);
+        }
+    }
     /// The identity negotiated by ChatAttached, before snapshot projection.
     /// A read-only reader cannot move to another conversation after attachment.
     pub fn attached_session_id(&self) -> Option<&str> {

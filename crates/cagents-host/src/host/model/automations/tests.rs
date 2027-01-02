@@ -2306,6 +2306,8 @@ fn a_bots_chat_that_opens_with_a_permission_request_goes_by_its_bot() {
         [(agent.id, "Permission reviewer".to_owned())]
     );
     let session = agent.session.as_ref().unwrap().id();
+    // So its provider needs no title for it.
+    assert!(registry.has_given_name(session).unwrap());
     for conversation in [None, Some(heading.as_str())] {
         let saved = registry.saved_names(session).unwrap();
         assert_eq!(
@@ -2316,6 +2318,19 @@ fn a_bots_chat_that_opens_with_a_permission_request_goes_by_its_bot() {
     // Nor is it a name where nothing says whose the chat is.
     let unsaved = crate::host::model::chat_names::SavedNames::default();
     assert_eq!(unsaved.name(Some(&heading)), None);
+}
+
+/// So is one told only who it is, in words every run opens with.
+#[test]
+fn a_bot_told_only_who_it_is_names_its_chat() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.name = "Release notes".into();
+    definition.prompt = "You are the release reviewer. Read docs/release.md first.".into();
+    let (_, _, agent) = completed_run(&mut registry, definition);
+    assert_eq!(
+        registry.agent_labels().unwrap(),
+        [(agent.id, "Release notes".to_owned())]
+    );
 }
 
 #[test]
@@ -2831,7 +2846,7 @@ fn an_automation_goes_on_in_the_chat_a_person_wrote_in() {
         .unwrap();
 
     registry
-        .claim_chat_interaction(&agent, &before_use(), 240)
+        .claim_chat_interaction(&agent, Did::Wrote, &before_use(), 240)
         .unwrap();
     // What they set since isn't what it ran with before.
     let widened = RanWith {
@@ -2840,7 +2855,7 @@ fn an_automation_goes_on_in_the_chat_a_person_wrote_in() {
         ..before_use()
     };
     registry
-        .claim_chat_interaction(&agent, &widened, 250)
+        .claim_chat_interaction(&agent, Did::Wrote, &widened, 250)
         .unwrap();
     assert!(registry.automation_keeps_chat(&agent).unwrap());
     assert!(registry.person_uses_kept_chat(&agent).unwrap());
@@ -2875,7 +2890,7 @@ fn an_automation_goes_on_in_the_chat_a_person_wrote_in() {
     );
     // They write once more before it was sent.
     registry
-        .claim_chat_interaction(&agent, &widened, 310)
+        .claim_chat_interaction(&agent, Did::Wrote, &widened, 310)
         .unwrap();
     assert!(!authorized(&registry));
     registry.chat_goes_on_as_defined(next.run.id).unwrap();
@@ -2897,7 +2912,7 @@ fn an_answer_alone_has_the_chat_opened_again_for_the_next_run() {
     let (mut registry, _directory, definition) = fixture();
     let (automation, firing, agent) = completed_run(&mut registry, definition);
     registry
-        .note_person_use(agent.id, &before_use(), 215)
+        .note_person_use(agent.id, Did::Allowed, &before_use(), 215)
         .unwrap();
     assert!(!registry.agent_is_interactive(agent.id).unwrap());
     registry
@@ -2910,6 +2925,61 @@ fn an_answer_alone_has_the_chat_opened_again_for_the_next_run() {
             .agent_dispatch_is_authorized(agent.id, next.run.id)
             .unwrap()
     );
+}
+
+/// The most of what a person did counts until a run is sent, and where an earlier
+/// or a later release noted it, anything may have been allowed.
+#[test]
+fn a_chat_remembers_the_most_a_person_did_there() {
+    let (mut registry, directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    assert_eq!(registry.person_did_in_kept_chat(&agent), Ok(None));
+    for (did, most) in [
+        (Did::Wrote, Did::Wrote),
+        (Did::SetMode, Did::SetMode),
+        (Did::Set, Did::Set),
+        (Did::SetMode, Did::Set),
+        (Did::Wrote, Did::Set),
+        (Did::Allowed, Did::Allowed),
+        (Did::Set, Did::Allowed),
+    ] {
+        registry
+            .claim_chat_interaction(&agent, did, &before_use(), 240)
+            .unwrap();
+        assert_eq!(registry.person_did_in_kept_chat(&agent), Ok(Some(most)));
+    }
+    let other = rusqlite::Connection::open(directory.path().join("model.sqlite3")).unwrap();
+    let id = agent.id.to_string();
+    for change in [
+        // A release that doesn't know it saves the whole of it without.
+        "json_remove(record,'$.person_use.did')",
+        "json_set(record,'$.person_use.did','what_a_later_one_calls_it')",
+    ] {
+        other
+            .execute(
+                "UPDATE agents SET record=json_set(record,'$.person_use.did','wrote') WHERE id=?1",
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(
+            registry.person_did_in_kept_chat(&agent),
+            Ok(Some(Did::Wrote))
+        );
+        other
+            .execute(
+                &format!("UPDATE agents SET record={change} WHERE id=?1"),
+                [&id],
+            )
+            .unwrap();
+        assert_eq!(
+            registry.person_did_in_kept_chat(&agent),
+            Ok(Some(Did::Allowed)),
+            "{change}"
+        );
+    }
 }
 
 /// Where the chat can't be put back, the person who wrote in it keeps it and
@@ -2925,7 +2995,7 @@ fn a_chat_that_cannot_be_put_back_becomes_the_persons() {
         .unwrap();
     assert!(
         registry
-            .claim_chat_interaction(&agent, &RanWith::default(), 240)
+            .claim_chat_interaction(&agent, Did::Wrote, &RanWith::default(), 240)
             .unwrap()
     );
     assert!(registry.automation_chat_detached(agent.id).unwrap());
@@ -2940,7 +3010,7 @@ fn a_chat_that_cannot_be_put_back_becomes_the_persons() {
         .finish_automation_release(firing.id, &agent, 230)
         .unwrap();
     registry
-        .claim_chat_interaction(&agent, &before_use(), 240)
+        .claim_chat_interaction(&agent, Did::Wrote, &before_use(), 240)
         .unwrap();
     drop(registry);
     let path = directory.path().join("model.sqlite3");
@@ -2977,7 +3047,7 @@ fn writing_in_the_chat_of_a_blocked_automation_takes_it() {
         .unwrap();
     assert!(
         registry
-            .claim_chat_interaction(&agent, &before_use(), 240)
+            .claim_chat_interaction(&agent, Did::Wrote, &before_use(), 240)
             .unwrap()
     );
     assert!(registry.automation_chat_detached(agent.id).unwrap());
@@ -3007,7 +3077,7 @@ fn a_chat_taken_before_stays_the_persons() {
     drop(db);
     let mut registry = Registry::at(&path).unwrap();
     registry
-        .claim_chat_interaction(&agent, &before_use(), 240)
+        .claim_chat_interaction(&agent, Did::Wrote, &before_use(), 240)
         .unwrap();
     assert!(!registry.automation_keeps_chat(&agent).unwrap());
     assert!(!registry.person_uses_kept_chat(&agent).unwrap());
@@ -3282,7 +3352,7 @@ fn taking_control_before_a_fresh_run_finishes_preserves_the_next_deadline() {
     registry.discard_execution_delta().unwrap();
     assert!(
         registry
-            .claim_chat_interaction(&agent, &RanWith::default(), 203)
+            .claim_chat_interaction(&agent, Did::Wrote, &RanWith::default(), 203)
             .unwrap()
     );
     let detail = registry.automation_detail_for_run(accepted.run.id).unwrap();

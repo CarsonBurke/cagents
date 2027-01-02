@@ -2975,7 +2975,7 @@ fn local_return_reports_peer_settings_changes_and_keeps_the_draft() {
     assert_eq!(runtime.snapshot.permission_mode.as_deref(), Some(PLAN_MODE));
     assert!(peer.app.chat_ui.phases.is_empty());
     assert_eq!(peer.app.workspace.order().collect::<Vec<_>>(), [card]);
-    assert!(peer.app.chat_switch_ready(card));
+    assert!(peer.app.chat_switch_blocker(card).is_none());
 
     drop(peer.app.update(Message::ChatUi(Action::Switch(card))));
     let Some(Phase::Returning {

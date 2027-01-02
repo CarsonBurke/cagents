@@ -28,7 +28,7 @@ use url::Url;
 use crate::{
     agent::Provider,
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
-    github::PullRequest,
+    github::{GitHubAvailability, PullRequest},
     model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
@@ -87,21 +87,20 @@ pub use state::ChatPlaces;
 mod worktree_panel;
 #[cfg(test)]
 use context_menus::{file_row_key, new_entry_commands};
-pub use project_list::MARK_DONE_LABEL;
 #[cfg(test)]
 use project_list::{
-    CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand,
-    END_CONTROLS_LEAD, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails,
-    RowStatus, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph, WorktreeIndicator,
-    attention_status, body, build_project_list, card_view, channel_ink, channel_status,
-    channel_view, checkouts_toggle_tooltip, compact_project_identity, context_controls, empty,
-    end_controls_width, error, file_commands, focused_row_probe, folded_contents, header,
-    header_selection, in_progress_section, names_alike_at_the_start, project_channel_command_label,
-    project_grip, project_header_row, project_heading_action, project_identity_row,
-    project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
-    search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
-    worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
-    worktree_status, worktree_tooltip, worktree_view,
+    ChannelContextCommand, ChannelMenuCommand, ContextCommand, END_CONTROLS_LEAD, GlyphTone,
+    NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails, RowStatus, SidebarProjectsProps,
+    StatusTooltip, WorkspaceGlyph, WorktreeIndicator, attention_status, body, build_project_list,
+    card_view, channel_ink, channel_status, channel_view, checkouts_toggle_tooltip,
+    compact_project_identity, context_controls, empty, end_controls_width, error, file_commands,
+    focused_row_probe, folded_contents, header, header_selection, in_progress_section,
+    names_alike_at_the_start, project_channel_command_label, project_grip, project_header_row,
+    project_heading_action, project_identity_row, project_menu_commands, project_scroll,
+    project_view, rail_deletion_badges, row_open, search, search_toggle_lit, titled_label,
+    undrawn_attention, utilities, view_inner, with_new_slot_hint, worktree_accessible_name,
+    worktree_glyph_tone, worktree_group_row, worktree_indicator, worktree_status, worktree_tooltip,
+    worktree_view,
 };
 use project_list::{
     ChannelOffers, FileMenus, Listing, OTHER_FOLDERS, ProjectMenus, WorktreeRowState,
@@ -120,6 +119,7 @@ pub use project_list::{
     push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
+pub use project_list::{MARK_DONE_LABEL, NEW_SLOT_LABEL};
 use project_list::{
     RowGrid, pane_fill, project_identity, window_gestures, with_controls_before_end,
     with_end_controls,
@@ -752,6 +752,8 @@ impl SidebarModel {
             steward: self.steward_queue,
             pull_requests: None,
             fold: None,
+            between: (false, false),
+            arranged: false,
         }
     }
 
@@ -1081,7 +1083,7 @@ pub struct SidebarProject {
     pub github_ready: bool,
     /// Why new pull requests can't be opened, where the project is on GitHub
     /// and the person can fix it or wait it out.
-    pub github_refusal: Option<&'static str>,
+    pub github_refusal: Option<GitHubRefusal>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -1181,17 +1183,75 @@ pub enum GitHubOffer {
     /// It isn't on GitHub, or nothing has said so yet.
     Absent,
     /// It is, but nothing can be opened there now, for this reason.
-    Refused(&'static str),
+    Refused(GitHubRefusal),
     Ready,
 }
 
 impl GitHubOffer {
     /// The reason for a refusal, naming the `device` it is to be fixed on.
     pub fn refusal(self, device: Option<&str>) -> Option<String> {
+        match self {
+            Self::Refused(refusal) => Some(refusal.reason(device)),
+            Self::Absent | Self::Ready => None,
+        }
+    }
+
+    /// What the menu offers to put a refusal right, naming the `device` where
+    /// that happens there.
+    pub fn remedy(self, device: Option<&str>) -> Option<String> {
+        match self {
+            Self::Refused(refusal) => refusal.remedy(device),
+            Self::Absent | Self::Ready => None,
+        }
+    }
+}
+
+/// Why nothing can be opened on GitHub for a project that is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubRefusal {
+    /// The GitHub CLI is signed out.
+    SignedOut,
+    /// There is no GitHub CLI.
+    NoCli,
+    /// The GitHub CLI is older than cagents can use.
+    OldCli,
+    /// Something the menu has no remedy for, in these words.
+    Because(&'static str),
+}
+
+impl GitHubRefusal {
+    /// Why `availability` opens nothing, where the person can fix it or wait
+    /// it out.
+    pub fn of(availability: &GitHubAvailability) -> Option<Self> {
+        match availability {
+            GitHubAvailability::Unauthenticated => Some(Self::SignedOut),
+            GitHubAvailability::MissingCli => Some(Self::NoCli),
+            GitHubAvailability::UnsupportedCli => Some(Self::OldCli),
+            other => other.refusal().map(Self::Because),
+        }
+    }
+
+    /// The reason in words, naming the `device` it is to be fixed on.
+    pub fn reason(self, device: Option<&str>) -> String {
+        let on = device.map_or_else(String::new, |device| format!(" on {device}"));
+        match self {
+            Self::SignedOut => format!("Not signed in to GitHub{on}"),
+            Self::NoCli => format!("GitHub CLI isn't installed{on}"),
+            Self::OldCli => format!("GitHub CLI{on} is too old"),
+            Self::Because(reason) => match device {
+                Some(device) => format!("On {device}: {reason}"),
+                None => reason.to_owned(),
+            },
+        }
+    }
+
+    fn remedy(self, device: Option<&str>) -> Option<String> {
         match (self, device) {
-            (Self::Refused(reason), Some(device)) => Some(format!("On {device}: {reason}")),
-            (Self::Refused(reason), None) => Some(reason.to_owned()),
-            (Self::Absent | Self::Ready, _) => None,
+            (Self::SignedOut, Some(device)) => Some(format!("Sign in to GitHub on {device}")),
+            (Self::SignedOut, None) => Some("Sign in to GitHub".to_owned()),
+            // Its page, which opens on this computer whichever needs it.
+            (Self::NoCli | Self::OldCli, _) => Some("Get GitHub CLI".to_owned()),
+            (Self::Because(_), _) => None,
         }
     }
 }
@@ -4110,6 +4170,17 @@ struct AttentionProjection {
     /// The checkouts the fold placed cards in. Other attention folds over the
     /// same ones, so the next fold keeps them.
     roots: ListedRoots,
+    /// Specific cards whose attention changed since the last fold, or `None`
+    /// when a global invalidation requires a full refold.
+    dirty_cards: Option<Vec<CardId>>,
+    /// The previous [`ProjectedAttention`] preserved across single-card
+    /// invalidations so [`SidebarState::refresh_attention_projection`] can
+    /// patch channeled cards in O(1) without refolding the entire workspace.
+    stale_projected: Option<ProjectedAttention>,
+    /// Open cards that live in exactly one listed project's channel and whose
+    /// conversation appears in no other open card. Changes to only these cards
+    /// can be patched into `owners` and `ProjectedAttention` without refolding.
+    channeled_unique: HashMap<CardId, (attention_inputs::Conversation, ProjectId, ChannelId)>,
 }
 impl PartialEq for AttentionProjection {
     fn eq(&self, other: &Self) -> bool {
@@ -4218,6 +4289,8 @@ struct NavigationListState {
     /// When the chats of each row outside the channels were last at work, in
     /// Unix milliseconds, once none is.
     row_last_active: BTreeMap<ChatRow, u64>,
+    /// Which pane's row a menu is about; see [`SidebarState::pane_menu`].
+    pane_menu: crate::interaction::MenuSubject<CardId>,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -4372,10 +4445,8 @@ impl NavigationListState {
             let prepared = crate::search_match::PreparedQuery::new(&query);
             let whole = project.search_rank_prepared(&query, &prepared).is_some();
             return self
-                .drawn_worktrees_ranked(project, &query, &prepared, whole)
-                .into_iter()
-                .map(|(worktree, _)| worktree)
-                .collect();
+                .drawn_worktrees_ranked_sorted(project, &query, &prepared, whole)
+                .0;
         }
         self.drawn_unfiltered_worktrees(project)
     }
@@ -4409,33 +4480,60 @@ impl NavigationListState {
             .collect()
     }
 
-    fn drawn_worktrees_ranked<'a>(
+    fn drawn_unfiltered_worktrees_in_display_order<'a>(
+        &self,
+        project: &'a SidebarProject,
+    ) -> Vec<&'a SidebarWorktree> {
+        use crate::settings::SidebarWorktrees;
+        if self.filter != SidebarFilter::All
+            || !self.shows_checkouts(project.id)
+            || project.stand_in().is_some()
+            || !self.project_expanded(project.id)
+        {
+            return Vec::new();
+        }
+        if self.worktree_display(project.id) == SidebarWorktrees::Expanded
+            || self.worktree_group_expanded(project)
+        {
+            return chrome::all_worktrees_in_display_order(project, self.worktree_sort);
+        }
+        // Collapsed group draws at most `[primary, selected]`, which is already
+        // in display order because the primary checkout is pinned first.
+        let primary = project.primary_row();
+        let selected = self
+            .selected_worktree(project)
+            .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
+            .filter(|selected| primary != Some(*selected));
+        [primary, selected]
+            .into_iter()
+            .flatten()
+            .map(|row| &project.worktrees[row])
+            .collect()
+    }
+
+    fn drawn_worktrees_ranked_sorted<'a>(
         &self,
         project: &'a SidebarProject,
         query: &str,
         prepared: &crate::search_match::PreparedQuery<'_>,
         project_matches: bool,
-    ) -> Vec<(&'a SidebarWorktree, usize)> {
+    ) -> (Vec<&'a SidebarWorktree>, Vec<usize>) {
         if self.filter != SidebarFilter::All
             || !self.shows_checkouts(project.id)
             || project.stand_in().is_some()
         {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let selected = self.selected_worktree(project);
         // What a search finds shows even in a folded project.
-        project
-            .worktrees
-            .iter()
-            .filter_map(|worktree| {
-                let rank = worktree.search_rank_prepared(query, prepared);
-                if project_matches || selected == Some(worktree.id) || rank.is_some() {
-                    Some((worktree, rank.unwrap_or(usize::MAX)))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        chrome::rank_worktrees_in_display_order(
+            project,
+            self.worktree_sort,
+            query,
+            prepared,
+            selected,
+            project_matches,
+        )
     }
 
     /// The checkout row marked as the one in use, if any.

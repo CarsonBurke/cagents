@@ -61,7 +61,40 @@ pub(in crate::control) fn resolve(
             refresh: false,
         },
     )?;
-    resolve_in(&report.accounts, &reference, provider, limited)
+    let resolved = resolve_in(&report.accounts, &reference, provider, limited);
+    match &resolved {
+        Err(refused) if refused.kind == "unknown_account" => {
+            let missing = super::uninstalled::among(&mut client, &report, limited);
+            explained(&report.accounts, &reference, provider, limited, &missing)
+        }
+        _ => resolved,
+    }
+}
+
+/// [`resolve_in`] for a reference that names no account: a provider that is
+/// `missing` is offered no account of, and is said to be missing where the
+/// reference or the command names it.
+pub(super) fn explained(
+    accounts: &[AccountInfo],
+    reference: &AccountRef,
+    provider: Option<Provider>,
+    limited: Option<Provider>,
+    missing: &[Provider],
+) -> Result<Resolved, AppError> {
+    let meant = missing.iter().find(|missing| {
+        limited == Some(**missing)
+            || matches!(reference, AccountRef::Name { name, .. }
+                if name.eq_ignore_ascii_case(missing.executable()))
+    });
+    if let Some(notice) = meant.and_then(|meant| super::uninstalled::notice(&[*meant])) {
+        return Err(AppError::new("unknown_account", notice));
+    }
+    let installed: Vec<AccountInfo> = accounts
+        .iter()
+        .filter(|account| !missing.contains(&account.provider))
+        .cloned()
+        .collect();
+    resolve_in(&installed, reference, provider, limited)
 }
 
 /// The provider and name of the account `id` on the selected daemon, for a

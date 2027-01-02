@@ -20,6 +20,10 @@ use crate::chat::client::Wake;
 /// daemon announces the output of one no more often than this either.
 const INTERVAL: Duration = Duration::from_millis(50);
 
+/// Maximum wakes delivered in a single coalesced batch so one update stays
+/// bounded even during a large burst.
+pub const MAX_BATCH: usize = 64;
+
 type Tagged<T> = (T, Wake);
 
 pub struct Source<T>(pub async_channel::Receiver<Tagged<T>>);
@@ -64,6 +68,30 @@ pub fn stream<T: PartialEq + Send + 'static>(
     }))
 }
 
+/// Like [`stream`], but yields each gathered burst as one bounded batch of up
+/// to [`MAX_BATCH`] deduplicated wakes so the window processes a multi-chat
+/// burst in a single update and postlude pass.
+pub fn batched_stream<T: PartialEq + Send + 'static>(
+    source: &Source<T>,
+) -> Pin<Box<dyn Stream<Item = Vec<Tagged<T>>> + Send>> {
+    let pace = Pace {
+        receiver: source.0.clone(),
+        ready: VecDeque::new(),
+        due: Instant::now() - INTERVAL,
+    };
+    Box::pin(stream::unfold(pace, |mut pace| async move {
+        if pace.ready.is_empty() {
+            pace.gather().await?;
+        }
+        let count = pace.ready.len().min(MAX_BATCH);
+        let batch: Vec<_> = pace.ready.drain(..count).collect();
+        if batch.is_empty() {
+            return None;
+        }
+        Some((batch, pace))
+    }))
+}
+
 impl<T: PartialEq> Pace<T> {
     /// Waits for a wake, then for the others until the next delivery is due or
     /// a connection is lost: a chat that was starting reads the reason from
@@ -91,8 +119,11 @@ impl<T: PartialEq> Pace<T> {
         matches!(self.ready.back(), Some((_, Wake::Disconnected(_))))
     }
 
-    /// `Changed` says only that there is a newer snapshot to read, so one that
-    /// follows another from the same conversation adds nothing.
+    /// Coalesces redundant wakes within a gathered burst without reordering
+    /// across connection loss or payload-carrying wakes. `Changed` supersedes
+    /// `Observed` for the same conversation, and repeated state-polling wakes
+    /// (`Changed`, `Observed`, `Activity`, `Schedule`, `AgentAddresses`,
+    /// `Limit`, `AccountUsage`) read the latest state from the handle once.
     fn keep(&mut self, (target, wake): Tagged<T>) {
         // One budget check counts all bodies that have arrived in the window.
         if matches!(wake, Wake::HiddenBodyGrew)
@@ -103,16 +134,28 @@ impl<T: PartialEq> Pace<T> {
         {
             return;
         }
-        let repeats = matches!(wake, Wake::Changed)
-            && self
-                .ready
-                .iter()
-                .rev()
-                .find(|(other, _)| *other == target)
-                .is_some_and(|(_, last)| matches!(last, Wake::Changed));
-        if !repeats {
-            self.ready.push_back((target, wake));
+        if let Some((_, last)) = self
+            .ready
+            .iter_mut()
+            .rev()
+            .find(|(other, _)| *other == target)
+        {
+            match (&*last, &wake) {
+                (Wake::Changed, Wake::Changed | Wake::Observed)
+                | (Wake::Observed, Wake::Observed)
+                | (Wake::Activity, Wake::Activity)
+                | (Wake::Schedule, Wake::Schedule)
+                | (Wake::AgentAddresses, Wake::AgentAddresses)
+                | (Wake::Limit, Wake::Limit)
+                | (Wake::AccountUsage, Wake::AccountUsage) => return,
+                (Wake::Observed, Wake::Changed) => {
+                    *last = Wake::Changed;
+                    return;
+                }
+                _ => {}
+            }
         }
+        self.ready.push_back((target, wake));
     }
 }
 
@@ -243,5 +286,49 @@ mod tests {
             .collect()
             .await;
         assert_eq!(kinds, [true, false, true]);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn batched_stream_coalesces_burst_and_prefers_changed_over_observed() {
+        let (sender, receiver) = async_channel::unbounded();
+        let mut stream = batched_stream(&Source(receiver));
+        let chats = [CardId::new(), CardId::new(), CardId::new()].map(target);
+        // Queue wakes across multiple chats including duplicates and Observed/Changed overlap.
+        sender.try_send((chats[0], Wake::Observed)).unwrap();
+        sender.try_send((chats[0], Wake::Observed)).unwrap();
+        sender.try_send((chats[0], Wake::Changed)).unwrap();
+        sender.try_send((chats[0], Wake::Observed)).unwrap();
+        sender.try_send((chats[1], Wake::Observed)).unwrap();
+        sender.try_send((chats[1], Wake::Observed)).unwrap();
+        sender.try_send((chats[2], Wake::Activity)).unwrap();
+        sender.try_send((chats[2], Wake::Activity)).unwrap();
+
+        let batch = stream.next().now_or_never().flatten().expect("one batch");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].0, chats[0]);
+        assert!(matches!(batch[0].1, Wake::Changed));
+        assert_eq!(batch[1].0, chats[1]);
+        assert!(matches!(batch[1].1, Wake::Observed));
+        assert_eq!(batch[2].0, chats[2]);
+        assert!(matches!(batch[2].1, Wake::Activity));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn batched_stream_caps_each_batch_at_max_batch() {
+        let (sender, receiver) = async_channel::unbounded();
+        let mut stream = batched_stream(&Source(receiver));
+        for _ in 0..(MAX_BATCH + 10) {
+            sender
+                .try_send((target(CardId::new()), Wake::Observed))
+                .unwrap();
+        }
+        let first = stream.next().now_or_never().flatten().expect("first batch");
+        let second = stream
+            .next()
+            .now_or_never()
+            .flatten()
+            .expect("second batch");
+        assert_eq!(first.len(), MAX_BATCH);
+        assert_eq!(second.len(), 10);
     }
 }

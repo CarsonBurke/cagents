@@ -515,6 +515,36 @@ impl Cagents {
         }
     }
 
+    /// Like [`Self::commit_chat_session`] using the card's mounted chat
+    /// runtime directly, avoiding cloning the [`crate::chat::Session`] (and
+    /// its launch environment) when durable state already holds the exact same
+    /// session.
+    pub(super) fn commit_runtime_chat_session(&mut self, card: CardId) {
+        if self.chat_has_reopening_attachment(card) {
+            return;
+        }
+        let changed_session = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => {
+                let unchanged = self.card_state(card).is_some_and(|state| {
+                    matches!(&state.kind, CardKind::Chat(current) if current == &runtime.session)
+                });
+                if unchanged {
+                    None
+                } else {
+                    Some(runtime.session.clone())
+                }
+            }
+            _ => return,
+        };
+        match changed_session {
+            Some(session) => self.commit_chat_session(card, session),
+            None => {
+                self.lifecycle.remove(card);
+                self.set_residency(card, Residency::Hot);
+            }
+        }
+    }
+
     /// Puts `session` in card `card`'s durable state without saving it.
     /// `None` when the card already holds exactly that session; otherwise
     /// whether the card was converted from another kind.

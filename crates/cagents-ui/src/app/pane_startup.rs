@@ -1168,10 +1168,11 @@ impl Cagents {
         if let CardKind::Terminal(session) = &source.kind
             && runs_errand(&session.launch)
         {
-            // It would run the installer once more, or clone over the first.
+            // It would run the installer once more, clone over the first, or
+            // sign in twice.
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "An install or a clone can't be duplicated. Try again from its own tab.",
+                "An install, a clone or a sign-in can't be duplicated. Try again from its own tab.",
             ));
             return Task::none();
         }
