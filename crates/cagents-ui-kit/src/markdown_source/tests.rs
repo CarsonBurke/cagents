@@ -310,10 +310,14 @@ const CORPUS: &[&str] = &[
     "> quoted <b>\n> \n> - item <c>\n>\n> ```\n> <code>\n> ```\n> \n\nafter <d>\n",
     "- ```\n  <a>\n```\n> ```\n<x>\n```\nVec<std::string> <br /> <https://a.b/c> <me@x.y\n",
     "## Notes\n<BR />\nfollowing\n- <br>\n  nested\n> a\n>\n> <br>\n> following\n",
+    "From $5 to **$10**, or $5-$10 for $x$ of $$a$$.\nSet $A:$B, `$C`\nor $f$(x) and\n$y$.\n\n- $5 or\n  **$6**\n\n      $A:$B\n\n| $5 | $6-$7 |\n|---|---|\n| $x$ | $ |\n",
+    "Is $E\n= mc^2$, or $|a| +\nb$, $5 | 5 $ or \\(x^2\\)\n= `$A\n= $B` too?\n\n| $a | $5 |\n|---|---|\n",
     "So \\(x^2 + y\\) and \\(\\alpha_i\\) hold, but f\\(x\\), \\(.*\\) and `\\(a\\)` do not.\n",
     "Then\n\\[\n\\begin{cases}\n- x & x < 0 \\\\\n+ x & x \\ge 0\n\\end{cases}\n\\]\nafter <b>\r\n",
     "> Quoted\n> \\[\n> a = \\frac{1}{2}\n> \\]\n\n$$\n1. x\n# y\n$$ done\n\n\\[\nnever\n\nclosed \\]\n",
     "Inline \\[ \\sum_i i \\] mid, \\[1\\] cites, \\[x\\] boxes, and \\[\\frac{a}{b\\]x.\n",
+    "$x + `a$` and $5 to **$10**.\nFrom $5 to **$10**.\n```\ncode\n```\nAnd $6\n",
+    "$x + <https://a.test/?q=$> and $5 to **$10**.\nFrom $5.\n```\ncode\n```\nAnd \\(x\\)\n",
 ];
 
 /// The whole of `body`, an answer that may still grow, as the parser is
@@ -506,7 +510,7 @@ fn tex_delimiters_are_handed_over_as_math() {
             "- $$\\[\u{2028}  a &= b\u{2028}\\]$$\n",
         ),
         ("\\[ x \\]\n", "$$\\[ x \\]$$\n"),
-        ("$5 and $6, then \\(x\\).", "$5 and $6, then $\\(x\\)$."),
+        ("$5 and $6, then \\(x\\).", "\\$5 and \\$6, then $\\(x\\)$."),
     ] {
         assert_eq!(rewrite(body), expected, "{body:?}");
     }
@@ -534,6 +538,96 @@ fn tex_delimiters_are_handed_over_as_math() {
         "Match \\([a-z]+\\) or \\(a.*b\\).",
     ] {
         assert_eq!(rewrite(body), body, "{body:?}");
+    }
+}
+
+/// The parser takes any two dollar signs for math and keeps what is between
+/// them from being read, so those of prices and shell variables are escaped.
+#[test]
+fn prices_and_shell_variables_are_not_handed_over_as_math() {
+    for (body, expected) in [
+        ("From $5 to **$10** now.", "From \\$5 to **\\$10** now."),
+        (
+            "It costs **$5**, or **$6** for $x$ of them.",
+            "It costs **\\$5**, or **\\$6** for $x$ of them.",
+        ),
+        (
+            "Set $A:$B, not `$HOME`, where\n$x$ holds.",
+            "Set \\$A:\\$B, not `$HOME`, where\n$x$ holds.",
+        ),
+        // Its pair is on another line of the paragraph.
+        ("From $5\nto **$10** now.", "From \\$5\nto **\\$10** now."),
+        (
+            "From $5 for \\(x\\) to **$10**.",
+            "From \\$5 for $\\(x\\)$ to **\\$10**.",
+        ),
+        // A sign after the amount opens nothing, so the math is still math.
+        (
+            "De 5 $ à 10 $ si \\(x = 2\\).",
+            "De 5 $ à 10 $ si $\\(x = 2\\)$.",
+        ),
+        // One left as it is could pair with the math.
+        ("$3 and $5-$6, so a=$x$.", "\\$3 and \\$5-\\$6, so a=$x$."),
+        // Backticks and `<...>` inside `$...$` math are part of the math, so
+        // they never skip past its closing `$` or escape `<`.
+        (
+            "$x + `a$` and $5 to **$10**.",
+            "$x + `a$` and \\$5 to **\\$10**.",
+        ),
+        (
+            "$x + `a$ and `b` and $5 to **$10**.",
+            "$x + `a$ and `b` and \\$5 to **\\$10**.",
+        ),
+        (
+            "$x + <https://a.test/?q=$> and $5 to **$10**.",
+            "$x + <https://a.test/?q=$> and \\$5 to **\\$10**.",
+        ),
+        (
+            "$a < b$ and $5 to **$10**.",
+            "$a < b$ and \\$5 to **\\$10**.",
+        ),
+        // A fenced code block interrupting a paragraph resets `dollars`.
+        (
+            "From $5 to **$10**.\n```\ncode\n```\nAnd $6",
+            "From \\$5 to **\\$10**.\n```\ncode\n```\nAnd $6",
+        ),
+        (
+            "From $5.\n```\ncode\n```\nAnd \\(x\\)",
+            "From $5.\n```\ncode\n```\nAnd $\\(x\\)$",
+        ),
+    ] {
+        assert_eq!(rewrite(body), expected, "{body:?}");
+    }
+    for body in [
+        "Math $x$, $\\text{a $5-$6 b}$, $$y$$-$z$ and $f$(x).",
+        "Over $a +\nb$ lines, and **$c$**.",
+        // Nor does a line that starts with `=`, or one with a `|` in it, end
+        // the paragraph and the formula.
+        "The energy is $E\n= mc^2$, where $m$ is the mass.",
+        "Let $|x| +\ny$ hold, with $z$.",
+        "One price, $5, and one more\n\n$6-",
+        "Already \\$5-\\$6.",
+        // Code, which would show an escape.
+        "`$A:$B`\n\n```sh\necho $A:$B\n```\n\n- Run:\n\n      echo $A:$B\n",
+    ] {
+        assert_eq!(rewrite(body), body, "{body:?}");
+    }
+}
+
+/// A formula shows as written until what follows its dollar sign says that it
+/// is no price, so "$5-$" is never math on its way to "$5-$10" (#6655).
+#[test]
+fn a_price_is_never_math_while_it_arrives() {
+    let mut source = Source::default();
+    let mut given = String::new();
+    for (body, expected) in [
+        ("From $5-$", "From \\$5-\\$"),
+        ("From $5-$10", "From \\$5-\\$10"),
+        ("From $5-$10 or $x$", "From \\$5-\\$10 or \\$x\\$"),
+        ("From $5-$10 or $x$ a", "From \\$5-\\$10 or $x$ a"),
+    ] {
+        take(source.advance_append(body, true), &mut given);
+        assert_eq!(given, expected);
     }
 }
 
