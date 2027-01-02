@@ -511,11 +511,10 @@ determine which models and permissions are available.
 
 ## Inspector and source control
 
-Each pane's inspector stacks collapsible sections. The button at a pane's top right
-shows or hides every pane's, in other channels and in panes you open later too;
-**Alt+I** does so in one pane. To give the button to its own pane alone, turn off
-**Settings → Inspector → Show or hide it in every pane at once**: one for all of
-them is then at the window's top right. Each header counts what its section holds, so
+Each pane's inspector stacks collapsible sections. The button at a pane's top right,
+or **Alt+I**, shows or hides that pane's. The one at the window's top right, or
+**Alt+Shift+I**, shows or hides every pane's, in other channels and in panes you
+open later too; you can still change one pane afterwards. Each header counts what its section holds, so
 a collapsed one still reads at a glance, and every header keeps its chevron.
 Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
