@@ -223,6 +223,17 @@ fn cached_muse_limits_are_shown_though_they_name_no_login() {
     let mut owner = ProbeOwner::new(Account::system(Provider::Muse));
     owner.restore(true, Some(entry(NOW, 0.2)), NOW);
     assert_eq!(used(&owner), Some(0.2));
+    // What its sign-in is called, where that is known, only names the account.
+    let name = SignInName::Address("me@example.test".into());
+    let mut named = entry(NOW, 0.3);
+    named.identity = Some(Identity {
+        sign_in_name: Some(name.clone()),
+        ..Identity::default()
+    });
+    let mut owner = ProbeOwner::new(Account::system(Provider::Muse));
+    owner.restore(true, Some(named), NOW);
+    assert_eq!(used(&owner), Some(0.3));
+    assert_eq!(owner.usage().sign_in_name, Some(name));
     let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
     owner.restore(true, Some(entry(NOW, 0.2)), NOW);
     assert_eq!(used(&owner), None, "another login's, for all that is known");

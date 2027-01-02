@@ -281,9 +281,13 @@ impl ProbeOwner {
             || snapshot.credits.is_some()
             || !snapshot.resets.is_empty()
             || snapshot.ordinary_usage_allowed.is_some();
-        // Muse doesn't say whose login it is, and has one at a time.
-        let unnamed = identity.is_none() && self.account().provider == Provider::Muse;
-        if !verified && !unnamed && has_quota {
+        // Logins are compared by an address that Muse's figures don't come
+        // with. It has one login at a time.
+        let only_login = self.account().provider == Provider::Muse
+            && identity
+                .as_ref()
+                .is_none_or(|identity| identity.email.is_none());
+        if !verified && !only_login && has_quota {
             if self
                 .usage
                 .unidentified_cache_at
