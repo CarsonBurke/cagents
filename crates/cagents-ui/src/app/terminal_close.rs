@@ -1631,6 +1631,7 @@ impl Cagents {
     /// for the person to retry.
     pub(super) fn terminal_start_unsettled(&self, card: CardId) -> bool {
         self.pending_terminal_spawn(card)
+            || self.terminal_insert_unanswered(card)
             || (terminal_continuity(self.card_state(card))
                 .is_some_and(|continuity| continuity.live_proof().is_some())
                 && self.terminal_save_reservation(card).is_some()

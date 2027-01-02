@@ -198,8 +198,12 @@ impl Cagents {
     }
 
     fn hide_tabs(&mut self, cards: &[CardId]) -> Task<Message> {
+        // One closed in a channel the person has since left empties nothing.
+        let on_screen = self.workspace.shown().any(|shown| cards.contains(&shown));
         let mut tasks: Vec<_> = cards.iter().map(|card| self.hide_tab(*card)).collect();
-        tasks.push(self.leave_emptied_strip());
+        if on_screen {
+            tasks.push(self.leave_emptied_strip());
+        }
         tasks.push(self.save_window_view_soon());
         Task::batch(tasks)
     }

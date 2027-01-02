@@ -169,17 +169,16 @@ impl Cagents {
     }
 
     /// Whether a press waits for something that ends soon, which an update
-    /// taking the window now would forget. Views that don't answer are no
-    /// reason to stay on this version, nor is a file left to be looked at.
+    /// taking the window now would forget. A background service that doesn't
+    /// answer is no reason to stay on this version, nor is a file left to be
+    /// looked at.
     pub(super) fn presses_held(&self) -> bool {
-        self.held_presses.held.iter().any(|held| {
-            !matches!(
-                held.press,
-                Press::Close {
-                    wait: CloseWait::Views,
-                    ..
-                } | Press::Compare { .. }
-            )
+        self.held_presses.held.iter().any(|held| match held.press {
+            Press::Close { wait, .. } => {
+                wait == CloseWait::Start && !self.daemon_health_ui.health.unavailable()
+            }
+            Press::Stage(_) => true,
+            Press::Compare { .. } => false,
         })
     }
 
