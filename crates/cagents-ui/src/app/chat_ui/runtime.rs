@@ -2,6 +2,8 @@ use super::*;
 
 thread_local! {
     static CHAT_LABEL_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SETTLE_BURST: std::cell::Cell<Option<(Instant, Duration)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 mod lifecycle;
@@ -4132,7 +4134,10 @@ impl Runtime {
             return Task::none();
         }
         self.set_syntax_theme(theme);
-        self.recolour_changes()
+        Task::batch([
+            self.recolour_changes(),
+            dispatch::colour_pending_details(self),
+        ])
     }
 
     /// Highlights the transcript's code blocks in `theme` from now on.
@@ -5688,9 +5693,26 @@ impl Runtime {
         /// Streamed publications parse in under a millisecond at the 95th
         /// percentile, and a frame of the transcript costs about 3 ms.
         const BUDGET: Duration = Duration::from_millis(2);
+        /// Shared synchronous settle cap across concurrent visible streaming
+        /// chats within a single frame-sized burst so K visible chats do not
+        /// stack `2ms * K` UI-thread stalls.
+        const BURST_WINDOW: Duration = Duration::from_millis(16);
+        const BURST_CAP: Duration = Duration::from_millis(3);
         // Only a chat on screen parses, as only it has subscriptions.
         if self.presents() && self.visible.load(Ordering::Relaxed) {
-            let finished = self.preparation.settle_staged(BUDGET);
+            let now = Instant::now();
+            let (window_start, spent) = SETTLE_BURST.with(|cell| match cell.get() {
+                Some((start, spent)) if now.saturating_duration_since(start) < BURST_WINDOW => {
+                    (start, spent)
+                }
+                _ => (now, Duration::ZERO),
+            });
+            let budget = BUDGET.min(BURST_CAP.saturating_sub(spent));
+            let finished = self.preparation.settle_staged(budget);
+            let elapsed = now.elapsed();
+            SETTLE_BURST.with(|cell| {
+                cell.set(Some((window_start, spent.saturating_add(elapsed))));
+            });
             self.install(finished);
         }
     }

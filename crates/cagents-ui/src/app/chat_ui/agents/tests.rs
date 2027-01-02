@@ -1377,8 +1377,8 @@ fn a_closed_agents_row_reopens_the_chat_this_window_closed() {
     assert_eq!(reopened.count(), 1);
 }
 
-/// Pressing an open agent's row goes to its pane, and says so when this
-/// computer does not have it open.
+/// Pressing an open agent's row goes to its pane, and says so when it
+/// is open nowhere here.
 #[test]
 fn opening_a_started_agent_goes_to_its_pane() {
     let (mut app, target, _handle) = mounted_chat(&[]);
@@ -1388,7 +1388,7 @@ fn opening_a_started_agent_goes_to_its_pane() {
     )));
     let notice = app.status.take().expect("a notice");
     assert!(
-        format!("{notice:?}").contains("not open on this computer"),
+        format!("{notice:?}").contains("not open here"),
         "{notice:?}"
     );
 

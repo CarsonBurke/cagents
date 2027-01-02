@@ -40,7 +40,7 @@ pub(crate) use raised::Raised;
 pub(crate) use raised::closed_beneath_front;
 pub use raised::dismissing_backdrop;
 mod menu_beneath;
-pub use menu_beneath::context_menu_beneath;
+pub use menu_beneath::{MenuSubject, context_menu_beneath, context_menu_of, names_menu};
 mod more_below;
 pub use more_below::{more_below, more_below_until_read};
 mod list_navigation;
@@ -997,6 +997,24 @@ pub fn overflow_fade_y<'a, Message: 'a>(
     fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
 ) -> Element<'a, Message> {
     overflow_fade_y_rounded(content, fill, cosmic::iced::border::Radius::from(0.0))
+}
+
+/// As [`overflow_fade_y`], for content that ends `trailing` short of the
+/// scrollable, farther than its rail: the fade ends with the content, and so
+/// clear of a rounded corner of the surface beside it.
+pub fn overflow_fade_y_short<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
+    trailing: f32,
+) -> Element<'a, Message> {
+    Element::new(OverflowFade {
+        content: content.into(),
+        axis: Axis::Vertical,
+        fill: Box::new(fill),
+        headers: false,
+        rail: trailing.max(crate::design::SCROLLBAR_GUTTER),
+        radius: cosmic::iced::border::Radius::from(0.0),
+    })
 }
 
 /// As [`overflow_fade_y`], shaping the fade's outer corners to `radius` so

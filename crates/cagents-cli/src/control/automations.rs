@@ -3,7 +3,8 @@
 use super::*;
 use cagents::agent_execution::Surface;
 use cagents::automations::{
-    Automation, Definition, HistoryCursor, Request, Response, SessionMode, StartProblem, Visibility,
+    Automation, BotRef, Definition, HistoryCursor, Request, Response, SessionMode, StartProblem,
+    Visibility,
 };
 use cagents::hidden_text;
 use std::borrow::Cow;
@@ -11,6 +12,7 @@ use uuid::Uuid;
 
 pub(in crate::control) mod devices;
 mod facts;
+mod named;
 mod proposals;
 mod share;
 mod triggers;
@@ -23,6 +25,7 @@ pub(super) fn execute_with_context(
     command: AutomationCommand,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    let mut bots = named::Bots::new(context);
     let command = match command {
         AutomationCommand::Proposals { id: None } => return proposals::list(context),
         AutomationCommand::Proposals { id: Some(id) } => return proposals::show(id, context),
@@ -32,9 +35,12 @@ pub(super) fn execute_with_context(
         AutomationCommand::Decline { id, revision } => {
             return proposals::resolve(id, revision, false, context);
         }
-        AutomationCommand::Duplicate { id } => return share::duplicate(id, context),
+        AutomationCommand::Duplicate { id } => {
+            return share::duplicate(bots.id(id)?, context);
+        }
         AutomationCommand::Export { ids, output } => {
-            return share::export(ids, output.as_deref(), context);
+            let ids = ids.into_iter().map(|bot| bots.id(bot));
+            return share::export(ids.collect::<Result<_, _>>()?, output.as_deref(), context);
         }
         AutomationCommand::Import {
             file,
@@ -48,7 +54,7 @@ pub(super) fn execute_with_context(
             source,
             request_id,
         } => {
-            return execute_trigger(id, input, stdin, source, request_id, context);
+            return execute_trigger(bots.id(id)?, input, stdin, source, request_id, context);
         }
         AutomationCommand::Devices {
             id,
@@ -63,25 +69,25 @@ pub(super) fn execute_with_context(
                 (_, _, chosen) if chosen.is_empty() => Choice::Read,
                 (_, _, chosen) => Choice::These(chosen),
             };
-            return devices::execute(id, choice, context);
+            return devices::execute(bots.id(id)?, choice, context);
         }
-        AutomationCommand::Triggers { id } => return triggers::list(id, context),
+        AutomationCommand::Triggers { id } => return triggers::list(bots.id(id)?, context),
         AutomationCommand::AddTrigger {
             id,
             revision,
             definition,
-        } => return triggers::add(id, revision, &definition, context),
+        } => return triggers::add(bots.id(id)?, revision, &definition, context),
         AutomationCommand::EditTrigger {
             id,
             trigger,
             revision,
             definition,
-        } => return triggers::edit(id, trigger, revision, &definition, context),
+        } => return triggers::edit(bots.id(id)?, trigger, revision, &definition, context),
         AutomationCommand::RemoveTrigger {
             id,
             trigger,
             revision,
-        } => return triggers::remove(id, trigger, revision, context),
+        } => return triggers::remove(bots.id(id)?, trigger, revision, context),
         command => command,
     };
     let authority = &context.authority;
@@ -98,8 +104,13 @@ pub(super) fn execute_with_context(
         } => Some(*wait_seconds),
         _ => None,
     };
-    let (again, page) = again(&command, &super::format::program());
-    // Saved as it is, an automation is read first for the definition to send.
+    let limit = match &command {
+        AutomationCommand::List { limit, .. }
+        | AutomationCommand::History { limit, .. }
+        | AutomationCommand::Audit { limit, .. } => *limit,
+        _ => None,
+    };
+    // Saved as it is, a bot is read first for the definition to send.
     let unchanged = match &command {
         AutomationCommand::Edit {
             revision,
@@ -108,11 +119,25 @@ pub(super) fn execute_with_context(
         } => Some(*revision),
         _ => None,
     };
-    let starts = match &command {
-        AutomationCommand::Enable { id, .. } | AutomationCommand::RunNow { id, .. } => Some(*id),
+    let (name, request) = request(command, &mut |bot| bots.id(bot))?;
+    let (again, page) = again(&request, limit, &super::format::program());
+    let starts = match &request {
+        Request::SetEnabled {
+            id, enabled: true, ..
+        }
+        | Request::RunNow { id, .. } => Some(*id),
         _ => None,
     };
-    let (name, request) = request(command)?;
+    // Where the first page of this computer's ends, a person is told of the
+    // computers that may have more. An agent can't read those.
+    let elsewhere = match &request {
+        Request::List { after: None, .. }
+            if !cagents::device::is_remote() && !context.hosted_agent() =>
+        {
+            elsewhere(&cagents::device::list().unwrap_or_default())
+        }
+        _ => None,
+    };
     let proposed = match &request {
         Request::Propose { request, .. } => Some(*request),
         _ => None,
@@ -129,7 +154,11 @@ pub(super) fn execute_with_context(
     if unchanged.is_some() || !request.allowed_from_hosted_conversation() {
         person_only(
             context,
-            "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
+            if matches!(request, Request::PromptDecisions { .. }) {
+                "Only the person can read what a bot decided"
+            } else {
+                "An agent can't change bots. `cagents bot propose` asks the person to approve one"
+            },
         )?;
     }
     let mut client = context.connect()?;
@@ -152,7 +181,7 @@ pub(super) fn execute_with_context(
         let Response::Automation(saved) = reply else {
             return Err(AppError::new(
                 "protocol",
-                "The background service did not return the saved automation",
+                "The background service did not return the saved bot",
             ));
         };
         reply = client
@@ -199,7 +228,7 @@ pub(super) fn execute_with_context(
             }
         }
     }
-    Ok(response_output(
+    let mut output = response_output(
         name,
         reply,
         wait.is_some(),
@@ -208,6 +237,25 @@ pub(super) fn execute_with_context(
         &again,
         page,
         now_ms(),
+    );
+    if let Some(elsewhere) = elsewhere {
+        output.human.push('\n');
+        output.human.push_str(&elsewhere);
+    }
+    Ok(output)
+}
+
+/// That the `saved` computers have bots of their own, and how to list one's.
+fn elsewhere(saved: &[cagents::device::Device]) -> Option<String> {
+    let first = saved.first()?;
+    let names: Vec<_> = saved
+        .iter()
+        .map(|device| super::format::visible(&device.name))
+        .collect();
+    Some(format!(
+        "(bots on other computers aren't listed: {}; `{} bot list` lists one's)",
+        names.join(", "),
+        super::format::device_program(&first.name)
     ))
 }
 
@@ -239,7 +287,7 @@ fn response_output(
                     target: automation,
                     revision: execution_revision,
                 } => format!(
-                    "{}\tApproved automation {automation}, execution revision {execution_revision}",
+                    "{}\tApproved as bot {automation}, execution revision {execution_revision}",
                     proposal.id
                 ),
                 cagents::automations::ProposalState::Declined => {
@@ -250,10 +298,13 @@ fn response_output(
         }
         Response::Proposals(proposals) => (
             json!({"proposals":proposals}),
-            "Automation approval requests".into(),
+            "Requests to add bots".into(),
         ),
         Response::Listed(entries) => {
-            let human = list_human(&entries, again, page, now_ms);
+            let mut human = list_human(&entries, again, page, now_ms);
+            if entries.is_empty() && hosted {
+                human.push_str(" in this project");
+            }
             (json!({"automations": entries}), human)
         }
         Response::Automation(automation) => {
@@ -283,7 +334,7 @@ fn response_output(
         }
         Response::Removed => (
             json!({"removed": true}),
-            "Automation removed. Past runs remain in history.".into(),
+            "Bot removed. Past runs remain in history.".into(),
         ),
         Response::CancellationRequested => (
             json!({"cancellation_requested": true}),
@@ -358,10 +409,7 @@ fn execute_trigger(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     use std::io::Read;
-    person_only(
-        context,
-        "An inherited agent capability cannot trigger bots externally",
-    )?;
+    person_only(context, "An agent can't trigger bots")?;
     let input = if stdin {
         let mut bytes = Vec::new();
         std::io::stdin()
@@ -551,7 +599,7 @@ fn enabling(automation: &Automation) -> (String, &'static str) {
         });
     (
         format!(
-            "{} automation enable {} --revision {}{command} --confirm",
+            "{} bot enable {} --revision {}{command} --confirm",
             super::format::program(),
             automation.id,
             automation.revision
@@ -583,7 +631,7 @@ fn recorded(text: &str) -> String {
 fn confirm_folder_hint(automation: &Automation) -> String {
     super::format::hint(&[(
         format!(
-            "{} automation edit {} --revision {}",
+            "{} bot edit {} --revision {}",
             super::format::program(),
             automation.id,
             automation.revision
@@ -606,7 +654,7 @@ fn confirm_folder_hint(automation: &Automation) -> String {
 /// Which automation answers each live session's prompts.
 fn answering_human(status: &cagents::automations::prompts::Status) -> String {
     if status.sessions.is_empty() {
-        return "No automation answers permission prompts in a live chat or terminal".into();
+        return "No bot answers permission prompts in a live chat or terminal".into();
     }
     let mut lines = vec!["SESSION\tANSWERED BY\tSTATE".to_owned()];
     lines.extend(status.sessions.iter().map(|coverage| {
@@ -648,25 +696,25 @@ fn decisions_human(decisions: &[cagents::automations::prompts::Decision]) -> Str
         .join("\n")
 }
 
-/// The command that lists a page like the one `command` asks for, with the
+/// The command that lists a page like the one `request` asks for, with the
 /// `--limit` it was given, for a hint to add its cursor to, such as
-/// "cagents automation history 0f3c… --limit 50"; and that page's size.
+/// "cagents bot history 0f3c… --limit 50"; and that page's size.
 /// Empty for a command that lists nothing.
-fn again(command: &AutomationCommand, program: &str) -> (String, usize) {
-    let (listing, limit) = match command {
-        AutomationCommand::List { limit, .. } => ("list".to_owned(), *limit),
-        AutomationCommand::History { id, limit, .. } => (
+fn again(request: &Request, limit: Option<usize>, program: &str) -> (String, usize) {
+    let (listing, page) = match request {
+        Request::List { limit, .. } => ("list".to_owned(), *limit),
+        Request::History { id, limit, .. } => (
             id.map_or_else(|| "history".to_owned(), |id| format!("history {id}")),
             *limit,
         ),
-        AutomationCommand::Audit { id, limit, .. } => (format!("audit {id}"), *limit),
+        Request::Audit { id, limit, .. } => (format!("audit {id}"), *limit),
         _ => return (String::new(), 0),
     };
-    let mut again = format!("{program} automation {listing}");
+    let mut again = format!("{program} bot {listing}");
     if let Some(limit) = limit {
         again.push_str(&format!(" --limit {limit}"));
     }
-    (again, super::budget::page_size(limit))
+    (again, page)
 }
 
 fn now_ms() -> u64 {
@@ -780,7 +828,7 @@ fn list_human(
     now_ms: u64,
 ) -> String {
     let mut human = super::format::table(
-        ["AUTOMATION", "NAME", "PROVIDER", "STATUS", "DIRECTORY"],
+        ["BOT", "NAME", "PROVIDER", "STATUS", "DIRECTORY"],
         entries
             .iter()
             .map(|entry| {
@@ -793,7 +841,7 @@ fn list_human(
                 ]
             })
             .collect(),
-        "No automations",
+        "No bots",
     );
     // The daemon says nothing of what follows a page, so a full one may
     // have more after it.
@@ -812,7 +860,7 @@ fn list_human(
 fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_ms: u64) -> String {
     // Details are what a reader looks for, so none is cut to fit a line.
     let mut human = super::format::table(
-        ["FIRING", "AUTOMATION", "NAME", "STATE", "CREATED", "DETAIL"],
+        ["FIRING", "BOT", "NAME", "STATE", "CREATED", "DETAIL"],
         history
             .firings
             .iter()
@@ -821,7 +869,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                 let mut detail = run
                     .skip
                     .as_ref()
-                    .filter(|_| !run.awaited_answer())
+                    .filter(|_| run.skipped_as().is_none())
                     .map_or("", |skip| skip.why().trim_end_matches('.'))
                     .to_owned();
                 if let Some(note) = run.note() {
@@ -858,7 +906,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                 ]
             })
             .collect(),
-        "No automation history",
+        "No runs yet",
     );
     if let Some(next) = &history.next {
         human.push('\n');
@@ -1023,8 +1071,11 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     }
     lines.extend(firing.describe_account(ToString::to_string));
     lines.extend(firing.unlisted().map(recorded));
-    // One skipped for a run that asked something says so in its diagnostic.
-    let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+    // Its diagnostic can say better what it was skipped for.
+    let skip = firing
+        .skip
+        .as_ref()
+        .filter(|_| firing.skipped_as().is_none());
     lines.extend(skip.map(|skip| skip.why().to_owned()));
     lines.extend(firing.note().map(recorded));
     if firing.release_pending && !firing.awaits_subagents() {
@@ -1033,9 +1084,9 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
             && !firing.trigger.outlives_interruption();
         lines.push(
             if cut_off {
-                "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then turn the automation on again."
+                "The bot is paused because this run was cut off. Check what its chat got done, end that chat, then turn the bot on again."
             } else {
-                "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open."
+                "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open."
             }
             .into(),
         );
@@ -1060,7 +1111,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
         .map_or(detail.definition.agent.provider, |agent| {
             agent.spec.provider
         });
-    let readable_chat = provider != cagents::agent::Provider::Omp
+    let readable_chat = provider.conversation_can_be_read()
         && detail
             .agent
             .as_ref()
@@ -1109,8 +1160,8 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     }
     if firing.folder_doubt().is_some() {
         steps.push((
-            format!("{program} automation show {}", firing.automation),
-            "shows its folder, and the revision that `automation edit` confirms it at",
+            format!("{program} bot show {}", firing.automation),
+            "shows its folder, and the revision that `bot edit` confirms it at",
         ));
     }
     if !steps.is_empty() {
@@ -1119,7 +1170,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     lines.join("\n")
 }
 
-/// A firing returned by `automation run-now`: its state, what holds or stopped
+/// A firing returned by `bot run-now`: its state, what holds or stopped
 /// it, and how to inspect it when it has ended or waits for input.
 fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     use cagents::automations::FiringState;
@@ -1130,8 +1181,11 @@ fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     if firing.waits_for().is_some() {
         lines.extend(firing.note().map(recorded));
     } else if !firing.state.is_active() {
-        // One skipped for a run that asked something says so in its diagnostic.
-        let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+        // Its diagnostic can say better what it was skipped for.
+        let skip = firing
+            .skip
+            .as_ref()
+            .filter(|_| firing.skipped_as().is_none());
         lines.extend(skip.map(|skip| skip.why().to_owned()));
         lines.extend(firing.note().map(recorded));
     }
@@ -1139,17 +1193,17 @@ fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     let mut steps = Vec::new();
     if !firing.state.is_active() {
         steps.push((
-            format!("{} automation run {}", super::format::program(), firing.id),
+            format!("{} bot run {}", super::format::program(), firing.id),
             "shows the run",
         ));
         if firing.folder_doubt().is_some() {
             steps.push((
                 format!(
-                    "{} automation show {}",
+                    "{} bot show {}",
                     super::format::program(),
                     firing.automation
                 ),
-                "shows its folder, and the revision that `automation edit` confirms it at",
+                "shows its folder, and the revision that `bot edit` confirms it at",
             ));
         }
     } else if let (FiringState::Waiting, Some(agent)) = (firing.state, firing.agent) {
@@ -1235,7 +1289,11 @@ fn firing_outcome(state: cagents::automations::FiringState) -> Option<WaitOutcom
     }
 }
 
-fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppError> {
+/// What `command` asks of the daemon, with `bot` to look up each bot it names.
+fn request(
+    command: AutomationCommand,
+    bot: &mut impl FnMut(BotRef) -> Result<Uuid, AppError>,
+) -> Result<(&'static str, Request), AppError> {
     Ok(match command {
         AutomationCommand::Propose {
             request_id,
@@ -1283,7 +1341,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 limit: super::budget::page_size(limit),
             },
         ),
-        AutomationCommand::Show { id } => ("automation.show", Request::Show { id }),
+        AutomationCommand::Show { id } => ("automation.show", Request::Show { id: bot(id)? }),
         AutomationCommand::Edit {
             id,
             revision,
@@ -1292,13 +1350,13 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             "automation.edit",
             match definition {
                 Some(definition) => Request::Edit {
-                    id,
+                    id: bot(id)?,
                     revision,
                     // Filled in, a field left out would change what is saved.
                     definition: read_definition(&definition, |_| {})?,
                 },
                 // The definition to save again; see `execute_with_context`.
-                None => Request::Show { id },
+                None => Request::Show { id: bot(id)? },
             },
         ),
         AutomationCommand::Enable {
@@ -1309,7 +1367,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         } => (
             "automation.enable",
             Request::SetEnabled {
-                id,
+                id: bot(id)?,
                 revision,
                 enabled: true,
                 confirmed: confirm,
@@ -1319,16 +1377,20 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         AutomationCommand::Disable { id, revision } => (
             "automation.disable",
             Request::SetEnabled {
-                id,
+                id: bot(id)?,
                 revision,
                 enabled: false,
                 confirmed: false,
                 shown_command: None,
             },
         ),
-        AutomationCommand::Remove { id, revision } => {
-            ("automation.remove", Request::Remove { id, revision })
-        }
+        AutomationCommand::Remove { id, revision } => (
+            "automation.remove",
+            Request::Remove {
+                id: bot(id)?,
+                revision,
+            },
+        ),
         AutomationCommand::RunNow {
             id,
             execution_revision,
@@ -1338,7 +1400,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         } => (
             "automation.run_now",
             Request::RunNow {
-                id,
+                id: bot(id)?,
                 execution_revision,
                 request: request_id,
                 confirmed: confirm,
@@ -1346,13 +1408,17 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 external: None,
             },
         ),
-        AutomationCommand::Cancel { id, firing } => {
-            ("automation.cancel", Request::Cancel { id, firing })
-        }
+        AutomationCommand::Cancel { id, firing } => (
+            "automation.cancel",
+            Request::Cancel {
+                id: bot(id)?,
+                firing,
+            },
+        ),
         AutomationCommand::Audit { id, before, limit } => (
             "automation.audit",
             Request::Audit {
-                id,
+                id: bot(id)?,
                 before,
                 limit: super::budget::page_size(limit),
             },
@@ -1365,7 +1431,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         } => (
             "automation.history",
             Request::History {
-                id,
+                id: id.map(&mut *bot).transpose()?,
                 before: before_ms
                     .zip(before_id)
                     .map(|(created_ms, id)| HistoryCursor { created_ms, id }),
@@ -1381,13 +1447,13 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             },
         ),
         AutomationCommand::Decisions {
-            automation,
+            bot: only,
             session,
             limit,
         } => (
             "automation.decisions",
             Request::PromptDecisions {
-                automation,
+                automation: only.map(&mut *bot).transpose()?,
                 session,
                 limit: limit as usize,
             },
@@ -1466,9 +1532,9 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
         definition: Definition,
     }
     let invalid =
-        |error: serde_json::Error| invalid_definition("automation_definition", "automation", error);
+        |error: serde_json::Error| invalid_definition("automation_definition", "bot", error);
     let read = || -> Result<Definition, AppError> {
-        let bytes = definition_bytes(path, "automation_definition", "automation")?;
+        let bytes = definition_bytes(path, "automation_definition", "bot")?;
         let DefinitionInput {
             visibility,
             mut definition,
@@ -1552,13 +1618,8 @@ mod tests {
         assert_eq!(recorded("two\nlines\u{1b}[2K"), "two\nlines\\u{1b}[2K");
     }
 
-    #[test]
-    fn readable_automation_lists_have_headers_empty_states_and_plain_values() {
-        assert_eq!(
-            list_human(&[], "cagents automation list", 20, 120_000),
-            "No automations"
-        );
-        let entry = cagents::automations::Summary {
+    pub(super) fn summary() -> cagents::automations::Summary {
+        cagents::automations::Summary {
             id: Uuid::from_u128(1),
             revision: 2,
             name: "Morning check".into(),
@@ -1587,10 +1648,16 @@ mod tests {
             runs_by_hand: None,
             channel: None,
             reuse_agent: None,
-        };
+        }
+    }
+
+    #[test]
+    fn readable_automation_lists_have_headers_empty_states_and_plain_values() {
+        assert_eq!(list_human(&[], "cagents bot list", 20, 120_000), "No bots");
+        let entry = summary();
         let human = list_human(
             std::slice::from_ref(&entry),
-            "cagents automation list",
+            "cagents bot list",
             20,
             120_000,
         );
@@ -1602,7 +1669,7 @@ mod tests {
                 .unwrap()
                 .split_whitespace()
                 .collect::<Vec<_>>(),
-            ["AUTOMATION", "NAME", "PROVIDER", "STATUS", "DIRECTORY"]
+            ["BOT", "NAME", "PROVIDER", "STATUS", "DIRECTORY"]
         );
         assert!(human.contains("Morning check"));
         assert!(human.contains("Blocked: Missing account repair required"));
@@ -1611,7 +1678,7 @@ mod tests {
             name: "Morning\u{200b} check".into(),
             ..entry.clone()
         };
-        let human = list_human(&[hiding], "cagents automation list", 20, 120_000);
+        let human = list_human(&[hiding], "cagents bot list", 20, 120_000);
         assert!(human.contains(r"Morning\u{200b} check"), "{human}");
         let status = |change: fn(&mut cagents::automations::Summary)| {
             let mut entry = entry.clone();
@@ -1641,13 +1708,13 @@ mod tests {
         // A full page may have more after it, and says how to list them.
         let full = list_human(
             std::slice::from_ref(&entry),
-            "cagents automation list --limit 1",
+            "cagents bot list --limit 1",
             1,
             120_000,
         );
         assert!(
             full.ends_with(&format!(
-                "\nhint: `cagents automation list --limit 1 --after {}` lists those after these",
+                "\nhint: `cagents bot list --limit 1 --after {}` lists those after these",
                 entry.id
             )),
             "{full}"
@@ -1721,7 +1788,7 @@ mod tests {
         }
     }
 
-    /// `cagents automation run` at the agent limit says the run waits for a
+    /// `cagents bot run` at the agent limit says the run waits for a
     /// slot and what holds it, rather than only "Queued".
     #[test]
     fn a_run_waiting_for_an_agent_slot_says_so_and_what_holds_it() {
@@ -1912,10 +1979,10 @@ mod tests {
                     firings: vec![],
                     next: None
                 },
-                "cagents automation history",
+                "cagents bot history",
                 120_000
             ),
-            "No automation history"
+            "No runs yet"
         );
         let firing = Firing {
             id: Uuid::from_u128(1),
@@ -1951,7 +2018,7 @@ mod tests {
                 id: Uuid::from_u128(1),
             }),
         };
-        let human = history_human(&page, "cagents automation history", 120_000);
+        let human = history_human(&page, "cagents bot history", 120_000);
         assert!(human.starts_with("FIRING"));
         assert!(human.contains("Morning check"));
         assert!(human.contains("Skipped"));
@@ -1961,7 +2028,7 @@ mod tests {
         );
         assert!(
             human.ends_with(
-                "\nhint: `cagents automation history --before-ms 60000 \
+                "\nhint: `cagents bot history --before-ms 60000 \
                  --before-id 00000000-0000-0000-0000-000000000001` lists earlier runs"
             ),
             "{human}"
@@ -1992,7 +2059,7 @@ mod tests {
                     firings: vec![old],
                     next: page.next.clone(),
                 },
-                "cagents automation history",
+                "cagents bot history",
                 120_000,
             ),
             human,
@@ -2008,7 +2075,7 @@ mod tests {
                 firings,
                 next: None,
             };
-            history_human(&page, "cagents automation history", 120_000)
+            history_human(&page, "cagents bot history", 120_000)
         };
         let human = history(&at_work);
         assert!(
@@ -2055,7 +2122,7 @@ mod tests {
                 firings: vec![grouped],
                 next: page.next.clone(),
             };
-            let grouped_human = history_human(&grouped_page, "cagents automation history", now);
+            let grouped_human = history_human(&grouped_page, "cagents bot history", now);
             assert!(grouped_human.contains(expected), "{grouped_human}");
             assert!(
                 grouped_human
@@ -2169,6 +2236,14 @@ mod tests {
         }
     }
 
+    /// The request of a command that names any bot by its whole ID.
+    fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppError> {
+        super::request(command, &mut |bot| match bot {
+            BotRef::Id(id) => Ok(id),
+            BotRef::Named(name) => panic!("{name} needs a lookup"),
+        })
+    }
+
     fn parse(arguments: &[&str]) -> Result<AutomationCommand, clap::Error> {
         match Cli::try_parse_from(arguments)?.command {
             TopCommand::Automation { command } => Ok(command),
@@ -2238,7 +2313,7 @@ mod tests {
             next: Some(42),
             earlier_events_unavailable: true,
         };
-        let human = audit_human(&page, "cagents automation audit ID", 100);
+        let human = audit_human(&page, "cagents bot audit ID", 100);
         assert_eq!(
             human
                 .lines()
@@ -2255,7 +2330,7 @@ mod tests {
         );
         assert!(
             human.contains("actor and cause are unknown")
-                && human.contains("`cagents automation audit ID --before 42` lists earlier events")
+                && human.contains("`cagents bot audit ID --before 42` lists earlier events")
         );
         assert_eq!(
             audit_human(
@@ -2264,7 +2339,7 @@ mod tests {
                     next: None,
                     earlier_events_unavailable: false
                 },
-                "cagents automation audit ID",
+                "cagents bot audit ID",
                 100
             ),
             "No recorded lifecycle events"
@@ -2506,6 +2581,20 @@ mod tests {
     }
 
     #[test]
+    fn a_list_says_which_computers_it_leaves_out() {
+        let saved = |name: &str| cagents::device::Device {
+            name: name.into(),
+            host: name.into(),
+            executable: "cagents".into(),
+        };
+        assert_eq!(elsewhere(&[]), None);
+        assert_eq!(
+            elsewhere(&[saved("lab"), saved("studio")]).unwrap(),
+            "(bots on other computers aren't listed: lab, studio; `cagents --device lab bot list` lists one's)"
+        );
+    }
+
+    #[test]
     fn an_edit_must_name_every_field() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), definition_in_help(&["automation", "create"])).unwrap();
@@ -2515,7 +2604,7 @@ mod tests {
         assert!(
             error
                 .message
-                .ends_with("automation create --help` shows a definition"),
+                .ends_with("bot create --help` shows a definition"),
             "{}",
             error.message
         );
@@ -2622,7 +2711,7 @@ mod tests {
             trigger_notes: Vec::new(),
             requested_by: None,
         };
-        let confirm = "\nhint: `cagents automation edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
+        let confirm = "\nhint: `cagents bot edit 00000000-0000-0000-0000-000000000001 --revision 5` confirms the folder now at /repo";
         let plain = automation_human(&automation, false, false, 120_000);
         assert!(
             plain.contains("revision 5\texecution revision 4"),
@@ -2664,7 +2753,7 @@ mod tests {
         assert_eq!(
             automation_human(&automation, true, false, 120_000),
             format!(
-                "{plain}\nhint: `cagents automation enable 00000000-0000-0000-0000-000000000001 --revision 5 --confirm` turns it on"
+                "{plain}\nhint: `cagents bot enable 00000000-0000-0000-0000-000000000001 --revision 5 --confirm` turns it on"
             )
         );
         automation.definition.command = Some(cagents::automations::CommandChoice {
@@ -2741,7 +2830,7 @@ mod tests {
             failed.human,
             "00000000-0000-0000-0000-000000000001\tFailed\n\
              Cannot start claude: No such file or directory\n\
-             hint: `cagents automation run 00000000-0000-0000-0000-000000000001` shows the run"
+             hint: `cagents bot run 00000000-0000-0000-0000-000000000001` shows the run"
         );
 
         let folder_doubt = run_now(Firing {
@@ -2756,7 +2845,7 @@ mod tests {
         );
         assert!(
             folder_doubt.human.contains(
-                "`cagents automation show 00000000-0000-0000-0000-000000000002` shows its folder"
+                "`cagents bot show 00000000-0000-0000-0000-000000000002` shows its folder"
             ),
             "{}",
             folder_doubt.human
@@ -2773,7 +2862,7 @@ mod tests {
             interrupted.human,
             "00000000-0000-0000-0000-000000000001\tOutcome unknown\n\
              Cannot prove precheck ownership\n\
-             hint: `cagents automation run 00000000-0000-0000-0000-000000000001` shows the run"
+             hint: `cagents bot run 00000000-0000-0000-0000-000000000001` shows the run"
         );
 
         let cancelled = run_now(Firing {
@@ -2802,7 +2891,7 @@ mod tests {
             "00000000-0000-0000-0000-000000000001\tSkipped\n\
              Its first command said not to run.\n\
              Precheck exited with status 1\n\
-             hint: `cagents automation run 00000000-0000-0000-0000-000000000001` shows the run"
+             hint: `cagents bot run 00000000-0000-0000-0000-000000000001` shows the run"
         );
 
         let waited_skip = run_now(Firing {
@@ -3226,7 +3315,7 @@ mod tests {
         );
         assert!(!cut_off.contains("Took "), "{cut_off}");
         assert!(
-            cut_off.contains("Its automation is paused because this run was cut off."),
+            cut_off.contains("The bot is paused because this run was cut off."),
             "{cut_off}"
         );
         assert!(
@@ -3248,7 +3337,7 @@ mod tests {
             "{detached}"
         );
         assert!(
-            !detached.contains("Its automation is paused because this run was cut off."),
+            !detached.contains("The bot is paused because this run was cut off."),
             "{detached}"
         );
 
@@ -3305,22 +3394,22 @@ mod tests {
         );
         assert!(!unstarted.contains("transcript"), "{unstarted}");
 
-        let mut omp_detail = test_detail(
+        let mut unreadable = test_detail(
             Firing {
                 state: FiringState::Failed,
                 ..base
             },
             None,
         );
-        omp_detail.definition.agent.provider = cagents::agent::Provider::Omp;
-        let omp = detail_human(&omp_detail, 600_000);
+        unreadable.definition.agent.provider = cagents::agent::Provider::Vibe;
+        let unreadable = detail_human(&unreadable, 600_000);
         assert!(
-            omp.ends_with(&format!(
+            unreadable.ends_with(&format!(
                 "\nhint: `cagents agent status {agent_id}` shows its latest status"
             )),
-            "{omp}"
+            "{unreadable}"
         );
-        assert!(!omp.contains("transcript"), "{omp}");
+        assert!(!unreadable.contains("transcript"), "{unreadable}");
     }
 
     /// `automation show` is read before `enable --confirm`.
@@ -3513,12 +3602,12 @@ mod tests {
         assert!(matches!(
             trigger,
             AutomationCommand::Trigger {
-                id: parsed_id,
+                id: ref parsed_id,
                 input: Some(ref msg),
                 stdin: false,
                 source: Some(ref src),
                 ..
-            } if parsed_id == Uuid::from_u128(7)
+            } if *parsed_id == cagents::automations::BotRef::Id(Uuid::from_u128(7))
                 && msg == "New WhatsApp message"
                 && src == "wacli-ai"
         ));

@@ -159,6 +159,65 @@ pub(super) fn settings_for_successor(
     Ok(None)
 }
 
+/// The settings the last process of a conversation ended with, where it says.
+#[derive(Debug)]
+pub(in crate::host) struct LeftSettings {
+    pub(in crate::host) mode: Option<String>,
+    pub(in crate::host) model: Option<String>,
+    /// `Some(None)` where it was set to the model's default.
+    pub(in crate::host) effort: Option<Option<String>>,
+}
+
+/// What `helper` left, which ran the conversation that `launch` opens last, for
+/// whoever only reads it. An error where nobody can tell, or where the next
+/// process may start [with](settings_for_successor) what an earlier one left.
+/// Nothing is retired here.
+pub(in crate::host) fn last_settings_left(
+    host: &SharedHost,
+    launch: &crate::chat::Launch,
+    helper: &Record,
+) -> Result<Option<LeftSettings>, String> {
+    use crate::chat::runtime::RetirementInspection::Verified;
+    if !matches!(launch.provider, Provider::Claude | Provider::Antigravity) {
+        return Ok(None);
+    }
+    let Verified(verified) = Handle::inspect_retained_retirement(helper, host.proof())? else {
+        return Err("The last process left no proof of how it ended".into());
+    };
+    let receipt = verified.receipt();
+    let next = Session {
+        id: crate::model::TerminalId::new(),
+        launch: launch.clone(),
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+    };
+    let resumes = receipt.installed
+        && receipt.confirmed_session == launch.session_id
+        && std::iter::once(&receipt.source)
+            .chain(&receipt.previous_sources)
+            .any(|source| crate::chat::is_retained_resume_successor(source, &next));
+    if !resumes {
+        return Err("The last process didn't get to go on with the conversation".into());
+    }
+    let named = |name: Option<&str>| name.map(str::to_owned);
+    Ok(match launch.provider {
+        Provider::Claude => verified.claude_settings().map(|settings| LeftSettings {
+            mode: named(settings.permission_mode()),
+            model: named(settings.model()),
+            effort: settings.effort().map(named),
+        }),
+        _ => verified
+            .antigravity_settings()
+            .map(|settings| LeftSettings {
+                mode: named(Some(settings.policy.mode())),
+                model: settings.model.clone(),
+                effort: settings.reasoning.clone().map(Some),
+            }),
+    })
+}
+
 /// Whether `session` goes on for one that ended before its provider named a
 /// conversation.
 pub(super) fn follows_unnamed(host: &SharedHost, session: &Session) -> Result<bool, SetupError> {

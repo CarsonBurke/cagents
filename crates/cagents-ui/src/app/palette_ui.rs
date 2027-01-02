@@ -1,3 +1,4 @@
+use super::pane_actions::PaneAction;
 use super::*;
 use crate::interaction::{Ends, ListStep};
 use cagents_ui_settings::{KeyListener, Listening, PressedKey, Recording};
@@ -325,6 +326,7 @@ enum EntryIdentity {
     NewWorktree(ProjectId),
     RenameChannel(crate::model::ChannelId),
     DeleteChannel(crate::model::ChannelId),
+    NewBot,
     NewBrowser,
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
@@ -373,6 +375,7 @@ impl EntryIdentity {
             Message::Sidebar(SidebarAction::DeleteChannel { channel_id }) => {
                 Self::DeleteChannel(*channel_id)
             }
+            Message::Sidebar(SidebarAction::NewBot { .. }) => Self::NewBot,
             Message::NewBrowser => Self::NewBrowser,
             #[cfg(target_os = "linux")]
             Message::BrowserImport(browser_import_ui::Action::Open) => Self::ImportBrowserLogins,
@@ -435,7 +438,8 @@ impl EntryIdentity {
                 Self::DeleteChannel(expected),
                 Message::Sidebar(SidebarAction::DeleteChannel { channel_id }),
             ) => expected == channel_id,
-            (Self::NewBrowser, Message::NewBrowser) => true,
+            (Self::NewBot, Message::Sidebar(SidebarAction::NewBot { .. }))
+            | (Self::NewBrowser, Message::NewBrowser) => true,
             #[cfg(target_os = "linux")]
             (
                 Self::ImportBrowserLogins,
@@ -653,6 +657,7 @@ enum RecentKey {
     MarkAllRead,
     NewWorktree,
     RenameChannel,
+    NewBot,
     NewBrowser,
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
@@ -685,6 +690,7 @@ impl RecentKey {
             Self::MarkAllRead => "command:mark_all_read".into(),
             Self::NewWorktree => "command:new_worktree".into(),
             Self::RenameChannel => "command:rename_channel".into(),
+            Self::NewBot => "command:new_bot".into(),
             Self::NewBrowser => "command:new_browser".into(),
             #[cfg(target_os = "linux")]
             Self::ImportBrowserLogins => "command:import_browser_logins".into(),
@@ -717,6 +723,7 @@ impl RecentKey {
             Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
             Message::Sidebar(SidebarAction::NewWorktree { .. }) => Some(Self::NewWorktree),
             Message::Sidebar(SidebarAction::RenameChannel(_)) => Some(Self::RenameChannel),
+            Message::Sidebar(SidebarAction::NewBot { .. }) => Some(Self::NewBot),
             Message::NewBrowser => Some(Self::NewBrowser),
             #[cfg(target_os = "linux")]
             Message::BrowserImport(browser_import_ui::Action::Open) => {
@@ -752,6 +759,7 @@ impl RecentKey {
                 "mark_all_read" => Some(Self::MarkAllRead),
                 "new_worktree" => Some(Self::NewWorktree),
                 "rename_channel" => Some(Self::RenameChannel),
+                "new_bot" => Some(Self::NewBot),
                 "new_browser" => Some(Self::NewBrowser),
                 #[cfg(target_os = "linux")]
                 "import_browser_logins" => Some(Self::ImportBrowserLogins),
@@ -2417,7 +2425,7 @@ impl Cagents {
     fn palette_pane_rows(
         &self,
         live_status: bool,
-    ) -> Vec<(CardId, String, Cow<'static, str>, Detail)> {
+    ) -> Vec<(CardId, String, Option<String>, Detail)> {
         // All lookups live for this immutable entry build. Preserve each
         // resolver's first match without scanning memberships for every pane.
         let mut cards = HashMap::new();
@@ -2517,36 +2525,29 @@ impl Cagents {
                     .to_owned();
                 let place = pane_channels
                     .get(&card.id)
-                    .map(|((channel_title, project_name), _)| {
+                    .and_then(|((channel_title, project_name), _)| {
                         let show_channel = !channel_title.is_empty() && *channel_title != title;
                         match (show_channel, *project_name) {
-                            (true, Some(project)) => {
-                                Cow::Owned(format!("{channel_title} · {project}"))
+                            (true, Some(project)) => Some(format!("{channel_title} · {project}")),
+                            (false, Some(project)) => Some(project.to_owned()),
+                            (_, None) => {
+                                (!channel_title.is_empty()).then(|| (*channel_title).to_owned())
                             }
-                            (true, None) => Cow::Owned((*channel_title).to_owned()),
-                            (false, Some(project)) => Cow::Owned(project.to_owned()),
-                            (false, None) if !channel_title.is_empty() => {
-                                Cow::Owned((*channel_title).to_owned())
-                            }
-                            (false, None) => Cow::Borrowed("Global"),
                         }
                     })
                     .or_else(|| {
                         checkout.map(|path| {
                             path_labels.get(path).copied().flatten().map_or_else(
                                 || {
-                                    Cow::Owned(
-                                        path.file_name()
-                                            .unwrap_or(path.as_os_str())
-                                            .to_string_lossy()
-                                            .into_owned(),
-                                    )
+                                    path.file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy()
+                                        .into_owned()
                                 },
-                                |label| Cow::Owned(label.to_owned()),
+                                str::to_owned,
                             )
                         })
                     });
-                let place = place.unwrap_or(Cow::Borrowed("Global"));
                 let detail = if live_status {
                     Detail::PaneStatus(card.id)
                 } else {
@@ -2562,7 +2563,10 @@ impl Cagents {
             .into_iter()
             .map(|(id, title, place, detail)| {
                 (
-                    format!("Focus pane: {title} · {place}"),
+                    match place {
+                        Some(place) => format!("Focus pane: {title} · {place}"),
+                        None => format!("Focus pane: {title}"),
+                    },
                     detail,
                     Message::Palette(Action::FocusPane(id)),
                 )
@@ -2653,6 +2657,14 @@ impl Cagents {
                     {
                         "Remove from workspace"
                     }
+                    Command::ClonePane
+                        if self
+                            .workspace
+                            .focused()
+                            .is_some_and(|card| self.copies_as_new_chat(card)) =>
+                    {
+                        pane_actions::NEW_CHAT_LIKE_THIS
+                    }
                     Command::ToggleTabFocus if self.tab_moves_focus => "Turn off Tab moves focus",
                     Command::ToggleTabFocus => "Turn on Tab moves focus",
                     command if command.assigned_slot().is_some() && !self.slots_shown() => {
@@ -2742,6 +2754,18 @@ impl Cagents {
                 }),
             ));
         }
+        let project = self
+            .project_in_front()
+            .and_then(|project| self.sidebar_model.project(project));
+        entries.push((
+            "New bot".into(),
+            project
+                .map_or_else(String::new, |project| format!("In {}", project.name))
+                .into(),
+            Message::Sidebar(SidebarAction::NewBot {
+                project: project.map(|project| project.id),
+            }),
+        ));
         if let Some((channel_id, channel_title)) = self.active_palette_channel() {
             entries.push((
                 "Rename channel".into(),
@@ -2937,60 +2961,54 @@ impl Cagents {
     /// What the tab menu of `card`, the pane in front, offers that no
     /// shortcut does, while it would do something.
     fn pane_menu_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
-        let mut entries = Vec::new();
-        if let Some(path) = self.pane_path(card) {
-            entries.push((
-                "Copy path".into(),
-                // The folder or file by name: a row has no room for all of it.
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-                    .into(),
-                Message::ChromeUi(chrome_ui::Action::CopyPath(card)),
-            ));
-        }
-        // In the workspace the other panes belong to other places, and the
-        // tab menu doesn't offer to close them either.
         let others = self
-            .workspace
-            .shown()
-            .filter(|other| *other != card)
-            .count();
-        if others > 0 && !self.is_workspace_slot(card) {
-            entries.push((
-                "Close other panes".into(),
+            .strip_place(card)
+            .map_or(0, |(_, shown)| shown.saturating_sub(1));
+        let listed = [
+            (
+                Some(PaneAction::CopyPath),
+                // The folder or file by name: a row has no room for all of it.
+                self.pane_path(card).map_or_else(String::new, |path| {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+            ),
+            (
+                Some(PaneAction::CloseOthers),
                 if others == 1 {
                     "1 pane".to_owned()
                 } else {
                     format!("{others} panes")
-                }
-                .into(),
-                Message::ChromeUi(chrome_ui::Action::CloseOthers(card)),
-            ));
-        }
-        if self.is_workspace_slot(card) {
-            entries.push((
-                "Choose another pane for this slot".into(),
-                "Replace this slot in the workspace".into(),
-                Message::Slots(slots::Action::Pick(slots::Pick::Replace(card))),
-            ));
-            if let Some(label) = self.slot_home_label(card) {
-                entries.push((
-                    label.into(),
-                    "Leave workspace for this pane".into(),
-                    Message::Slots(slots::Action::OpenInChannel(card)),
-                ));
-            }
-        }
-        if let Some(target) = self.chat_fork_target(card) {
-            entries.push((
-                "Fork chat".into(),
-                "Choose where to branch off".into(),
-                Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
-            ));
-        }
-        entries
+                },
+            ),
+            (
+                Some(PaneAction::ChooseAnother),
+                "For this slot of the workspace".to_owned(),
+            ),
+            (
+                Some(PaneAction::OpenInChannel),
+                "Leave workspace for this pane".to_owned(),
+            ),
+            (
+                self.chat_fork_target(card).map(PaneAction::Fork),
+                "Choose where to branch off".to_owned(),
+            ),
+        ];
+        listed
+            .into_iter()
+            .filter_map(|(action, detail)| {
+                let entry = self.pane_entry(card, action?)?;
+                entry.refusal.is_none().then(|| {
+                    (
+                        entry.label.into_owned(),
+                        detail.into(),
+                        widget::menu::Action::message(&entry.does),
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Whether `command` would do something now. One that would not is left
@@ -2999,14 +3017,8 @@ impl Cagents {
     /// [`workspace_widget::ShortcutScope`].
     fn command_can_run(&self, command: Command) -> bool {
         let focused = self.workspace.focused();
-        // Where the pane in front is among those shown, and how many are.
-        let place = || {
-            let position = self
-                .workspace
-                .shown()
-                .position(|card| Some(card) == focused)?;
-            Some((position, self.workspace.shown().count()))
-        };
+        let place = || self.strip_place(focused?);
+        let does = |action| focused.is_some_and(|card| self.can_do(card, action));
         match command {
             Command::ChatAccount | Command::ChatModel | Command::ChatPermissions => {
                 focused.is_some_and(|card| self.chat_control_opens(card, command))
@@ -3017,11 +3029,10 @@ impl Cagents {
             Command::FocusProjectSearch => {
                 sidebar::search_is_reachable(&self.sidebar_model, self.projects_sidebar_mode())
             }
-            Command::RenamePane | Command::CloseFocusedCard => focused.is_some(),
-            Command::EndChat => focused.is_some_and(|card| self.holds_agent(card)),
-            Command::ClonePane => focused
-                .and_then(|card| self.card_state(card))
-                .is_some_and(|card| card.existence.is_open() && !card.kind.is_utility()),
+            Command::RenamePane => does(PaneAction::Rename),
+            Command::CloseFocusedCard => does(PaneAction::Close),
+            Command::EndChat => does(PaneAction::EndChat),
+            Command::ClonePane => does(PaneAction::Duplicate),
             Command::MovePaneLeft
             | Command::FocusAdjacent(crate::workspace::FocusDirection::Left) => {
                 place().is_some_and(|(position, _)| position > 0)
@@ -3589,6 +3600,7 @@ impl Cagents {
             Message::Sidebar(SidebarAction::NewWorktree { .. }) => Icon::WorktreeAdd,
             Message::Sidebar(SidebarAction::RenameChannel(_)) => Icon::Rename,
             Message::Sidebar(SidebarAction::DeleteChannel { .. }) => Icon::Delete,
+            Message::Sidebar(SidebarAction::NewBot { .. }) => Icon::Alarm,
             Message::NewBrowser => Icon::Browser,
             #[cfg(target_os = "linux")]
             Message::BrowserImport(browser_import_ui::Action::Open) => Icon::Import,

@@ -178,6 +178,50 @@ impl Cagents {
             .any(|wait| wait.chat == chat)
     }
 
+    /// Whether any chat currently waits on the daemon for account usage.
+    pub(in crate::app) fn has_usage_waits(&self) -> bool {
+        !self.update_resume.waits.waiting.is_empty()
+    }
+
+    /// Single-card waiting fact for `card` at `now`, matching
+    /// [`Self::waiting_facts`].
+    pub(in crate::app) fn waiting_fact_for_card(
+        &self,
+        card: CardId,
+        now: u64,
+    ) -> Option<crate::chat::unfinished::Fact> {
+        if self.update_resume.waits.waiting.is_empty() {
+            return None;
+        }
+        let state = self.card_state(card)?;
+        if !state.existence.is_open() {
+            return None;
+        }
+        let CardKind::Chat(session) = &state.kind else {
+            return None;
+        };
+        let wait = self
+            .update_resume
+            .waits
+            .waiting
+            .iter()
+            .find(|wait| wait.chat == session.id)?;
+        if self.card_device(card) != DeviceKey::Primary {
+            return None;
+        }
+        if matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if self.turn_runs(card, runtime)
+        ) {
+            return None;
+        }
+        Some(crate::usage_limit::waiting_fact(
+            wait.until_ms,
+            wait.back,
+            now,
+        ))
+    }
+
     /// Marks the panes of the chats that wait for usage as stopped by their
     /// limit. A chat reopened since says only that its last turn failed.
     pub(in crate::app) fn mark_usage_waits(&mut self) {

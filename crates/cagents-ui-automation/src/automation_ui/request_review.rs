@@ -247,6 +247,7 @@ mod tests {
             provider: Provider::Codex,
             id: "codex/system".parse().unwrap(),
             new_chats: false,
+            left: None,
         }];
         // Read from New York, whose clock differs from the schedule's.
         let calendar = Calendar::new(

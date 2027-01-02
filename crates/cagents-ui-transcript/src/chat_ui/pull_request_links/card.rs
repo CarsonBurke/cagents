@@ -316,6 +316,12 @@ impl Eq for Shared {}
 pub(crate) struct WorkIndex {
     /// The projects' revision the index was built from.
     revision: Option<u64>,
+    /// Per-project worktree revision and indices of worktrees carrying a pull
+    /// request, so channel-only status updates skip scanning thousands of
+    /// worktrees that have no pull request attached.
+    projects: Vec<(ProjectId, u64, Vec<usize>)>,
+    /// Whether `shared` currently holds any pull-request work entries.
+    had_work: bool,
 }
 
 impl WorkIndex {
@@ -330,17 +336,91 @@ impl WorkIndex {
             return;
         }
         self.revision = Some(revision);
-        shared.worked(work(projects));
+        let mut any_pr = false;
+        let same_project_order = self.projects.len() == projects.len()
+            && self
+                .projects
+                .iter()
+                .zip(projects.iter())
+                .all(|((id, _, _), project)| *id == project.id);
+        if same_project_order {
+            for ((_, wt_rev, pr_indices), project) in self.projects.iter_mut().zip(projects.iter())
+            {
+                let current_rev = SharedRevisioned::revision(&project.worktrees);
+                if *wt_rev != current_rev {
+                    *wt_rev = current_rev;
+                    pr_indices.clear();
+                    for (index, worktree) in project.worktrees.iter().enumerate() {
+                        if worktree
+                            .pull_request()
+                            .is_some_and(|row| PullRequestKey::from_url(row.url.as_str()).is_ok())
+                        {
+                            pr_indices.push(index);
+                        }
+                    }
+                }
+                if !pr_indices.is_empty() {
+                    any_pr = true;
+                }
+            }
+        } else {
+            self.projects = projects
+                .iter()
+                .map(|project| {
+                    let pr_indices = project
+                        .worktrees
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, worktree)| {
+                            worktree
+                                .pull_request()
+                                .is_some_and(|row| {
+                                    PullRequestKey::from_url(row.url.as_str()).is_ok()
+                                })
+                                .then_some(index)
+                        })
+                        .collect::<Vec<_>>();
+                    if !pr_indices.is_empty() {
+                        any_pr = true;
+                    }
+                    (
+                        project.id,
+                        SharedRevisioned::revision(&project.worktrees),
+                        pr_indices,
+                    )
+                })
+                .collect();
+        }
+        if !any_pr {
+            if self.had_work {
+                self.had_work = false;
+                shared.worked(HashMap::new());
+            }
+            return;
+        }
+        let indexed = work_indexed(projects, &self.projects);
+        self.had_work = !indexed.is_empty();
+        shared.worked(indexed);
     }
 }
 
 /// Each pull request a worktree of `projects` has checked out, with the
-/// channels and panes working there.
-fn work(projects: &[SidebarProject]) -> HashMap<Id, Arc<[Place]>> {
+/// channels and panes working there, visiting only worktrees known to hold a
+/// pull request.
+fn work_indexed(
+    projects: &[SidebarProject],
+    pr_worktrees: &[(ProjectId, u64, Vec<usize>)],
+) -> HashMap<Id, Arc<[Place]>> {
     let mut work = HashMap::<Id, Vec<Place>>::new();
-    for project in projects {
+    for (project, (_, _, pr_indices)) in projects.iter().zip(pr_worktrees.iter()) {
+        if pr_indices.is_empty() {
+            continue;
+        }
         let main = project.primary.as_deref().unwrap_or(&project.repository);
-        for worktree in &project.worktrees {
+        for &wt_index in pr_indices {
+            let Some(worktree) = project.worktrees.get(wt_index) else {
+                continue;
+            };
             let Some(id) = worktree
                 .pull_request()
                 .and_then(|row| PullRequestKey::from_url(row.url.as_str()).ok())

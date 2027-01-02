@@ -179,7 +179,7 @@ fn show_from(
             Some(title) => format!("“{title}” ({parent})"),
             None => format!("Chat {parent}"),
         },
-        Origin::Automation { id } => format!("Automation {id}"),
+        Origin::Automation { id } => format!("Bot {id}"),
         Origin::User => "You".into(),
         Origin::Browser => "The browser".into(),
     };
@@ -239,7 +239,7 @@ fn resolve_with(
     // whatever is asked for now.
     let human = match (approved, proposal.state) {
         (true, ProposalState::Approved { target, .. }) => format!(
-            "Approved “{name}” as automation {target}.{note}\n{}",
+            "Approved “{name}” as bot {target}.{note}\n{}",
             super::super::format::hint(&[(command("show", target), "shows it")])
         ),
         (false, ProposalState::Declined) => {
@@ -255,7 +255,7 @@ fn resolve_with(
             return Err(decided(
                 &proposal,
                 format!(
-                    "This request was already approved as automation {target}. See it with `{}`.",
+                    "This request was already approved as bot {target}. See it with `{}`.",
                     command("show", target)
                 ),
             ));
@@ -273,9 +273,9 @@ fn resolve_with(
     })
 }
 
-/// `cagents automation VERB ID`, as a hint names it.
+/// `cagents bot VERB ID`, as a hint names it.
 fn command(verb: &str, id: Uuid) -> String {
-    format!("{} automation {verb} {id}", super::super::format::program())
+    format!("{} bot {verb} {id}", super::super::format::program())
 }
 
 fn unexpected() -> AppError {
@@ -327,7 +327,7 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
     let state = match proposal.state {
         ProposalState::Pending if view.by_agent => "Waiting for the user's answer".to_owned(),
         ProposalState::Pending => "Waiting for your answer".into(),
-        ProposalState::Approved { target, .. } => format!("Approved as automation {target}"),
+        ProposalState::Approved { target, .. } => format!("Approved as bot {target}"),
         ProposalState::Declined => "Declined".into(),
     };
     let place = match &agent.target.placement {

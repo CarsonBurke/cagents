@@ -166,6 +166,26 @@ impl Snapshot<'_> {
         Ok(cursor)
     }
 
+    /// All cursor state in a single query.
+    pub fn cursor_state(&self) -> Result<CursorState> {
+        let cursor = self.cursor()?;
+        Ok(CursorState {
+            viewport: cursor.viewport_has_value.then_some(CursorViewport {
+                x: cursor.viewport_x,
+                y: cursor.viewport_y,
+                at_wide_tail: cursor.wide_tail,
+            }),
+            visible: cursor.visible,
+            blinking: cursor.blinking,
+            visual_style: match cursor.visual_style {
+                ffi::CursorStyle::BAR => CursorVisualStyle::Bar,
+                ffi::CursorStyle::UNDERLINE => CursorVisualStyle::Underline,
+                ffi::CursorStyle::BLOCK_HOLLOW => CursorVisualStyle::BlockHollow,
+                _ => CursorVisualStyle::Block,
+            },
+        })
+    }
+
     /// The cursor's color, when the terminal sets one.
     pub fn cursor_color(&self) -> Result<Option<RgbColor>> {
         if self.get(ffi::RenderStateData::COLOR_CURSOR_HAS_VALUE)? {
@@ -272,6 +292,24 @@ impl RowIteration<'_> {
     pub fn raw_row(&self) -> Result<Row> {
         self.get(ffi::RenderStateRowData::RAW).map(Row)
     }
+
+    /// The row's opaque identity across render-state updates.
+    pub fn id(&self) -> Result<RowId> {
+        self.get::<ffi::RenderStateRowId>(ffi::RenderStateRowData::ID)
+            .map(|raw| RowId(raw.bits))
+    }
+
+    /// Borrowed view of the row's raw packed cells, one per column.
+    pub fn cells_raw(&self) -> Result<&[Cell]> {
+        let view = self.get::<ffi::CellsView>(ffi::RenderStateRowData::CELLS_RAW)?;
+        if view.len == 0 || view.ptr.is_null() {
+            return Ok(&[]);
+        }
+        // SAFETY: `Cell` is `#[repr(transparent)]` over `ffi::Cell`, and the
+        // view points to `view.len` contiguous cells valid until the render
+        // state is next updated, which the borrow of `&self` enforces.
+        Ok(unsafe { std::slice::from_raw_parts(view.ptr.cast::<Cell>(), view.len) })
+    }
 }
 
 impl CellIterator {
@@ -313,6 +351,15 @@ impl CellIteration<'_> {
         unsafe { ffi::ghostty_render_state_row_cells_next(self.iter.0.as_ptr()) }.then_some(self)
     }
 
+    /// Positions the walk directly at `column`.
+    pub fn select(&mut self, column: u16) -> Result<&Self> {
+        // SAFETY: the cells are live.
+        from_result(unsafe {
+            ffi::ghostty_render_state_row_cells_select(self.iter.0.as_ptr(), column)
+        })?;
+        Ok(self)
+    }
+
     fn query(
         &self,
         data: ffi::RenderStateRowCellsData::Type,
@@ -330,6 +377,11 @@ impl CellIteration<'_> {
     /// The cell's contents.
     pub fn raw_cell(&self) -> Result<Cell> {
         self.get(ffi::RenderStateRowCellsData::RAW).map(Cell)
+    }
+
+    /// Whether the cell has explicit (non-default) styling.
+    pub fn has_styling(&self) -> Result<bool> {
+        self.get(ffi::RenderStateRowCellsData::HAS_STYLING)
     }
 
     /// The cell's style.
@@ -380,6 +432,23 @@ impl CellIteration<'_> {
             }
         }
     }
+}
+
+/// Opaque identity of a row across render-state updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RowId([u64; 2]);
+
+/// All cursor state read from a snapshot in one query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorState {
+    /// Where the cursor is in the viewport, when visible within it.
+    pub viewport: Option<CursorViewport>,
+    /// Whether the cursor is shown.
+    pub visible: bool,
+    /// Whether the cursor blinks.
+    pub blinking: bool,
+    /// The cursor's shape.
+    pub visual_style: CursorVisualStyle,
 }
 
 /// Where the cursor is in the viewport.
@@ -503,5 +572,46 @@ mod tests {
         assert!(!snapshot.cursor_blinking().unwrap());
         let position = snapshot.cursor_viewport().unwrap().unwrap();
         assert_eq!((position.x, position.y), (2, 0));
+        let combined = snapshot.cursor_state().unwrap();
+        assert_eq!(combined.viewport, Some(position));
+        assert!(combined.visible);
+        assert!(!combined.blinking);
+        assert_eq!(combined.visual_style, CursorVisualStyle::Underline);
+    }
+
+    #[test]
+    fn row_id_cells_raw_and_select_match_per_cell_iteration() {
+        let mut terminal = Terminal::new(Options {
+            cols: 8,
+            rows: 3,
+            max_scrollback: 1024,
+        })
+        .unwrap();
+        terminal.vt_write(b"row0\r\n\x1b[31mrow1\x1b[0m\r\nrow2");
+        let mut state = RenderState::new().unwrap();
+        let mut rows = RowIterator::new().unwrap();
+        let mut cells = CellIterator::new().unwrap();
+        let snapshot = state.update(&terminal).unwrap();
+        let mut walk = rows.update(&snapshot).unwrap();
+        let first_id = walk.next().unwrap().id().unwrap();
+        let second = walk.next().unwrap();
+        let second_id = second.id().unwrap();
+        assert_ne!(first_id, second_id);
+
+        let raw_slice = second.cells_raw().unwrap().to_vec();
+        assert_eq!(raw_slice.len(), 8);
+        assert!(second.raw_row().unwrap().flags().unwrap().styled);
+        let mut cell_walk = cells.update(second).unwrap();
+        for (col, &expected_raw) in raw_slice.iter().enumerate() {
+            let cell = cell_walk.select(col as u16).unwrap();
+            assert_eq!(cell.raw_cell().unwrap(), expected_raw);
+            assert_eq!(cell.has_styling().unwrap(), col < 4);
+        }
+
+        // Scroll up one row: old row1 moves to index 0 and keeps its RowId.
+        terminal.vt_write(b"\r\nrow3");
+        let snapshot = state.update(&terminal).unwrap();
+        let mut walk = rows.update(&snapshot).unwrap();
+        assert_eq!(walk.next().unwrap().id().unwrap(), second_id);
     }
 }

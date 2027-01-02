@@ -123,13 +123,7 @@ fn shaped(content: &str, width: f32, size: f32, line_height: text::LineHeight) -
 
 /// How wide Notices draws a notice's details in `room`.
 fn details_width(room: Room) -> f32 {
-    let list = design::with_vertical_rail(chrome_ui::NOTICES_LIST_PADDING);
-    let body = design::NOTICE_POPOVER_WIDTH
-        - list.left
-        - list.right
-        - 2.0 * space::M
-        - f32::from(NOTICE_ICON_SIZE)
-        - space::S;
+    let body = chrome_ui::NOTICES_WIDTH - 2.0 * space::M - f32::from(NOTICE_ICON_SIZE) - space::S;
     match room {
         Room::Footer => body,
         Room::BesideDismiss => {
@@ -312,7 +306,7 @@ mod tests {
         let nodes = accessible_nodes(
             &mut app.notices_list(),
             &headless_renderer(),
-            iced::Size::new(design::NOTICE_POPOVER_WIDTH, 600.0),
+            iced::Size::new(design::NOTICE_POPOVER_WIDTH + 2.0 * space::XS, 600.0),
         );
         let size = nodes
             .iter()
@@ -442,7 +436,11 @@ mod tests {
             &headless_renderer(),
             &iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 600.0)),
         );
-        assert!(node.size().height <= 408.0, "{:?}", node.size());
+        assert!(
+            node.size().height <= chrome_ui::NOTICES_CEILING,
+            "{:?}",
+            node.size()
+        );
     }
 
     /// Every control under `element` by its focus identity.

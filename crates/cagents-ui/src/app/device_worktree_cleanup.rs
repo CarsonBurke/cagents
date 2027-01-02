@@ -2,7 +2,10 @@
 //! device window) and on-demand across other saved computers (in a local
 //! window).
 
-use super::*;
+use super::{
+    device_asking::{Asking, Question, Shown},
+    *,
+};
 use cagents::{
     device::DeviceEndpoint,
     device_service::{
@@ -52,174 +55,33 @@ pub enum Action {
 }
 
 /// Device-window state for the remote computer's finished-worktree deletion
-/// policy. Mirrors `device_project_trust::State`.
-pub(super) struct State {
-    device: String,
-    shown: Shown,
-    number: u64,
-    pending: Option<(Request, CancellationToken)>,
-    failed: Option<Failed>,
-}
+/// policy.
+pub(super) type State = Asking<Request>;
 
-struct Failed {
-    message: String,
-    seen: bool,
-}
+impl Question for Request {
+    type Reply = Reply;
+    type Known = Policy;
 
-enum Shown {
-    Closed,
-    Lost,
-    Reading,
-    Known(Policy),
-    Unreached,
-    Outdated(String),
-    Refused(String),
-    Unusable,
-}
+    const READ: Self = Self::Read;
+    const ABOUT: &'static str = "finished-worktree deletion";
 
-impl State {
-    pub(super) fn new(device: String) -> Self {
-        Self {
-            device,
-            shown: Shown::Closed,
-            number: 0,
-            pending: None,
-            failed: None,
+    fn ask(self, cancel: &CancellationToken) -> Result<Reply, Unanswered> {
+        ask_device(self, cancel)
+    }
+
+    fn known(reply: Reply) -> Option<Policy> {
+        match reply {
+            Reply::Policy(policy) => Some(policy),
+            Reply::Unusable => None,
         }
     }
 
-    fn ask(&mut self, request: Request) -> Task<Message> {
-        self.abandon();
-        self.number += 1;
-        let number = self.number;
-        let cancel = CancellationToken::new();
-        self.pending = Some((request.clone(), cancel.clone()));
-        cosmic::task::future(async move {
-            let asking = {
-                let cancel = cancel.clone();
-                tokio::task::spawn_blocking(move || ask_device(request, &cancel))
-            };
-            let result = match tokio::time::timeout(WAIT, asking).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(error)) => Err(Unanswered::Unreached(error.to_string())),
-                Err(elapsed) => {
-                    cancel.cancel();
-                    Err(Unanswered::Unreached(elapsed.to_string()))
-                }
-            };
-            Message::DeviceWorktreeCleanup(Action::Answered { number, result })
-        })
+    fn changeable(policy: &Policy) -> bool {
+        policy.supported
     }
 
-    fn read(&mut self) -> Task<Message> {
-        self.shown = Shown::Reading;
-        self.ask(Request::Read)
-    }
-
-    fn change(&mut self, request: Request) -> Task<Message> {
-        if self.pending.is_some()
-            || !matches!(
-                self.shown,
-                Shown::Known(Policy {
-                    supported: true,
-                    ..
-                })
-            )
-        {
-            return Task::none();
-        }
-        self.failed = None;
-        self.ask(request)
-    }
-
-    fn answered(&mut self, number: u64, result: Result<Reply, Unanswered>) -> Task<Message> {
-        if number != self.number {
-            return Task::none();
-        }
-        let Some((request, _)) = self.pending.take() else {
-            return Task::none();
-        };
-        let change = request != Request::Read;
-        if let Err(error) = &result {
-            tracing::warn!(
-                %error,
-                ?request,
-                "The device didn't answer about finished-worktree deletion"
-            );
-        }
-        self.shown = match result {
-            Ok(Reply::Policy(policy)) => Shown::Known(policy),
-            Ok(Reply::Unusable) => Shown::Unusable,
-            Err(Unanswered::Outdated(outdated)) => Shown::Outdated(outdated),
-            Err(Unanswered::Unreached(_)) if change => {
-                self.unconfirmed();
-                return self.ask(Request::Read);
-            }
-            Err(Unanswered::Refused(refusal)) if change => {
-                self.fail(refusal);
-                return Task::none();
-            }
-            Err(Unanswered::Unreached(_)) => Shown::Unreached,
-            Err(Unanswered::Refused(refusal)) => Shown::Refused(refusal),
-        };
-        Task::none()
-    }
-
-    fn fail(&mut self, message: String) {
-        self.failed = Some(Failed {
-            message,
-            seen: false,
-        });
-    }
-
-    fn unconfirmed(&mut self) {
-        self.fail(format!(
-            "{} didn’t confirm this change. It may or may not have been saved.",
-            self.device
-        ));
-    }
-
-    fn abandon(&mut self) {
-        if let Some((_, cancel)) = self.pending.take() {
-            cancel.cancel();
-        }
-    }
-
-    fn changing(&self) -> bool {
-        matches!(&self.pending, Some((request, _)) if *request != Request::Read)
-    }
-
-    fn settle(&mut self, visible: bool, out_of_reach: bool) -> Task<Message> {
-        if out_of_reach {
-            if self.changing()
-                && let Some((_, cancel)) = self.pending.take()
-            {
-                cancel.cancel();
-                self.unconfirmed();
-            }
-            self.abandon();
-            self.shown = Shown::Lost;
-        } else if !visible {
-            if !self.changing() {
-                self.abandon();
-                self.shown = Shown::Closed;
-                self.failed.take_if(|failed| failed.seen);
-            }
-        } else {
-            match (&self.shown, &mut self.failed) {
-                (Shown::Closed | Shown::Lost, _) => return self.read(),
-                (Shown::Known(_), Some(failed)) => failed.seen = true,
-                _ => {}
-            }
-        }
-        Task::none()
-    }
-
-    pub(super) fn reconnected(&mut self) {
-        if !self.changing() {
-            self.abandon();
-            self.shown = Shown::Closed;
-        }
+    fn answered(number: u64, result: Result<Reply, Unanswered>) -> Message {
+        Message::DeviceWorktreeCleanup(Action::Answered { number, result })
     }
 }
 
@@ -665,10 +527,7 @@ impl Cagents {
             }
             Action::Retry => {
                 if let Some(state) = &mut self.settings_ui.device_worktree_cleanup {
-                    return match state.shown {
-                        Shown::Unreached | Shown::Unusable => state.read(),
-                        _ => Task::none(),
-                    };
+                    return state.retry();
                 }
                 Task::none()
             }
@@ -779,7 +638,7 @@ impl Cagents {
             },
         };
         WorktreeCleanup::Device {
-            device: &state.device,
+            device: state.device(),
             status,
         }
     }

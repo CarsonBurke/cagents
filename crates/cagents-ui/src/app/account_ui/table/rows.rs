@@ -474,9 +474,12 @@ pub(super) fn withheld_key_tip(state: &State, account: &AccountState) -> Option<
     };
     // Approving the key brings back none of the others.
     let or_approve = if !shell.approval_unread && shell.withheld == ["ANTHROPIC_API_KEY"] {
-        ", or run claude in a terminal and approve the key there"
+        format!(
+            ", or run claude in {} and approve the key there",
+            crate::device::a_terminal()
+        )
     } else {
-        ""
+        String::new()
     };
     Some(format!(
         "{names} set where cagents was started, but new chats go without {them} and use this account's own sign-in.{approve} To use {them}, add {them} to {file}{or_approve}."

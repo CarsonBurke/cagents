@@ -3,7 +3,11 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
-use crate::host::{chat::Availability, model::Widening, state::DeliberateClose};
+use crate::host::{
+    chat::Availability,
+    model::{Did, Widening},
+    state::DeliberateClose,
+};
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 use crate::upgrade::handoff::CloseReason;
 
@@ -323,7 +327,9 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             // provider saved is how it ends.
             keep_cut_turn_of(host, &registry, agent.id);
         }
-        if claim_from_owner(host, &registry, &agent, None).map_err(unavailable)? {
+        if claim_from_owner(host, &registry, &agent, kept_chat::did(&request), None)
+            .map_err(unavailable)?
+        {
             announce(host, &registry);
         }
         // Stopping a run whose provider is still starting withdraws its prompt;
@@ -361,7 +367,7 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
     {
         // What they allow past this request is for this run, and noted before
         // they do.
-        kept_chat::note_use(host, &registry, &agent, None).map_err(unavailable)?;
+        kept_chat::note_use(host, &registry, &agent, Did::Allowed, None).map_err(unavailable)?;
     }
     apply(request)
 }
@@ -401,7 +407,7 @@ pub(in crate::host) fn take_over(
     let Some(agent) = agent()?.filter(|agent| agent.id == bound.id) else {
         return Err(unavailable(delivery::UNFOLLOWED_RESTART.into()));
     };
-    if claim_from_owner(host, &registry, &agent, None).map_err(unavailable)? {
+    if claim_from_owner(host, &registry, &agent, Did::Allowed, None).map_err(unavailable)? {
         announce(host, &registry);
     }
     Ok(())
@@ -410,8 +416,9 @@ pub(in crate::host) fn take_over(
 /// Lets the person who operates the conversation of `agent` direct it, and says
 /// whether that changed whose it is or where it shows. One that an automation
 /// goes on in from run to run stays with it all the same. Requires the agent's
-/// gate, and neither the host's nor the registry's lock. `before` is what it ran
-/// with before they first did, where that was read already.
+/// gate, and neither the host's nor the registry's lock. They are about to have
+/// done what `did` says, and `before` is what it ran with before they first did
+/// anything, where that was read already.
 ///
 /// A run that waits to go on after it was cut off won't any more. What its
 /// turn did is read now, before what the person does: Claude's transcript
@@ -422,6 +429,7 @@ pub(in crate::host) fn claim_from_owner(
     host: &SharedHost,
     registry: &SharedRegistry,
     agent: &Agent,
+    did: Did,
     before: Option<crate::host::model::RanWith>,
 ) -> Result<bool, String> {
     let cut = registry
@@ -450,7 +458,7 @@ pub(in crate::host) fn claim_from_owner(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .claim_chat_interaction(agent, &before, now())
+        .claim_chat_interaction(agent, did, &before, now())
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {

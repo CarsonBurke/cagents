@@ -5,6 +5,19 @@ mod ready;
 
 impl Cagents {
     pub(super) fn apply_chat_ui_action(&mut self, action: Action) -> Task<Message> {
+        if matches!(
+            action,
+            Action::Wake(
+                _,
+                Wake::Observed
+                    | Wake::Activity
+                    | Wake::Schedule
+                    | Wake::AgentAddresses
+                    | Wake::HiddenBodyGrew
+            )
+        ) {
+            return self.handle_chat_ui_inner(action);
+        }
         // A refusal said since the last update answers the draft as it is.
         self.settle_composer_notes();
         if let Some(target) = action.writes_or_answers()
@@ -942,10 +955,13 @@ impl Cagents {
                 }
             }
             Action::MarkdownPrepared(target) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
+                let colour = if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.install_prepared();
-                }
-                return self.resume_current_find(target, true);
+                    colour_pending_details(runtime)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([colour, self.resume_current_find(target, true)]);
             }
             Action::RetryMarkdown(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
@@ -1575,6 +1591,13 @@ impl Cagents {
                 }
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
+            Action::Wakes(wakes) => {
+                return Task::batch(
+                    wakes
+                        .into_iter()
+                        .map(|(target, wake)| self.handle_chat_wake(target, wake)),
+                );
+            }
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
             Action::PageWaited(start) => return self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
@@ -2811,6 +2834,9 @@ impl Cagents {
             Action::DetailColoured(target, key, coloured) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.detail_coloured(&key, &coloured);
+                    if !coloured.is_empty() {
+                        return colour_item_details(runtime, &key);
+                    }
                 }
             }
             Action::ChangesRecoloured(target, id, models, theme) => {
@@ -4847,10 +4873,22 @@ impl Cagents {
                     // answered the previous model's rules.
                     runtime.drop_attempt_note();
                 }
+                let held = (runtime.settings_unheard() && runtime.holds_choices()).then(|| {
+                    if runtime.held_choices.names_effort() {
+                        held_choice::Terms::Plain
+                    } else {
+                        held_choice::Terms::KeepsEffort
+                    }
+                });
                 let command = Command::SetModel {
                     model: id,
                     reasoning,
                 };
+                if let Some(terms) = held
+                    && self.chat_choice_refusal(target, &command).is_none()
+                {
+                    return self.hold_choice(target, command, terms);
+                }
                 return self.send_chat_choice(target, command);
             }
             Action::Reasoning(target, model_id, reasoning) => {
@@ -4909,6 +4947,9 @@ impl Cagents {
                     self.replace_chat_conversation(target.card, session);
                     return Task::batch([self.save_durable_snapshot_soon(), remember, refocus]);
                 }
+                let keeps_model = runtime.settings_unheard()
+                    && runtime.holds_choices()
+                    && !runtime.held_choices.names_model();
                 let command = Command::SetModel { model, reasoning };
                 if let Some(refusal) = self.chat_choice_refusal(target, &command) {
                     if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -4917,7 +4958,11 @@ impl Cagents {
                     }
                     return Task::none();
                 }
-                let sent = self.send_chat_choice(target, command);
+                let sent = if keeps_model {
+                    self.hold_choice(target, command, held_choice::Terms::KeepsModel)
+                } else {
+                    self.send_chat_choice(target, command)
+                };
                 return Task::batch([sent, refocus]);
             }
             Action::AllowEdits(target) => {
@@ -5543,8 +5588,14 @@ fn refresh_item_detail_cache(
             None,
         );
         cached.item = Some(item);
-        let colours = if open && !crate::diff_view::syntaxes_loaded() {
-            colour_detail(runtime.target, &key, &mut cached, runtime.syntax_theme)
+        let colours = if open {
+            colour_detail(
+                runtime.target,
+                &key,
+                &mut cached,
+                runtime.syntax_theme,
+                !crate::diff_view::syntaxes_loaded(),
+            )
         } else {
             Task::none()
         };
@@ -5557,16 +5608,84 @@ fn refresh_item_detail_cache(
     Task::none()
 }
 
+/// Starts background highlighting for any large (`> 2 KiB`) expanded tool
+/// texts on `runtime` that do not yet have highlights for the active theme.
+pub(super) fn colour_pending_details(runtime: &mut Runtime) -> Task<Message> {
+    if !runtime.presents() {
+        return Task::none();
+    }
+    let theme = runtime.syntax_theme;
+    let target = runtime.target;
+    let keys: Vec<String> = runtime
+        .presentation_cache()
+        .iter()
+        .filter(|(_, cached)| {
+            cached
+                .tool_texts()
+                .any(|text| text.needs_async_colours(theme))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if keys.is_empty() {
+        return Task::none();
+    }
+    if runtime.selected_subagent.is_none() {
+        runtime.ensure_cache_synced();
+    }
+    let tasks: Vec<_> = keys
+        .into_iter()
+        .filter_map(|key| {
+            let cached = runtime.presentation_cache_mut().get_mut(&key)?;
+            Some(colour_detail(target, &key, cached, theme, false))
+        })
+        .collect();
+    if runtime.selected_subagent.is_none() {
+        runtime.mark_cache_synced();
+    }
+    Task::batch(tasks)
+}
+
+/// Schedules follow-up background highlighting for `key` if its large tool
+/// text grew while the previous colouring worker was in flight.
+fn colour_item_details(runtime: &mut Runtime, key: &str) -> Task<Message> {
+    let theme = runtime.syntax_theme;
+    let target = runtime.target;
+    let needs = runtime.presentation_cache().get(key).is_some_and(|cached| {
+        cached
+            .tool_texts()
+            .any(|text| text.needs_async_colours(theme))
+    });
+    if !needs {
+        return Task::none();
+    }
+    if runtime.selected_subagent.is_none() {
+        runtime.ensure_cache_synced();
+    }
+    let task = runtime
+        .presentation_cache_mut()
+        .get_mut(key)
+        .map_or_else(Task::none, |cached| {
+            colour_detail(target, key, cached, theme, false)
+        });
+    if runtime.selected_subagent.is_none() {
+        runtime.mark_cache_synced();
+    }
+    task
+}
+
 /// Reads the colours of an opened step's texts on a worker, which loads the
-/// grammars they need.
+/// grammars they need (when `all_sizes`) or keeps large (`> 2 KiB`) tool
+/// highlighting off the UI thread.
 fn colour_detail(
     target: Target,
     key: &str,
     cached: &mut CachedItem,
     theme: crate::settings::SyntaxTheme,
+    all_sizes: bool,
 ) -> Task<Message> {
     let texts: Vec<_> = cached
         .tool_texts_mut()
+        .filter(|text| all_sizes || text.needs_async_colours(theme))
         .filter_map(|text| text.await_colours(theme))
         .collect();
     if texts.is_empty() {

@@ -342,8 +342,20 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
 
 fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
     let handle = &record.handle();
+    at_rest(state, id, record)
+        && background_tasks_clear(is_outdated_actor(record), handle.background_tasks())
+        // A job or wakeup the provider scheduled runs only while it does.
+        && handle
+            .schedule_pending_until()
+            .is_none_or(|until| until <= crate::chat::now_ms().unwrap_or_default())
+}
+
+/// Whether nothing is under way in chat `id` or on its way there, and no
+/// transition holds it. A command that its last turn left running or what its
+/// provider scheduled can still go on.
+fn at_rest(state: &HostState, id: TerminalId, record: &Record) -> bool {
+    let handle = &record.handle();
     let outdated = is_outdated_actor(record);
-    let tasks_clear = background_tasks_clear(outdated, handle.background_tasks());
     let no_live_terminal = if outdated {
         record
             .session()
@@ -358,12 +370,7 @@ fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
         && !handle.is_completed()
         && handle.takes_courier()
         && handle.update_activity() == (false, true)
-        && handle.background_subagents().is_empty()
-        && tasks_clear
-        // A job or wakeup the provider scheduled runs only while it does.
-        && handle
-            .schedule_pending_until()
-            .is_none_or(|until| until <= crate::chat::now_ms().unwrap_or_default());
+        && handle.background_subagents().is_empty();
     let untouched = !record.returning_terminal()
         && record.paired_terminal.is_none()
         && no_live_terminal
@@ -1465,6 +1472,23 @@ pub(super) fn restore_automation_history(
     install_saved_history(host, client, session, Some((registry, &source))).map(Some)
 }
 
+/// The settings the conversation of `session` goes on with, as far as what is
+/// saved of it tells, since its agent isn't there to ask. A window shows them
+/// under the message box until the next message brings that back.
+fn saved_settings(host: &SharedHost, session: &Session) -> Vec<chat::Event> {
+    let settings = super::super::agent_execution::continuation::goes_on_with(host, session);
+    let mode = settings
+        .mode
+        .map(|mode| chat::Event::PermissionMode(Some(mode)));
+    let model = settings.model.map(|model| chat::Event::Models {
+        models: Vec::new(),
+        selected: Some(model.id),
+        reasoning: model.reasoning,
+        acp_reasoning_observed: None,
+    });
+    mode.into_iter().chain(model).collect()
+}
+
 fn install_saved_history(
     host: &SharedHost,
     client: ClientId,
@@ -1488,6 +1512,15 @@ fn install_saved_history(
         load_saved_page(&session)
     }
     .map_err(setup_error)?;
+    if automation.is_none() {
+        // Before the end, so that whoever sees that has them too.
+        let events = &mut initial.events;
+        let end = events
+            .iter()
+            .position(|event| matches!(event, chat::Event::Exited { .. }))
+            .unwrap_or(events.len());
+        events.splice(end..end, saved_settings(host, &session));
+    }
     spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     let environment = spec.environment.clone();

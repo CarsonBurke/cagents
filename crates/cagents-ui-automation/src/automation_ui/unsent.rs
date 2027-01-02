@@ -132,6 +132,11 @@ impl Draft {
             })
             .unwrap_or_default();
         if let Some(index) = provider_index(unsent.agent.provider) {
+            // What the form opened with waits under its own agent.
+            if self.provider != index {
+                self.leave_agent();
+                self.launch = ModelSelection::default();
+            }
             self.provider = index;
             self.launch = std::mem::take(&mut self.launch).resumed(
                 unsent.agent.model,

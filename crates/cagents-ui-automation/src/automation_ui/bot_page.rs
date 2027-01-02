@@ -255,7 +255,8 @@ pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
             "Before each run",
             command_in_full(&precheck.command),
             format!(
-                "Runs this on your computer, for up to {}.",
+                "Runs this on {}, for up to {}.",
+                super::devices_row::host().unwrap_or("your computer"),
                 lasting(precheck.timeout_seconds)
             ),
         )

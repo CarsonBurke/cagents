@@ -486,26 +486,70 @@ impl Cagents {
     /// intent as it arrives, and consecutive edges share the reconciliation
     /// they owe. Any other update first has what is owed done, so it meets
     /// the window as it would after the edges before it, one at a time.
+    #[cfg(test)]
     pub(in crate::app) fn apply_workspace_model_updates(
         &mut self,
         updates: Vec<ModelUpdate>,
     ) -> (Task<Message>, Projection) {
+        self.apply_workspace_model_updates_inner(updates, false)
+    }
+
+    /// Applies a run of shared model updates from `update()`, which
+    /// immediately follows a `Projection::Full` return with
+    /// [`Self::project_workspace`]. Avoiding duplicate `refresh_sidebar_channels`
+    /// and `sync_chrome` inside reconciliation cuts per-update work in half.
+    pub(in crate::app) fn apply_workspace_model_updates_for_update(
+        &mut self,
+        updates: Vec<ModelUpdate>,
+    ) -> (Task<Message>, Projection) {
+        self.apply_workspace_model_updates_inner(updates, true)
+    }
+
+    fn apply_workspace_model_updates_inner(
+        &mut self,
+        updates: Vec<ModelUpdate>,
+        defer_projection: bool,
+    ) -> (Task<Message>, Projection) {
         // A run dispatched within another's handler keeps its own account.
-        let enclosing = self.observed_run.replace(ObservedRun::default());
+        let enclosing = self.observed_run.replace(ObservedRun {
+            defer_chrome: defer_projection,
+            ..ObservedRun::default()
+        });
         let mut tasks = Vec::with_capacity(updates.len() + 1);
         let mut projection = Projection::Unchanged;
         // Each update's own work, apart from the reconciliation the run
         // settles, which is timed as its own stages.
         let mut phase = WorkspaceProjectionTiming::new(true);
-        for update in updates {
+        let total = updates.len();
+        for (index, update) in updates.into_iter().enumerate() {
+            let is_last = index + 1 == total;
             if !defers_reconciliation(&update) {
                 projection = projection.widen(self.settle_observed_run(&mut tasks));
                 phase.mark("run_settle");
+            }
+            if defer_projection
+                && is_last
+                && matches!(
+                    &update,
+                    ModelUpdate::Changed {
+                        edit: ModelEdit::RetitleChannel { .. },
+                        ..
+                    } | ModelUpdate::Committed {
+                        edit: ModelEdit::RetitleChannel { .. },
+                        ..
+                    } | ModelUpdate::RetitleRefused { .. }
+                )
+                && let Some(owed) = &mut self.observed_run
+            {
+                owed.defer_sidebar = true;
             }
             let (task, applied) = self.apply_workspace_model_update_projection(update);
             tasks.push(task);
             projection = projection.widen(applied);
             phase.mark("edge_apply");
+        }
+        if defer_projection && let Some(owed) = &mut self.observed_run {
+            owed.defer_sidebar = true;
         }
         projection = projection.widen(self.settle_observed_run(&mut tasks));
         phase.mark("run_settle");
@@ -516,6 +560,19 @@ impl Cagents {
             tasks.push(self.settle_agent_project_reopens());
         }
         (Task::batch(tasks), projection)
+    }
+
+    /// Whether `(sidebar, chrome)` refreshes can be deferred to the enclosing
+    /// `update()`'s immediate `Projection::Full`. Always disabled during
+    /// `reconcile_oracle` verification so the oracle inspects the full result.
+    fn deferred_model_projection(&self) -> (bool, bool) {
+        #[cfg(test)]
+        if super::reconcile_oracle::verifying() {
+            return (false, false);
+        }
+        self.observed_run.map_or((false, false), |owed| {
+            (owed.defer_sidebar, owed.defer_chrome)
+        })
     }
 
     /// Does what the run has owed so far: the complete reconciliation its
@@ -530,7 +587,11 @@ impl Cagents {
         if owed.activation {
             tasks.push(self.retry_notification_activation());
         }
-        self.observed_run = Some(ObservedRun::default());
+        self.observed_run = Some(ObservedRun {
+            defer_chrome: owed.defer_chrome,
+            defer_sidebar: false,
+            ..ObservedRun::default()
+        });
         if owed.reconcile {
             Projection::Full
         } else {
@@ -1422,6 +1483,12 @@ impl Cagents {
                 if self.shared_views.is_requested_transfer(operation) {
                     self.reject_pane_transfer(operation, error);
                 } else {
+                    // One that waited a day is too old to make unasked.
+                    if error != super::PANE_CHANGE_WAITED_TOO_LONG
+                        && self.reapply_refused_edit(&scope, operation)
+                    {
+                        return self.reconcile_shared_views();
+                    }
                     let Some((_, _, change)) = self
                         .shared_views
                         .pending
@@ -1445,7 +1512,9 @@ impl Cagents {
                         ) => Some((*channel, pane.id)),
                         _ => None,
                     };
+                    let change = change.clone();
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
+                    let told = self.refused_change_told(&scope, &change);
                     if let Some((channel, card)) = inserted
                         && let Some(panes) = self.take_refused_strip_move(channel, Some(card))
                     {
@@ -1474,18 +1543,10 @@ impl Cagents {
                         return projected;
                     }
                     let Some(card) = closed else {
-                        // A refused chat stays, and says so in its pane.
-                        let added = inserted
-                            .filter(|(_, card)| !self.is_chat_card(*card))
-                            .and_then(|(_, card)| self.notice_pane_name(card));
-                        let message = added.map_or_else(
-                            || super::shared_views::PANE_CHANGE_NOT_SAVED.to_owned(),
-                            |pane| {
-                                let channel = self.seed_scope_name(&scope);
-                                format!("{pane} couldn't be added to “{channel}”. Try it again.")
-                            },
-                        );
-                        self.status = Some(TransientNotice::warning(Raised::Background, message));
+                        if let Some(message) = told {
+                            self.status =
+                                Some(TransientNotice::warning(Raised::Background, message));
+                        }
                         return self.reconcile_shared_views();
                     };
                     let projected = self.reconcile_shared_views();
@@ -1627,6 +1688,9 @@ impl Cagents {
         }
         if let Some(cleanup) = &mut self.settings_ui.device_worktree_cleanup {
             cleanup.reconnected();
+        }
+        if let Some(settings) = &mut self.settings_ui.device_daemon_settings {
+            settings.asking.reconnected();
         }
         let old_seed_refusals = self.join_workspace_model(model.identity);
         if old_seed_refusals.is_some()
@@ -2329,8 +2393,13 @@ impl Cagents {
         let mut tasks = Vec::new();
         if self.absorb_shared_channel(index, &shared) {
             self.sort_durable_channels();
-            self.refresh_sidebar_channels();
-            tasks.push(self.sync_chrome());
+            let (defer_sidebar, defer_chrome) = self.deferred_model_projection();
+            if !defer_sidebar {
+                self.refresh_sidebar_channels();
+            }
+            if !defer_chrome {
+                tasks.push(self.sync_chrome());
+            }
             tasks.push(self.save_snapshot_soon());
         }
         // A manual name ends a pending suggestion, and a name arriving can
@@ -2758,11 +2827,17 @@ impl Cagents {
         phase.mark("reconcile_shared_views");
         // A channel marked internal since the sidebar was drawn changes no
         // channel the window keeps, but its row and selection must go.
+        let leaving_internal = self.active_channel_is_internal();
         changed |= self.shows_internal_channel();
         if changed {
-            self.refresh_sidebar_channels();
-            tasks.push(self.leave_internal_channel());
-            tasks.push(self.sync_chrome());
+            let (defer_sidebar, defer_chrome) = self.deferred_model_projection();
+            if !defer_sidebar || leaving_internal {
+                self.refresh_sidebar_channels();
+                tasks.push(self.leave_internal_channel());
+            }
+            if !defer_chrome {
+                tasks.push(self.sync_chrome());
+            }
         }
         // The reconcile oracle compares everything before this stage, which a
         // skipped edge runs as well.
@@ -3015,11 +3090,7 @@ impl Cagents {
         // sees the old local descriptor. Its label is ready when that happens;
         // a replacement that matches neither source never inherits the label.
         if self.chrome_ui.agent_title_sources.get(&card_id) != Some(&session)
-            && self
-                .chrome_ui
-                .agent_labels
-                .get(&agent.id)
-                .is_some_and(|title| crate::names::normalize_card_name(title).is_some())
+            && self.agent_name_label(agent.id).is_some()
         {
             self.chrome_ui
                 .agent_title_sources
@@ -3126,27 +3197,24 @@ impl Cagents {
             HostedSession::Chat(session) => CardKind::Chat(session.clone()),
             HostedSession::Terminal(session) => CardKind::Terminal(session.clone()),
         };
-        let label = self.chrome_ui.agent_labels.get(&agent.id);
-        if !automation && label.is_none() {
+        if !automation && !self.chrome_ui.agent_labels.contains_key(&agent.id) {
             return None;
         }
         let title = display
             .pane
             .as_ref()
-            .map(|pane| &pane.title)
-            .into_iter()
-            .chain(label)
-            .find(|title| crate::names::normalize_card_name(title).is_some())
-            .cloned()
+            .map(|pane| pane.title.as_str())
+            .filter(|title| {
+                crate::names::normalize_card_name(title).is_some()
+                    && !crate::agent_execution::mailbox::opens_with_heading(title)
+            })
+            .or_else(|| self.agent_name_label(agent.id))
+            .map(str::to_owned)
             .or_else(|| match agent.origin {
                 // As its bot is called, until it says what it is about.
                 Origin::Automation { id } => self
-                    .automation_ui
-                    .summaries()
-                    .iter()
-                    .find(|row| row.id == id)
-                    .map(|row| crate::hidden_text::shown_line(&row.name).into_owned())
-                    .filter(|name| crate::names::normalize_card_name(name).is_some()),
+                    .bot_name(id)
+                    .map(|name| crate::hidden_text::shown_line(name).into_owned()),
                 _ => None,
             })
             .unwrap_or_else(|| if automation { "Automation" } else { "Agent" }.into());

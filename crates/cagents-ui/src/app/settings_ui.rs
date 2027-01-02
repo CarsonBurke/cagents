@@ -32,6 +32,9 @@ pub(super) struct State {
     /// Automatic finished-worktree deletion policy of the device this window
     /// works with. `None` when it works with this computer.
     pub(super) device_worktree_cleanup: Option<device_worktree_cleanup::State>,
+    /// What the background service of the device this window works with goes
+    /// by. `None` when it works with this computer, whose settings hold it.
+    pub(super) device_daemon_settings: Option<device_daemon_settings::State>,
     /// On-demand finished-worktree deletion status of other saved computers
     /// when this window works with this computer.
     pub(super) fleet_worktree_cleanup: device_worktree_cleanup::FleetState,
@@ -59,6 +62,7 @@ impl State {
             device_trust: None,
             project_trust: Default::default(),
             device_worktree_cleanup: None,
+            device_daemon_settings: None,
             fleet_worktree_cleanup: Default::default(),
         }
     }
@@ -782,6 +786,7 @@ impl Cagents {
                     .collect(),
                 project_trust: self.project_trust(),
                 trust_unreadable: self.trust_unreadable(),
+                daemon_settings: self.daemon_settings(),
                 worktree_cleanup: self.worktree_cleanup_settings(),
                 updates: self.update_summary(),
                 browser_frames,
@@ -805,6 +810,9 @@ pub(super) fn message(action: cagents_ui_settings::Action) -> Message {
         Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
         Action::Project(command) => Message::ProjectPage(project_page::Action::Asked(command)),
         Action::ReadDeviceTrust => Message::DeviceProjectTrust(device_project_trust::Action::Retry),
+        Action::ReadDeviceDaemonSettings => {
+            Message::DeviceDaemonSettings(device_daemon_settings::Action::Retry)
+        }
         Action::ReadDeviceWorktreeCleanup => {
             Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::Retry)
         }

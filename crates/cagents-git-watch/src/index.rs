@@ -19,21 +19,48 @@ pub(super) enum IndexCensus {
     Built(Census),
 }
 
+/// How wide the object IDs in a worktree's index are, by its commit
+/// `head_oid`, or by the repository's own configuration for a caller that
+/// didn't ask Git for one. `None` leaves the index to Git.
+pub(super) fn oid_bytes(head_oid: Option<&str>, common_dir: &Path) -> Option<usize> {
+    if let Some(head_oid) = head_oid {
+        return match head_oid.len() {
+            40 => Some(20),
+            64 => Some(32),
+            _ => None,
+        };
+    }
+    configured_oid_bytes(&std::fs::read(common_dir.join("config")).ok()?)
+}
+
+/// Git reads `extensions.objectFormat` from this one file alone, without what
+/// it includes, and takes SHA-1 where it isn't set. Only the line `git init`
+/// writes is understood here.
+fn configured_oid_bytes(config: &[u8]) -> Option<usize> {
+    let config = String::from_utf8_lossy(config).to_ascii_lowercase();
+    let mut named = config.lines().filter(|line| line.contains("objectformat"));
+    let Some(line) = named.next() else {
+        return Some(20);
+    };
+    if named.next().is_some() {
+        return None;
+    }
+    let (key, format) = line.split_once('=')?;
+    match (key.trim(), format.trim()) {
+        ("objectformat", "sha1") => Some(20),
+        ("objectformat", "sha256") => Some(32),
+        _ => None,
+    }
+}
+
 pub(super) fn read_census(
     path: &Path,
     identity: FileIdentity,
-    head_oid: Option<&str>,
+    oid_bytes: usize,
     existing: Option<&Census>,
     directories: &mut Option<Directories>,
     init_directories: impl FnOnce() -> Directories,
 ) -> Option<IndexCensus> {
-    // The worktree listing or status names HEAD using the repository's
-    // object format, which also determines the width of IDs in the index.
-    let oid_bytes = match head_oid.map(str::len) {
-        Some(40) => 20,
-        Some(64) => 32,
-        _ => return None,
-    };
     if identity.size > MAX_INDEX_BYTES {
         return None;
     }

@@ -1,6 +1,6 @@
 //! Pure tool text reading and background preparation types.
 
-use super::{reader_source, syntax_fences};
+use super::{prose_document, reader_source, syntax_fences, virtualized};
 use crate::chat::{self, ItemContent};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -92,6 +92,7 @@ pub struct PreparedText {
     pub language: Language,
     pub text: Arc<str>,
     pub source: reader_source::Source,
+    pub lines: Option<virtualized::LineRanges>,
 }
 
 impl PreparedText {
@@ -101,11 +102,14 @@ impl PreparedText {
         } else {
             language
         };
+        let lines = (text.len() > prose_document::INLINE_CODE_BYTES)
+            .then(|| virtualized::LineRanges::new(text));
         Self {
             key: tail_digest(language as u64, text),
             language,
             text: Arc::from(text),
             source: reader_source::Source::new(text),
+            lines,
         }
     }
 }

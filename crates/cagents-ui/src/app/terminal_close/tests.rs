@@ -242,6 +242,12 @@ pub(in crate::app) fn retry_close_fixture() -> (Cagents, CardId) {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     app.set_residency(card, Residency::Hot);
+    retry_close_proof(&mut app, card);
+    (app, card)
+}
+
+/// Has `card`'s terminal running in the fixture's daemon.
+fn retry_close_proof(app: &mut Cagents, card: CardId) {
     let state = app.card_state_mut(card).unwrap();
     let CardKind::Terminal(session) = &mut state.kind else {
         unreachable!();
@@ -251,7 +257,6 @@ pub(in crate::app) fn retry_close_fixture() -> (Cagents, CardId) {
         boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("incarnation"),
     };
-    (app, card)
 }
 
 #[test]
@@ -1882,6 +1887,54 @@ fn a_hidden_pane_closed_as_asked_goes_beside_another_dialog() {
     }
 }
 
+/// A hidden pane that began to start while the daemon was asked comes back to
+/// wait for that start, beside another dialog too. Kept until that dialog
+/// closes, the answer would close what the start left. Pressed again, Close
+/// waits still, rather than ask about the terminal from before the start.
+#[tokio::test]
+async fn a_hidden_pane_found_absent_while_it_starts_waits_for_the_start_at_once() {
+    let (mut app, card) = closing_unasked();
+    let _other = queued_terminal(&mut app, card);
+    drop(app.update(Message::FocusCard(card)));
+    drop(app.update(Message::CloseCard(card)));
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("the close is running");
+    assert!(app.workspace.is_hidden(card));
+    app.resume_ui.open = true;
+    app.begin_terminal_start(card);
+    drop(app.update(Message::TerminalCloseFinished {
+        card,
+        terminal: intent.terminal,
+        proof: intent.proof,
+        generation: intent.generation,
+        outcome: Box::new(CloseOutcome::NotHosted),
+    }));
+    assert!(app.terminal_close_state.held_answer.is_none());
+    assert!(app.terminal_close_state.intent.is_none());
+    assert!(app.close_held(card));
+    assert!(!app.workspace.is_hidden(card), "it is back while it starts");
+    assert!(app.terminal_close_dialog().is_none());
+
+    app.resume_ui.open = false;
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.close_held(card));
+    assert!(app.terminal_close_state.intent.is_none());
+
+    drop(app.finish_terminal_start(card));
+    assert!(!app.terminal_close_state.closed_cards.contains(&card));
+    assert_eq!(carry_held_presses(&mut app).await, 1);
+    assert!(
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|again| again.pending && again.generation != intent.generation),
+        "the daemon is asked again"
+    );
+}
+
 /// A pane closed beside an active process, once the person confirmed it,
 /// leaves while its own dialog shows the close under way. A close that
 /// then finds its terminal changed brings it back with the report in that
@@ -3403,41 +3456,8 @@ fn close_kept_notices_retire_when_transfer_or_terminal_start_settles() {
         }
     }
 
-    // 2. Terminal starting: CloseKept stands while spawn is in flight and
-    // retires once the start finishes (success or failure), while an unrelated
-    // CloseKept notice (pane_kept) stays intact while the pane remains open.
     let (mut app, card) = retry_close_fixture();
-    app.cards.insert(card, CardRuntime::Loading);
-    if let Some(CardState {
-        kind: CardKind::Terminal(session),
-        ..
-    }) = app.card_state_mut(card)
-    {
-        session.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
-            recipe: session.launch.clone(),
-            last_exit: None,
-        };
-    }
-    app.terminal_adoption.begin_start(card);
-    assert!(app.pending_terminal_spawn(card));
-
-    drop(app.update(Message::CloseCard(card)));
-    assert!(app.notice_stands(NoticeKey::CloseKept(card)));
-    let message = app
-        .notices
-        .recent()
-        .find(|entry| entry.notice.key == Some(NoticeKey::CloseKept(card)))
-        .map(|entry| entry.notice.message.clone())
-        .unwrap();
-    assert!(message.contains("is still starting"), "{message}");
-
-    drop(app.finish_terminal_start(card));
-    assert!(
-        !app.notice_stands(NoticeKey::CloseKept(card)),
-        "CloseKept(TerminalStarting) must retire when terminal start finishes"
-    );
-
-    // Negative check: replacing a conditioned CloseKept with an unconditioned
+    // 2. Negative check: replacing a conditioned CloseKept with an unconditioned
     // CloseKept (e.g. pane_kept) keeps the unconditioned notice intact even
     // when condition resolution runs, and retiring a conditioned CloseKept
     // while still undrained in `self.status` clears it too.
@@ -3714,8 +3734,8 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     assert_eq!(intent.title(), "Close pane and leave sleep running?");
     assert!(intent.body().contains("sleep (PID 4242): sleep 60"));
 
-    // 3. Failure paths after clicking "Close anyway" (Active, Unreachable,
-    // Stale) must reset abandon_exited and keep the pane honestly instead of
+    // 3. Failure paths after clicking "Close anyway" (Active, refused, Stale)
+    // must reset abandon_exited and keep the pane honestly instead of
     // looping or queuing releasing_terminals.
     let make_abandoning =
         |app: &mut Cagents, card: CardId, session: &TerminalSession, generation: u64| {
@@ -3770,14 +3790,14 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     assert!(intent.active);
     assert_eq!(intent.question(), dialog_ui::Question::CloseActiveTerminal);
 
-    // 3b. Unreachable on abandon_exited keeps the pane with "Pane kept" (no releasing_terminals, no false "can't reach").
+    // 3b. A daemon that answers and won't let it go keeps the pane, and says so.
     make_abandoning(&mut app, card, &session, 2);
     drop(app.terminal_close_finished(
         card,
         session.id,
         proof.clone(),
         2,
-        CloseOutcome::Unreachable("daemon predates abandon".into()),
+        not_abandoned("the root process still runs"),
     ));
     assert!(!app.terminal_close_state.hidden.contains(&card));
     assert!(app.durable.releasing_terminals.is_empty());
@@ -3867,7 +3887,7 @@ fn rejected_abandon_exited_clears_attempt_fence_for_subsequent_close() {
         session.id,
         proof,
         generation,
-        CloseOutcome::Unreachable("Only a terminal whose root process has already exited".into()),
+        not_abandoned("Only a terminal whose root process has already exited"),
     ));
     assert!(
         !app.terminal_close_state.attempts.contains(&session.id),
@@ -4018,4 +4038,181 @@ fn lingering_process_copy_states_plain_user_impact() {
     let listed = format_unconfirmed_exited_detail("unconfirmed", &[process]);
     assert!(!listed.contains("prove"), "{listed}");
     assert!(listed.contains("won't be stopped"), "{listed}");
+}
+
+/// A terminal whose start is under way.
+fn starting_terminal() -> (Cagents, CardId) {
+    let (mut app, card) = retry_close_fixture();
+    app.cards.insert(card, CardRuntime::Loading);
+    if let Some(CardState {
+        kind: CardKind::Terminal(session),
+        ..
+    }) = app.card_state_mut(card)
+    {
+        session.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: session.launch.clone(),
+            last_exit: None,
+        };
+    }
+    app.terminal_adoption.begin_start(card);
+    assert!(app.pending_terminal_spawn(card));
+    (app, card)
+}
+
+/// The notice of the one press that waits.
+fn held_notice(app: &Cagents) -> Option<&TransientNotice> {
+    app.status
+        .iter()
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .find(|notice| matches!(notice.key, Some(NoticeKey::HeldPress(_))))
+}
+
+/// Carries out the presses that wait no longer, as the app does after every
+/// update. How many it did.
+pub(in crate::app) async fn carry_held_presses(app: &mut Cagents) -> usize {
+    use cosmic::iced::futures::StreamExt;
+    let task = app.settle_held_presses();
+    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+        return 0;
+    };
+    let mut carried = 0;
+    while let Some(action) = stream.next().await {
+        if let iced::runtime::Action::Output(cosmic::Action::App(message @ Message::HeldPress(_))) =
+            action
+        {
+            drop(app.update(message));
+            carried += 1;
+        }
+    }
+    carried
+}
+
+#[tokio::test]
+async fn closing_a_starting_terminal_waits_for_its_start() {
+    let (mut app, card) = starting_terminal();
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.close_held(card));
+    assert!(app.terminal_close_in_progress(card), "its tab says so");
+    assert!(app.presses_held(), "an update waits for it");
+    let message = &held_notice(&app).unwrap().message;
+    assert!(
+        message.ends_with("will close once it has started."),
+        "{message}"
+    );
+
+    // Its notice is where it is called off, so it isn't put away.
+    drop(app.update(Message::DismissAllNotices));
+    assert!(held_notice(&app).is_some());
+
+    // Pressed again it waits still, once.
+    drop(app.update(Message::CloseCard(card)));
+    assert_eq!(carry_held_presses(&mut app).await, 0);
+    assert!(app.close_held(card));
+
+    // A question or an open menu keeps it until it is gone.
+    drop(app.finish_terminal_start(card));
+    app.window_exit.update_prepared = true;
+    assert_eq!(carry_held_presses(&mut app).await, 0);
+    assert!(app.close_held(card));
+    app.window_exit.update_prepared = false;
+
+    // It goes through Close itself, which finds the terminal running and
+    // looks for what it runs.
+    retry_close_proof(&mut app, card);
+    assert_eq!(carry_held_presses(&mut app).await, 1);
+    assert!(!app.close_held(card));
+    assert!(held_notice(&app).is_none());
+    assert!(
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.card == card)
+    );
+    assert_eq!(carry_held_presses(&mut app).await, 0, "once");
+}
+
+#[tokio::test]
+async fn a_held_close_ends_with_its_terminal_or_when_called_off() {
+    let (mut app, card) = starting_terminal();
+    drop(app.update(Message::CloseCard(card)));
+    let Some(NoticeKey::HeldPress(id)) = held_notice(&app).unwrap().key else {
+        unreachable!();
+    };
+    drop(app.update(Message::HeldPress(
+        super::super::held_press::Action::CallOff(id),
+    )));
+    assert!(!app.close_held(card));
+    assert!(held_notice(&app).is_none());
+    drop(app.finish_terminal_start(card));
+    retry_close_proof(&mut app, card);
+    assert_eq!(carry_held_presses(&mut app).await, 0);
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(app.terminal_close_state.intent.is_none());
+
+    // Another terminal in the same pane isn't the one that was closed.
+    let (mut app, card) = starting_terminal();
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.close_held(card));
+    if let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind {
+        session.id = TerminalId::new();
+    }
+    drop(app.finish_terminal_start(card));
+    assert_eq!(carry_held_presses(&mut app).await, 0);
+    assert!(!app.close_held(card));
+    assert!(held_notice(&app).is_none());
+    assert!(app.card_state(card).unwrap().existence.is_open());
+}
+
+/// Close anyway, which a daemon that can't be reached doesn't refuse: the pane
+/// closes, and the daemon is asked to let the terminal go once it answers,
+/// stopping nothing.
+#[test]
+fn close_anyway_closes_while_the_service_cant_be_reached() {
+    let (mut app, card) = retry_close_fixture();
+    let intent = {
+        let mut intent = routing_intent(false, Some(terminal_source(&app, card)));
+        intent.card = card;
+        intent.terminal = terminal_source(&app, card).id;
+        intent.proof = terminal_continuity(app.card_state(card))
+            .unwrap()
+            .live_proof()
+            .unwrap();
+        intent.pending = true;
+        intent.generation = 1;
+        intent.allow_active = true;
+        intent.abandon_exited = true;
+        intent
+    };
+    let (terminal, proof) = (intent.terminal, intent.proof.clone());
+    app.terminal_close_state.attempts.insert(terminal);
+    app.terminal_close_state.intent = Some(intent);
+    drop(app.terminal_close_finished(
+        card,
+        terminal,
+        proof.clone(),
+        1,
+        abandon_failed(crate::control::ControlError::Connect(
+            std::io::ErrorKind::ConnectionRefused.into(),
+        )),
+    ));
+    assert!(app.terminal_close_state.intent.is_none(), "nothing to say");
+    assert!(!app.terminal_close_state.attempts.contains(&terminal));
+    drop(app.update(Message::CommitClose(card)));
+    let [release] = app.durable.releasing_terminals.as_slice() else {
+        panic!("{:?}", app.durable.releasing_terminals);
+    };
+    assert_eq!((release.card, release.source.id), (card, terminal));
+    assert_eq!(release.proof, Some(proof));
+    assert!(release.abandon);
+    assert!(!release.allow_active, "a version before this stops nothing");
+
+    // A daemon that answered it won't is another matter.
+    assert!(matches!(
+        abandon_failed(crate::control::ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+            message: "its root process still runs".into(),
+            retryable: false,
+        }),
+        CloseOutcome::Kept(_)
+    ));
 }

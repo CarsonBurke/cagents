@@ -8,21 +8,47 @@
 
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
+/// How long a thread caches [`TimeZone::system`] before re-checking for an
+/// OS timezone change. Short enough to pick up travel promptly while avoiding
+/// repeated `TZ` env lookups and global lock acquisitions across a view frame.
+const SYSTEM_ZONE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The computer's local time zone, cached briefly per thread.
+pub fn system_time_zone() -> TimeZone {
+    thread_local! {
+        static CACHED: std::cell::RefCell<Option<(std::time::Instant, TimeZone)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    CACHED.with(|cell| {
+        if let Some((at, zone)) = cell.borrow().as_ref()
+            && now.saturating_duration_since(*at) < SYSTEM_ZONE_TTL
+        {
+            return zone.clone();
+        }
+        let zone = TimeZone::system();
+        *cell.borrow_mut() = Some((now, zone.clone()));
+        zone
+    })
+}
+
 /// The reader's calendar at one moment: what "today" is and in which zone.
 #[derive(Debug, Clone)]
 pub struct Calendar {
     now: Timestamp,
     zone: TimeZone,
+    today: Date,
 }
 
 impl Calendar {
     /// The computer's clock and zone, read once.
     pub fn now() -> Self {
-        Self::new(Timestamp::now(), TimeZone::system())
+        Self::new(Timestamp::now(), system_time_zone())
     }
 
     pub fn new(now: Timestamp, zone: TimeZone) -> Self {
-        Self { now, zone }
+        let today = now.to_zoned(zone.clone()).date();
+        Self { now, zone, today }
     }
 
     /// The computer's zone, with now as a view last read the clock in Unix
@@ -30,7 +56,7 @@ impl Calendar {
     pub fn at_unix_ms(now_unix_ms: u64) -> Self {
         Self::new(
             timestamp_ms(now_unix_ms).unwrap_or_else(Timestamp::now),
-            TimeZone::system(),
+            system_time_zone(),
         )
     }
 
@@ -281,7 +307,7 @@ impl Calendar {
     }
 
     fn today(&self) -> Date {
-        self.now.to_zoned(self.zone.clone()).date()
+        self.today
     }
 
     /// How long before now `at` was, in the steps [`Calendar::recent`] and
@@ -780,5 +806,18 @@ mod tests {
             berlin.full(at("2026-12-08T22:42:00Z")),
             "Tuesday, December 8, 2026 at 23:42"
         );
+    }
+
+    #[test]
+    fn cached_system_zone_matches_jiff_and_calendar_now_reuses_it() {
+        let system = TimeZone::system();
+        let cached_first = system_time_zone();
+        let cached_second = system_time_zone();
+        let calendar = Calendar::now();
+        let now = calendar.at();
+        assert_eq!(cached_first.to_offset(now), system.to_offset(now));
+        assert_eq!(cached_second.to_offset(now), system.to_offset(now));
+        assert_eq!(calendar.zone().to_offset(now), system.to_offset(now));
+        assert_eq!(calendar.today(), now.to_zoned(system).date());
     }
 }

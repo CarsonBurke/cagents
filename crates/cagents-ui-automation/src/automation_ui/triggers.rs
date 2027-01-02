@@ -197,8 +197,18 @@ pub(super) fn purpose(definition: &Definition) -> Option<&'static str> {
         .then(|| builtin::description(&builtin.key))?
 }
 
-/// What a person agrees to with a trigger that runs a command.
-pub(super) const RUNS_COMMAND: &str = "Runs a command on your computer without asking.";
+/// What a person agrees to with a trigger that runs a command, in a window on
+/// `host` if not on this computer.
+pub(super) fn runs_command(host: Option<&str>) -> String {
+    runs("a command", host)
+}
+
+fn runs(what: &str, host: Option<&str>) -> String {
+    format!(
+        "Runs {what} on {} without asking.",
+        host.unwrap_or("your computer")
+    )
+}
 
 /// What a person agrees to by having a bot on that `triggers` start in
 /// `project`: what it decides, merges or runs for them. `first_runs` says that
@@ -236,10 +246,11 @@ pub(super) fn allows<'a>(
         .count()
         + usize::from(first_runs);
     if commands > 0 {
+        let host = super::devices_row::host();
         said.push(if commands == 1 {
-            RUNS_COMMAND.to_owned()
+            runs_command(host)
         } else {
-            "Runs commands on your computer without asking.".to_owned()
+            runs("commands", host)
         });
     }
     (!said.is_empty()).then(|| said.join(" "))
@@ -430,6 +441,11 @@ mod tests {
         bot.bot.extra_triggers = vec![command(60)];
         let command_runs = "Runs a command on your computer without asking.";
         assert_eq!(said(&bot).unwrap(), command_runs);
+        // The bots of a window on another computer run there.
+        assert_eq!(
+            runs_command(Some("amd")),
+            "Runs a command on amd without asking."
+        );
         let prompts = |scope| When::PermissionPrompt { scope };
         bot.bot.extra_triggers = vec![
             command(60),

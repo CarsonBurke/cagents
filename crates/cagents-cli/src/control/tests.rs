@@ -1125,7 +1125,7 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
         );
         assert!(output.human.contains("shutdown blocked"));
         assert!(output.human.lines().any(|line| line ==
-            "On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`."));
+            "Run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`."));
         assert!(output.human.lines().any(|line| line
             == "The background service retries automatically. To retry now, run `cagents daemon stop`."));
         assert!(output.human.contains("`daemon-events/`"));
