@@ -569,19 +569,13 @@ impl Cache {
             let Ok(mut dirty) = self.dirty.lock() else {
                 return Ok(());
             };
-            let mut pruned = Vec::new();
-            if let Some(live) = live {
-                entries.retain(|entry_path, _| {
-                    if live.contains(entry_path.as_path()) {
-                        true
-                    } else {
-                        pruned.push(entry_path.clone());
-                        false
-                    }
-                });
-                for entry_path in &pruned {
-                    dirty.remove(entry_path);
-                }
+            let pruned: Vec<(PathBuf, Entry)> = live.map_or_else(Vec::new, |live| {
+                entries
+                    .extract_if(|entry_path, _| !live.contains(entry_path.as_path()))
+                    .collect()
+            });
+            for (entry_path, _) in &pruned {
+                dirty.remove(entry_path);
             }
             let needs_rewrite = self.needs_rewrite.swap(false, Ordering::Relaxed);
             if dirty.is_empty() && pruned.is_empty() && !needs_rewrite {
@@ -598,12 +592,13 @@ impl Cache {
                 .collect::<Vec<_>>();
             (upserts, pruned, needs_rewrite)
         };
+        let deletes: Vec<_> = pruned.iter().map(|(path, _)| path.clone()).collect();
         let result = (|| -> io::Result<()> {
             let _lock = CatalogLock::acquire(path, libc::LOCK_EX)?;
             sqlite_store::save_incremental(
                 path,
                 &upserts,
-                &pruned,
+                &deletes,
                 CACHE_LIMIT,
                 STORE_LIMIT * 3 / 4,
                 STORE_LIMIT,
@@ -612,6 +607,13 @@ impl Cache {
         if let Err(error) = result {
             if needs_rewrite {
                 self.needs_rewrite.store(true, Ordering::Relaxed);
+            }
+            // Known again, so the next save finds them gone and deletes their
+            // rows.
+            if let Ok(mut entries) = self.entries.lock() {
+                for (entry_path, entry) in pruned {
+                    entries.entry(entry_path).or_insert(entry);
+                }
             }
             if let Ok(mut dirty) = self.dirty.lock() {
                 for (entry_path, _) in upserts {
@@ -2418,5 +2420,50 @@ mod tests {
             .query_row("SELECT path FROM entries", [], |row| row.get(0))
             .unwrap();
         assert_eq!(paths, b"third");
+    }
+
+    /// What a deleted conversation left in the catalog is not kept because one
+    /// save failed.
+    #[test]
+    fn a_row_a_failed_save_could_not_delete_goes_with_the_next() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("failed-delete");
+        let (kept, deleted) = (Path::new("/kept.jsonl"), Path::new("/deleted.jsonl"));
+        let cache = Cache::default();
+        for transcript in [kept, deleted] {
+            cache.entries.lock().unwrap().insert(
+                transcript.to_owned(),
+                Entry {
+                    version: FileVersion {
+                        inode: 1,
+                        len: 1,
+                        modified: (1, 0),
+                        changed: (1, 0),
+                    },
+                    scan: Arc::new(Scan::default()),
+                },
+            );
+            cache.dirty.lock().unwrap().insert(transcript.to_owned());
+        }
+        cache.save(&path, None).unwrap();
+        let rows = || {
+            let restored = Cache::default();
+            restored.restore(&path);
+            let entries = restored.entries.lock().unwrap();
+            let mut paths: Vec<_> = entries.keys().cloned().collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(rows(), [deleted, kept]);
+
+        let aside = directory.path().join("aside");
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let live = HashSet::from([kept]);
+        assert!(cache.save(&path, Some(&live)).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        cache.save(&path, Some(&live)).unwrap();
+        assert_eq!(rows(), [kept]);
     }
 }

@@ -281,8 +281,8 @@ impl Store {
     /// Has what a transcript no longer says overwritten once it was read to
     /// its end, since reading the ones after it can take minutes.
     ///
-    /// The messages themselves are always overwritten, which costs as little
-    /// as they are long. Their trigrams in the index only go with the whole
+    /// The messages themselves are overwritten each time, which costs as
+    /// little as they are long. Their trigrams in the index only go with the whole
     /// index written anew, so after a first time that is spread out: many
     /// transcripts can be rewritten at once, as when they are copied to
     /// another disk.
