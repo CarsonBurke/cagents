@@ -131,9 +131,7 @@ accounts.
 Files and Git work in a device window as they do on this computer: a file opens
 in an editor tab, which edits text up to 8 MiB, and **Source control** commits,
 pulls and pushes on the device. **Browse device files** in the device menu
-browses any folder there, opens a file you press in an editor tab, and runs Git
-status, unstaged/staged diff, stage, unstage, and commit. It can also list
-worktrees and remove a clean one without forcing deletion.
+browses any folder there and opens a file you press in an editor tab.
 
 **Open in this computer's app** copies a file of any size here, while this
 computer's disk has room, and opens it in its usual app. Choose it from a file's
@@ -157,9 +155,7 @@ and shows how it ended. A creation another window started on the device appears 
 a row here too, within a minute or so of the project next being read. If the window
 that started a creation closes first, the next one that sees it finish runs the
 worktree setup, once. **Check out pull request** in a device window's review makes or
-opens the pull request's worktree on the device the same way. A device too old for
-this opens its own simpler worktree tools instead, and says to run
-`cagents device update NAME`.
+opens the pull request's worktree on the device the same way.
 **Open project folder** (the sidebar's Projects **+** or the command palette;
 **Open folder on NAME** in an empty window) chooses a folder on the device:
 pick it, or type its path, and choose the **Open** button, which names the

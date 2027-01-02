@@ -288,9 +288,7 @@ use cagents on that device or ask an agent.
   checkout cannot be deleted, nor one locked with `git worktree lock`; a lock
   that an interrupted creation left behind is cleared for you. The dialog names
   any [candidate](#candidates) filed from the worktree that is still open.
-  Pending editor saves must finish first. **Delete worktree** in another
-  computer's own worktree tools asks in the same dialog, so its repository has
-  to be open as a project.
+  Pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
