@@ -425,6 +425,10 @@ fn native_chat_preferences_default_and_round_trip() {
         "chat_expand_tool_groups",
         "chat_content_fraction",
         "panes_side_by_side",
+        "pane_gap",
+        "pane_corner_radius",
+        "pane_outline_width",
+        "pane_highlight_active",
     ] {
         table.remove(key);
     }
@@ -432,10 +436,23 @@ fn native_chat_preferences_default_and_round_trip() {
     assert!(!legacy.chat_expand_tool_groups);
     assert_eq!(legacy.chat_content_fraction, 0.5);
     assert_eq!(legacy.panes_side_by_side, DEFAULT_PANES_SIDE_BY_SIDE);
+    assert_eq!(
+        (
+            legacy.pane_gap,
+            legacy.pane_corner_radius,
+            legacy.pane_outline_width,
+            legacy.pane_highlight_active,
+        ),
+        (8, 10, 1, true)
+    );
     let customized = AppSettings {
         chat_expand_tool_groups: true,
         chat_content_fraction: 0.75,
         panes_side_by_side: 4,
+        pane_gap: 0,
+        pane_corner_radius: 24,
+        pane_outline_width: 4,
+        pane_highlight_active: false,
         ..legacy
     };
     let decoded: AppSettings = toml::from_str(&toml::to_string(&customized).unwrap()).unwrap();
@@ -449,6 +466,22 @@ fn native_chat_preferences_default_and_round_trip() {
             .validate()
             .is_err()
         );
+    }
+    for invalid in [
+        AppSettings {
+            pane_gap: 33,
+            ..customized.clone()
+        },
+        AppSettings {
+            pane_corner_radius: 25,
+            ..customized.clone()
+        },
+        AppSettings {
+            pane_outline_width: 5,
+            ..customized.clone()
+        },
+    ] {
+        assert!(invalid.validate().is_err());
     }
     for invalid in [0, 1, 9] {
         assert!(
@@ -5191,6 +5224,63 @@ fn both_candidates_shortcuts_have_chords_and_keep_changed_ones() {
         clash.validate(),
         Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
     ));
+}
+
+/// Settings lists the two Candidates shortcuts as one, and an edit there
+/// leaves each chord under the name that has it, so a version that lists both
+/// reads the same keys from the file.
+#[test]
+fn candidates_keys_are_edited_as_one_list_and_kept_under_both_names() {
+    let index = KeyboardShortcuts::action_names()
+        .iter()
+        .position(|name| *name == "open_candidates")
+        .unwrap();
+    let own = |chords: &[&str]| -> Vec<String> {
+        chords.iter().map(|chord| (*chord).to_owned()).collect()
+    };
+    let stock = KeyboardShortcuts::default();
+    let (first, second) = (
+        stock.open_candidates[0].clone(),
+        stock.open_worktrees[0].clone(),
+    );
+    assert_eq!(
+        stock.as_listed().open_candidates,
+        [first.clone(), second.clone()]
+    );
+    assert!(stock.as_listed().open_worktrees.is_empty());
+
+    // Listing the table and setting what was listed changes nothing.
+    let mut changed = stock.clone();
+    changed.open_worktrees = own(&["Ctrl+Alt+J"]);
+    for table in [&stock, &changed] {
+        let mut again = (*table).clone();
+        again.set_listed(index, table.as_listed().open_candidates);
+        assert_eq!(again, *table);
+    }
+
+    // One more, and one fewer.
+    let mut edited = changed.clone();
+    edited.set_listed(index, vec![first.clone(), "Ctrl+Alt+J".into(), "F7".into()]);
+    assert_eq!(edited.open_candidates, [first.clone(), "F7".into()]);
+    assert_eq!(edited.open_worktrees, ["Ctrl+Alt+J"]);
+    edited.set_listed(index, own(&["F7"]));
+    assert_eq!(edited.open_candidates, ["F7"]);
+    assert!(edited.open_worktrees.is_empty());
+
+    // Undo gives the file back what it had.
+    edited.set_listed(index, stock.as_listed().open_candidates);
+    assert_eq!(edited, stock);
+
+    // The same key twice is refused, as in any other row.
+    edited.set_listed(index, vec![second.clone(), second]);
+    assert!(edited.fault().is_some());
+    assert_eq!(
+        edited
+            .as_listed()
+            .fault()
+            .and_then(|fault| fault.conflicts_with),
+        Some(index)
+    );
 }
 
 /// A table from before Open candidates existed keeps a chord it bound to

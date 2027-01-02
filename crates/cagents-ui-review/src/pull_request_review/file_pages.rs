@@ -283,7 +283,7 @@ impl State {
             .collect();
         let next_forced = force || self.pages.hydrate_all;
         if !next_forced || !self.pages.revalidate.is_empty() {
-            let displayed = self.displayed_file_rows(&directory_tallies(&self.rows, &self.files));
+            let (_, displayed) = self.cached_file_tree();
             demanded.extend(
                 window_rows(&self.rows, &displayed, self.pages.offset, self.pages.height)
                     .into_iter()

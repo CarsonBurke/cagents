@@ -4,24 +4,28 @@
 use super::*;
 use crate::{
     agent_execution::HostedSession,
-    device_trust::{DirectoryRow, RelayDirectory, RowOwner, RowState},
+    device_trust::{DirectoryRow, RelayDirectory, RowOwner, RowRest, RowState},
 };
 
 /// What `peer`, a linked computer, is told of the live sessions here: those
 /// one of its sessions would list with every project, but for the agents of
 /// automations that answer permission prompts, which quote other sessions'
 /// requests. Those that no longer fit are the last of: `peer`'s own agents,
-/// then sessions that wait on somebody or work, then the rest.
+/// then sessions that wait on somebody or work, then the rest. Without `rests`
+/// the rows leave out what waking each costs, so a list for a computer that
+/// can't be told of it doesn't change with it.
 pub(in crate::host::agent_execution) fn relayed(
     host: &SharedHost,
     peer: uuid::Uuid,
+    rests: bool,
 ) -> Result<RelayDirectory, String> {
     let mut listing = list(
         host,
         &Authority::default(),
         Wanted::Scope(Scope::All),
         false,
-        false,
+        // How long a cache lasts is learned for each account.
+        rests,
     )?;
     leave_out_prompt_answerers(host, &mut listing.sessions)?;
     let standings: HashMap<TerminalId, Standing> = standings(host).into_iter().collect();
@@ -42,7 +46,9 @@ pub(in crate::host::agent_execution) fn relayed(
         .map(|mut member| {
             member.standing = standings.get(&member.session.id).copied();
             let name = names.get(&member.session.id).cloned();
-            row(member, name, &theirs)
+            let mut row = row(member, name, &theirs);
+            row.rest = row.rest.filter(|_| rests);
+            row
         })
         .collect();
     rows.sort_by_key(|row| (rank(row), row.session));
@@ -53,6 +59,18 @@ pub(in crate::host::agent_execution) fn relayed(
 /// computer's sessions have here to the ones they have there.
 fn row(member: Member, name: Option<String>, theirs: &BTreeMap<Lineage, Lineage>) -> DirectoryRow {
     let state = member.shown().map_or(RowState::Unknown, RowState::from);
+    // At work its cache holds, and its times change all the while: the list
+    // would too.
+    let working = matches!(
+        state,
+        RowState::Working | RowState::Starting | RowState::Stopping
+    );
+    // A terminal program that redraws itself is active all the while, so the
+    // list tells no more than the minute.
+    let active_at = member.active_at.map(|at| at - at % 60_000);
+    let rest = (!working)
+        .then(|| RowRest::of(active_at, member.context, member.cache))
+        .flatten();
     let entry = member.session;
     let owner = match entry
         .delegation
@@ -83,6 +101,7 @@ fn row(member: Member, name: Option<String>, theirs: &BTreeMap<Lineage, Lineage>
         terminal: entry.surface == Surface::Terminal,
         state,
         owner,
+        rest,
     }
 }
 
@@ -171,5 +190,36 @@ mod tests {
             assert!(!said.contains(&another.to_string()), "{said}");
             assert!(!said.contains("/private"), "{said}");
         }
+    }
+
+    /// What waking a session costs is told once it rests. While it works its
+    /// times change with every request, and each change would send the list
+    /// again.
+    #[test]
+    fn a_row_tells_what_waking_costs_once_the_session_rests() {
+        use crate::agent_execution::directory::{ContextUsage, PromptCache, TtlBasis};
+        let mut member = member(None);
+        member.active_at = Some(3 * 60_000 + 5);
+        member.context = Some(ContextUsage {
+            tokens: 90_000,
+            budget: Some(200_000),
+        });
+        member.cache = Some(PromptCache {
+            requested_at: 4,
+            ttl_ms: 3,
+            basis: TtlBasis::Observed,
+            context_tokens: 90_000,
+        });
+        let told = |member: &Member| row(member.clone(), None, &BTreeMap::new()).rest;
+        assert_eq!(told(&member), None);
+
+        member.session.state = ActivityState::Idle;
+        let rest = told(&member).unwrap();
+        assert_eq!(rest.active_at, Some(3 * 60_000));
+        assert_eq!(rest.context(), member.context);
+        assert_eq!(rest.cache(), member.cache);
+
+        (member.active_at, member.context, member.cache) = (None, None, None);
+        assert_eq!(told(&member), None);
     }
 }

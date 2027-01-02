@@ -32,6 +32,12 @@ the message box.
 To sign in to an agent that **Add account** doesn't list, use its own command in a
 terminal.
 
+Cagents asks Muse whose account it is signed in with, and OpenCode which services
+it is signed in to. Muse's account is then named by its address, and OpenCode's by
+those services, such as **Anthropic, OpenAI +2**, with all of them in its tooltip.
+Without an answer, as with an API key for Muse or any sign-in for Mistral Vibe, the
+account is called **Own login** until you rename it in the Accounts pane.
+
 An account that needs it says **Signed out** in the same list, with **Sign in
 again** beside it.
 
@@ -48,7 +54,9 @@ cagents account info codex/system --refresh --json
 ```
 
 `account list` gives one row per active account, and `--archived` adds the
-archived ones, each marked as such. A row has the account's plan, what is left
+archived ones, each marked as such. A provider that isn't installed and has no
+account is named below the rows instead, and in `not_installed` with `--json`,
+which keeps its row. A row has the account's plan, what is left
 of the window that limits it most, and when that window resets. As in the app,
 that is a window of the whole account; one model's own allowance is shown only
 where the account has no other, since the account still runs every other model
@@ -291,9 +299,22 @@ sent on another one: it goes back to the composer with the reason. When the chat
 account is out and every account with usage left lacks the model, the message
 isn't sent, and the composer says to choose another model.
 
-A started chat keeps its account until the provider reports that its
-allowance is exhausted or its login needs attention; see below. Shell
-terminals for Claude and Codex, whose homes are environment variables, keep
+A started chat keeps its account until you pick another for it, or the
+provider reports that its allowance is exhausted or its login needs attention;
+see below.
+
+To move a started Claude or Codex chat, pick the account in the same menu under
+its message box. Nothing happens until your next message, which takes the chat
+there with its history, model and permissions. Pick its last account again to
+take the choice back. A message sent while the agent works still belongs to that
+turn, and one you queue goes to the new account. The chat can't move while a
+subagent works or while its provider holds a wakeup or job for it. If the move
+would end commands left running in the background, the composer says so, and
+sending again goes ahead. The other account has to read the whole conversation
+once; the menu says how much while that costs more than staying. A chat in a
+pane from another computer can't be moved from here.
+
+Shell terminals for Claude and Codex, whose homes are environment variables, keep
 using the current account until its provider reports it exhausted, then open
 on the eligible account with the most reported allowance left.
 
@@ -851,10 +872,24 @@ each managed account too; see
 In the Accounts pane, **Add account** offers Antigravity, by a new sign-in or
 from a folder, as it does for Claude and Codex, and an account's menu offers
 **Forget account**. Both a new sign-in and an existing home require agy
-1.5.22 or later on the device that owns the home. Unnamed accounts are numbered
-in the order they were added. You can rename them to tell them apart.
-Antigravity reports no address, so cagents cannot tell when two homes use the
-same Google account.
+1.5.22 or later on the device that owns the home.
+
+An account is named by the Google address it is signed in with, like a Claude or
+Codex account, unless you rename it. Cagents asks for the address with `agy login
+--status`, which agy has had since 1.5.28. Agy renews the sign-in with Google to
+answer, so cagents asks only after a sign-in and while an account has no address,
+not with every account check. A signed-out account keeps its last address. Until an
+address is known, such as with an older agy, accounts are numbered in the order they
+were added.
+
+If you change the Google account of a home outside cagents, without cagents seeing
+it signed out in between, the earlier address stays. To correct it, choose **Sign in
+again** in cagents.
+
+Two homes signed in with the same address both stay usable. The system home then
+reads **Own login**, and several managed accounts are numbered, before the
+address. The address is only a name: it has no effect on which account a chat runs
+on, and cagents does not warn that the two share one allowance.
 
 Cagents passes the selected directory to `agy` as `--gemini_dir` for chats,
 sign-in terminals, account checks and usage. Google sign-in uses the same
@@ -996,8 +1031,13 @@ is uncertain, inspect the account list before retrying.
 ## Archiving a managed account
 
 In the app, open the account's menu in the Accounts pane and choose **Remove
-account**. It counts the saved chats and asks whether to copy them to another
-account of the same provider. The account then appears under **Archived**, where
+account**. Its chats stay listed and readable. Writing in one continues it on
+another account of the same provider: cagents copies that chat there when you
+send, using the account a new chat in that folder would start on. Without
+another account, the chats can be read until you add one. An open chat that is
+idle can stay open. A chat that is working and a terminal keep the account from
+being removed; the question names them and can close them.
+The account then appears under **Archived**, where
 **Restore** lists it again and **Sign out** finishes a sign-out that was
 interrupted. From a terminal:
 
@@ -1039,8 +1079,7 @@ Once any copies are in place, the daemon hides the source from routing before
 asking the provider to sign out. If sign-out fails or gets interrupted, repeat
 the archive command to finish it. The source home stays on disk throughout.
 
-Resume moved chats on the target account. An existing saved
-chat can use its account recovery action to pick that account. For a
+Resume moved chats on the target account. For a
 thread that Codex had archived, run `codex unarchive THREAD-ID` on the owning
 device with `CODEX_HOME` set to the target account's home, then resume it.
 

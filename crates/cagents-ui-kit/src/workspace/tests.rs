@@ -1044,6 +1044,67 @@ fn a_passive_close_keeps_surviving_reading_and_the_intended_focus_handoff() {
     }
 }
 
+/// A second pane gives the strip its gaps, and so another width, just as the
+/// pane starts to open.
+#[test]
+fn a_strip_resized_while_a_pane_opens_keeps_opening_it() {
+    let mut workspace = workspace_with_widths(&[CardWidth::Fraction(0.5)], 800.0);
+    let second = card(CardWidth::Fraction(0.5));
+    let id = second.id;
+    workspace.add_card(second, 1, true).unwrap();
+    workspace.tick(Duration::from_millis(40));
+    let opened = workspace.presentation_geometry().card(id).unwrap().width();
+    assert!(opened < 400.0);
+
+    // The native scrollable reports the new width before the surface does.
+    workspace.native_layout_scroll(0.0, 792.0);
+    workspace.resize_viewport(792.0);
+    let resized = workspace.presentation_geometry().card(id).unwrap().width();
+    assert!((resized - opened).abs() < 8.0, "{opened} then {resized}");
+    assert_eq!(workspace.geometry().card(id).unwrap().width(), 396.0);
+
+    workspace.tick(LAYOUT_DURATION);
+    assert_eq!(
+        workspace.presentation_geometry().card(id).unwrap().width(),
+        396.0
+    );
+}
+
+/// Closing the second of two panes takes the strip's gaps away, and so
+/// changes its width, while the last pane still slides into view.
+#[test]
+fn a_strip_resized_while_a_pane_closes_keeps_sliding() {
+    for native in [false, true] {
+        let mut workspace = workspace_with_widths(&[CardWidth::Fraction(0.8); 2], 792.0);
+        let ids = workspace.order().collect::<Vec<_>>();
+        workspace.focus(ids[1]).unwrap();
+        workspace.tick(Duration::from_secs(2));
+        workspace.tick(Duration::from_secs(2));
+        assert!(!workspace.is_animating());
+        workspace.request_close(ids[1]).unwrap();
+        workspace.commit_close(ids[1]).unwrap();
+        workspace.tick(Duration::from_millis(16));
+        let sliding = workspace.camera().offset();
+        assert!(sliding > 100.0, "{sliding}");
+
+        if native {
+            workspace.record_programmatic_scroll(sliding);
+            workspace.native_layout_scroll(sliding, 800.0);
+        } else {
+            workspace.resize_viewport(800.0);
+        }
+        let resized = workspace.camera().offset();
+        assert!((resized - sliding).abs() < 12.0, "{sliding} then {resized}");
+
+        for _ in 0..200 {
+            workspace.tick(Duration::from_millis(16));
+        }
+        assert_eq!(workspace.camera().offset(), 0.0);
+        assert!(!workspace.is_animating());
+        workspace.check_invariants().unwrap();
+    }
+}
+
 #[test]
 fn width_animation_preserves_targets_retargets_continuously_and_stops() {
     let mut workspace = workspace_with_widths(&[CardWidth::Fraction(0.5); 2], 800.0);

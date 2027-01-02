@@ -131,7 +131,7 @@ impl State {
         if let Some(skip) = firing
             .skip
             .as_ref()
-            .filter(|_| firing.state == FiringState::Skipped && !firing.awaited_answer())
+            .filter(|_| firing.state == FiringState::Skipped && firing.skipped_as().is_none())
         {
             reasons.push(crate::design::body(skip.why()).into());
         }

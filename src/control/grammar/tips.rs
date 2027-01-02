@@ -35,7 +35,7 @@ const SAME_ACTION: [&[&str]; 7] = [
 /// Words that mean another command than [`SAME_ACTION`] finds beside them:
 /// the commands they were typed after, the words, and what to run.
 const ELSEWHERE: &[(&str, &[&str], &str)] = &[
-    ("", &["status", "list"], "sessions"),
+    ("", &["status"], "sessions"),
     ("", &["spawn", "start", "run"], "agent spawn"),
     ("", &["wait"], "agent wait"),
     ("", &["interrupt"], "agent interrupt"),
@@ -53,8 +53,8 @@ const ELSEWHERE: &[(&str, &[&str], &str)] = &[
     ("account", &["use", "switch"], "account default"),
     ("account", &["model", "models"], "models"),
     ("provider", &["model", "models"], "models"),
-    ("automation", &["start", "trigger"], "automation run-now"),
-    ("automation", &["log", "logs"], "automation history"),
+    ("bot", &["start", "trigger"], "bot run-now"),
+    ("bot", &["log", "logs"], "bot history"),
     ("chat", &["list", "ls", "status"], "sessions"),
     ("command", &["start"], "command run"),
     ("gh", &["pr", "checks"], "gh pr-status"),
@@ -190,7 +190,7 @@ fn instead(command: &Command, path: &[&str], word: &str) -> Vec<String> {
 fn listing(grammar: &Command, path: &[&str], argument: &str) -> Option<String> {
     let argument = argument.to_ascii_lowercase();
     let named = [
-        ("firing", "automation history"),
+        ("firing", "bot history"),
         ("session", "sessions --json --fields id"),
     ];
     if let Some((_, command)) = named.iter().find(|(name, _)| argument.contains(name)) {
@@ -314,8 +314,8 @@ mod tests {
             ("channel ls", "channel list"),
             ("terminal ls", "terminal list"),
             ("account ls", "account list"),
-            ("automation ls", "automation list"),
-            ("bot ls", "automation list"),
+            ("automation ls", "bot list"),
+            ("bot ls", "bot list"),
             ("linear ls", "linear list"),
             ("linear team ls", "linear team list"),
             ("linear project ls", "linear project list"),
@@ -325,7 +325,7 @@ mod tests {
             ("account rm plan1 --yes", "account remove plan1 --yes"),
             (
                 "automation rm 00000000-0000-4000-8000-000000000001 --revision 1",
-                "automation remove 00000000-0000-4000-8000-000000000001 --revision 1",
+                "bot remove 00000000-0000-4000-8000-000000000001 --revision 1",
             ),
             (
                 "command rm review --revision 1",
@@ -350,11 +350,11 @@ mod tests {
             // Cross-aliased proposal rejection
             (
                 "automation reject 00000000-0000-4000-8000-000000000001 --revision 1",
-                "automation decline 00000000-0000-4000-8000-000000000001 --revision 1",
+                "bot decline 00000000-0000-4000-8000-000000000001 --revision 1",
             ),
             (
                 "bot reject 00000000-0000-4000-8000-000000000001 --revision 1",
-                "automation decline 00000000-0000-4000-8000-000000000001 --revision 1",
+                "bot decline 00000000-0000-4000-8000-000000000001 --revision 1",
             ),
             (
                 "command decline 00000000-0000-4000-8000-000000000001 --revision 1",
@@ -389,13 +389,9 @@ mod tests {
     #[test]
     fn a_shortened_id_is_answered_with_what_prints_the_whole_one() {
         for (typed, listing) in [
-            ("automation show 1a2b", "automation list"),
-            ("automation run 1a2b", "automation history"),
-            ("automation proposals 1a2b", "automation proposals"),
-            (
-                "automation approve 1a2b --revision 1",
-                "automation proposals",
-            ),
+            ("bot run 1a2b", "bot history"),
+            ("bot proposals 1a2b", "bot proposals"),
+            ("bot approve 1a2b --revision 1", "bot proposals"),
             ("command reject 1a2b --revision 1", "command proposals"),
         ] {
             let error = refusal(typed);

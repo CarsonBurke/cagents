@@ -61,7 +61,7 @@ pub(super) use installs::InstallEnd;
 mod readiness;
 pub(super) mod resets;
 mod sign_in_return;
-pub(super) use sign_in_return::{SignInEnd, sign_in_name};
+pub(super) use sign_in_return::{SignInEnd, sign_in_name, sign_in_service};
 mod status_bar;
 mod table;
 mod views;
@@ -173,6 +173,9 @@ pub(super) struct State {
     device_read: Option<crate::device_service::Operation>,
     /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
+    /// `durable.cards.revision()` when `sync_installs` last scanned cards for
+    /// open provider-install terminals.
+    installs_cards_revision: Option<u64>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -182,6 +185,9 @@ pub(super) struct State {
     /// A successful authoritative result has admitted the registry's policy.
     /// The constructor's default is only a placeholder until then.
     pub(super) registry_ready: bool,
+    /// Accounts were added, removed or chosen since the chats were last
+    /// checked against them.
+    registry_changed: bool,
     store: Option<Store>,
     homes: Option<Homes>,
     remote_system_homes: BTreeMap<Provider, PathBuf>,
@@ -381,6 +387,7 @@ impl State {
     #[cfg(test)]
     pub(in crate::app) fn forget_installs_for_test(&mut self) {
         self.installs.clear();
+        self.installs_cards_revision = None;
     }
 
     /// `provider`'s own account as it is while its home doesn't exist.
@@ -553,10 +560,12 @@ impl State {
             #[cfg(test)]
             device_read: None,
             installs: Vec::new(),
+            installs_cards_revision: None,
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
             registry_ready: false,
+            registry_changed: false,
             store,
             homes,
             remote_system_homes: BTreeMap::new(),
@@ -680,6 +689,7 @@ impl State {
         self.registry_ready = true;
         if self.registry != registry {
             self.registry = registry;
+            self.registry_changed = true;
             self.sync_accounts();
         }
     }
@@ -722,16 +732,38 @@ impl State {
     /// two logins, which that row's own message explains, and the system
     /// account named as such, since other rows can carry its address too.
     fn referred_name(&self, account: &AccountState) -> String {
+        if !account.account.is_system() || self.registry.label(&account.account).is_some() {
+            return self.name(account, false);
+        }
+        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
+        match account.email(&self.registry) {
+            Some(address) => format!("{own} ({})", self.display_address(address)),
+            None => match account.short_services() {
+                Some(services) => format!("{own} ({services})"),
+                None => own,
+            },
+        }
+    }
+
+    /// What the question of removing an account calls it and those its chats
+    /// can go to: its name alone, or its agent's where it has none. The
+    /// CLI's own account is told from another of that name by its folder.
+    fn plain_name(&self, account: &AccountState) -> String {
+        let system = account.account.is_system();
+        if system && !account.is_named(&self.registry) {
+            return format!("{} account", account.account.provider.label());
+        }
         let name = self.name(account, false);
-        if account.account.is_system() && self.registry.label(&account.account).is_none() {
-            let own = format!("{}'s own login", probe::cli_name(account.account.provider));
-            if name == own {
-                name
-            } else {
-                format!("{own} ({name})")
-            }
-        } else {
-            name
+        let shared = system
+            && self
+                .of(account.account.provider)
+                .any(|other| other.id != account.id && self.name(other, false) == name);
+        match account.account.resolved_home().filter(|_| shared) {
+            Some(home) => format!(
+                "{name} ({})",
+                self.display_home_path(&home.to_string_lossy())
+            ),
+            None => name,
         }
     }
 
@@ -781,7 +813,27 @@ impl State {
             {
                 return format!("{hint} · {email}");
             }
-            return email;
+            let sharing = self
+                .of(account.account.provider)
+                .filter(|other| {
+                    self.registry.label(&other.account).is_none()
+                        && other
+                            .email(&self.registry)
+                            .is_some_and(|other| other.trim().eq_ignore_ascii_case(address.trim()))
+                })
+                .map(|other| &other.account);
+            return match crate::account::shared_address_hint(&account.account, sharing) {
+                Some(hint) => format!("{hint} · {email}"),
+                None => email,
+            };
+        }
+        // Services alone could be any agent's.
+        if let Some(services) = account.short_services() {
+            return if include_provider {
+                format!("{} ({services})", account.name())
+            } else {
+                services
+            };
         }
         if let Some(hint) = linked_hint {
             return if include_provider {
@@ -820,9 +872,10 @@ impl State {
         };
         let mut hint = PathBuf::from(basename);
         if account.account.provider == Provider::Antigravity {
-            // Antigravity supplies no login address. Where two paths would
-            // have the same label, include just enough of each path to tell
-            // them apart in the picker and in Settings.
+            // Antigravity's login address may not be known, or may be
+            // another's too. Where two paths would have the same label,
+            // include just enough of each path to tell them apart in the
+            // picker and in Settings.
             let same_name = self
                 .of(Provider::Antigravity)
                 .filter(|other| {
@@ -860,8 +913,8 @@ impl State {
 
     /// Which of its provider's accounts that nothing names `account` is, in
     /// the order they were added, when there are several to tell apart.
-    /// Antigravity reports no address, so its accounts are otherwise alike
-    /// until the reader names them.
+    /// An older Antigravity can't be asked for the address, so its accounts are
+    /// otherwise alike until the reader names them.
     fn unnamed_number(&self, account: &AccountState) -> Option<usize> {
         if account.account.provider != Provider::Antigravity {
             return None;
@@ -1142,13 +1195,16 @@ impl State {
         accounts
     }
 
-    /// The accounts that can take a copy of `account`'s saved chats.
-    fn copy_targets(&self, account: &AccountState) -> Vec<&AccountState> {
-        self.by(
-            self.of(account.account.provider)
-                .filter(|other| other.id != account.id && !other.account.is_brokered()),
-            Self::referred_name,
-        )
+    /// Whether another account can take over the chats of `account`.
+    fn has_other_account(&self, account: &AccountState) -> bool {
+        let now = now_ms();
+        self.of(account.account.provider).any(|other| {
+            other.id != account.id
+                && !other.account.is_brokered()
+                && other.usage().present
+                && self.login_conflict(other).is_none()
+                && !self.signed_out(other, now)
+        })
     }
 
     /// Whether new work of `provider` goes to whichever account has room.
@@ -1924,7 +1980,7 @@ impl State {
                 Some((
                     state.account.clone(),
                     Entry {
-                        identity: state.usage().identity.clone(),
+                        identity: state.usage().recorded_identity(),
                         snapshot: state.usage().snapshot.clone()?,
                         inventory_observed_at: state.probe.inventory_observed_at(),
                     },
@@ -2279,11 +2335,33 @@ impl AccountState {
             .registry_key()
             .and_then(|key| registry.find(key)?.email.as_deref())
             .or_else(|| {
-                self.usage()
+                let usage = self.usage();
+                usage
                     .identity
                     .as_ref()
                     .and_then(|identity| identity.email.as_deref())
+                    .or_else(|| usage.sign_in_name.as_ref()?.address())
             })
+    }
+
+    /// Whether anything of the account's own names it: the reader's label,
+    /// its address, or the services it signs in to.
+    fn is_named(&self, registry: &Registry) -> bool {
+        registry.label(&self.account).is_some()
+            || self.email(registry).is_some()
+            || self.short_services().is_some()
+    }
+
+    /// The services the account signs in to, where its provider runs on
+    /// others' logins and knows no address, as short as a name has to be.
+    fn short_services(&self) -> Option<String> {
+        self.usage().sign_in_name.as_ref()?.short_services()
+    }
+
+    /// Every service the account signs in to, where `name` leaves some out.
+    fn services_beyond(&self, name: &str) -> Option<String> {
+        let services = self.usage().sign_in_name.as_ref()?.services().join(", ");
+        (!services.is_empty() && !name.contains(&services)).then_some(services)
     }
 
     /// The window every summary of this account leads with as of `now`,
@@ -2768,7 +2846,7 @@ pub enum Action {
     },
     LoginVerified {
         key: uuid::Uuid,
-        outcome: Outcome,
+        outcome: Box<Outcome>,
     },
     LoginSettled {
         key: uuid::Uuid,
@@ -2787,19 +2865,11 @@ pub enum Action {
     Remove(AccountId),
     RemoveConfirm(AccountId),
     RemoveCancel,
-    /// How many saved chats the account being removed has.
-    RemovalPlanned {
-        id: AccountId,
-        result: Result<account::remote::RemovalPlan, RequestError>,
-    },
-    /// Chooses the account that gets a copy of the removed one's saved
-    /// chats; `None` leaves them with it.
-    RemoveCopyTo(Option<AccountId>),
+    /// Goes to a pane that keeps the account from being removed.
+    RemovalPane(CardId),
     /// A managed account was signed out and archived, or why it wasn't.
-    /// `copied_to` names the account its chats were copied to.
     Archived {
         id: AccountId,
-        copied_to: Option<String>,
         result: Result<account::remote::Archived, RequestError>,
     },
     ArchiveDuplicate(AccountId),
@@ -2907,7 +2977,7 @@ impl Action {
                 | Self::RenameCommit
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
-                | Self::RemoveCopyTo(_)
+                | Self::RemovalPane(_)
                 | Self::ArchiveDuplicate(_)
                 | Self::ShowArchived(_)
                 | Self::Unarchive(_)
@@ -4288,7 +4358,7 @@ fn signs_in(account: &Account, recipe: &LaunchRecipe) -> bool {
 
 /// Whether the sign-in terminal `session` ended with its login finished:
 /// its CLI exited cleanly, rather than being closed or failing.
-fn signed_in(session: &TerminalSession) -> bool {
+pub(super) fn signed_in(session: &TerminalSession) -> bool {
     let exit = match &session.continuity {
         TerminalContinuity::RelaunchAvailable {
             last_exit: Some(exit),
@@ -4436,6 +4506,24 @@ impl Accounts {
         self.revision
     }
 
+    /// Whether the registry changed since this was last asked. Every update
+    /// asks, so unlike other changes to the state this one keeps the revision
+    /// and the choices, which don't depend on it.
+    pub(super) fn take_registry_changed(&mut self) -> bool {
+        std::mem::take(&mut self.state.registry_changed)
+    }
+
+    /// Records the card revision `sync_installs` last scanned without bumping
+    /// the account revision or clearing derived choices. Returns `true` if the
+    /// revision changed and a scan is needed.
+    pub(super) fn note_installs_cards_revision(&mut self, revision: u64) -> bool {
+        if self.state.installs_cards_revision == Some(revision) {
+            return false;
+        }
+        self.state.installs_cards_revision = Some(revision);
+        true
+    }
+
     fn choices(&self, display: AccountUsageDisplay) -> &Choices {
         let slot = match display {
             AccountUsageDisplay::Left => 0,
@@ -4463,6 +4551,21 @@ impl Choices {
                 .map(|provider| (provider, ProviderChoices::of(state, provider, display)))
                 .collect(),
         )
+    }
+
+    /// The usage its account menu states of one account, without its plan. The
+    /// shorter limit is named only where it is what stops work.
+    fn left(&self, provider: Provider, id: &AccountId) -> Option<String> {
+        let choices = self.0.get(&provider)?;
+        let account = choices.accounts.iter().find(|account| account.id == *id)?;
+        let shorter = account.shorter.as_ref().filter(|shorter| shorter.warns);
+        let left: Vec<_> = account
+            .left
+            .as_deref()
+            .into_iter()
+            .chain(shorter.map(|shorter| shorter.text.as_str()))
+            .collect();
+        (!left.is_empty()).then(|| left.join(" · "))
     }
 }
 
@@ -4498,7 +4601,10 @@ pub(super) struct ResetCountdown {
 struct Choice {
     id: AccountId,
     label: String,
+    /// Its plan, and then what is `left`.
     detail: String,
+    /// Its usage in words, where that is known, with its age if that is old.
+    left: Option<String>,
     /// The shorter limit on the same models as the leading window, shown
     /// beside `detail` without a ring of its own.
     shorter: Option<ShorterSummary>,
@@ -4616,25 +4722,27 @@ impl ProviderChoices {
                 }
                 _ => [None; 2],
             };
-            match (snapshot, window.zip(usage.as_ref())) {
+            let left = match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
-                    detail.push("No usage available".into())
+                    Some("No usage available".into())
                 }
-                _ if out.is_some() => detail.extend(out),
+                _ if out.is_some() => out,
                 // Rows of different accounts may lead with different
                 // windows, so each names its own.
-                (_, Some((window, figure))) => detail.push(format!(
+                (_, Some((window, figure))) => Some(format!(
                     "{}: {}",
                     account::summary_label(window),
                     figure.text
                 )),
-                _ if refilled => detail.push("Refilled".into()),
+                _ if refilled => Some("Refilled".into()),
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
-                    detail.push("Signed out".into())
+                    Some("Signed out".into())
                 }
-                _ => detail.extend(off_plan.map(|snapshot| snapshot.off_plan_label().to_owned())),
-            }
-            detail.extend(age);
+                _ => off_plan.map(|snapshot| snapshot.off_plan_label().to_owned()),
+            };
+            let left: Vec<_> = left.into_iter().chain(age).collect();
+            let left = (!left.is_empty()).then(|| left.join(" · "));
+            detail.extend(left.clone());
             let third_party_gauge = (provider == Provider::Antigravity
                 && snapshot.is_some_and(|snapshot| {
                     snapshot.windows.iter().any(account::is_special_allowance)
@@ -4653,6 +4761,7 @@ impl ProviderChoices {
                 id: account.id.clone(),
                 label: state.display_name(account),
                 detail: detail.join(" · "),
+                left,
                 shorter,
                 resets_in,
                 usage_fraction,
@@ -4827,6 +4936,12 @@ pub(super) struct ChatAccounts<'a> {
     /// Why a new conversation starts on another account than the reader's
     /// default, where this is that default or the account in its place.
     pub rerouted: Option<&'static str>,
+    /// Whether another account can be picked though the conversation has
+    /// started.
+    pub movable: bool,
+    /// The account a started conversation leaves with its next message, by
+    /// name, where the one shown was picked for that.
+    pub leaves: Option<&'a str>,
 }
 
 /// The settings, by name, that the new account at `home` was made without.

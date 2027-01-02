@@ -676,6 +676,10 @@ fn open(question: Question) -> Opened {
         ),
         Question::UseUsageReset => use_usage_reset(),
         Question::InstallUpdate => install_update(),
+        Question::RunWorktreeSetup => {
+            let (app, opening, dismiss, confirm) = worktree_setup_review::tests::asked();
+            opened(app, opening, dismiss, confirm)
+        }
         Question::UseExistingCheckout => use_existing_checkout(),
     }
 }

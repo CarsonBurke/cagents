@@ -83,7 +83,7 @@ pub const FIELDS_HELP: &str =
 #[command(
     name = "cagents",
     version = crate::version(),
-    about = "Manage cagents agents, chats, commands, automations, projects, channels, terminals, messaging, Linear and accounts",
+    about = "Manage cagents agents, chats, commands, bots, projects, channels, terminals, messaging, Linear and accounts",
     mut_subcommands = quiet_global_options
 )]
 pub struct Cli {
@@ -337,7 +337,7 @@ pub enum TopCommand {
     /// channel's with --channel.
     #[command(
         visible_alias = "ls",
-        aliases = ["session", "ps"],
+        aliases = ["list", "session", "ps"],
         after_help = "Shows at most 20, one line each: those that need attention first, then the most recently active, and counts the rest. --limit 0 shows them all. Use --fields id,context to see context tokens, the compaction budget and the fraction used."
     )]
     Sessions(SessionsArgs),
@@ -400,8 +400,13 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: CandidateCommand,
     },
-    /// Manage persistent bots and recurring automations, their triggers, and history.
-    #[command(visible_alias = "bot", alias = "automations", alias = "bots")]
+    /// Manage bots: what starts each, what it runs, and its history.
+    #[command(
+        name = "bot",
+        alias = "bots",
+        alias = "automation",
+        alias = "automations"
+    )]
     Automation {
         #[command(subcommand)]
         command: AutomationCommand,
@@ -1134,7 +1139,7 @@ pub enum PaneCommand {
         /// four characters of that (`channel list` shows them).
         #[arg(long, conflicts_with = "all")]
         channel: Option<Handle<ChannelId>>,
-        /// Include panes in internal automation channels as well.
+        /// Include panes in the channels bots keep for themselves as well.
         #[arg(long)]
         all: bool,
         #[arg(long, value_name = "N", help = LIMIT_HELP)]
@@ -1512,6 +1517,50 @@ mod tests {
         ] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }
+    }
+
+    /// `ls` and `list` mean the same wherever something is listed.
+    #[test]
+    fn every_listing_takes_both_verbs() {
+        fn check(command: &clap::Command, path: &str) {
+            let answers = |verb: &str| {
+                command.get_subcommands().find(|subcommand| {
+                    subcommand.get_name() == verb
+                        || subcommand.get_all_aliases().any(|alias| alias == verb)
+                })
+            };
+            assert_eq!(
+                answers("list").map(clap::Command::get_name),
+                answers("ls").map(clap::Command::get_name),
+                "{path}"
+            );
+            // Clap's own `help` copies the commands without their aliases.
+            for subcommand in command
+                .get_subcommands()
+                .filter(|subcommand| subcommand.get_name() != "help")
+            {
+                check(subcommand, &format!("{path} {}", subcommand.get_name()));
+            }
+        }
+        check(&Cli::grammar(), "cagents");
+
+        for group in ["provider", "device"] {
+            for verb in ["list", "ls"] {
+                assert!(
+                    Cli::try_parse_from(["cagents", group, verb]).is_ok(),
+                    "{group} {verb}"
+                );
+            }
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["cagents", "mobile", "ls"]),
+            Ok(Cli {
+                command: TopCommand::Mobile {
+                    command: mobile_notify::MobileCommand::Phones
+                },
+                ..
+            })
+        ));
     }
 
     /// A deferred command applies its arguments' own metadata once it is

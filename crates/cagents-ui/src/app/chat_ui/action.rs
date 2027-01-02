@@ -185,6 +185,9 @@ pub enum Action {
     /// a terminal can take its place.
     ReturnedLocally(Target, Result<(), ReturnRefused>),
     Wake(Target, Wake),
+    /// A coalesced burst of conversation wakes gathered within one pacing
+    /// interval, applied in order under a single update projection and postlude.
+    Wakes(Vec<(Target, Wake)>),
     /// The reader of an unconnected chat's saved conversation opened, or
     /// could not.
     SavedViewOpened(Target, Ready),
@@ -508,19 +511,19 @@ pub enum Action {
     FocusImage(Target),
     /// What in the pane's image viewer has the keyboard now, if anything.
     ImageKeyboard(Target, Option<images::ViewerFocus>),
-    CloseImage(images::ViewerHost),
-    ImageNext(images::ViewerHost, bool),
-    /// The whole picture the viewer the host shows, opened as the given
+    CloseImage(Target),
+    ImageNext(Target, bool),
+    /// The whole picture the pane's viewer shows, opened as the given
     /// serial, read for the entry the string names.
-    ViewerLoaded(images::ViewerHost, u64, String, images::Viewed),
+    ViewerLoaded(Target, u64, String, images::Viewed),
     ResumeImageViewer(Target, u64),
-    ImageFit(images::ViewerHost),
+    ImageFit(Target),
     /// One step in (`true`) or out about the viewer's center.
-    ImageZoom(images::ViewerHost, bool),
-    /// How large the viewer the host shows draws its picture now, in
+    ImageZoom(Target, bool),
+    /// How large the pane's viewer draws its picture now, in
     /// percent of the picture's own size.
-    ImageZoomed(images::ViewerHost, Option<u32>),
-    ImageExternal(images::ViewerHost),
+    ImageZoomed(Target, Option<u32>),
+    ImageExternal(Target),
     /// A context menu, viewer control or shortcut acting on displayed pixels.
     Image(images::ImageRef, images::ImageCommand),
     /// PNG encoding finished; `None` when a newer copy superseded it first.
@@ -1009,6 +1012,14 @@ impl Action {
     pub(in crate::app) fn local_scope(&self) -> Option<LocalScope> {
         match self {
             Self::Wake(_, Wake::AccountUsage) => None,
+            Self::Wakes(wakes)
+                if wakes
+                    .iter()
+                    .any(|(_, wake)| matches!(wake, Wake::AccountUsage)) =>
+            {
+                None
+            }
+            Self::Wakes(_) => Some(LocalScope::Visible),
             Self::Wake(target, _)
             | Self::SavedViewOpened(target, _)
             | Self::PageWaited(target)
@@ -1054,7 +1065,7 @@ impl Action {
             | Self::UpdatesAcknowledged(target, ..)
             | Self::ImageKeyboard(target, _)
             // A wheel turn over the viewer reports its zoom at input rate.
-            | Self::ImageZoomed(images::ViewerHost::Pane(target), _) => {
+            | Self::ImageZoomed(target, _) => {
                 Some(LocalScope::Card(target.card))
             }
             // Asking changes nothing, and an answer changes only what the
@@ -1152,6 +1163,7 @@ impl Action {
             Self::RetryChatCloseAcknowledgements(..) => "RetryChatCloseAcknowledgements",
             Self::ReturnedLocally(..) => "ReturnedLocally",
             Self::Wake(..) => "Wake",
+            Self::Wakes(..) => "Wakes",
             Self::OpeningName(..) => "OpeningName",
             Self::RetryOpeningName(..) => "RetryOpeningName",
             Self::MuseTitles(..) => "MuseTitles",
@@ -1493,18 +1505,13 @@ impl Action {
             Self::SelectionRequested(_, copy) => copy.is_some(),
             // Without a direction, the layout reports where it came to rest.
             Self::Scrolled(_, _, _, page) => page.is_some(),
-            // The image dialog's own controls; a pane's viewer sits under a
-            // dialog like the rest of its pane.
-            Self::CloseImage(host)
-            | Self::ImageNext(host, _)
-            | Self::ImageFit(host)
-            | Self::ImageZoom(host, _)
-            | Self::ImageExternal(host) => matches!(host, images::ViewerHost::Pane(_)),
-            Self::Image(image, _) => !matches!(
-                image,
-                images::ImageRef::Viewer(images::ViewerHost::Dialog, _)
-            ),
-            Self::SendAgain(..)
+            Self::CloseImage(..)
+            | Self::ImageNext(..)
+            | Self::ImageFit(..)
+            | Self::ImageZoom(..)
+            | Self::ImageExternal(..)
+            | Self::Image(..)
+            | Self::SendAgain(..)
             | Self::ReopenStopped(..)
             | Self::DraftModel(..)
             | Self::ChooseAccount(..)
@@ -1756,6 +1763,7 @@ impl Action {
             | Self::RetryChatCloseAcknowledgements(..)
             | Self::ReturnedLocally(..)
             | Self::Wake(..)
+            | Self::Wakes(..)
             | Self::SavedViewOpened(..)
             | Self::PageWaited(..)
             | Self::OpeningName(..)
@@ -2142,22 +2150,22 @@ impl Action {
     /// in wherever the pane is, as a device window's do. Nor is a file link
     /// a step shows, which `open_chat_url` refuses for the pane's device.
     pub(in crate::app) fn device_files_target(&self) -> Option<Target> {
-        use images::{ImageCommand, ImageRef, ViewerHost, figure::Command as FigureCommand};
+        use images::{ImageCommand, ImageRef, figure::Command as FigureCommand};
         match self {
             Self::Attach(target) | Self::OpenAttachment(target, _) => Some(*target),
             // The pane's viewer is put away as its pane leaves the primary,
             // so one over a pane elsewhere is never left to act on.
             Self::OpenImage(target, _)
             | Self::Image(
-                ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
+                ImageRef::Transcript(target, _) | ImageRef::Viewer(target, _),
                 ImageCommand::Open | ImageCommand::Copy,
             ) => Some(*target),
             // Copying an image's path or link reads nothing.
             Self::OpenImageExternally(target, _)
             | Self::OpenAttachedFile(target, _)
-            | Self::ImageExternal(ViewerHost::Pane(target))
+            | Self::ImageExternal(target)
             | Self::Image(
-                ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
+                ImageRef::Transcript(target, _) | ImageRef::Viewer(target, _),
                 ImageCommand::OpenExternally,
             )
             | Self::Figure(target, _, FigureCommand::Open { .. } | FigureCommand::OpenSource) => {

@@ -226,7 +226,7 @@ impl Runtime {
     }
 
     /// Why what waits here can't go through the composer.
-    fn queue_submit_refusal(&self) -> Option<&'static str> {
+    pub(super) fn queue_submit_refusal(&self) -> Option<&'static str> {
         let text = self.combined_followups().0;
         if !self.composer_is_untouched()
             || self
@@ -352,7 +352,7 @@ impl Cagents {
         match command {
             GlobalShortcut::ChatAccount => {
                 let launch = &runtime.session.launch;
-                runtime.choosing()
+                (runtime.choosing() || self.can_pick_next_account(runtime))
                     && self
                         .chat_accounts(launch.provider, &launch.recipe)
                         .is_some_and(|accounts| accounts.choosable)
@@ -642,10 +642,8 @@ impl Cagents {
                 .position(|row| row.selected)?;
             new_chat_scope::scope_row_control(card, index)
         } else if runtime.account_picker {
-            let accounts = self.chat_accounts(
-                runtime.session.launch.provider,
-                &runtime.session.launch.recipe,
-            )?;
+            let accounts =
+                self.chat_accounts(runtime.session.launch.provider, runtime.next_recipe())?;
             let index = accounts.choices.iter().position(|choice| choice.selected)?;
             card_control_id(card, &format!("chat-account-choice-{index}"))
         } else {
@@ -1069,9 +1067,10 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        let refusal = if !runtime.is_draft() {
-            Some(refused::ACCOUNT_STAYS.into())
-        } else if account
+        if !runtime.is_draft() {
+            return self.choose_next_account(target, id);
+        }
+        let refusal = if account
             .as_ref()
             .is_none_or(|account| account.provider != runtime.session.launch.provider)
         {
@@ -1252,6 +1251,7 @@ impl Cagents {
 
     pub(super) fn clear_chat_account_recovery(&mut self, card: CardId) {
         self.chat_ui.removed_accounts.remove(&card);
+        self.chat_ui.failed_moves.remove(&card);
         self.chat_ui.restorable_accounts.remove(&card);
     }
 
@@ -1408,6 +1408,7 @@ impl Cagents {
             .remove(&card)
             .expect("checked above");
         self.chat_ui.removed_accounts.remove(&card);
+        self.chat_ui.failed_moves.remove(&card);
         let email = restored
             .registry
             .find(restorable.key)
@@ -1463,7 +1464,7 @@ impl Cagents {
     }
 
     pub(super) fn recover_chat_account(&mut self, card: CardId, id: AccountId) -> Task<Message> {
-        self.change_chat_account(card, id, None)
+        self.change_chat_account(card, id, true, None)
     }
 
     // For an existing Antigravity chat this finds the account a new chat
@@ -1494,17 +1495,7 @@ impl Cagents {
         {
             return None;
         }
-        if !runtime.is_draft()
-            && (!runtime.snapshot.ready
-                || runtime.snapshot.busy
-                || runtime.snapshot.waiting
-                || !runtime.snapshot.requests.is_empty()
-                || !runtime.snapshot.queued_messages.is_empty()
-                || !runtime.commands.is_idle()
-                || runtime.turn_under_way()
-                || !runtime.followups.is_empty()
-                || runtime.disconnected
-                || runtime.snapshot.exited)
+        if !runtime.is_draft() && (!runtime.rests_between_turns() || !runtime.followups.is_empty())
         {
             return None;
         }
@@ -1642,6 +1633,10 @@ impl Cagents {
         };
         if !runtime.commands.is_idle() || self.chat_ui.routing_sends.contains_key(&target) {
             return Task::none();
+        }
+        // One picked for the next message needs no usage found for it.
+        if runtime.next_account.is_some() {
+            return self.dispatch_queued(target);
         }
         let current = self.account_to_leave(runtime);
         let mut refresh = Task::none();
@@ -1969,6 +1964,19 @@ impl Cagents {
         revision: u64,
         mode: PromptMode,
     ) -> Task<Message> {
+        self.send_on_account(target, account, revision, mode, false)
+    }
+
+    /// As [`Self::send_on_automatic_account`], where `chosen` says the person
+    /// picked the account.
+    pub(super) fn send_on_account(
+        &mut self,
+        target: Target,
+        account: Account,
+        revision: u64,
+        mode: PromptMode,
+        chosen: bool,
+    ) -> Task<Message> {
         if self.chat_runtime(target).is_some_and(Runtime::is_draft) {
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
@@ -1996,11 +2004,12 @@ impl Cagents {
         let send = AutomaticSend {
             revision,
             mode,
+            queue: false,
             settings: SendSettings::shown(runtime),
             cancel: SwitchCancel::default(),
             cancelled: None,
         };
-        self.change_chat_account(target.card, account.id(), Some(send))
+        self.change_chat_account(target.card, account.id(), chosen, Some(send))
     }
 
     /// Starts a draft's conversation on the account the daemon chooses for
@@ -2611,10 +2620,14 @@ impl Cagents {
         task
     }
 
+    /// Moves `card`'s conversation to the account `id`: with the message that
+    /// `submit` is about, or as one whose own account was removed. `chosen`
+    /// says the person picked the account, so the chat keeps it.
     pub(super) fn change_chat_account(
         &mut self,
         card: CardId,
         id: AccountId,
+        chosen: bool,
         submit: Option<AutomaticSend>,
     ) -> Task<Message> {
         if self.chat_retry_blocked(card)
@@ -2661,8 +2674,7 @@ impl Cagents {
             return Task::none();
         }
         use account::routing::Hold;
-        if submit.is_none() {
-            // The person chose this account for it.
+        if chosen {
             Hold::Pinned.record(&mut replacement.launch.recipe);
         } else if Hold::recorded(&replacement.launch.recipe).is_none() {
             // A conversation from before cagents kept how firmly it holds to
@@ -2745,7 +2757,7 @@ impl Cagents {
         send: AutomaticSend,
     ) -> Option<PromptMode> {
         let runtime = self.chat_card_runtime_mut(target)?;
-        if runtime.revision != send.revision {
+        if !send.queue && runtime.revision != send.revision {
             return None;
         }
         let snapshot = runtime.handle()?.snapshot();
@@ -2754,20 +2766,27 @@ impl Cagents {
         let changed = |shown: Option<String>, current: Option<&str>| {
             shown.is_some_and(|shown| Some(shown.as_str()) != current)
         };
-        if changed(
+        let review = if changed(
             send.settings.permission_mode,
             snapshot.permission_mode.as_deref(),
         ) {
-            runtime
-                .note_attempt("Review the permissions on the new account, then press Send again.");
+            "permissions"
         } else if changed(send.settings.model, snapshot.selected_model.as_deref())
             || changed(send.settings.reasoning, snapshot.reasoning.as_deref())
         {
-            runtime.note_attempt(
-                "Review the model and reasoning effort on the new account, then press Send again.",
-            );
+            "model and reasoning effort"
         } else {
-            return Some(send.mode);
+            // What waits here goes by itself, now that the chat has moved.
+            return (!send.queue).then_some(send.mode);
+        };
+        if send.queue {
+            runtime.hold_queue_from_move(format!(
+                "Review the {review} on the new account, then press Send now."
+            ));
+        } else {
+            runtime.note_attempt(format!(
+                "Review the {review} on the new account, then press Send again."
+            ));
         }
         None
     }
@@ -2780,9 +2799,13 @@ impl Cagents {
     /// nothing, for as long as the message stays as it is, when the daemon
     /// `refused` it; one that lost its connection during the wait keeps that
     /// reason and its own reconnect instead of advice to send again.
+    ///
+    /// Where the move was for messages that wait here, they wait on for the
+    /// person: asked for again by itself, it would be refused as often.
     pub(super) fn keep_unswitched_conversation(
         &mut self,
         card: CardId,
+        queue: bool,
         refused: Option<&chat::StartFailure>,
     ) {
         let card_activity = self.sidebar_state.card_activity(card);
@@ -2809,22 +2832,39 @@ impl Cagents {
             && !runtime.disconnected
             && !runtime.snapshot.exited
         {
-            runtime.note_attempt(match failure.recovery {
+            let picked = runtime
+                .next_account
+                .as_ref()
+                .map(|next| next.label().to_owned());
+            let note = match failure.recovery {
                 chat::Recovery::Busy => chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
                 chat::Recovery::Unresponsive => {
                     chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
                 }
-                chat::Recovery::NotAdmitted => chat::failure::account_switch_refused(
-                    if failure.message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE {
+                chat::Recovery::NotAdmitted => {
+                    let reason = if failure.message
+                        == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE
+                    {
                         SWITCH_WAITED_FOR_WORKSPACE
                     } else {
                         &failure.message
-                    },
-                ),
+                    };
+                    match picked {
+                        Some(account) => chat::failure::account_move_refused(&account, reason),
+                        None => chat::failure::account_switch_refused(reason),
+                    }
+                }
                 _ => chat::failure::delivery::ACCOUNT_SWITCH_UNREACHED.to_owned(),
-            });
-            runtime.composer_notes.declined = true;
-            runtime.keep_refused_send();
+            };
+            if queue {
+                runtime.hold_queue_from_move(note);
+            } else {
+                runtime.note_attempt(note);
+                runtime.composer_notes.declined = true;
+                runtime.keep_refused_send();
+            }
+        } else if queue {
+            runtime.followups_stopped = true;
         }
         // As a wake read now would have left it.
         let session = runtime.session.clone();
@@ -2905,6 +2945,7 @@ impl Cagents {
         };
         let cancelled = send.cancel.cancel();
         send.cancelled = Some(cancelled);
+        let queue = send.queue;
         tracing::info!(%card, ?cancelled, "the person cancelled a send waiting for an account switch");
         if cancelled != Cancelled::BeforeAsking {
             return Task::none();
@@ -2914,7 +2955,7 @@ impl Cagents {
         self.materialize_replica_snapshot();
         self.chat_ui
             .finish(target, |phase| matches!(phase, Phase::Starting(_)));
-        self.keep_unswitched_conversation(card, None);
+        self.keep_unswitched_conversation(card, queue, None);
         Task::none()
     }
 
@@ -3158,6 +3199,9 @@ impl Cagents {
         let Some(CardKind::Chat(source)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
         };
+        if self.goes_on_after_removal(card) {
+            return None;
+        }
         let pending = self.chat_start_pending(card);
         let restorable = self.chat_ui.restorable_accounts.get(&card);
         let antigravity = source.launch.provider == Provider::Antigravity;
@@ -3323,16 +3367,17 @@ impl Cagents {
 
     /// Brings what draft `target` can choose from up to date: its own
     /// account's models, and with `every_provider`, those of the account it
-    /// would start on for each other provider it could move to.
+    /// would start on for each other provider it could move to. The same for a
+    /// chat whose agent has yet to list its own, which stays with its provider.
     pub(super) fn load_draft_models(
         &mut self,
         target: Target,
         every_provider: bool,
     ) -> Task<Message> {
-        let Some(launch) = self
+        let Some((launch, draft)) = self
             .chat_card_runtime_mut(target)
-            .filter(|runtime| runtime.is_draft())
-            .map(|runtime| runtime.session.launch.clone())
+            .filter(|runtime| runtime.is_draft() || runtime.settings_unheard())
+            .map(|runtime| (runtime.session.launch.clone(), runtime.is_draft()))
         else {
             return Task::none();
         };
@@ -3351,6 +3396,7 @@ impl Cagents {
                     .into_iter()
                     .filter(|provider| {
                         every_provider
+                            && draft
                             && *provider != launch.provider
                             && provider.has_native_chat()
                             && self.account_ui.offers(*provider)
@@ -3582,13 +3628,14 @@ impl Cagents {
         })
     }
 
-    /// Brings the models every draft offers up to date with its account's.
+    /// Brings the models every draft offers up to date with its account's, and
+    /// those of every chat whose agent has yet to list its own.
     pub(in crate::app) fn refresh_chat_drafts(&mut self) {
         let accounts: HashMap<_, _> = self
             .cards
             .iter()
             .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) if runtime.is_draft() => {
+                CardRuntime::Chat(runtime) if runtime.is_draft() || runtime.settings_unheard() => {
                     let launch = &runtime.session.launch;
                     Some((*card, self.chat_account(launch.provider, &launch.recipe)?))
                 }
@@ -3603,13 +3650,18 @@ impl Cagents {
             let CardRuntime::Chat(runtime) = runtime else {
                 continue;
             };
-            if !runtime.is_draft() {
+            let unheard = runtime.settings_unheard();
+            if !runtime.is_draft() && !unheard {
                 continue;
             }
             let provider = runtime.session.launch.provider;
             let Some(catalog) = catalogs.catalog_for(provider, accounts.get(card)) else {
                 continue;
             };
+            if unheard {
+                runtime.offer_unheard_settings(Some(&catalog.models));
+                continue;
+            }
             let current = (
                 runtime.snapshot.selected_model.clone(),
                 runtime.snapshot.reasoning.clone(),

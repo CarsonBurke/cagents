@@ -151,7 +151,7 @@ mod asked_steps;
 pub(in crate::app) mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
-pub(in crate::app) use background_close::shares_conversation;
+pub(in crate::app) use background_close::{returned_pane_source_matches, shares_conversation};
 mod agents;
 mod beginning;
 #[cfg(test)]
@@ -179,6 +179,7 @@ mod dictation;
 mod draft_permissions;
 mod edit_in_new_chat;
 mod pull_request_labels;
+pub(super) use pull_request_labels::label_inputs_revision;
 #[cfg(test)]
 mod test_helpers;
 use configured_model::ConfiguredModel;
@@ -229,6 +230,7 @@ mod make_default;
 pub use make_default::DefaultPart;
 mod new_chat_scope;
 mod new_defaults;
+mod next_account;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
@@ -282,7 +284,7 @@ pub(super) use text_copy::copy_saying;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
-mod view;
+pub(in crate::app) mod view;
 pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
 mod warm;
@@ -626,14 +628,17 @@ impl LocalScope {
 }
 
 /// The facts a workspace projection reads that a conversation-local action
-/// can change, captured on either side of it. The saved pane is one more, and
-/// is compared in place: it holds the chat's whole launch, and these actions
-/// arrive at input rate.
-#[derive(PartialEq)]
+/// can change, captured on either side of it. Keeping the durable [`Arc`]
+/// avoids cloning the card's launch environment, channel title, or scope path
+/// on every keystroke and streaming wake.
 pub(super) struct ProjectionInputs {
+    durable: Arc<WorkspaceState>,
+    card_index: Option<usize>,
+    /// Populated only for non-durable cards (`quick_chat` / `page_boxes`) that
+    /// are absent from `durable.cards`, so ordinary durable cards allocate nothing.
+    non_durable_card: Option<CardState>,
     presence: Option<PanePresence>,
-    channel_title: Option<String>,
-    scope: Option<std::path::PathBuf>,
+    worktree_owners_rev: u64,
     activity: Option<crate::agent::Activity>,
     /// What the pane's agent is doing, which also follows its connection.
     standing: Option<(Provider, crate::agent::standing::Standing)>,
@@ -645,9 +650,6 @@ pub(super) struct ProjectionInputs {
     attention_stale: bool,
     update: bool,
     preview: Option<usize>,
-    cards: usize,
-    channels: usize,
-    active_channel: Option<crate::model::ChannelId>,
     focused: Option<CardId>,
 }
 
@@ -657,29 +659,28 @@ impl ProjectionInputs {
             LocalScope::Card(card) => Some(card),
             LocalScope::Visible => None,
         };
-        let session = scope.card(app).and_then(|state| match &state.kind {
+        let card_index = card.and_then(|card| app.card_index(card));
+        let non_durable_card = if card_index.is_none() {
+            card.and_then(|card| app.card_state(card)).cloned()
+        } else {
+            None
+        };
+        let card_state = card_index
+            .and_then(|index| app.durable.cards.get(index))
+            .or(non_durable_card.as_ref());
+        let session = card_state.and_then(|state| match &state.kind {
             CardKind::Chat(session) => Some(session.id),
             _ => None,
         });
+        let standing = card_state.and_then(|state| app.card_agent(state));
         Self {
+            durable: Arc::clone(&app.durable),
+            card_index,
+            non_durable_card,
             presence: card.map(|card| app.presence(card).clone()),
-            channel_title: card.and_then(|card| {
-                app.durable
-                    .channels
-                    .iter()
-                    .find(|channel| channel.cards.contains(&card))
-                    .map(|channel| channel.title.clone())
-            }),
-            // The worktree the pane holds, which its protections and
-            // sidebar row follow.
-            scope: card.and_then(|card| {
-                app.worktree_owners
-                    .get(&card)
-                    .or_else(|| app.durable.card_scopes.get(&card))
-                    .cloned()
-            }),
+            worktree_owners_rev: crate::revision::Revisioned::revision(&app.worktree_owners),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
-            standing: scope.card(app).and_then(|state| app.card_agent(state)),
+            standing,
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
@@ -691,33 +692,49 @@ impl ProjectionInputs {
             preview: session
                 .and_then(|session| app.notification_ui.previews.get(&session))
                 .map(|preview| preview.rank),
-            cards: app.durable.cards.len(),
-            channels: app.durable.channels.len(),
-            active_channel: app.durable.active_channel,
             focused: app.workspace.focused(),
         }
     }
 
-    /// What the action changed, given the saved pane `before` and `now`. A
-    /// changed title reaches only the chrome, as a terminal's does; a change
-    /// confined to a chat's activity, attention, schedule, background work or
-    /// decision count reaches only the sidebar status rows; any other change
-    /// reaches the whole projection.
-    fn projection(
-        &self,
-        after: &Self,
-        before: Option<&CardState>,
-        now: Option<&CardState>,
-    ) -> Projection {
+    fn card_state(&self, card: CardId) -> Option<&CardState> {
+        self.card_index
+            .and_then(|index| self.durable.cards.get(index))
+            .filter(|state| state.id == card)
+            .or_else(|| self.durable.cards.iter().find(|state| state.id == card))
+            .or(self.non_durable_card.as_ref())
+    }
+
+    fn channel_title(&self, card: CardId) -> Option<&str> {
+        self.durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+            .map(|channel| channel.title.as_str())
+    }
+
+    /// What the action changed for `scope`. A changed title reaches only the
+    /// chrome, as a terminal's does; a change confined to a chat's activity,
+    /// attention, unread update/preview, schedule, background work or decision
+    /// count reaches only the sidebar status rows; any other change reaches the
+    /// whole projection.
+    fn projection(&self, after: &Self, scope: LocalScope) -> Projection {
+        let same_durable = Arc::ptr_eq(&self.durable, &after.durable);
+        let card_id = match scope {
+            LocalScope::Card(card) => Some(card),
+            LocalScope::Visible => None,
+        };
         let structural_changed = self.presence != after.presence
-            || self.channel_title != after.channel_title
-            || self.scope != after.scope
-            || self.update != after.update
-            || self.preview != after.preview
-            || self.cards != after.cards
-            || self.channels != after.channels
-            || self.active_channel != after.active_channel
-            || self.focused != after.focused;
+            || self.focused != after.focused
+            || self.worktree_owners_rev != after.worktree_owners_rev
+            || (!same_durable
+                && (self.durable.cards.len() != after.durable.cards.len()
+                    || self.durable.channels.len() != after.durable.channels.len()
+                    || self.durable.active_channel != after.durable.active_channel
+                    || card_id.is_some_and(|card| {
+                        self.channel_title(card) != after.channel_title(card)
+                            || self.durable.card_scopes.get(&card)
+                                != after.durable.card_scopes.get(&card)
+                    })));
         if structural_changed {
             return Projection::Full;
         }
@@ -726,14 +743,37 @@ impl ProjectionInputs {
             || self.attention != after.attention
             || self.decisions != after.decisions
             || self.resting != after.resting
-            || self.attention_stale != after.attention_stale;
+            || self.attention_stale != after.attention_stale
+            || self.update != after.update
+            || self.preview != after.preview;
+        let sidebar_status = || {
+            Projection::SidebarStatus(match scope {
+                LocalScope::Card(card) => SidebarStatusScope::Card(card),
+                LocalScope::Visible => SidebarStatusScope::All,
+            })
+        };
+        if same_durable && self.non_durable_card == after.non_durable_card {
+            if !status_changed {
+                return Projection::Unchanged;
+            }
+            let is_chat = card_id
+                .and_then(|card| after.card_state(card))
+                .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
+            return if is_chat {
+                sidebar_status()
+            } else {
+                Projection::Full
+            };
+        }
+        let before = card_id.and_then(|card| self.card_state(card));
+        let now = card_id.and_then(|card| after.card_state(card));
         let is_chat = now.is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
         match (before, now) {
             (before, now) if before == now => {
                 if !status_changed {
                     Projection::Unchanged
                 } else if is_chat {
-                    Projection::SidebarStatus
+                    sidebar_status()
                 } else {
                     Projection::Full
                 }
@@ -863,6 +903,8 @@ struct AutomaticSend {
     /// The composer revision that was sent; an edit since then sends nothing.
     revision: u64,
     mode: PromptMode,
+    /// It takes along what waits in the window, not what is in the composer.
+    queue: bool,
     settings: SendSettings,
     cancel: SwitchCancel,
     /// How far the switch had gone when the person cancelled the send.
@@ -1204,9 +1246,6 @@ pub(super) struct State {
     opening_names: HashMap<(CardId, String), opening_name::ReadState>,
     /// The Muse conversations whose saved titles were checked.
     checked_titles: HashSet<String>,
-    /// The image viewer as a dialog, for an image no conversation shows. A
-    /// conversation's own images open in its pane: [`Runtime::image_viewer`].
-    pub(super) image_dialog: Option<images::Gallery>,
     sender: async_channel::Sender<(Target, Wake)>,
     receiver: async_channel::Receiver<(Target, Wake)>,
     generation: u64,
@@ -1413,6 +1452,9 @@ pub(super) struct State {
     /// Expanded diagnostics belong to the exact failed source, never a replacement.
     blocked_details: HashMap<CardId, chat::Session>,
     removed_accounts: HashSet<CardId>,
+    /// Those of them that couldn't go on with another account, so that the
+    /// person chooses what to do.
+    failed_moves: HashSet<CardId>,
     /// Cards refused because the account list does not name their account,
     /// whose home is still on the device and can be restored.
     restorable_accounts: HashMap<CardId, RestorableAccount>,
@@ -1440,7 +1482,6 @@ impl Default for State {
     fn default() -> Self {
         let (sender, receiver) = async_channel::unbounded();
         Self {
-            image_dialog: None,
             channel_names: HashMap::new(),
             projected_readings: HashMap::new(),
             opening_names: HashMap::new(),
@@ -1523,6 +1564,7 @@ impl Default for State {
             held_background_reopens: Vec::new(),
             blocked_details: HashMap::new(),
             removed_accounts: HashSet::new(),
+            failed_moves: HashSet::new(),
             restorable_accounts: HashMap::new(),
             rejected_draft_models: HashMap::new(),
             copied_images: None,
@@ -1624,6 +1666,7 @@ impl State {
             blocked_details,
             folded_queues,
             removed_accounts,
+            failed_moves,
             restorable_accounts,
             kept_messages,
             move_notes,
@@ -1658,7 +1701,6 @@ impl State {
             // chat reopens with, or window-wide state):
             kept_attachments: _,
             checked_titles: _,
-            image_dialog: _,
             sender: _,
             receiver: _,
             generation: _,
@@ -1727,6 +1769,7 @@ impl State {
         agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
+        failed_moves.remove(&card);
         restorable_accounts.remove(&card);
         kept_messages.remove(&card);
         move_notes.remove(&card);
@@ -1786,6 +1829,17 @@ impl State {
 }
 
 impl State {
+    pub(super) fn is_idle_for_hot_update(&self) -> bool {
+        self.held_ready.is_empty()
+            && self.reattach.is_empty()
+            && self.phases.is_empty()
+            && self.admission_holds.is_empty()
+    }
+
+    pub(super) fn has_reattach_chats(&self) -> bool {
+        !self.reattach.is_empty()
+    }
+
     /// Give parked chats a changed syntax theme: one can still be warm, and is
     /// shown again as it is.
     pub(super) fn set_parked_syntax_theme(
@@ -2886,6 +2940,14 @@ impl CachedItem {
                 .iter()
                 .map(edit_card::Slot::retained_bytes)
                 .sum::<usize>()
+    }
+
+    /// The texts an opened step shows.
+    fn tool_texts(&self) -> impl Iterator<Item = &tool_text::ToolText> {
+        self.tool_input
+            .iter()
+            .chain(&self.tool_output)
+            .chain(&self.patches)
     }
 
     /// The texts an opened step shows.
@@ -4089,6 +4151,9 @@ struct Followup {
     /// Whether it was sent while its chat's agent was still connecting, which
     /// it goes to once that has.
     until_connected: bool,
+    /// Whether the provider held it until the chat was to move to another
+    /// account. It waited before anything written here.
+    left_provider: bool,
     /// How the transcript draws one that was sent to a chat whose agent had
     /// to come up for it: as said, while nothing else holds it.
     sent: Option<prompt::LocalPrompt>,
@@ -4112,6 +4177,7 @@ impl Followup {
             held_for_update: false,
             resumes_work: false,
             until_connected: false,
+            left_provider: false,
             sent: None,
         }
     }
@@ -4183,6 +4249,9 @@ struct Recall {
     /// The take-back of every waiting message it was asked back with, and
     /// its place among them, where it was.
     batch: Option<BatchMember>,
+    /// Set where the message goes on with the chat to another account: from
+    /// the queue held here, rather than back to the composer.
+    moves: Option<next_account::QueueMove>,
     /// Whether what came of asking was lost, with the connection or with an
     /// answer that never came. The provider may let go of the message yet,
     /// so its text still has a way back, but nobody waits for it: the
@@ -4258,6 +4327,13 @@ impl Recall {
     /// message: in its own words when it gave a reason (`detail`), and
     /// otherwise by whether it still lists the message (`listed`).
     fn refused(&self, label: &str, listed: bool, detail: Option<&str>) -> String {
+        if let Some(moves) = &self.moves {
+            return if listed {
+                moves.stays(1)
+            } else {
+                moves.already_started(label)
+            };
+        }
         let asked = if self.returns {
             "take that message back"
         } else {
@@ -4287,7 +4363,9 @@ impl Recall {
 
     /// What the composer says when nothing was heard of asking.
     fn unanswered(&self, label: &str) -> String {
-        if self.returns {
+        if let Some(moves) = &self.moves {
+            moves.unanswered(label)
+        } else if self.returns {
             format!(
                 "{label} didn't answer, so that message may still be sent. If {label} lets go of it, it comes back here."
             )
@@ -4299,6 +4377,9 @@ impl Recall {
     /// What the composer says when this version of the provider can't let go
     /// of any waiting message, which asking again wouldn't change.
     fn unsupported(&self, label: &str) -> String {
+        if let Some(moves) = &self.moves {
+            return moves.stays(1);
+        }
         let asked = if self.returns {
             "give queued messages back"
         } else {
@@ -4843,6 +4924,9 @@ pub(super) struct Runtime {
     /// The account the reader last moved this draft to, and the model it
     /// showed then, so that the composer can say when that one is replaced.
     moved_with_model: Option<(AccountId, String)>,
+    /// The account picked for this started chat's next message, while the
+    /// chat still runs on another.
+    next_account: Option<next_account::NextAccount>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether

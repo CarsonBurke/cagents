@@ -149,6 +149,18 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Reads or changes the other settings the daemon goes by, as a window on
+    /// another computer does; see [`crate::device_service::daemon_settings`].
+    /// `Ok(None)` from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn daemon_settings(
+        &mut self,
+        request: crate::device_service::daemon_settings::Request,
+        timeout: Duration,
+    ) -> Result<Option<crate::device_service::daemon_settings::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(
@@ -888,12 +900,19 @@ impl ControlClient {
         &mut self,
         authority: crate::agent_execution::Authority,
     ) -> Result<Option<Vec<crate::device_trust::DeviceSessions>>, ControlError> {
-        use crate::device_trust::{Sessions, SessionsReply};
+        use crate::device_trust::{Sessions, SessionsReply, SessionsV2};
         if !self.supports(Sessions::CAPABILITY) {
             return Ok(None);
         }
         let authority = self.device_authority(authority)?;
-        match self.request_named(Sessions::Elsewhere { authority })? {
+        let request = Sessions::Elsewhere { authority };
+        let reply = if self.supports(SessionsV2::CAPABILITY) {
+            self.request_named(SessionsV2(request))?
+                .map(|reply| reply.into_reply(crate::chat::now_ms().unwrap_or_default()))
+        } else {
+            self.request_named(request)?
+        };
+        match reply {
             Some(SessionsReply::Elsewhere(sessions)) => Ok(Some(sessions)),
             Some(SessionsReply::News(_)) => Err(ControlError::UnexpectedMessage {
                 expected: "the sessions on linked devices",

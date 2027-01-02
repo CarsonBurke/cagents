@@ -1062,6 +1062,12 @@ pub enum RepositoryAction {
         card: CardId,
         editor_id: String,
     },
+    /// Copies the selected device file here and opens it in this computer's
+    /// default app, saving edits back to the device when supported. The
+    /// application handles this.
+    OpenInSystemApp {
+        card: CardId,
+    },
     /// Puts the whole of the image the pane shows on the clipboard. The
     /// application answers it, from the pixels already decoded for display.
     CopyImage {
@@ -1438,6 +1444,7 @@ impl RepositoryAction {
             | Self::Redo { card }
             | Self::BackToFiles { card }
             | Self::OpenExternal { card, .. }
+            | Self::OpenInSystemApp { card }
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
@@ -4079,6 +4086,7 @@ fn file_task(
     let path = identity.path.clone();
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
+            let edited = retained_source.clone();
             let mut targets = vec![WatchTarget::File(worktree.join(&path))];
             // A dangling link read names the refused link, so it cannot
             // rediscover its old target. Keep watching the retained buffer's
@@ -4096,7 +4104,8 @@ fn file_task(
             // Accept only a read whose actual source was already watched.
             for _ in 0..4 {
                 let revision = watch.as_ref().map(FileWatch::revision);
-                let mut result = host.read(&worktree, &path, tone, original.clone());
+                let mut result =
+                    host.read(&worktree, &path, tone, original.clone(), edited.as_deref());
                 if let (Some(watch), Ok(read)) = (&watch, &result)
                     && let Some(source) = read.source()
                     && let source = WatchTarget::File(worktree.join(source))

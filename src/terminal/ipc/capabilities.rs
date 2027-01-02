@@ -126,6 +126,7 @@ pub enum Capability {
     ChatReopens,
     LinkedPrompts,
     DeviceSessions,
+    DeviceSessionsV2,
     StartUpdate,
     UpdateStatus,
     TerminalTyping,
@@ -156,6 +157,7 @@ pub enum Capability {
     DeviceDraftCommands,
     DeviceAnswerers,
     WorktreeCleanup,
+    DaemonSettings,
     RenameProject,
 }
 
@@ -255,6 +257,7 @@ impl Capability {
         Self::ChatReopens,
         Self::LinkedPrompts,
         Self::DeviceSessions,
+        Self::DeviceSessionsV2,
         Self::StartUpdate,
         Self::UpdateStatus,
         Self::TerminalTyping,
@@ -278,6 +281,7 @@ impl Capability {
         Self::DeviceDraftCommands,
         Self::DeviceAnswerers,
         Self::WorktreeCleanup,
+        Self::DaemonSettings,
         Self::RenameProject,
     ];
 
@@ -381,6 +385,7 @@ impl Capability {
             // session gives an agent as that session's, or refuses it.
             Self::LinkedPrompts => "agent.linked_prompts.v1",
             Self::DeviceSessions => "device.sessions.v1",
+            Self::DeviceSessionsV2 => "device.sessions.v2",
             Self::StartUpdate => "update.start.v1",
             Self::UpdateStatus => "update.status.v1",
             Self::TerminalTyping => "terminal.typing.v1",
@@ -404,6 +409,7 @@ impl Capability {
             Self::DeviceDraftCommands => "device.draft_commands.v2",
             Self::DeviceAnswerers => "device.answerers.v1",
             Self::WorktreeCleanup => "worktree.cleanup.v1",
+            Self::DaemonSettings => "settings.daemon.v1",
             Self::RenameProject => "workspace.project.rename.v1",
         }
     }

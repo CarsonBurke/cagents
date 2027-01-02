@@ -44,6 +44,46 @@ pub(in crate::app) fn drain_preparation_for_test(app: &mut Cagents) {
     }
 }
 
+/// Attaches a live fixture chat runtime on `target` for unit tests without
+/// requiring the `measurements` feature.
+#[cfg(test)]
+pub(in crate::app) fn attach_fixture_chat_for_test(
+    app: &mut Cagents,
+    target: Target,
+    session: chat::Session,
+    visible: bool,
+) -> Arc<ClientHandle> {
+    let handle = Arc::new(ClientHandle::fixture(
+        session.clone(),
+        Snapshot {
+            session_id: session.launch.session_id.clone(),
+            ready: true,
+            ..Snapshot::default()
+        },
+    ));
+    let runtime = Runtime::new(
+        target,
+        session,
+        Connection::Live(handle.clone()),
+        visible,
+        app.settings.syntax_theme(),
+    );
+    app.chat_ui.phases.remove(&target.card);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    app.set_residency(target.card, Residency::Hot);
+    handle
+}
+
+/// The current composer text of `card` for unit tests.
+#[cfg(test)]
+pub(in crate::app) fn composer_text_for_test(app: &Cagents, card: CardId) -> String {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.composer.text(),
+        _ => panic!("the card holds a chat"),
+    }
+}
+
 /// Opens a live chat for `session`, not shown yet and with nothing parsed, on
 /// a transcript of `turns` exchanges, the last still being answered if `busy`.
 /// Returns the connection that publishes to it.

@@ -2,6 +2,8 @@ use super::*;
 
 thread_local! {
     static CHAT_LABEL_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SETTLE_BURST: std::cell::Cell<Option<(Instant, Duration)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 mod lifecycle;
@@ -1200,6 +1202,11 @@ impl Runtime {
             && !self.followups_go_after(snapshot)
             && !self.update_holds
         {
+            if let Some(next) = &mut self.next_account
+                && next.yield_hold_to_stop(snapshot.turn_generation)
+            {
+                self.drop_waiting_message_note();
+            }
             self.followups_stopped = true;
         }
         if self.followups_stopped != waited {
@@ -1714,6 +1721,9 @@ impl Runtime {
             }
             match answer {
                 Some(removal) if removal.removed && !recall.returns => {}
+                Some(removal) if removal.removed && recall.moves.is_some() => {
+                    self.queue_from_provider(recall);
+                }
                 Some(removal) if removal.removed => {
                     let queued = match recall.message.delivery {
                         chat::QueueDelivery::NextStep | chat::QueueDelivery::WithAgent => {
@@ -2466,6 +2476,7 @@ impl Runtime {
             draft_mode_chosen: false,
             unlisted_preference: None,
             moved_with_model: None,
+            next_account: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {
@@ -3832,10 +3843,19 @@ impl Runtime {
     }
 
     pub(in crate::app) fn set_session(&mut self, session: chat::Session) {
+        self.replace_session(session);
+    }
+
+    /// Sets the session, returning the one it takes the place of. A move that
+    /// ends with it is no longer ahead.
+    pub(in crate::app) fn replace_session(&mut self, session: chat::Session) -> chat::Session {
         if self.session.id != session.id {
             Self::bump_global_label_revision();
         }
-        self.session = session;
+        let previous = std::mem::replace(&mut self.session, session);
+        self.next_account
+            .take_if(|next| !next.is_ahead_of(&self.session));
+        previous
     }
 
     /// Has the chat's pull request links labeled again after this update.
@@ -4037,9 +4057,15 @@ impl Runtime {
         mode: PromptMode,
         held_for_update: bool,
     ) -> bool {
-        ((held_for_update || self.going_followups().next().is_some()) && mode != PromptMode::Steer
+        ((held_for_update
+            || self.going_followups().next().is_some()
+            // What the provider holds goes first, on the account it runs on.
+            || self.next_account.is_some() && !self.snapshot.queued_messages.is_empty())
+            && mode != PromptMode::Steer
             || mode == PromptMode::Queue
-                && !self.snapshot.capabilities.queue
+                // The provider's own queue goes with its process, on the
+                // account it runs on.
+                && (!self.snapshot.capabilities.queue || self.next_account.is_some())
                 && self.turn_under_way())
             && !self.disconnected
             && !self.snapshot.exited
@@ -4108,7 +4134,10 @@ impl Runtime {
             return Task::none();
         }
         self.set_syntax_theme(theme);
-        self.recolour_changes()
+        Task::batch([
+            self.recolour_changes(),
+            dispatch::colour_pending_details(self),
+        ])
     }
 
     /// Highlights the transcript's code blocks in `theme` from now on.
@@ -5655,9 +5684,26 @@ impl Runtime {
         /// Streamed publications parse in under a millisecond at the 95th
         /// percentile, and a frame of the transcript costs about 3 ms.
         const BUDGET: Duration = Duration::from_millis(2);
+        /// Shared synchronous settle cap across concurrent visible streaming
+        /// chats within a single frame-sized burst so K visible chats do not
+        /// stack `2ms * K` UI-thread stalls.
+        const BURST_WINDOW: Duration = Duration::from_millis(16);
+        const BURST_CAP: Duration = Duration::from_millis(3);
         // Only a chat on screen parses, as only it has subscriptions.
         if self.presents() && self.visible.load(Ordering::Relaxed) {
-            let finished = self.preparation.settle_staged(BUDGET);
+            let now = Instant::now();
+            let (window_start, spent) = SETTLE_BURST.with(|cell| match cell.get() {
+                Some((start, spent)) if now.saturating_duration_since(start) < BURST_WINDOW => {
+                    (start, spent)
+                }
+                _ => (now, Duration::ZERO),
+            });
+            let budget = BUDGET.min(BURST_CAP.saturating_sub(spent));
+            let finished = self.preparation.settle_staged(budget);
+            let elapsed = now.elapsed();
+            SETTLE_BURST.with(|cell| {
+                cell.set(Some((window_start, spent.saturating_add(elapsed))));
+            });
             self.install(finished);
         }
     }

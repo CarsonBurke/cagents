@@ -13,6 +13,8 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Dialogs {
     pub(super) worktree: Option<WorktreeDialog>,
+    /// The setup commands a made worktree held back, being read over.
+    pub(super) worktree_setup: Option<worktree_setup_review::Review>,
     /// Routine questions whose open dialog has "Don't ask again" ticked. The
     /// tick is kept in settings only once the action goes ahead.
     pub(super) dont_ask_again: BTreeSet<settings::Confirmation>,
@@ -138,7 +140,6 @@ pub(super) enum ModalLayer {
     TransientWorkClose,
     AutomationDraft,
     Device,
-    ChatImageGallery,
     TerminalPaste,
     #[cfg(target_os = "linux")]
     BrowserImport,
@@ -154,6 +155,7 @@ pub(super) enum ModalLayer {
     SidebarSelection,
     CandidatesSelection,
     MergePullRequest,
+    WorktreeSetup,
     Project,
     Channel,
     Worktree,
@@ -168,7 +170,6 @@ impl ModalLayer {
         Self::TransientWorkClose,
         Self::AutomationDraft,
         Self::Device,
-        Self::ChatImageGallery,
         Self::TerminalPaste,
         #[cfg(target_os = "linux")]
         Self::BrowserImport,
@@ -184,6 +185,7 @@ impl ModalLayer {
         Self::SidebarSelection,
         Self::CandidatesSelection,
         Self::MergePullRequest,
+        Self::WorktreeSetup,
         Self::Project,
         Self::Channel,
         Self::Worktree,
@@ -199,7 +201,6 @@ impl ModalLayer {
             Self::AutomationApproval
             | Self::TransientWorkClose
             | Self::AutomationDraft
-            | Self::ChatImageGallery
             | Self::TerminalPaste
             | Self::SessionRecovery
             | Self::DaemonHealth
@@ -211,6 +212,7 @@ impl ModalLayer {
             | Self::SidebarSelection
             | Self::CandidatesSelection
             | Self::MergePullRequest
+            | Self::WorktreeSetup
             | Self::Project
             | Self::Channel => ModalKind::Blocking,
             #[cfg(target_os = "linux")]
@@ -226,7 +228,6 @@ impl Cagents {
             ModalLayer::TransientWorkClose => self.dialogs.transient_work_close.is_some(),
             ModalLayer::AutomationDraft => self.automation_ui.draft_dialog_open(),
             ModalLayer::Device => self.device_ui.open,
-            ModalLayer::ChatImageGallery => self.chat_ui.image_dialog.is_some(),
             ModalLayer::TerminalPaste => self.terminal_ui.paste.is_some(),
             #[cfg(target_os = "linux")]
             ModalLayer::BrowserImport => self.browser_import.open(),
@@ -249,6 +250,7 @@ impl Cagents {
             ModalLayer::SidebarSelection => self.sidebar_selection_ui.dialog.is_some(),
             ModalLayer::CandidatesSelection => self.candidates_selection_ui.dialog.is_some(),
             ModalLayer::MergePullRequest => self.merge_pull_request.is_open(),
+            ModalLayer::WorktreeSetup => self.dialogs.worktree_setup.is_some(),
             ModalLayer::Project => self.project_ui.modal_open(),
             ModalLayer::Channel => self.channel_ui.modal_open(),
             ModalLayer::Worktree => self.dialogs.worktree.is_some(),
@@ -350,9 +352,6 @@ impl Cagents {
             ModalLayer::DaemonHealth => self.daemon_health_key_event(event, captured),
             ModalLayer::Resume => self.resume_key_event(event),
             ModalLayer::PullRequest => self.pull_request_dialog_key(event),
-            ModalLayer::ChatImageGallery => {
-                return self.image_key(chat_ui::images::ViewerHost::Dialog, event);
-            }
             _ => None,
         }?;
         Some((task, Projection::Full))
@@ -395,7 +394,6 @@ impl Cagents {
                 self.close_device_copy_comparison()
             }
             ModalLayer::Device => self.update_device(device_ui::Action::Close),
-            ModalLayer::ChatImageGallery => self.close_device_image(),
             ModalLayer::TerminalPaste => match self.terminal_ui.paste {
                 Some((card, _)) => {
                     self.handle_terminal_find(terminal_ui::Action::ConfirmPaste(card, false))
@@ -431,6 +429,9 @@ impl Cagents {
             }
             ModalLayer::MergePullRequest => {
                 self.update_merge_pull_request(merge_pull_request::Action::Dismiss)
+            }
+            ModalLayer::WorktreeSetup => {
+                self.update_worktree_setup_review(worktree_setup_review::Action::Dismiss)
             }
             ModalLayer::Project => self.handle_project_action(project_ui::Action::Dismiss),
             ModalLayer::Channel => self.handle_channel_ui(channel_ui::Action::Dismiss),
@@ -552,7 +553,6 @@ impl Cagents {
                 ))
             }
             ModalLayer::Device => Some(self.device_dialog_focus()),
-            ModalLayer::ChatImageGallery => Some(chat_ui::images::dialog_focus()),
             ModalLayer::TerminalPaste => Some(terminal_ui::paste_focus()),
             ModalLayer::SessionRecovery => Some(self.session_recovery_focus()),
             ModalLayer::UpdateConfirmation => Some(update_ui::confirmation_focus()),
@@ -583,6 +583,7 @@ impl Cagents {
             ModalLayer::SidebarSelection => self.sidebar_selection_focus(),
             ModalLayer::CandidatesSelection => self.candidates_dismissal_focus(),
             ModalLayer::MergePullRequest => self.merge_pull_request_focus(),
+            ModalLayer::WorktreeSetup => self.worktree_setup_review_focus(),
             ModalLayer::Project => Some(self.project_dialog_focus()),
             ModalLayer::Channel => Some(self.channel_dialog_focus()),
             ModalLayer::Worktree => Some(worktree_dialog_focus_id()),
@@ -650,6 +651,10 @@ impl Cagents {
                     .as_ref()
                     .map(|close| close.card)
             ),
+            ModalLayer::WorktreeSetup => format!(
+                "dialog.layer.{layer:?}.{:?}",
+                self.worktree_setup_review_asks()
+            ),
             _ => format!("dialog.layer.{layer:?}"),
         })
     }
@@ -670,11 +675,6 @@ impl Cagents {
             ModalLayer::Device => self.device_ui.open.then(|| {
                 dialog_ui::overlay(self.device_dialog(), self.device_dialog_dismissal(), 1.0)
             }),
-            ModalLayer::ChatImageGallery => self
-                .chat_ui
-                .image_dialog
-                .as_ref()
-                .map(|gallery| gallery.dialog_view()),
             ModalLayer::TerminalPaste => self.terminal_paste_dialog(),
             #[cfg(target_os = "linux")]
             ModalLayer::BrowserImport => self.browser_import_dialog(),
@@ -752,6 +752,15 @@ impl Cagents {
                     1.0,
                 )
             }),
+            ModalLayer::WorktreeSetup => self.worktree_setup_review_dialog().map(|surface| {
+                dialog_ui::overlay(
+                    surface,
+                    Some(Message::WorktreeSetupReview(
+                        worktree_setup_review::Action::Dismiss,
+                    )),
+                    1.0,
+                )
+            }),
             ModalLayer::Project => self.project_dialog_view().map(|surface| {
                 dialog_ui::overlay(
                     surface,
@@ -788,13 +797,6 @@ impl Cagents {
                 .on_press(Message::CancelTransientWorkClose)
                 .into(),
         ];
-        if self.device_ui.dirty() {
-            controls.push(
-                crate::ui_controls::button::primary("Return to file")
-                    .on_press(Message::ReturnToDeviceBeforeClose)
-                    .into(),
-            );
-        }
         if self.automation_ui.draft_close_blocker().is_some() {
             controls.push(
                 crate::ui_controls::button::primary("Keep editing bot")
@@ -1305,8 +1307,13 @@ impl Cagents {
         }
         let refusal = self.pull_request_refusal(dialog).map(|why| {
             let read_again = self.pull_request_unread_project().map(|project| {
-                crate::ui_controls::button::quiet("Try again")
-                    .on_press_maybe((!project.reloading).then_some(Message::PullRequestReadAgain))
+                match self.github_remedy(project.id) {
+                    Some(remedy) => crate::ui_controls::button::quiet(remedy)
+                        .on_press(Message::SetUpGitHub(project.id)),
+                    None => crate::ui_controls::button::quiet("Try again").on_press_maybe(
+                        (!project.reloading).then_some(Message::PullRequestReadAgain),
+                    ),
+                }
             });
             widget::row::with_capacity(2)
                 .push(design::caption(why).width(Length::Fill))
@@ -1930,13 +1937,10 @@ mod tests {
             Some(name)
         );
 
-        // So it does for a file a link names, whose contents come later.
+        // So it does for a directory opened directly, whose contents come later.
         let mut app = crate::app::tests::context_inspector_test_app(true);
         let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
-        let task = app.update_device(device_ui::Action::OpenFile {
-            path: "/notes/guide.md".into(),
-            fragment: None,
-        });
+        let task = app.update_device(device_ui::Action::OpenAt("/notes".into()));
         let folder = app.device_dialog_focus();
         // What follows asks the device's daemon for the folder.
         let first = iced::runtime::task::into_stream(task)
@@ -1950,10 +1954,10 @@ mod tests {
         assert_eq!(keyboard_after(focus, &[pane, folder.clone()]), Some(folder));
     }
 
-    /// An image over the window leaves the keyboard with what it covered,
-    /// be that a question asked meanwhile.
+    /// A closed dialog leaves the keyboard with what it covered, be that a
+    /// question asked meanwhile.
     #[test]
-    fn a_closed_device_image_gives_the_keyboard_back() {
+    fn a_closed_dialog_gives_the_keyboard_back() {
         for asked in [false, true] {
             let mut app = crate::app::tests::context_inspector_test_app(true);
             let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
@@ -1964,7 +1968,7 @@ mod tests {
             let expected = app
                 .nested_modal_focus_target()
                 .unwrap_or_else(|| pane.clone());
-            let task = app.close_device_image();
+            let task = app.focus_after_dialog();
             assert_eq!(
                 keyboard_after(task, &[pane, question, expected.clone()]),
                 Some(expected),

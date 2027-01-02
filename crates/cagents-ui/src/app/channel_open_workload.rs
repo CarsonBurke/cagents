@@ -376,3 +376,306 @@ fn opening_a_channel_while_a_save_is_in_flight_copies_no_card() {
         assert!(copied.is_empty(), "a channel switch copied {copied:?}");
     }
 }
+
+/// Connects every open chat in `app` to a fixture client handle and returns
+/// `(target, handle)` pairs in durable card order.
+fn attach_open_chats(
+    app: &mut Cagents,
+) -> Vec<(chat_ui::Target, Arc<crate::chat::client::ClientHandle>)> {
+    let open = app
+        .durable
+        .cards
+        .iter()
+        .filter(|card| card.existence.is_open())
+        .filter_map(|card| match &card.kind {
+            CardKind::Chat(session) => Some((card.id, card.generation, session.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    open.into_iter()
+        .map(|(card, generation, session)| {
+            let target = chat_ui::Target { card, generation };
+            let visible = app.workspace.visibility(card) == Some(VisibilityClass::Visible);
+            let handle = chat_ui::attach_fixture_chat_for_test(app, target, session, visible);
+            (target, handle)
+        })
+        .collect()
+}
+
+/// Starting and stopping a hidden channeled chat takes the incremental
+/// single-card `SidebarStatus` fast path and matches a full `project_workspace`
+/// identically across channel chats, alongside scheduled loose chats, and with
+/// a pane inspector open.
+#[test]
+fn incremental_sidebar_status_matches_full_projection_across_channel_scheduled_and_inspector() {
+    use crate::agent::ActivityState;
+    use crate::chat::client::Wake;
+    let scale = Scale {
+        worktrees: 20,
+        channels: 10,
+        chats: 6,
+        side_by_side: 1,
+        loose_terminals: 2,
+        closed_cards: 40,
+        historical_views: 10,
+    };
+    let (mut app, channels, _directory) = large_workspace(&scale);
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: channels[0],
+    })));
+    let chats = attach_open_chats(&mut app);
+    assert!(chats.len() >= 4);
+    drop(app.project_workspace(false));
+
+    // 1. Hidden channeled chat starts and stops working.
+    let (hidden_target, hidden_handle) = &chats[1];
+    assert_ne!(
+        app.workspace.visibility(hidden_target.card),
+        Some(VisibilityClass::Visible)
+    );
+    let before_proj = terminal_output_tests::projections();
+    let before_inc = terminal_output_tests::incremental_sidebar_refreshes();
+    for state in [ActivityState::Working, ActivityState::Idle] {
+        assert!(hidden_handle.observe_activity_for_test(state));
+        drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+            *hidden_target,
+            Wake::Activity,
+        ))));
+        assert_eq!(
+            app.sidebar_state
+                .card_activity(hidden_target.card)
+                .map(|activity| activity.state),
+            Some(state)
+        );
+        projection_oracle::assert_projected(&mut app);
+    }
+    assert_eq!(terminal_output_tests::projections(), before_proj);
+    assert_eq!(
+        terminal_output_tests::incremental_sidebar_refreshes(),
+        before_inc + 2,
+        "starting and stopping a hidden channeled chat must take the incremental fast path"
+    );
+
+    // 2. Hidden channeled chat starts and stops beside scheduled loose chats.
+    let project = &app.sidebar_model.projects[0];
+    let project_id = project.id;
+    let worktree_id = project.worktrees[1].id;
+    let loose_path = project.worktrees[1].path.clone();
+    let loose_state = card(
+        "Scheduled loose chat".into(),
+        chat(&loose_path, 999),
+        Existence::Open,
+    );
+    let CardKind::Chat(loose_session) = loose_state.kind.clone() else {
+        unreachable!("loose chat card");
+    };
+    let loose_target = chat_ui::Target {
+        card: loose_state.id,
+        generation: loose_state.generation,
+    };
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(loose_state);
+        durable.card_scopes.insert(loose_target.card, loose_path);
+    }
+    let loose_handle =
+        chat_ui::attach_fixture_chat_for_test(&mut app, loose_target, loose_session, false);
+    drop(app.project_workspace(false));
+    let schedule = crate::chat::Schedule {
+        wakeup: Some(crate::chat::Wakeup {
+            at: crate::chat::now_ms().unwrap_or_default() + 30 * 60_000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let _ = loose_handle.observe_activity_for_test(ActivityState::Idle);
+    drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+        loose_target,
+        Wake::Activity,
+    ))));
+    assert!(loose_handle.observe_schedule_for_test(1 << 40, schedule));
+    drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+        loose_target,
+        Wake::Schedule,
+    ))));
+    drop(app.project_workspace(false));
+    let loose_row = sidebar::ChatRow::Worktree(project_id, worktree_id);
+    assert!(app.sidebar_state.row_schedule(loose_row).is_some());
+
+    let (second_hidden, second_handle) = &chats[2];
+    let before_proj = terminal_output_tests::projections();
+    let before_inc = terminal_output_tests::incremental_sidebar_refreshes();
+    for state in [ActivityState::Working, ActivityState::Idle] {
+        assert!(second_handle.observe_activity_for_test(state));
+        drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+            *second_hidden,
+            Wake::Activity,
+        ))));
+        assert!(app.sidebar_state.row_schedule(loose_row).is_some());
+        projection_oracle::assert_projected(&mut app);
+    }
+    assert_eq!(terminal_output_tests::projections(), before_proj);
+    assert_eq!(
+        terminal_output_tests::incremental_sidebar_refreshes(),
+        before_inc + 2,
+        "starting and stopping beside scheduled loose chats must take the incremental fast path"
+    );
+
+    // 3. Hidden channeled chat starts and stops beside an open pane inspector.
+    let visible_card = chats[0].0.card;
+    app.open_pane_inspector_now(visible_card);
+    app.owed_projection = None;
+    drop(app.project_workspace(false));
+    assert!(app.pane_inspectors.is_open(visible_card));
+
+    let (third_hidden, third_handle) = &chats[3];
+    let before_proj = terminal_output_tests::projections();
+    let before_inc = terminal_output_tests::incremental_sidebar_refreshes();
+    for state in [ActivityState::Working, ActivityState::Idle] {
+        assert!(third_handle.observe_activity_for_test(state));
+        drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+            *third_hidden,
+            Wake::Activity,
+        ))));
+        projection_oracle::assert_projected(&mut app);
+    }
+    assert_eq!(terminal_output_tests::projections(), before_proj);
+    assert_eq!(
+        terminal_output_tests::incremental_sidebar_refreshes(),
+        before_inc + 2,
+        "starting and stopping beside an open inspector must take the incremental fast path"
+    );
+}
+
+/// Coalesced `Action::Wakes` batches merge multiple hidden wakes into one
+/// update and one incremental sidebar refresh while matching full projection.
+#[test]
+fn coalesced_wakes_batch_handles_mixed_wakes_and_matches_full_projection() {
+    use crate::agent::ActivityState;
+    use crate::chat::client::Wake;
+    let scale = Scale {
+        worktrees: 12,
+        channels: 8,
+        chats: 5,
+        side_by_side: 1,
+        loose_terminals: 1,
+        closed_cards: 20,
+        historical_views: 5,
+    };
+    let (mut app, channels, _directory) = large_workspace(&scale);
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: channels[0],
+    })));
+    let chats = attach_open_chats(&mut app);
+    drop(app.project_workspace(false));
+
+    let (obs_target, obs_handle) = &chats[1];
+    let (act_a_target, act_a_handle) = &chats[2];
+    let (act_b_target, act_b_handle) = &chats[3];
+
+    assert!(obs_handle.observe_output_for_test());
+    assert!(act_a_handle.observe_activity_for_test(ActivityState::Working));
+    assert!(act_b_handle.observe_activity_for_test(ActivityState::Working));
+
+    let before_proj = terminal_output_tests::projections();
+    let before_inc = terminal_output_tests::incremental_sidebar_refreshes();
+    drop(app.update(Message::ChatUi(chat_ui::Action::Wakes(vec![
+        (*obs_target, Wake::Observed),
+        (*act_a_target, Wake::Activity),
+        (*act_b_target, Wake::Activity),
+    ]))));
+    assert!(!obs_handle.take_observed());
+    assert_eq!(
+        app.sidebar_state
+            .card_activity(act_a_target.card)
+            .map(|a| a.state),
+        Some(ActivityState::Working)
+    );
+    assert_eq!(
+        app.sidebar_state
+            .card_activity(act_b_target.card)
+            .map(|a| a.state),
+        Some(ActivityState::Working)
+    );
+    assert_eq!(terminal_output_tests::projections(), before_proj);
+    assert_eq!(
+        terminal_output_tests::incremental_sidebar_refreshes(),
+        before_inc + 1,
+        "a coalesced batch of two activity wakes should refresh sidebar status once"
+    );
+    projection_oracle::assert_projected(&mut app);
+
+    // Both chats return to Idle in a single coalesced batch.
+    assert!(act_a_handle.observe_activity_for_test(ActivityState::Idle));
+    assert!(act_b_handle.observe_activity_for_test(ActivityState::Idle));
+    let before_inc = terminal_output_tests::incremental_sidebar_refreshes();
+    drop(app.update(Message::ChatUi(chat_ui::Action::Wakes(vec![
+        (*act_a_target, Wake::Activity),
+        (*act_b_target, Wake::Activity),
+    ]))));
+    assert_eq!(
+        app.sidebar_state
+            .card_activity(act_a_target.card)
+            .map(|a| a.state),
+        Some(ActivityState::Idle)
+    );
+    assert_eq!(
+        app.sidebar_state
+            .card_activity(act_b_target.card)
+            .map(|a| a.state),
+        Some(ActivityState::Idle)
+    );
+    assert_eq!(
+        terminal_output_tests::incremental_sidebar_refreshes(),
+        before_inc + 1
+    );
+    projection_oracle::assert_projected(&mut app);
+}
+
+/// Steady-state `Wake::Observed` and composer keystrokes hit the hot
+/// `Projection::Unchanged` postlude fast path while staying identical to a full
+/// projection.
+#[test]
+fn hot_unchanged_postlude_matches_full_projection_on_observed_wakes_and_typing() {
+    use crate::chat::client::Wake;
+    let scale = Scale {
+        worktrees: 12,
+        channels: 6,
+        chats: 4,
+        side_by_side: 1,
+        loose_terminals: 1,
+        closed_cards: 20,
+        historical_views: 5,
+    };
+    let (mut app, channels, _directory) = large_workspace(&scale);
+    drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+        channel_id: channels[0],
+    })));
+    let chats = attach_open_chats(&mut app);
+    drop(app.project_workspace(false));
+    app.sync_pull_request_labels();
+    assert!(app.refresh_ui.labels_cards_cache.is_some());
+
+    let (visible_target, _) = &chats[0];
+    let (hidden_target, hidden_handle) = &chats[1];
+
+    let before_proj = terminal_output_tests::projections();
+    for ch in ['h', 'i'] {
+        assert!(hidden_handle.observe_output_for_test());
+        drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+            *hidden_target,
+            Wake::Observed,
+        ))));
+        assert!(!hidden_handle.take_observed());
+        drop(app.update(Message::ChatUi(chat_ui::Action::Composer(
+            *visible_target,
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert(ch)),
+        ))));
+    }
+    assert_eq!(terminal_output_tests::projections(), before_proj);
+    assert_eq!(
+        chat_ui::composer_text_for_test(&app, visible_target.card),
+        "hi"
+    );
+    projection_oracle::assert_projected(&mut app);
+}

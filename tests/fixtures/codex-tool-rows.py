@@ -33,18 +33,21 @@ account has no name and no plan limits. With
 CODEX_HOME/fixture-rollouts present, starting the thread writes a minimal
 rollout for it under CODEX_HOME/sessions, as Codex keeps one; a peer asked to
 resume a thread it doesn't know adopts it when its own home has that rollout,
-as after an account switch copied it there. Without one the thread was never
+as after an account switch copied it there, and replays the prompts and answers
+recorded in it. Without one the thread was never
 used, and the resume, a read and its goal are refused in Codex's own words. The
 home that played the thread also keeps its last finished turn beside the
 rollout, which the peer that next resumes the thread there replays, as Codex
 replays a rollout: a conversation whose server died with its daemon comes back
 with what it had said. With
 CODEX_HOME/fixture-thread-history also present, it keeps and serves the
-thread's every finished turn, newest first, rather than only the last. Each
-finished turn is also appended to that rollout as Codex records it: the
-prompt and answer, an apply_patch call for each fileChange item, and the
-turn's command and file-change items, so a reader of the rollout alone, such
-as a finished automation run's history, sees the turn and its edits.
+thread's every finished turn, newest first, rather than only the last. What a
+turn starts with (model, effort and permissions) is recorded in that rollout as
+it starts, unless CODEX_HOME/fixture-settings-unrecorded is present. Each
+finished turn is also appended to that rollout as Codex records it: the prompt
+and answer, an apply_patch call for each fileChange item, and the turn's
+command and file-change items, so a reader of the rollout alone, such as a
+finished automation run's history, sees the turn and its edits.
 With CODEX_HOME/fixture-plan present, the ordinary turn also publishes a plan
 with one step done, one in progress and one pending, and finishes it before
 completing. The file may hold whole seconds for the turn to stay working,
@@ -444,6 +447,70 @@ def rollout_item(item, cwd):
     return None
 
 
+def recorded_turns(codex_home, thread):
+    """The finished turns `append_turn` recorded in `thread`'s rollout, oldest
+    first, with their prompts and answers: what a home knows of a thread whose
+    rollout was copied there from another account's."""
+    path = rollout(codex_home, thread)
+    if path is None or path.suffix != ".jsonl":
+        return []
+    turns, turn = [], None
+    for line in path.read_text().splitlines():
+        entry = json.loads(line)
+        payload = entry.get("payload", {})
+        kind = payload.get("type")
+        if kind == "task_started":
+            turn = {"id": payload["turn_id"], "status": "completed", "items": []}
+        elif turn is None:
+            continue
+        elif kind == "message":
+            text = "".join(part.get("text", "") for part in payload["content"])
+            identifier = f"{turn['id']}-{len(turn['items'])}"
+            turn["items"].append(
+                {"id": identifier, "type": "userMessage", "content": [{"type": "text", "text": text}]}
+                if payload["role"] == "user" else
+                {"id": identifier, "type": "agentMessage", "text": text, "phase": None})
+        elif kind == "task_complete":
+            turns.append(turn)
+            turn = None
+    return turns
+
+
+def record_settings(codex_home, thread, turn, model, reasoning, permissions):
+    """Record what `turn` of `thread` starts with, and that the thread has it,
+    as Codex does: all that says so once the thread's server is gone."""
+    path = rollout(codex_home, thread)
+    if path is None or path.suffix != ".jsonl":
+        return
+    path = require_fixture_write_target("CODEX_HOME", path)
+    with open(path) as existing:
+        cwd = json.loads(existing.readline())["payload"]["cwd"]
+    sandbox = permissions.get("sandbox", {"type": "readOnly"})
+    if sandbox["type"] == "dangerFullAccess":
+        profile = {"type": "disabled"}
+    else:
+        entries = [{"path": {"type": "special", "value": {"kind": "root"}}, "access": "read"}]
+        if sandbox["type"] == "workspaceWrite":
+            entries += [{"path": {"type": "path", "path": writable}, "access": "write"}
+                        for writable in (cwd, *sandbox.get("writableRoots", []))]
+        profile = {"type": "managed",
+                   "network": "enabled" if sandbox.get("networkAccess") else "restricted",
+                   "file_system": {"type": "restricted", "entries": entries}}
+    settings = {"approval_policy": permissions.get("approvalPolicy", "on-request"),
+                "approvals_reviewer": permissions.get("approvalsReviewer", "user"),
+                "permission_profile": profile, "cwd": cwd, "model": model}
+    if permissions.get("activePermissionProfile"):
+        settings["active_permission_profile"] = permissions["activePermissionProfile"]
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    records = (("turn_context", {**settings, "turn_id": turn, "effort": reasoning}),
+               ("event_msg", {"type": "thread_settings_applied", "thread_id": thread,
+                              "thread_settings": {**settings, "reasoning_effort": reasoning}}))
+    with open_fixture_write("CODEX_HOME", path, "a") as history:
+        history.write("".join(
+            json.dumps({"timestamp": stamp, "type": kind, "payload": payload},
+                       separators=(",", ":")) + "\n" for kind, payload in records))
+
+
 def append_turn(codex_home, thread, turn, prompt):
     """Append finished `turn` to `thread`'s rollout as Codex records one."""
     path = rollout(codex_home, thread)
@@ -780,6 +847,15 @@ class Scenario:
                 "status": {"type": "active" if active
                            else "idle" if thread in self.loaded else "notLoaded"},
                 "canAcceptDirectInput": False}
+
+    def _record_settings(self, codex_home, turn):
+        home = Path(codex_home)
+        if ((home / "fixture-rollouts").is_file()
+                and not (home / "fixture-settings-unrecorded").exists()):
+            permissions = home / "fixture-permissions.json"
+            chosen = json.loads(permissions.read_text()) if permissions.is_file() else {}
+            record_settings(codex_home, self.thread, turn, self.model, self.reasoning,
+                            {**chosen, **self.permissions})
 
     def observe(self, notification, generations=None):
         """Accept a current frame, updating the history served on reconnection."""
@@ -1203,7 +1279,8 @@ class Scenario:
                 if saved:
                     self._restore(saved)
                 else:
-                    self.thread, self.latest, self.earlier = thread, None, []
+                    *self.earlier, self.latest = recorded_turns(codex_home, thread) or [None]
+                    self.thread = thread
             nested = thread == self.grandchild and (Path(codex_home) / "fixture-nested-child").is_file()
             if thread not in self._threads() and not nested:
                 # As Codex answers for a thread that never got a message.
@@ -1480,6 +1557,7 @@ class Scenario:
                                             if part.get("type") == "text")
             self._set_latest(result["turn"])
             self._advance(self.thread)
+            self._record_settings(codex_home, turn)
             home = Path(codex_home)
             error = None
             if signed_out(home):

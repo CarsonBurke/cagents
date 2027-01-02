@@ -135,8 +135,20 @@ fn remote_preview_never_reads_same_named_local_pixels_or_falls_back_after_failur
         Loaded::Ready(_)
     ));
 }
+/// A conversation's pane for a gallery that no app holds.
+fn pane() -> Target {
+    Target {
+        card: CardId::new(),
+        generation: 1,
+    }
+}
+/// A gallery of the one picture an answer shows from the file at `path`.
+fn one_figure(path: &Path, origin: &Origin, handle: iced::widget::image::Handle) -> Gallery {
+    let entries = vec![Entry::figure(path.into(), origin.clone())];
+    Gallery::answer(None, Default::default(), origin, entries, 0, handle)
+}
 #[test]
-fn explicit_device_image_links_keep_exact_paths_pixels_and_gallery_ownership() {
+fn an_answers_file_keeps_its_exact_path_pixels_and_device() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("界 #% literal-*.PNG");
     std::fs::write(&path, png()).unwrap();
@@ -178,7 +190,7 @@ fn explicit_device_image_links_keep_exact_paths_pixels_and_gallery_ownership() {
         &[3, 240, 3, 255],
         "remote pixels must win over the actual different local file"
     );
-    let remote = Gallery::file(path.clone(), Some("FW16 fixture"), handle.clone());
+    let remote = one_figure(&path, &origin, handle.clone());
     assert!(
         remote.url().is_none(),
         "a remote file cannot launch a local viewer"
@@ -189,7 +201,11 @@ fn explicit_device_image_links_keep_exact_paths_pixels_and_gallery_ownership() {
         "a device's file opens here once copied from the device"
     );
     assert!(remote.entries[0].label.contains("FW16 fixture"));
-    let local = Gallery::file(path.clone(), None, handle.clone());
+    let here = Origin {
+        device: None,
+        ..origin
+    };
+    let local = one_figure(&path, &here, handle.clone());
     assert!(remote.entries[0].stored.is_none() && local.entries[0].stored.is_none());
     assert_eq!(local.url().unwrap().to_file_path().unwrap(), path);
 
@@ -197,7 +213,7 @@ fn explicit_device_image_links_keep_exact_paths_pixels_and_gallery_ownership() {
     let opaque = directory
         .path()
         .join(std::ffi::OsString::from_vec(b"image-\xff.png".to_vec()));
-    let gallery = Gallery::file(opaque.clone(), None, handle);
+    let gallery = one_figure(&opaque, &here, handle);
     assert_eq!(
         gallery.url().unwrap().to_file_path().unwrap(),
         opaque,
@@ -499,19 +515,18 @@ fn a_pane_elsewhere_keeps_no_viewer_over_this_computers_files() {
     let row = runtime.row_target(&shown);
     request(runtime, &shown.id);
     drop(app.handle_chat_action(Action::OpenImage(target, row.clone())));
-    assert!(app.image_viewer(ViewerHost::Pane(target)).is_some());
+    assert!(app.image_viewer(target).is_some());
 
     crate::app::device_keys::place_card_on(&mut app, card, crate::app::device_keys::away());
     drop(app.reconcile_chat_file_devices());
-    assert!(app.image_viewer(ViewerHost::Pane(target)).is_none());
+    assert!(app.image_viewer(target).is_none());
 
     let picture = iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]).id();
-    let viewer =
-        |command| Action::Image(ImageRef::Viewer(ViewerHost::Pane(target), picture), command);
+    let viewer = |command| Action::Image(ImageRef::Viewer(target, picture), command);
     let refused = crate::app::device_refusals::elsewhere_notice(crate::app::device_keys::away());
     for action in [
         Action::OpenImage(target, row),
-        Action::ImageExternal(ViewerHost::Pane(target)),
+        Action::ImageExternal(target),
         viewer(ImageCommand::OpenExternally),
         viewer(ImageCommand::Copy),
     ] {
@@ -523,10 +538,7 @@ fn a_pane_elsewhere_keeps_no_viewer_over_this_computers_files() {
             Some(refused.as_str()),
             "{name}"
         );
-        assert!(
-            app.image_viewer(ViewerHost::Pane(target)).is_none(),
-            "{name}"
-        );
+        assert!(app.image_viewer(target).is_none(), "{name}");
     }
 }
 
@@ -668,7 +680,7 @@ fn opening_a_picture_with_a_shared_id_keeps_the_clicked_occurrence() {
     request(runtime, &first.id);
     drop(app.image_viewer_action(&Action::OpenImage(target, row.clone())));
     let path = |app: &Cagents| {
-        let gallery = app.image_viewer(ViewerHost::Pane(target)).unwrap();
+        let gallery = app.image_viewer(target).unwrap();
         gallery.entries[gallery.selected].path.clone()
     };
     assert_eq!(path(&app), "/fixture/first.png");
@@ -766,17 +778,17 @@ fn gallery_navigation_wraps_and_resets_pan_and_zoom() {
         opener: None,
     };
     gallery.entries[1].id = gallery.entries[0].id.clone();
-    drop(gallery.next(ViewerHost::Dialog, false));
+    drop(gallery.next(pane(), false));
     assert_eq!(gallery.selected, 1);
     assert_eq!(gallery.reset, 1);
     gallery.loaded(1, "a", Loaded::Failed("old decode".into()));
     assert!(gallery.entries[1].error.is_none());
-    drop(gallery.next(ViewerHost::Dialog, true));
+    drop(gallery.next(pane(), true));
     assert_eq!(gallery.selected, 0);
     assert_eq!(gallery.url().unwrap().as_str(), "file:///fixture/a.png");
     // A lone picture has nowhere to go: its zoom and pixels stay.
     gallery.entries.truncate(1);
-    drop(gallery.next(ViewerHost::Dialog, true));
+    drop(gallery.next(pane(), true));
     assert_eq!((gallery.selected, gallery.reset), (0, 2));
     assert!(gallery.entries[0].full.is_some());
     gallery.remote = true;
@@ -833,20 +845,20 @@ fn a_suspended_attachment_returns_pixels_and_rejects_an_older_read() {
     assert_ne!(resume, next_resume);
     assert!(!gallery.resume(resume, true));
     assert!(gallery.resume(next_resume, true));
-    drop(gallery.read(ViewerHost::Dialog));
+    drop(gallery.read(pane()));
     let (previous_read, id) = gallery.awaiting();
 
     gallery.suspend();
     let (resume, _) = gallery.awaiting();
     assert!(gallery.resume(resume, true));
-    drop(gallery.read(ViewerHost::Dialog));
+    drop(gallery.read(pane()));
     assert_ne!(gallery.awaiting().0, previous_read);
     gallery.loaded(previous_read, &id, bounded_handle(bytes.clone(), &budget));
-    assert!(gallery.selected_image(ViewerHost::Dialog).is_none());
+    assert!(gallery.selected_image(pane()).is_none());
     assert_eq!(budget.available_pixels(), 4);
     let (serial, id) = gallery.awaiting();
     gallery.loaded(serial, &id, bounded_handle(bytes, &budget));
-    assert!(gallery.selected_image(ViewerHost::Dialog).is_some());
+    assert!(gallery.selected_image(pane()).is_some());
 }
 
 /// A read short of memory goes on once there is some, and gives up when there
@@ -902,7 +914,7 @@ fn a_figure_viewer_reloads_its_file_after_suspension() {
     assert_eq!(budget.available_pixels(), 4);
     let (resume, _) = gallery.awaiting();
     assert!(gallery.resume(resume, true));
-    drop(gallery.read(ViewerHost::Dialog));
+    drop(gallery.read(pane()));
     let (serial, id) = gallery.awaiting();
     let result = gallery.source().unwrap().read();
     gallery.loaded(serial, &id, result);
@@ -942,7 +954,7 @@ fn an_answers_pictures_are_stepped_through_holding_only_the_one_shown() {
     assert_eq!(gallery.position(), (1, 2));
     assert!(gallery.entries[1].shown().is_none());
 
-    drop(gallery.next(ViewerHost::Dialog, true));
+    drop(gallery.next(pane(), true));
     assert_eq!(
         budget.available_pixels(),
         4,
@@ -958,7 +970,7 @@ fn an_answers_pictures_are_stepped_through_holding_only_the_one_shown() {
     assert!(gallery.entries.iter().all(|entry| entry.shown().is_none()));
     let (resume, _) = gallery.awaiting();
     assert!(gallery.resume(resume, true));
-    drop(gallery.read(ViewerHost::Dialog));
+    drop(gallery.read(pane()));
     read(&mut gallery);
     assert_eq!(gallery.position(), (2, 2));
     assert!(gallery.entries[1].full.is_some());
@@ -966,11 +978,11 @@ fn an_answers_pictures_are_stepped_through_holding_only_the_one_shown() {
 
     // A file gone since says so, and the arrows still work.
     std::fs::remove_file(&paths[0]).unwrap();
-    drop(gallery.next(ViewerHost::Dialog, true));
+    drop(gallery.next(pane(), true));
     read(&mut gallery);
     assert_eq!(gallery.position(), (1, 2));
     assert!(gallery.entries[0].error.is_some());
-    drop(gallery.next(ViewerHost::Dialog, false));
+    drop(gallery.next(pane(), false));
     read(&mut gallery);
     assert!(gallery.entries[1].full.is_some());
 }
@@ -1036,7 +1048,7 @@ fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
         remote: false,
     });
     assert_eq!(gallery.external(), stored);
-    drop(gallery.read(ViewerHost::Dialog));
+    drop(gallery.read(pane()));
     let (serial, first) = gallery.awaiting();
     gallery.loaded(
         serial,
@@ -1050,8 +1062,8 @@ fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
     assert_eq!(gallery.external(), None);
     // Browsing away and back reads it again, and offers it to no other
     // app until that read finds it.
-    drop(gallery.next(ViewerHost::Dialog, true));
-    drop(gallery.next(ViewerHost::Dialog, false));
+    drop(gallery.next(pane(), true));
+    drop(gallery.next(pane(), false));
     assert_eq!(gallery.entries[0].error, None);
     assert_eq!(gallery.external(), None);
     // Bytes that were read, even ones too large to preview, may open
@@ -1186,7 +1198,7 @@ fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
         keyboard: None,
         opener: None,
     };
-    drop(gallery.read(ViewerHost::Dialog));
+    drop(gallery.read(pane()));
     let (serial, id) = gallery.awaiting();
     gallery.loaded(
         serial,
@@ -1203,7 +1215,7 @@ fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
     assert!(gallery.entries[0].shown().is_some());
 
     gallery.entries = vec![entry(None)];
-    drop(gallery.read(ViewerHost::Dialog));
+    drop(gallery.read(pane()));
     let (serial, id) = gallery.awaiting();
     gallery.loaded(
         serial,
@@ -1268,7 +1280,7 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
     };
     // A read the viewer has moved on from, or one for an earlier viewer,
     // is not kept.
-    drop(gallery.read(ViewerHost::Dialog));
+    drop(gallery.read(pane()));
     let (serial, first) = gallery.awaiting();
     gallery.loaded(serial, "b", Loaded::Ready(pixels()));
     gallery.loaded(serial + 1, &first, Loaded::Ready(pixels()));
@@ -1276,8 +1288,8 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
     gallery.loaded(serial, &first, Loaded::Failed("gone".into()));
     assert_eq!(gallery.entries[0].error.as_deref(), Some("gone"));
     // Browsing away and back tries a failed picture again.
-    drop(gallery.next(ViewerHost::Dialog, true));
-    drop(gallery.next(ViewerHost::Dialog, false));
+    drop(gallery.next(pane(), true));
+    drop(gallery.next(pane(), false));
     assert_eq!(gallery.entries[0].error, None);
     gallery.loaded(serial, &first, Loaded::Ready(pixels()));
     assert!(gallery.entries[0].full.is_none());
@@ -1290,7 +1302,7 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
         iced::Size::new(100.0, 100.0),
         iced::Size::new(200.0, 200.0),
     )));
-    drop(gallery.next(ViewerHost::Dialog, true));
+    drop(gallery.next(pane(), true));
     assert!(gallery.entries[0].full.is_none());
     assert_eq!(gallery.geometry.percent.get(), None);
     assert_eq!(gallery.geometry.measure.get(), None);

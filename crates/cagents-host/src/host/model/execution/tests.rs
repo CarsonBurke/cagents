@@ -9845,7 +9845,71 @@ fn an_agent_going_on_with_a_saved_conversation_is_named_by_its_title() {
             registry.saved_names(session.id()).unwrap().name(None),
             Some(named.into())
         );
+        // What its provider has since said it is about comes first.
+        assert_eq!(
+            registry
+                .saved_names(session.id())
+                .unwrap()
+                .name(Some("Totals of the revenue report")),
+            Some("Totals of the revenue report".into())
+        );
     }
+}
+
+/// Agents given one brief are told apart by what each one's provider says it
+/// is about, after the name it was started with.
+#[test]
+fn a_named_agents_chat_is_called_by_its_name_and_its_own_title() {
+    let (mut registry, _directory, mut request) = fixture();
+    request.prompt = "Read first: /srv/briefs/gate.md".into();
+    request.name = Some("gate-47".into());
+    let agent = registry
+        .submit_agent(&Origin::User, &request, 1)
+        .unwrap()
+        .agent
+        .id;
+    let session = source();
+    registry.reserve_agent_launch(agent, &session).unwrap();
+    registry.bind_agent(agent, None, session.clone()).unwrap();
+    assert_eq!(
+        registry.agent_labels().unwrap(),
+        [(agent, "gate-47".to_owned())]
+    );
+    let saved = registry.saved_names(session.id()).unwrap();
+    for (conversation, name) in [
+        (None, "gate-47"),
+        (Some("Read first: /srv/briefs/gate.md"), "gate-47"),
+        (
+            Some("Landing of pull request 12"),
+            "gate-47 · Landing of pull request 12",
+        ),
+    ] {
+        assert_eq!(saved.name(conversation).as_deref(), Some(name));
+    }
+}
+
+/// An agent's terminal goes by its label in the window, and so everywhere,
+/// though the agent has a chat as well.
+#[test]
+fn an_agent_shown_in_a_terminal_keeps_its_label() {
+    let (mut registry, _directory, accepted, pane) = console_pane_fixture();
+    let session = registry.agent(accepted.agent.id).unwrap().session.unwrap();
+    let (_, label) = registry.agent_labels().unwrap().remove(0);
+    let named = |registry: &Registry| {
+        registry
+            .saved_names(session.id())
+            .unwrap()
+            .name(Some("Landing of pull request 12"))
+    };
+    assert_eq!(named(&registry).as_ref(), Some(&label));
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: crate::workspace_model::views::Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: vec![pane],
+            closed: vec![],
+        })
+        .unwrap();
+    assert_eq!(named(&registry), Some(label));
 }
 
 /// Shows `conversation` in a terminal pane of the channel `agent` works in,

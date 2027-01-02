@@ -28,6 +28,8 @@ person.
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
 | A manual automation run whose acknowledgement never reaches the UI | [The one-shot daemon reply marker](#an-accepted-automation-run-whose-reply-was-lost) |
 | An automation run that waits for you with a question, for its row in the sidebar | [`tests/fixtures/waiting-automation-scene.sh`](../tests/fixtures/waiting-automation-scene.sh), run from a steps file; its header lists its commands |
+| A bot that a script starts again and again in the same chat, with each message its agent was sent | [`tests/fixtures/kept-chat-bot-scene.sh`](../tests/fixtures/kept-chat-bot-scene.sh), run from a steps file; its header lists its commands |
+| Three bots at once: one whose next run waits for a command its chat left running, one that asks a question, and one held until an agent slot is free | [`tests/fixtures/bot-rows-scene.sh`](../tests/fixtures/bot-rows-scene.sh), run from a steps file; its header lists its commands |
 | An automation pane opening while focus moves to sidebar search | [The delayed pane-open reply marker](#a-delayed-automation-pane-open) |
 | The inert draft copy older windows kept beside a pane whose conversation came back with a new proof (#4115) | [`tests/fixtures/stale-chat-copy.py`](../tests/fixtures/stale-chat-copy.py)` TITLE [DRAFT]`, run through `scripts/native-evidence env python3 ...` with the app window closed; it copies the first chat of the channel titled TITLE |
 | A draft storage refuses to start because it holds another identity for the pane, on every Send there (#4014) | [`tests/fixtures/foreign-draft-identity.py`](../tests/fixtures/foreign-draft-identity.py)` TEXT`, run through `scripts/native-evidence env python3 ...` with the window open, a few seconds after typing a draft containing TEXT; then press Send |
@@ -39,6 +41,8 @@ person.
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
 | An agent at work with prompts another agent queued for it, beside a message of the person's own, and the Stop that leaves them queued | [`tests/fixtures/queued-for-agent-scene.sh`](../tests/fixtures/queued-for-agent-scene.sh), run as the steps file of a `native-evidence pair`; its header lists its shots |
 | A chat whose account runs out in the middle of a turn, then every account, so that it waits | [`tests/fixtures/account-continue-scene.sh`](../tests/fixtures/account-continue-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
+| A chat that the person moves to another account while its own still has usage | [`tests/fixtures/account-move-scene.sh`](../tests/fixtures/account-move-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
+| Removing an account a chat ran on: the question, the chat afterwards, and its next message | [`tests/fixtures/account-remove-scene.sh`](../tests/fixtures/account-remove-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | Automations whose account is out of usage: one that names it and waits, one that starts on another account | [`tests/fixtures/automation-account-scene.sh`](../tests/fixtures/automation-account-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | An automation's channel deleted while its run waits for usage or for a sign-in | [`tests/fixtures/automation-channel-scene.sh`](../tests/fixtures/automation-channel-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up, checks and shoots |
@@ -1471,7 +1475,9 @@ last turn unless `fixture-thread-history` is also in the home; then it keeps the
 thread's every finished turn and serves them newest first, as many at once as it
 is asked for, as Codex pages a resumed thread, so a restarted conversation reads
 back to its first prompt, page by page. A turn still under
-way then is not kept. Each finished turn is also appended to the rollout as Codex
+way then is not kept. What a turn starts with (model, effort and permissions) is
+recorded in the rollout too, unless `fixture-settings-unrecorded` is in the home.
+Each finished turn is also appended to the rollout as Codex
 records it, with an `apply_patch` call and a `FileChange` item for each edit,
 so what reads the rollout alone, such as a finished automation run's history,
 shows the turn and its edits. Give each home its own
@@ -1728,7 +1734,7 @@ does not sandbox the real executable's network access.
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
 | A long Codex turn that lost its connection and failed, then another message after it, and one that failed on an unknown error | [`tests/fixtures/failed-turn-scene.sh`](../tests/fixtures/failed-turn-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is, with `--codex tool-rows`; its header lists its shots |
-| A chat whose agent is gone, what a message sent there does, one whose start fails, chats whose daemon aborts under an open window, a long chat read on after its idle agent was stopped, and an Antigravity chat read without its agent | [`tests/fixtures/ended-chat-scene.sh`](../tests/fixtures/ended-chat-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is; its header lists its shots |
+| A chat whose agent is gone, what a message sent there does, one whose start fails, chats whose daemon aborts under an open window, a long chat read on after its idle agent was stopped, an Antigravity chat read without its agent, and the settings such a chat names | [`tests/fixtures/ended-chat-scene.sh`](../tests/fixtures/ended-chat-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is; its header lists its shots |
 | Five agents and a terminal cut off by a power cut or a crash of the background service: at work, with a message queued, with a background command, finished, and waiting for an answer | [`tests/fixtures/reboot-scene.sh`](#a-computer-that-lost-power) |
 | A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |
 
@@ -2399,6 +2405,7 @@ The first of these words a prompt contains chooses what it does:
 | `edits` | edits three files in one step (a two-hunk change to `src/config.rs`, a new `src/error.rs` and a deleted `docs/legacy-config.md`), then rewrites `src/handlers.rs` with a long patch |
 | `permission` | asks to edit `config.toml` with allow once, allow always and reject options, then acts on the answer |
 | `hold` | runs a long step and thinks until stopped |
+| `unshown` | waits for an answer it asked nobody for, refusing messages sent into the turn as Antigravity refuses them then, until stopped |
 | `background` | starts a build in the background, says it is waiting, and stays silent until the build ends after `FAKE_ACP_BACKGROUND_SECONDS` (default 20); Stop fails the build |
 | `foreground` | runs `cargo test` in the foreground and waits for it, `FAKE_ACP_FOREGROUND_SECONDS` (default 8) or until `release-foreground` exists; a message sent meanwhile is read only after the command returns. Stop fails the command |
 | `status` | starts a subagent, which stays at work without reporting, then streams a long Markdown status reply under one message ID; the subagent's usage arrives mid-reply, inside a code span. A message sent meanwhile joins the transcript after the whole reply, before its answer. `FAKE_ACP_STATUS_CHUNK_SECONDS` (or `acp/agy/status-chunk-seconds`) paces each 12 characters (default 0.08); `FAKE_ACP_STATUS_HOLD_SECONDS` (or `acp/agy/status-hold-seconds`) holds the reply there until a message arrives |

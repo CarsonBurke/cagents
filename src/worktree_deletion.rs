@@ -184,19 +184,27 @@ fn refusal(blocker: &Blocker) -> String {
             format!("{version} is too old to check what would be lost. Update Git, then try again.")
         }
         Blocker::RefStorage => {
-            "This repository uses an unsupported Git reference storage format. cagents can't lock \
-             its refs while deleting, so nothing was deleted. To delete the worktree, run git \
-             worktree remove in a terminal."
-                .into()
+            format!(
+                "This repository uses an unsupported Git reference storage format. cagents can't \
+                 lock its refs while deleting, so nothing was deleted. To delete the worktree, \
+                 run git worktree remove in {}.",
+                crate::device::a_terminal()
+            )
         }
         Blocker::NotRegistered => "Git no longer lists this worktree.".into(),
         Blocker::Primary | Blocker::Bare => "The primary worktree can't be deleted.".into(),
         Blocker::Locked => {
-            "This worktree is locked. Unlock it with git worktree unlock first.".into()
+            format!(
+                "This worktree is locked. Unlock it with git worktree unlock in {} first.",
+                crate::device::a_terminal()
+            )
         }
         Blocker::Prunable => {
-            "Git's record of this worktree is broken. Run git worktree repair, then try again."
-                .into()
+            format!(
+                "Git's record of this worktree is broken. Run git worktree repair in {}, then try \
+                 again.",
+                crate::device::a_terminal()
+            )
         }
         Blocker::UnbornHead => {
             "This worktree's branch has no commits, so its files can't be saved first. Commit \
@@ -221,7 +229,8 @@ fn refusal(blocker: &Blocker) -> String {
         }
         Blocker::SkipWorktree(path) => format!(
             "{path} is marked skip-worktree, which hides its changes from Git. Clear the mark \
-             with git update-index --no-skip-worktree, then try again."
+             with git update-index --no-skip-worktree in {}, then try again.",
+            crate::device::a_terminal()
         ),
         Blocker::Unremovable(path) => {
             format!("cagents can't read and change {path}. Fix its permissions, then try again.")

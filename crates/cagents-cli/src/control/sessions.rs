@@ -268,6 +268,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     }
     let human = super::human_output();
     let linked_devices = linked_devices_mode(&arguments, cagents::device::is_remote(), human);
+    let counts_elsewhere = linked_devices == LinkedDevices::Count;
     let containing = !arguments.all && arguments.project.is_none();
     let (scope, mut again) = if arguments.all {
         (Scope::All, "ls --all".to_owned())
@@ -306,7 +307,10 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         return Err(unexpected_reply());
     };
     let mut directory = listing.context.into_sessions();
-    let elsewhere = Elsewhere::join(devices, &mut directory);
+    let mut elsewhere = Elsewhere::join(devices, &mut directory);
+    if counts_elsewhere {
+        elsewhere.count_only(&mut directory, filter);
+    }
     let known_channels = if channel_titles_wanted {
         directory_channels(&directory)
     } else {
@@ -893,7 +897,7 @@ fn sessions_human(
     // prompts. The count is of those this listing left out, so name its
     // project as theirs.
     let answerers = answerers_left_out(listing.answerers_left_out);
-    let has_omitted_devices = !listing.omitted_devices.is_empty();
+    let has_omitted_devices = !listing.omitted_devices.is_empty() || listing.elsewhere.counts();
     let everything = match (&directory.scope, has_omitted_devices, answerers) {
         (Scope::All, false, Some(answerers)) => Some(format!("also lists {answerers}")),
         (Scope::All, true, None) => Some("also lists linked computers".to_owned()),
@@ -1379,7 +1383,8 @@ fn stopped_phrase(limit: &UsageLimit, now: u64) -> String {
 /// An account and what is left of it, in a phrase:
 /// "claude me@example.com: 17% of Weekly left, resets in 3 days". The
 /// account is named by its provider and its label or email, which
-/// `--account` takes, and by its whole ID only when nothing names it.
+/// `--account` takes, as its provider's own login where it is one and has
+/// neither, and by its whole ID only when nothing names it.
 pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
     account_phrase_for_model(account, None, None, now)
 }
@@ -1392,16 +1397,10 @@ pub(super) fn account_phrase_for_model(
     model: Option<&str>,
     now: u64,
 ) -> String {
+    let (provider_id, key) = parted(&account.id);
     let name = match shown_label(account) {
-        Some(label) => format!(
-            "{} {}",
-            account
-                .id
-                .as_str()
-                .split_once('/')
-                .map_or("", |(provider, _)| provider),
-            super::format::clip(&label, LABEL_WIDTH)
-        ),
+        Some(label) => format!("{provider_id} {}", super::format::clip(&label, LABEL_WIDTH)),
+        None if key == OWN_LOGIN_KEY => format!("{provider_id} {OWN_LOGIN}"),
         None => account.id.to_string(),
     };
     format!(
@@ -1940,7 +1939,10 @@ pub(super) fn list_human<'a>(
         } else {
             ""
         };
-        Some(format!("{provider} {on} {}{unless}", names.name(id)))
+        let name = names.name(id);
+        // "claude on its own login" reads as a sentence; a column doesn't.
+        let its = if name == OWN_LOGIN { "its " } else { "" };
+        Some(format!("{provider} {on} {its}{name}{unless}"))
     });
     let shares: Vec<String> = project
         .into_iter()
@@ -1958,7 +1960,7 @@ pub(super) fn list_human<'a>(
     if !pressing.is_empty() {
         human.push_str("\n\n");
         human.push_str(&super::format::sparse_table(
-            ["ACCOUNT", "LEFT", "RESETS"],
+            ["PROVIDER", "ACCOUNT", "LEFT", "RESETS"],
             pressing
                 .iter()
                 .map(|account| {
@@ -1968,6 +1970,7 @@ pub(super) fn list_human<'a>(
                         left.push_str(" (stale)");
                     }
                     [
+                        parted(&account.id).0.to_owned(),
                         names.name(&account.id),
                         left,
                         resets.unwrap_or_else(|| "-".into()),
@@ -2441,14 +2444,26 @@ fn shown_label(account: &SessionAccount) -> Option<String> {
     super::format::shown(account.label.as_deref()?)
 }
 
+/// What an account ID has after its provider where it is the login that the
+/// provider's own CLI uses, and what a listing calls that login.
+const OWN_LOGIN_KEY: &str = "system";
+const OWN_LOGIN: &str = "own login";
+
+/// The fewest columns a label is cut to beside the key that tells it apart,
+/// so that it still says something.
+const MIN_LABEL_BESIDE_KEY: usize = 10;
+
+/// An account ID's provider, and what tells it from that provider's others.
+fn parted(id: &cagents::account::AccountId) -> (&str, &str) {
+    id.as_str().split_once('/').unwrap_or(("", id.as_str()))
+}
+
 /// Names for the accounts one listing shows, the same in a row and in the
-/// account table. An account is named by its label or email when it has
-/// one, and otherwise by its key alone, since a row's provider column says
-/// whose it is, with an opaque key shortened as IDs are. Where two
-/// providers' keys would read the same, both are named with their provider.
-/// A name another provider's account shares keeps its provider beside it,
-/// and one another account of the same provider shares keeps its key, so
-/// every account the listing names is told apart.
+/// account table. Whatever shows a name shows its provider too, so names
+/// only tell one provider's accounts apart. An account is named by its label
+/// or email when it has one, and otherwise by its key alone, with an opaque
+/// key shortened as IDs are. A name another account of its provider shares
+/// keeps its key beside it.
 struct AccountNames {
     names: Vec<(String, String)>,
 }
@@ -2468,27 +2483,18 @@ impl AccountNames {
         );
         let keys: Vec<String> = accounts
             .iter()
-            .map(|account| {
-                let id = account.id.as_str();
-                let short = Self::short(id, length);
-                let alike = accounts.iter().any(|other| {
-                    other.id.as_str() != id && Self::short(other.id.as_str(), length) == short
-                });
-                match id.split_once('/') {
-                    Some((provider, _)) if alike => format!("{provider}/{short}"),
-                    _ => short,
-                }
-            })
+            .map(|account| Self::short(&account.id, length))
             .collect();
         let labels: Vec<Option<String>> = accounts
             .iter()
             .map(|account| shown_label(account))
             .collect();
         let shared = |names: &[String], index: usize| {
-            names
-                .iter()
-                .enumerate()
-                .any(|(other, name)| other != index && *name == names[index])
+            names.iter().enumerate().any(|(other, name)| {
+                other != index
+                    && *name == names[index]
+                    && parted(&accounts[other].id).0 == parted(&accounts[index].id).0
+            })
         };
         let first: Vec<String> = labels
             .iter()
@@ -2501,38 +2507,19 @@ impl AccountNames {
         let mut names: Vec<String> = (0..first.len())
             .map(|index| match &labels[index] {
                 Some(label) if shared(&first, index) => {
-                    // Accounts of different providers that share a name are
-                    // told apart by provider; only one provider's need keys.
-                    let provider = |index: usize| {
-                        accounts[index]
-                            .id
-                            .as_str()
-                            .split_once('/')
-                            .map_or("", |(provider, _)| provider)
-                    };
-                    let same_provider = (0..first.len()).any(|other| {
-                        other != index
-                            && first[other] == first[index]
-                            && provider(other) == provider(index)
-                    });
-                    let key = if same_provider {
-                        keys[index].clone()
-                    } else {
-                        provider(index).to_owned()
-                    };
-                    // At least a few columns of the label, beside even a
-                    // long key.
+                    let key = &keys[index];
                     let width = width
                         .saturating_sub(unicode_width::UnicodeWidthStr::width(key.as_str()) + 3)
-                        .max(4);
+                        .max(MIN_LABEL_BESIDE_KEY);
                     format!("{} ({key})", super::format::clip(label, width))
                 }
                 _ => first[index].clone(),
             })
             .collect();
-        // Keys differ from one another, so a label that still reads as
-        // another name, as only a contrived one could, gives way to its key:
-        // first one shown as it is, which reads as the other's whole name.
+        // One provider's keys differ from one another, so a label that still
+        // reads as another name, as only a contrived one could, gives way to
+        // its key: first one shown as it is, which reads as the other's
+        // whole name.
         while let Some(index) = {
             let alike = |&index: &usize| names[index] != keys[index] && shared(&names, index);
             (0..names.len())
@@ -2557,10 +2544,11 @@ impl AccountNames {
         uuid::Uuid::parse_str(key).is_ok().then_some(key)
     }
 
-    fn short(id: &str, length: usize) -> String {
-        match Self::opaque(id) {
-            Some(key) => super::format::prefix(key, length).to_owned(),
-            None => id.split_once('/').map_or(id, |(_, key)| key).to_owned(),
+    fn short(id: &cagents::account::AccountId, length: usize) -> String {
+        match (Self::opaque(id.as_str()), parted(id).1) {
+            (Some(key), _) => super::format::prefix(key, length).to_owned(),
+            (None, OWN_LOGIN_KEY) => OWN_LOGIN.to_owned(),
+            (None, key) => key.to_owned(),
         }
     }
 
@@ -2634,6 +2622,8 @@ enum LinkedDevices {
     Skip,
     /// Include sessions on linked devices in the listing.
     Include,
+    /// Leave linked devices' sessions out, but say how many run on each.
+    Count,
     /// Leave linked devices' sessions out, and read linked device names from
     /// local `device-trust.json` with zero daemon IPC so human output can note
     /// that they were omitted.
@@ -2651,10 +2641,19 @@ fn linked_devices_mode(arguments: &SessionsArgs, remote: bool, human: bool) -> L
         && !arguments.rollup
     {
         LinkedDevices::Include
-    } else if human && arguments.project.is_none() {
-        LinkedDevices::NoteOmitted
-    } else {
+    } else if arguments.project.is_some() {
         LinkedDevices::Skip
+    } else if arguments.tree || arguments.rollup {
+        if human {
+            LinkedDevices::NoteOmitted
+        } else {
+            LinkedDevices::Skip
+        }
+    } else if arguments.fields.selected() {
+        // Selected fields print this computer's rows and nothing else.
+        LinkedDevices::Skip
+    } else {
+        LinkedDevices::Count
     }
 }
 
@@ -2696,7 +2695,15 @@ fn read_listing(
             BTreeMap::new()
         };
         let (devices, omitted_devices) = match linked_devices {
-            LinkedDevices::Include => (devices(&mut client), Vec::new()),
+            LinkedDevices::Include => (
+                devices(&mut client).map(Option::unwrap_or_default),
+                Vec::new(),
+            ),
+            LinkedDevices::Count => match devices(&mut client) {
+                // A daemon that can't count them: name the devices at least.
+                Ok(None) => (Ok(Vec::new()), locally_linked_devices()),
+                counted => (counted.map(Option::unwrap_or_default), Vec::new()),
+            },
             LinkedDevices::NoteOmitted => (Ok(Vec::new()), locally_linked_devices()),
             LinkedDevices::Skip => (Ok(Vec::new()), Vec::new()),
         };
@@ -2816,13 +2823,14 @@ fn locally_linked_devices_at(path: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-/// The sessions on the devices agents here may use. As with [`standings`], a
-/// listing stands without them, saying why, and `client` has no use after
-/// this.
-fn devices(client: &mut ControlClient) -> Devices {
+/// The sessions on the devices agents here may use; `None` from a daemon that
+/// knows of none. As with [`standings`], a listing stands without them, saying
+/// why, and `client` has no use after this.
+fn devices(
+    client: &mut ControlClient,
+) -> Result<Option<Vec<cagents::device_trust::DeviceSessions>>, String> {
     client
         .elsewhere(Authority::from_environment())
-        .map(Option::unwrap_or_default)
         .map_err(|error| error.to_string())
 }
 

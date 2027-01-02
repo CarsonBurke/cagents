@@ -642,6 +642,7 @@ fn a_file_that_changes_between_parts_is_read_again() {
             Path::new("large.txt"),
             crate::editor::PdfTone::Original,
             None,
+            None,
         )
         .unwrap();
     let (origin, loaded) = read.into_parts();
@@ -669,6 +670,7 @@ fn an_outdated_device_says_to_update_it() {
             Path::new(WORKTREE),
             Path::new("notes.md"),
             crate::editor::PdfTone::Original,
+            None,
             None,
         )
         .unwrap();
@@ -972,6 +974,7 @@ async fn device_images_above_8mib_use_the_dedicated_image_limit() {
         Path::new(WORKTREE),
         Path::new("too-big.png"),
         crate::editor::PdfTone::Original,
+        |_| false,
     )
     .unwrap();
     assert!(matches!(
@@ -1373,6 +1376,53 @@ async fn edits_of_a_devices_file_survive_a_kill() {
         // Saved, they are nobody's edits any more.
         assert_eq!(unsaved::find(&place(Some(DEVICE), "notes.md")), None);
     }
+}
+
+/// Edits to an SVG's text, which the Files dialog took, come back to an
+/// editor and stay in it until the file is opened again. Without any, an SVG
+/// is a picture.
+#[tokio::test]
+async fn edits_left_of_a_devices_svg_come_back_as_text() {
+    if test_support::isolated_test(
+        "repository_widget::device_host::tests::edits_left_of_a_devices_svg_come_back_as_text",
+    ) {
+        return;
+    }
+    let drawing = |width: u32| {
+        format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"4\"/>\n")
+    };
+    let copies = tempfile::tempdir().unwrap();
+    unsaved::keep_in(copies.path().to_owned());
+    let (first, mine) = (drawing(4), drawing(8));
+    let device = FixtureDevice::with(&[("plain.svg", &first), ("logo.SVG", &first)]);
+    let logo = place(Some(DEVICE), "logo.SVG");
+    unsaved::leave_for_test(copies.path(), &logo, &first, &mine);
+
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "plain.svg").await;
+    assert!(matches!(runtime.document, DocumentState::Image { .. }));
+
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "logo.SVG").await;
+    assert_eq!(text(&runtime), mine);
+    assert!(runtime.is_dirty());
+
+    // The pane has the edits now, and no copy of them is there to find.
+    read_again(&mut runtime, card).await;
+    assert_eq!(text(&runtime), mine);
+    assert!(runtime.is_dirty());
+    assert_eq!(asked_about(&runtime), None);
+
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+    assert_eq!(device.file("logo.SVG"), mine);
+    assert!(!runtime.is_dirty());
+    read_again(&mut runtime, card).await;
+    assert_eq!(text(&runtime), mine);
+
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "logo.SVG").await;
+    assert!(matches!(runtime.document, DocumentState::Image { .. }));
 }
 
 /// Edits left of a device's file go over that file only, and never over what

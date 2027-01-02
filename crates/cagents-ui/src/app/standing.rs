@@ -62,6 +62,15 @@ impl Cagents {
         self.sidebar_state.set_stopping(stopping);
     }
 
+    /// Updates `stopping` in `sidebar_state` for `cards` alone without scanning
+    /// every mounted chat.
+    pub(super) fn mark_stopping_for_cards(&mut self, cards: &[CardId]) {
+        for &card in cards {
+            let is_stopping = self.cards.get(&card).is_some_and(stopping);
+            self.sidebar_state.set_card_stopping(card, is_stopping);
+        }
+    }
+
     /// Whether a turn runs in the `chat` in `card`, as its provider last said.
     /// Only a chat on screen is sent its turns. Of another the window hears
     /// just what its agent does, and its snapshot stays as it was when it left.
@@ -106,6 +115,25 @@ impl Cagents {
                 .map(|(card, reading)| (card, Some(reading))),
         );
         self.chat_ui.projected_readings = readings;
+    }
+
+    /// Notes what `cards`' rows are about to be projected from without scanning
+    /// every mounted chat.
+    pub(super) fn note_chat_readings_for_cards(&mut self, cards: &[CardId]) {
+        for &card in cards {
+            match self
+                .cards
+                .get(&card)
+                .and_then(|runtime| self.chat_reading(card, runtime))
+            {
+                Some(reading) => {
+                    self.chat_ui.projected_readings.insert(card, Some(reading));
+                }
+                None => {
+                    self.chat_ui.projected_readings.remove(&card);
+                }
+            }
+        }
     }
 
     /// Whether the rows that speak for the chat in `card` were projected from

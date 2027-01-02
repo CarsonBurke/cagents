@@ -1343,10 +1343,14 @@ fn publish_reopened_owner(
                         .as_ref()
                         .is_some_and(|bound| bound.same_process(&successor)) =>
             {
+                // Only that they did something was noted.
+                let did = crate::host::model::Did::Allowed;
                 if claims {
-                    super::super::agent_execution::claim_from_owner(host, registry, &bound, used)?;
+                    super::super::agent_execution::claim_from_owner(
+                        host, registry, &bound, did, used,
+                    )?;
                 } else {
-                    super::super::agent_execution::note_use(host, registry, &bound, used)?;
+                    super::super::agent_execution::note_use(host, registry, &bound, did, used)?;
                 }
             }
             (None, None) => {}

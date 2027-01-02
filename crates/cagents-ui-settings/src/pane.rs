@@ -22,15 +22,17 @@ use cosmic::{
 
 use super::{
     ConflictLayout,
-    form::{SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField},
+    form::{SearchEngine, SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField},
 };
 
+mod daemon_settings;
 mod device_trust;
 mod font_picker;
 mod keyboard_page;
 pub mod project_page;
 mod worktree_cleanup;
 
+pub use daemon_settings::{DaemonSettings, DeviceDaemonSettings};
 pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
 pub use font_picker::{FontFocus, FontPicker, FontPickerAction, FontPickerEffect};
 pub use keyboard_page::{
@@ -68,6 +70,8 @@ pub enum Action {
     Project(project_page::Command),
     /// Asks the window's device again which projects it trusts.
     ReadDeviceTrust,
+    /// Asks the window's device again about what its background service goes by.
+    ReadDeviceDaemonSettings,
     /// Asks the window's device again about automatic finished-worktree deletion.
     ReadDeviceWorktreeCleanup,
     /// Checks automatic finished-worktree deletion on other saved computers.
@@ -204,6 +208,7 @@ fn setting_input<'a>(
         detail,
         text_input(value, field, error, TEXT_INPUT_WIDTH).into(),
     )
+    .about(field)
     .error(error)
 }
 
@@ -224,6 +229,7 @@ fn setting_amount<'a>(
             unit,
         ),
     )
+    .about(field)
     .error(error)
 }
 
@@ -421,7 +427,17 @@ fn setting_stepper<'a>(
         reset,
         show,
     );
-    setting_field(label, detail, control)
+    setting_field(label, detail, control).about(field)
+}
+
+/// Steps of one pixel through all of `range`.
+fn pixel_steps(range: std::ops::RangeInclusive<u16>, default: u16) -> Steps {
+    Steps {
+        min: f32::from(*range.start()),
+        max: f32::from(*range.end()),
+        step: 1.0,
+        default: f32::from(default),
+    }
 }
 
 /// Editor font size stepper: steps from the terminal's font size while unset,
@@ -474,6 +490,7 @@ fn editor_font_size_setting<'a>(
         pixels,
     );
     setting_field(label, detail, control)
+        .about(field)
         .error(invalid.get(&field).map(String::as_str))
         .keywords("editor font size editor_font_size zoom same as the terminal")
 }
@@ -532,6 +549,7 @@ fn chat_font_size_setting<'a>(
         pixels,
     );
     setting_field(label, detail, control)
+        .about(field)
         .error(invalid.get(&field).map(String::as_str))
         .keywords("chat markdown prose font size chat_font_size follows the interface")
 }
@@ -595,6 +613,7 @@ fn pane_width_setting<'a>(value: &str) -> Setting<'a, Action> {
             value: step_value(values[index]),
         },
     )
+    .about(SettingsField::DefaultColumnFraction)
     .keywords(
         "new pane width default column terminal browser chat fraction default_column_fraction",
     )
@@ -623,9 +642,10 @@ fn side_by_side_detail(workspace_width: f32) -> String {
 /// again", or off without waiting for it to be asked.
 fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting<'a, Action> {
     let (detail, keywords) = match kind {
-        settings::Confirmation::StopWorkingChat => {
-            ("", "confirm closing a working chat working_chats stop")
-        }
+        settings::Confirmation::StopWorkingChat => (
+            "",
+            "confirm closing a working chat working_chats close stop",
+        ),
         settings::Confirmation::CloseActiveTerminal => (
             "",
             "confirm closing active processes active_processes terminal",
@@ -648,6 +668,7 @@ fn toggle<'a>(
             value: on.to_string(),
         }
     })
+    .about(field)
 }
 
 /// Whether chats trust projects, and the projects answered for one by one.
@@ -823,16 +844,6 @@ fn project_answer<'a>(answer: &ProjectAnswer, label: &str, enabled: bool) -> Ele
     .into()
 }
 
-/// `setting`, which the daemon reads from the settings of the computer it runs
-/// on. A window that works with `device` can't change it there, so it says
-/// where to.
-fn daemon_setting<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Setting<'a, Action> {
-    match device {
-        Some(device) => setting.set_elsewhere(chosen_on(device)),
-        None => setting,
-    }
-}
-
 /// What a reset leaves as it is. A window that works with `device` doesn't
 /// show this computer's trusted projects, so it doesn't reset them.
 fn reset_detail(device: Option<&str>, trust_unreadable: bool) -> Cow<'static, str> {
@@ -844,6 +855,20 @@ fn reset_detail(device: Option<&str>, trust_unreadable: bool) -> Cow<'static, st
         .into(),
         None => "Your chats, channels and accounts stay. Chats trust your projects again.".into(),
     }
+}
+
+/// What crediting cagents adds, and why it can't where Git is too old.
+fn credit_detail(outdated_git: Option<&str>, device: Option<&str>) -> Cow<'static, str> {
+    const ADDS: &str = "Adds a Co-authored-by line, from an agent’s next start.";
+    let Some(version) = outdated_git else {
+        return ADDS.into();
+    };
+    let (major, minor) = agent::coauthor::GIT;
+    format!(
+        "{ADDS} Needs Git {major}.{minor}, and {} has {version}.",
+        device.unwrap_or("this computer")
+    )
+    .into()
 }
 
 fn chosen_on(device: &str) -> String {
@@ -867,12 +892,13 @@ fn experiment_setting<'a>(
     settings_widgets::toggle(
         experiment.title(),
         detail,
-        draft.experiment(experiment),
+        draft.shows_experiment(experiment),
         move |enabled| Action::SettingsChanged {
             field: SettingsField::Experiment(experiment),
             value: enabled.to_string(),
         },
     )
+    .about(SettingsField::Experiment(experiment))
     .keywords(format!(
         "experiment experimental beta preview {}",
         experiment.key()
@@ -898,6 +924,7 @@ fn settings_choice<'a>(
             value: values[index].to_owned(),
         }
     })
+    .about(field)
 }
 
 /// Whether usage counts up to a limit or down to it.
@@ -994,8 +1021,13 @@ pub struct SettingsContext<'a> {
     pub project_trust: Trust<'a>,
     /// This computer's settings file can't say which projects chats trust.
     pub trust_unreadable: bool,
+    /// What the background service goes by, here or on the window's device.
+    pub daemon_settings: DaemonSettings<'a>,
     /// Automatic finished-worktree deletion for this computer or the window's device.
     pub worktree_cleanup: WorktreeCleanup<'a>,
+    /// The version of Git on the computer the window works with, when it is
+    /// too old to credit cagents in commits.
+    pub outdated_git: Option<&'a str>,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
@@ -1025,7 +1057,29 @@ pub struct DictationSettings<'a> {
     pub confirm_remove: Option<&'static str>,
 }
 
+/// The settings of a page that can do something here and now, which its page
+/// and a search both list. [`SettingsDraft::offers`] says which those are, so
+/// a page lists every setting it has without a condition of its own. One whose
+/// value was refused stays, for the person to mend.
 fn settings_category_controls<'a>(
+    category: SettingsCategory,
+    draft: &'a SettingsDraft,
+    context: &SettingsContext<'a>,
+    conflicts_only: bool,
+) -> Vec<Group<'a, Action>> {
+    every_category_control(category, draft, context, conflicts_only)
+        .into_iter()
+        .map(|group| {
+            group.retain(|setting| {
+                setting
+                    .subject::<SettingsField>()
+                    .is_none_or(|field| draft.offers(*field) || context.invalid.contains_key(field))
+            })
+        })
+        .collect()
+}
+
+fn every_category_control<'a>(
     category: SettingsCategory,
     draft: &'a SettingsDraft,
     context: &SettingsContext<'a>,
@@ -1049,6 +1103,7 @@ fn settings_category_controls<'a>(
                         value: enabled.to_string(),
                     },
                 )
+                .about(setting)
             };
             vec![
                 settings_group(
@@ -1103,14 +1158,12 @@ fn settings_category_controls<'a>(
                             draft.notifications.get(Field::MessagePreviews),
                         )
                         .keywords("show message previews message_previews"),
-                        daemon_setting(
-                            toggle(
-                                SettingsField::NotifyMergedWorktrees,
-                                "",
-                                draft.notify_merged_worktrees,
-                            )
-                            .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete uncommitted ignored .env"),
-                            context.device,
+                        context.daemon_settings.switch(
+                            draft,
+                            SettingsField::NotifyMergedWorktrees,
+                            "",
+                            |draft| draft.notify_merged_worktrees,
+                            "notify about merged worktrees merged_worktrees notify_merged_worktrees delete uncommitted ignored .env",
                         ),
                     ],
                 ),
@@ -1451,26 +1504,35 @@ vec![settings_group("", "", fields),            settings_group(
                         .map(|pane| (pane.label(), pane.key(), current == pane)),
                 )
             };
-            let sidebar_worktrees = settings_choice(
-                "A project can choose its own.",
-                SettingsField::SidebarWorktrees,
-                settings::SidebarWorktrees::ALL
-                    .map(|mode| (mode.label(), mode.key(), draft.sidebar_worktrees == mode)),
-            )
-            .keywords("checkouts in sidebar sidebar_worktrees");
-            let stale_after = setting_amount(
-                "Without a commit, a change or an agent at work.",
-                &draft.work_stale_after_days,
-                "days",
+            let stale_after = context.daemon_settings.setting(
+                draft,
                 SettingsField::WorkStaleAfterDays,
-                invalid,
-            )
-            .keywords("stale after (days) work_stale_after_days");
+                |draft, _| {
+                    setting_amount(
+                        "Without a commit, a change or an agent at work.",
+                        &draft.work_stale_after_days,
+                        "days",
+                        SettingsField::WorkStaleAfterDays,
+                        invalid,
+                    )
+                    .keywords("stale after (days) work_stale_after_days")
+                },
+            );
+            // A device too old to change it still says it with its work.
+            let stale_after = match context.device.zip(context.device_stale_after_days) {
+                Some((device, days)) if context.daemon_settings.outdated() => stale_after
+                    .set_elsewhere(format!(
+                        "{days} {}. {}",
+                        if days == 1 { "day" } else { "days" },
+                        chosen_on(device)
+                    )),
+                _ => stale_after,
+            };
             vec![
                 settings_group(
                     "New channels and worktrees",
                     "",
-                    [
+                    vec![
                         default_pane(SettingsField::DefaultChannelPane, draft.default_channel_pane)
                             .keywords("default channel pane native chat default_channel_pane"),
                         default_pane(
@@ -1478,16 +1540,37 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.default_worktree_pane,
                         )
                         .keywords("default worktree pane native chat default_worktree_pane"),
-                        daemon_setting(
-                            setting_input(
-                                "Inside the project, or a full path.",
-                                &draft.managed_worktree_directory,
-                                SettingsField::ManagedWorktreeDirectory,
-                                invalid,
-                            )
-                            .keywords("managed worktree directory folder location managed_worktree_directory"),
-                            context.device,
+                        context.daemon_settings.setting(
+                            draft,
+                            SettingsField::ManagedWorktreeDirectory,
+                            |draft, _| {
+                                setting_input(
+                                    "Inside the project, or a full path.",
+                                    &draft.managed_worktree_directory,
+                                    SettingsField::ManagedWorktreeDirectory,
+                                    invalid,
+                                )
+                                .keywords("managed worktree directory folder location managed_worktree_directory")
+                            },
                         ),
+                    ],
+                ),
+                settings_group(
+                    "Sidebar",
+                    "",
+                    vec![
+                        settings_choice(
+                            "A project can choose its own.",
+                            SettingsField::SidebarWorktrees,
+                            settings::SidebarWorktrees::ALL
+                                .into_iter()
+                                // The experiment's switch hides them.
+                                .filter(|mode| mode.shows_checkouts())
+                                .map(|mode| {
+                                    (mode.label(), mode.key(), draft.sidebar_worktrees == mode)
+                                }),
+                        )
+                        .keywords("checkouts worktrees in the sidebar sidebar_worktrees"),
                         settings_choice(
                             "",
                             SettingsField::WorktreeSort,
@@ -1502,16 +1585,13 @@ vec![settings_group("", "", fields),            settings_group(
                             ],
                         )
                         .keywords("worktree order alphabetical worktree_sort"),
-                    ]
-                    .into_iter()
-                    // The sidebar lists no worktrees while their experiment
-                    // is off, so there is no mode to choose.
-                    .chain(
-                        draft
-                            .experiment(settings::Experiment::SidebarCheckouts)
-                            .then_some(sidebar_worktrees),
-                    )
-                    .collect(),
+                        toggle(
+                            SettingsField::ShowWorktreeChangesIcons,
+                            "",
+                            draft.show_worktree_changes_icons,
+                        )
+                        .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
+                    ],
                 ),
                 settings_group(
                     "Trust",
@@ -1523,16 +1603,7 @@ vec![settings_group("", "", fields),            settings_group(
                 settings_group(
                     "Work",
                     "",
-                    std::iter::once(
-                        match context.device.zip(context.device_stale_after_days) {
-                            Some((device, days)) => stale_after.set_elsewhere(format!(
-                                "{days} {}. {}",
-                                if days == 1 { "day" } else { "days" },
-                                chosen_on(device)
-                            )),
-                            None => daemon_setting(stale_after, context.device),
-                        },
-                    )
+                    std::iter::once(stale_after)
                     .chain(context.worktree_cleanup.settings(draft))
                     .collect(),
                 ),
@@ -1540,14 +1611,12 @@ vec![settings_group("", "", fields),            settings_group(
                     "Commits",
                     "",
                     vec![
-                        daemon_setting(
-                            toggle(
-                                SettingsField::CreditCagentsInCommits,
-                                "Adds a Co-authored-by line, from an agent’s next start. Needs Git 2.54.",
-                                draft.credit_cagents_in_commits,
-                            )
-                            .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
-                            context.device,
+                        context.daemon_settings.switch(
+                            draft,
+                            SettingsField::CreditCagentsInCommits,
+                            credit_detail(context.outdated_git, context.device),
+                            |draft| draft.credit_cagents_in_commits,
+                            "co-author coauthor attribution trailer git commit credit_cagents_in_commits",
                         ),
                     ],
                 ),
@@ -1555,14 +1624,12 @@ vec![settings_group("", "", fields),            settings_group(
                     "Pull requests",
                     "",
                     vec![
-                        daemon_setting(
-                            toggle(
-                                SettingsField::SendProblemsBack,
-                                "Conflicts, failed checks and requested changes in work started from the command line or your phone. Uses your usage limit.",
-                                draft.send_problems_back,
-                            )
-                            .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
-                            context.device,
+                        context.daemon_settings.switch(
+                            draft,
+                            SettingsField::SendProblemsBack,
+                            "Conflicts, failed checks and requested changes in work started from the command line or your phone. Uses your usage limit.",
+                            |draft| draft.send_problems_back,
+                            "PR merge conflict failed check CI review changes requested send_problems_back",
                         ),
                     ],
                 ),
@@ -1590,14 +1657,12 @@ vec![settings_group("", "", fields),            settings_group(
                 },
                 "",
                 vec![
-                    daemon_setting(
-                        toggle(
-                            SettingsField::ResumeSessionsAfterReboot,
-                            "Tasks from another agent, the command line or a phone go on either way. Agents in terminals stay closed.",
-                            draft.resume_sessions_after_reboot,
-                        )
-                        .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
-                        context.device,
+                    context.daemon_settings.switch(
+                        draft,
+                        SettingsField::ResumeSessionsAfterReboot,
+                        "Tasks from another agent, the command line or a phone go on either way. Agents in terminals stay closed.",
+                        |draft| draft.resume_sessions_after_reboot,
+                        "resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot",
                     ),
                 ],
             )
@@ -1710,12 +1775,6 @@ vec![settings_group("", "", fields),            settings_group(
                         draft.inspector_open_by_default,
                     )
                     .keywords("open default closed panel new panes hide all inspectors show inspectors by default inspector_open_by_default"),
-                    toggle(
-                        SettingsField::InspectorToggleEveryPane,
-                        "Off, the button at a pane’s top right is for that pane only.",
-                        draft.inspector_toggle_every_pane,
-                    )
-                    .keywords("inspector button toggle all panes global every pane one pane only per pane inspector_toggle_every_pane"),
                     setting_stepper(
                         "Narrow panes give it less.",
                         &draft.inspector_width,
@@ -1848,6 +1907,7 @@ vec![settings_group("", "", fields),            settings_group(
                             value: AppTheme::ALL[index].key().into(),
                         },
                     )
+                    .about(SettingsField::AppTheme)
                     .keywords("app theme colors app_theme"),
                     setting_stepper(
                         "",
@@ -1864,16 +1924,16 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("interface scale zoom text ui_scale"),
                     toggle(
                         SettingsField::ShowStatusBar,
-                        "Usage limits, this computer’s load and your devices.",
+                        // Saved here, so it doesn't name the device, as those
+                        // that are saved there do.
+                        if context.device.is_some() {
+                            "Usage limits, the load of this window’s device and your devices."
+                        } else {
+                            "Usage limits, this computer’s load and your devices."
+                        },
                         draft.show_status_bar,
                     )
                     .keywords("show the status bar usage limits accounts cpu memory phone computers show_status_bar"),
-                    toggle(
-                        SettingsField::ShowWorktreeChangesIcons,
-                        "",
-                        draft.show_worktree_changes_icons,
-                    )
-                    .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
                 ],
             ),
             settings_group(
@@ -1920,6 +1980,42 @@ vec![settings_group("", "", fields),            settings_group(
                         step_value,
                     )
                     .keywords("fit panes to window cycle pane width narrowest columns workspace slots panes_side_by_side"),
+                    setting_stepper(
+                        "",
+                        &draft.pane_gap,
+                        SettingsField::PaneGap,
+                        pixel_steps(settings::PANE_GAP, settings::DEFAULT_PANE_GAP),
+                        pixels,
+                    )
+                    .keywords("pane gap gaps tiles tiling margin spacing pane_gap"),
+                    setting_stepper(
+                        "",
+                        &draft.pane_corner_radius,
+                        SettingsField::PaneCornerRadius,
+                        pixel_steps(
+                            settings::PANE_CORNER_RADIUS,
+                            settings::DEFAULT_PANE_CORNER_RADIUS,
+                        ),
+                        pixels,
+                    )
+                    .keywords("rounded corners border radius rounding pane_corner_radius"),
+                    setting_stepper(
+                        "",
+                        &draft.pane_outline_width,
+                        SettingsField::PaneOutlineWidth,
+                        pixel_steps(
+                            settings::PANE_OUTLINE_WIDTH,
+                            settings::DEFAULT_PANE_OUTLINE_WIDTH,
+                        ),
+                        pixels,
+                    )
+                    .keywords("pane border width thickness frame pane_outline_width"),
+                    toggle(
+                        SettingsField::PaneHighlightActive,
+                        "",
+                        draft.pane_highlight_active,
+                    )
+                    .keywords("focused pane border focus ring outline pane_highlight_active"),
                     toggle(
                         SettingsField::FocusFollowsMouse,
                         "",
@@ -2038,19 +2134,6 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("application terminal_cursor_style"),
                     setting_stepper(
                         "",
-                        &draft.terminal_scroll_size,
-                        SettingsField::TerminalScrollSize,
-                        Steps {
-                            min: 1.0,
-                            max: settings::MAX_TERMINAL_SCROLL_SIZE as f32,
-                            step: 1.0,
-                            default: settings::AppSettings::default().terminal_scroll_size as f32,
-                        },
-                        step_value,
-                    )
-                    .keywords("scroll size mouse terminal_scroll_size"),
-                    setting_stepper(
-                        "",
                         &draft.terminal_scroll_speed,
                         SettingsField::TerminalScrollSpeed,
                         Steps {
@@ -2061,7 +2144,9 @@ vec![settings_group("", "", fields),            settings_group(
                         },
                         percent,
                     )
-                    .keywords("wheel trackpad terminal_scroll_speed"),
+                    .keywords(
+                        "mouse wheel trackpad scroll size lines per wheel step terminal_scroll_speed",
+                    ),
                     toggle(
                         SettingsField::TerminalScrollOnInput,
                         "",
@@ -2126,15 +2211,12 @@ vec![settings_group("", "", fields),            settings_group(
                             (LinkOpenGesture::ControlClick, false) => {
                                 "Ctrl+Shift+click opens it in cagents."
                             }
-                            (LinkOpenGesture::ControlClick, true) => {
-                                "Cmd+Shift+click opens it in cagents."
-                            }
                             (LinkOpenGesture::ControlShiftClick, false) => {
                                 "Ctrl+click opens it in cagents."
                             }
-                            (LinkOpenGesture::ControlShiftClick, true) => {
-                                "Cmd+click opens it in cagents."
-                            }
+                            // cagents has no browser there, so both open the
+                            // system's.
+                            (_, true) => "",
                         },
                         SettingsField::LinkOpenGesture,
                         [
@@ -2183,6 +2265,23 @@ vec![settings_group("", "", fields),            settings_group(
                 "The browser in cagents",
                 "",
                 vec![
+                    settings_choice(
+                        "",
+                        SettingsField::BrowserSearchEngine,
+                        SearchEngine::ALL
+                            .iter()
+                            .map(|engine| {
+                                let chosen = !draft.browser_search_custom
+                                    && engine.address == draft.browser_search_url;
+                                (engine.name, engine.name, chosen)
+                            })
+                            .chain([(
+                                SearchEngine::CUSTOM,
+                                SearchEngine::CUSTOM,
+                                draft.browser_search_custom,
+                            )]),
+                    )
+                    .keywords("browser search url engine address browser_search_url"),
                     setting_input(
                         "{query} stands for what you type.",
                         &draft.browser_search_url,
@@ -2444,7 +2543,6 @@ fn settings_layout<'a>(
         .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
             design::scrollbar(),
         ))
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill);
         // Around the scrolling, so that the arrows scroll to the row they reach.
@@ -2569,23 +2667,25 @@ fn settings_layout<'a>(
             );
         }
         // Said once for the rows that have nothing to press.
-        let chosen_there = format!(
-            "To change a setting that says \u{201c}{}\u{201d}, use cagents on {device} or its settings.toml.",
-            chosen_on(device)
-        );
+        let mut there = format!("A setting that names {device} is saved there.");
+        if context.daemon_settings.outdated() {
+            there = format!(
+                "{there} To change one that says “{}”, update cagents on {device}, or use it there.",
+                chosen_on(device)
+            );
+        }
         let accounts = "Preferences are saved on this computer. Sign-ins, and the accounts new chats use, are on";
-        let trust = format!("Trust is saved on {device}.");
         let scope = if searching {
-            format!("{accounts} {device}. {trust} {chosen_there}")
+            format!("{accounts} {device}. {there}")
         } else if category == SettingsCategory::Accounts {
             format!("{accounts} {device}.")
-        } else if category == SettingsCategory::Projects {
-            format!("{chosen_there} {trust} Other settings are saved on this computer.")
         } else if matches!(
             category,
-            SettingsCategory::General | SettingsCategory::Notifications
+            SettingsCategory::General
+                | SettingsCategory::Notifications
+                | SettingsCategory::Projects
         ) {
-            format!("{chosen_there} Other settings are saved on this computer.")
+            format!("{there} Other settings are saved on this computer.")
         } else {
             "Settings are saved on this computer.".into()
         };
@@ -2628,7 +2728,6 @@ fn settings_layout<'a>(
         design::scrollbar(),
     ))
     .id(settings_widgets::content_id())
-    .class(cosmic::style::iced::Scrollable::Minimal)
     .width(Length::Fill)
     .height(Length::Fill);
     // The title and save state stay put while the page scrolls under them,
@@ -2676,6 +2775,7 @@ fn terminal_theme_choice<'a>(selected: &str, has_custom: bool) -> Setting<'a, Ac
             value: choices[index].1.to_owned(),
         },
     )
+    .about(SettingsField::TerminalTheme)
     .keywords("color theme colors terminal_theme custom_terminal_theme")
 }
 
@@ -2924,7 +3024,7 @@ fn inspector_default_detail(draft: &SettingsDraft) -> String {
         });
     let all = match chord {
         Some(chord) => format!("{chord} shows or hides all, new ones too."),
-        None => "The button at the top right shows or hides all, new ones too.".to_owned(),
+        None => "The button in the window’s header shows or hides all, new ones too.".to_owned(),
     };
     format!("Panes where you changed it stay as they are. {all}")
 }
@@ -3299,7 +3399,10 @@ mod keyboard_table_tests {
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         for width in [360.0, 640.0] {
             let mut heights = std::collections::BTreeSet::new();
-            for field in SettingsField::SHORTCUTS {
+            for field in SettingsField::SHORTCUTS
+                .into_iter()
+                .filter(|field| *field != SettingsField::ShortcutOpenWorktrees)
+            {
                 let action = field.shortcut_action().unwrap();
                 let value = draft.shortcut_value(action).unwrap();
                 let row = keyboard_page::shortcut_row(value, field, None, &KeyListener::default());
@@ -3418,15 +3521,21 @@ mod keyboard_table_tests {
 
     /// The focusable controls and the text runs of `group`.
     fn laid_out_group(group: Group<'_, Action>) -> Focusables {
+        let element = group.view("Accounts", "").unwrap();
+        found_in(element, iced::Size::new(700.0, 600.0))
+    }
+
+    /// The focusable controls and the text runs of `element` laid out within
+    /// `size`.
+    fn found_in(mut element: Element<'_, Action>, size: iced::Size) -> Focusables {
         use iced::advanced::{Layout, layout, widget::Tree};
 
-        let mut element = group.view("Accounts", "").unwrap();
         let renderer = ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(700.0, 600.0)),
+            &layout::Limits::new(iced::Size::ZERO, size),
         );
         let mut found = Focusables::default();
         element
@@ -3486,8 +3595,6 @@ mod keyboard_table_tests {
         conflict_layout: ConflictLayout,
         active_layout: Option<&[LayoutKey]>,
     ) -> Focusables {
-        use iced::advanced::{Layout, layout, widget::Tree};
-        let renderer = ui_controls::accessibility_probe::headless_renderer();
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let invalid = HashMap::new();
         let mut context = test_context(&invalid, DictationSettings::default());
@@ -3504,19 +3611,49 @@ mod keyboard_table_tests {
                 device,
                 status: DeviceWorktreeCleanup::Unreached { again: false },
             };
+            context.daemon_settings = DaemonSettings::Device {
+                device,
+                status: DeviceDaemonSettings::Outdated,
+            };
         }
-        let mut element = settings_layout(category, &draft, query, &context, width);
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 2000.0)),
+        found_in(
+            settings_layout(category, &draft, query, &context, width),
+            iced::Size::new(width, 2000.0),
+        )
+    }
+
+    #[test]
+    fn crediting_cagents_mentions_git_only_where_it_is_too_old() {
+        let told = |outdated_git, device| {
+            let invalid = HashMap::new();
+            let context = SettingsContext {
+                outdated_git,
+                device,
+                ..test_context(&invalid, DictationSettings::default())
+            };
+            let draft = SettingsDraft::from_settings(&AppSettings::default());
+            let page = settings_layout(SettingsCategory::Projects, &draft, "", &context, 900.0);
+            found_in(page, iced::Size::new(900.0, 2000.0))
+                .1
+                .into_iter()
+                .map(|(text, _)| text)
+                .find(|text| text.contains("Co-authored-by"))
+                .expect("what crediting adds")
+        };
+        assert_eq!(
+            told(None, None),
+            "Adds a Co-authored-by line, from an agent’s next start."
         );
-        let mut found = Focusables::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
-        found
+        assert_eq!(
+            told(Some("2.43"), None),
+            "Adds a Co-authored-by line, from an agent’s next start. \
+             Needs Git 2.54, and this computer has 2.43."
+        );
+        assert_eq!(
+            told(Some("2.43"), Some("laptop")),
+            "Adds a Co-authored-by line, from an agent’s next start. \
+             Needs Git 2.54, and laptop has 2.43."
+        );
     }
 
     fn test_context<'a>(
@@ -3548,9 +3685,11 @@ mod keyboard_table_tests {
                 .collect(),
             project_trust: Trust::Here(Vec::new()),
             trust_unreadable: false,
+            daemon_settings: DaemonSettings::Here,
             worktree_cleanup: WorktreeCleanup::Here {
                 other_computers: OtherComputers::None,
             },
+            outdated_git: None,
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
@@ -4023,14 +4162,19 @@ mod keyboard_table_tests {
     }
 
     /// While the sidebar's checkouts experiment is off, Settings offers
-    /// neither their mode nor their shortcut, as the window offers neither.
+    /// neither their mode, their mark nor their shortcut, as the window shows
+    /// none of them.
     #[test]
     fn sidebar_checkout_settings_wait_for_their_experiment() {
         let mut settings = AppSettings::default();
         for enabled in [false, true] {
             settings.set_experiment(settings::Experiment::SidebarCheckouts, enabled);
             for (category, name) in [
-                (SettingsCategory::Projects, "Worktrees in the sidebar"),
+                (SettingsCategory::Projects, "Show worktrees"),
+                (
+                    SettingsCategory::Projects,
+                    "Mark worktrees with uncommitted changes",
+                ),
                 (SettingsCategory::Keyboard, "Show or hide worktrees"),
             ] {
                 let controls =
@@ -4048,31 +4192,109 @@ mod keyboard_table_tests {
         }
     }
 
-    /// Candidates has two shortcuts, each a row whose keys can be changed or
-    /// removed, one under the other.
+    /// A setting that would change nothing with what else is chosen is neither
+    /// on its page nor found, and is back as soon as it would.
     #[test]
-    fn both_candidates_shortcuts_are_listed_together() {
-        let names = announced(SettingsCategory::Keyboard, "", DictationSettings::default())
-            .into_iter()
-            .map(|control| control.name)
-            .collect::<Vec<_>>();
-        let second = names
+    fn a_setting_that_would_change_nothing_is_neither_listed_nor_found() {
+        use settings::{Experiment, SidebarWorktrees};
+        let listed = |settings: &AppSettings, field: SettingsField, query: &str| {
+            announced_from(
+                settings,
+                field.category(),
+                query,
+                DictationSettings::default(),
+            )
             .iter()
-            .position(|name| name.contains("Candidates, second shortcut"))
-            .unwrap_or_else(|| panic!("{names:#?}"));
-        let first = names
-            .iter()
-            .position(|name| {
-                name.contains("Candidates") && !name.contains("Candidates, second shortcut")
-            })
-            .unwrap_or_else(|| panic!("{names:#?}"));
-        assert!(first < second, "{names:#?}");
-        let listed = SettingsField::shortcuts_in_display_order().collect::<Vec<_>>();
-        let at = listed
-            .iter()
-            .position(|field| *field == SettingsField::ShortcutOpenCandidates)
-            .unwrap();
-        assert_eq!(listed[at + 1], SettingsField::ShortcutOpenWorktrees);
+            .any(|control| control.name.contains(field.label()))
+        };
+        let with = |change: fn(&mut AppSettings)| {
+            let mut settings = AppSettings::default();
+            change(&mut settings);
+            settings
+        };
+        for (field, useless, useful) in [
+            (
+                SettingsField::SidebarWorktrees,
+                with(|settings| {
+                    settings.set_experiment(Experiment::SidebarCheckouts, true);
+                    settings.set_sidebar_worktrees(SidebarWorktrees::Hidden);
+                }),
+                with(|settings| settings.set_experiment(Experiment::SidebarCheckouts, true)),
+            ),
+            (
+                SettingsField::ShowWorktreeChangesIcons,
+                AppSettings::default(),
+                with(|settings| settings.set_experiment(Experiment::SidebarCheckouts, true)),
+            ),
+            (
+                SettingsField::PaneHighlightActive,
+                with(|settings| settings.pane_outline_width = 0),
+                with(|settings| settings.pane_outline_width = 1),
+            ),
+            (
+                SettingsField::EditorWrapProse,
+                with(|settings| settings.editor_wrap_lines = true),
+                with(|settings| settings.editor_wrap_lines = false),
+            ),
+            #[cfg(target_os = "linux")]
+            (
+                SettingsField::DeleteFinishedWorktreesAfterHours,
+                with(|settings| settings.delete_finished_worktrees = false),
+                with(|settings| settings.delete_finished_worktrees = true),
+            ),
+        ] {
+            for query in ["", field.label()] {
+                assert!(!listed(&useless, field, query), "{field:?} for {query:?}");
+                assert!(listed(&useful, field, query), "{field:?} for {query:?}");
+            }
+        }
+    }
+
+    /// The sidebar has its own button for its worktrees, and the switch says
+    /// what the sidebar shows.
+    #[test]
+    fn the_worktrees_switch_says_whether_the_sidebar_shows_them() {
+        use settings::{Experiment, SidebarWorktrees};
+        let shown = |settings: &AppSettings| {
+            SettingsDraft::from_settings(settings).shows_experiment(Experiment::SidebarCheckouts)
+        };
+        let mut settings = AppSettings::default();
+        assert!(!shown(&settings));
+        settings.set_experiment(Experiment::SidebarCheckouts, true);
+        assert!(shown(&settings));
+        settings.set_sidebar_worktrees(SidebarWorktrees::Hidden);
+        assert!(!shown(&settings));
+    }
+
+    /// Candidates is one row with every key that opens it, those the settings
+    /// file has under either name.
+    #[test]
+    fn candidates_has_one_row_with_all_its_keys() {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.open_candidates = vec!["Ctrl+Alt+J".into()];
+        settings.keyboard_shortcuts.open_worktrees = vec!["Ctrl+Alt+L".into()];
+        let names: Vec<_> = announced_from(
+            &settings,
+            SettingsCategory::Keyboard,
+            "",
+            DictationSettings::default(),
+        )
+        .into_iter()
+        .map(|control| control.name)
+        .collect();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| *name == "Add shortcut for Candidates")
+                .count(),
+            1,
+            "{names:#?}"
+        );
+        let draft = SettingsDraft::from_settings(&settings);
+        assert_eq!(
+            draft.shortcut_value(workspace_widget::GlobalShortcut::OpenCandidates),
+            Some("Ctrl+Alt+J, Ctrl+Alt+L")
+        );
     }
 
     /// Someone who knows a row by its older name still finds it.
@@ -4085,7 +4307,7 @@ mod keyboard_table_tests {
             ("Don't ask", "Choose chat permissions"),
             ("don’t ask", "Choose chat permissions"),
             ("dontAsk", "Choose chat permissions"),
-            ("open worktrees", "Candidates, second shortcut"),
+            ("open worktrees", "Candidates"),
         ] {
             let controls = announced(
                 SettingsCategory::Keyboard,
@@ -4485,31 +4707,25 @@ mod keyboard_table_tests {
                     "default accounts",
                     "Sign-ins, and the accounts new chats use, are on amd.",
                 ),
-                (SettingsCategory::Projects, "", "Trust is saved on amd."),
-                (
-                    SettingsCategory::Appearance,
-                    "trust",
-                    "Trust is saved on amd.",
-                ),
                 (
                     SettingsCategory::General,
                     "",
-                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                    "A setting that names amd is saved there. To change one that says “Chosen on amd”, update cagents on amd, or use it there.",
                 ),
                 (
                     SettingsCategory::Projects,
                     "",
-                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                    "A setting that names amd is saved there. To change one that says “Chosen on amd”, update cagents on amd, or use it there.",
                 ),
                 (
                     SettingsCategory::Notifications,
                     "",
-                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                    "A setting that names amd is saved there. To change one that says “Chosen on amd”, update cagents on amd, or use it there.",
                 ),
                 (
                     SettingsCategory::Appearance,
                     "send_problems_back",
-                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                    "A setting that names amd is saved there. To change one that says “Chosen on amd”, update cagents on amd, or use it there.",
                 ),
             ] {
                 let scope_is_visible = |device| {
@@ -4524,9 +4740,9 @@ mod keyboard_table_tests {
         }
     }
 
-    /// What only the daemon reads is set on the computer it runs on, so a
-    /// device's window says where instead of offering a control, and a search
-    /// still finds it.
+    /// A device too old to be asked has its settings changed there, so its
+    /// window says where instead of offering a control, and a search still
+    /// finds it.
     #[test]
     fn a_device_window_says_where_what_its_daemon_reads_is_set() {
         const CHOSEN: &str = "Chosen on amd";
@@ -4560,8 +4776,8 @@ mod keyboard_table_tests {
         }
     }
 
-    /// A device says after how long it calls work stale, so its window shows
-    /// that rather than this computer's own number.
+    /// An older device still says after how long it calls work stale, so its
+    /// window shows that rather than this computer's own number.
     #[test]
     fn a_device_window_shows_when_the_device_calls_work_stale() {
         let draft = SettingsDraft::from_settings(&AppSettings::default());
@@ -4570,6 +4786,10 @@ mod keyboard_table_tests {
             let mut context = test_context(&invalid, DictationSettings::default());
             context.device = Some("amd");
             context.device_stale_after_days = Some(days);
+            context.daemon_settings = DaemonSettings::Device {
+                device: "amd",
+                status: DeviceDaemonSettings::Outdated,
+            };
             let work =
                 settings_category_controls(SettingsCategory::Projects, &draft, &context, false)
                     .into_iter()
@@ -4581,6 +4801,142 @@ mod keyboard_table_tests {
                 "{:?}",
                 found.1
             );
+        }
+    }
+
+    /// The settings a device's background service goes by are shown as the
+    /// device has them, and wait while it takes a change.
+    #[test]
+    fn a_device_window_shows_and_changes_what_its_daemon_goes_by() {
+        let here = SettingsDraft::from_settings(&AppSettings::default());
+        let there = SettingsDraft::from_settings(&AppSettings {
+            notify_merged_worktrees: true,
+            managed_worktree_directory: "../trees".into(),
+            work_stale_after_days: 30,
+            credit_cagents_in_commits: true,
+            send_problems_back: false,
+            resume_sessions_after_reboot: true,
+            ..AppSettings::default()
+        });
+        let invalid = HashMap::new();
+        let shown = |category, saving, error| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.device = Some("amd");
+            context.daemon_settings = DaemonSettings::Device {
+                device: "amd",
+                status: DeviceDaemonSettings::Known {
+                    draft: &there,
+                    saving,
+                    error,
+                },
+            };
+            let page = settings_category_controls(category, &here, &context, false);
+            let (mut texts, mut controls) = (Vec::new(), Vec::new());
+            for group in page {
+                texts.extend(laid_out_group(group).1.into_iter().map(|(text, _)| text));
+            }
+            for group in settings_category_controls(category, &here, &context, false) {
+                if let Some(view) = group.view(category.label(), "") {
+                    controls.extend(announced_in(view));
+                }
+            }
+            (texts, controls)
+        };
+        for (category, fields) in [
+            (
+                SettingsCategory::Notifications,
+                vec![SettingsField::NotifyMergedWorktrees],
+            ),
+            (
+                SettingsCategory::General,
+                vec![SettingsField::ResumeSessionsAfterReboot],
+            ),
+            (
+                SettingsCategory::Projects,
+                vec![
+                    SettingsField::CreditCagentsInCommits,
+                    SettingsField::SendProblemsBack,
+                ],
+            ),
+        ] {
+            for saving in [false, true] {
+                let (texts, controls) = shown(category, saving, None);
+                assert!(
+                    texts.iter().any(|text| text.contains("Saved on amd.")),
+                    "{texts:?}"
+                );
+                assert!(!texts.contains(&chosen_on("amd")), "{texts:?}");
+                for field in &fields {
+                    assert_eq!(
+                        controls
+                            .iter()
+                            .find(|control| control.name == field.label())
+                            .map(|control| control.enabled),
+                        Some(!saving),
+                        "{}: {controls:#?}",
+                        field.label()
+                    );
+                }
+            }
+        }
+        let failed = Some((SettingsField::SendProblemsBack, "amd is full."));
+        let (texts, _) = shown(SettingsCategory::Projects, false, failed);
+        assert_eq!(
+            texts.iter().filter(|text| *text == "amd is full.").count(),
+            1,
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_device_that_does_not_say_what_it_goes_by_gets_words_instead_of_controls() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        for (status, expected, controls) in [
+            (DeviceDaemonSettings::Reading, "Reading from amd…", 0),
+            (
+                DeviceDaemonSettings::Unreached { again: true },
+                "Couldn’t reach amd.",
+                1,
+            ),
+            (
+                DeviceDaemonSettings::Unreached { again: false },
+                "Couldn’t reach amd. This is read again once it’s connected.",
+                0,
+            ),
+            (DeviceDaemonSettings::Outdated, "Chosen on amd", 0),
+            (
+                DeviceDaemonSettings::Refused("Not from here."),
+                "Not from here.",
+                0,
+            ),
+            (
+                DeviceDaemonSettings::Unusable,
+                "The settings.toml on amd can’t be read. Fix the file on amd.",
+                1,
+            ),
+        ] {
+            let settings = DaemonSettings::Device {
+                device: "amd",
+                status,
+            };
+            let found = laid_out_group(settings_group(
+                "",
+                "",
+                vec![settings.switch(
+                    &draft,
+                    SettingsField::SendProblemsBack,
+                    "",
+                    |draft| draft.send_problems_back,
+                    "",
+                )],
+            ));
+            assert!(
+                found.1.iter().any(|(text, _)| text == expected),
+                "{expected}: {:?}",
+                found.1
+            );
+            // The one control is Try again.
+            assert_eq!(found.0.len(), controls, "{expected}");
         }
     }
 
@@ -4776,10 +5132,6 @@ mod keyboard_table_tests {
                 "Show inspectors by default",
                 SettingsField::InspectorOpenByDefault,
             ),
-            (
-                "Inspector button for every pane",
-                SettingsField::InspectorToggleEveryPane,
-            ),
             ("Inspector width", SettingsField::InspectorWidth),
             ("Work section", SettingsField::InspectorShowWork),
             (
@@ -4810,13 +5162,17 @@ mod keyboard_table_tests {
             ("New pane width", SettingsField::DefaultColumnFraction),
             ("Workspace layout", SettingsField::DefaultColumnFraction),
             ("Panes side by side", SettingsField::PanesSideBySide),
+            ("Pane gap", SettingsField::PaneGap),
+            ("Border radius", SettingsField::PaneCornerRadius),
+            ("Pane border", SettingsField::PaneOutlineWidth),
             ("Font family", SettingsField::TerminalFontFamily),
             (
                 "Installed monospace fonts",
                 SettingsField::TerminalFontFamily,
             ),
             ("Inner padding", SettingsField::TerminalPadding),
-            ("Scroll size", SettingsField::TerminalScrollSize),
+            ("Scroll size", SettingsField::TerminalScrollSpeed),
+            ("Lines per wheel step", SettingsField::TerminalScrollSpeed),
             (
                 "Minimum text contrast",
                 SettingsField::TerminalMinimumContrast,
@@ -4836,8 +5192,10 @@ mod keyboard_table_tests {
                 SettingsField::ResumeSessionsAfterReboot,
             ),
             ("Automatic checks", SettingsField::CheckForUpdates),
-            ("Browser search URL", SettingsField::BrowserSearchUrl),
+            #[cfg(target_os = "linux")]
+            ("Browser search URL", SettingsField::BrowserSearchEngine),
             ("System default gesture", SettingsField::LinkOpenGesture),
+            #[cfg(target_os = "linux")]
             ("Link handling", SettingsField::LinkOpenDestination),
             ("Native chat", SettingsField::ChatEnterSends),
         ] {
@@ -4904,7 +5262,8 @@ mod keyboard_table_tests {
                 .any(|(text, _)| text.contains(expected))
         };
         let again = "Chats trust your projects again.";
-        let stays = "stays as it is, on this computer and on amd.";
+        let stays =
+            "What is saved on amd stays, and so does which projects chats trust on this computer.";
         assert!(says(None, again) && !says(None, stays));
         assert!(says(Some("amd"), stays) && !says(Some("amd"), again));
 
@@ -4941,12 +5300,15 @@ mod keyboard_table_tests {
             SettingsField::ManagedWorktreeDirectory,
             #[cfg(target_os = "linux")]
             SettingsField::DeleteFinishedWorktrees,
-            #[cfg(target_os = "linux")]
-            SettingsField::DeleteFinishedWorktreesAfterHours,
             SettingsField::CreditCagentsInCommits,
+            SettingsField::WorktreeSort,
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,
             SettingsField::PanesSideBySide,
+            SettingsField::PaneGap,
+            SettingsField::PaneCornerRadius,
+            SettingsField::PaneOutlineWidth,
+            SettingsField::PaneHighlightActive,
             SettingsField::TerminalKeepsShellKeys,
         ] {
             let page = announced_from(
@@ -5160,7 +5522,7 @@ mod keyboard_table_tests {
         draft.set(SettingsField::ShortcutToggleAllInspectors, String::new());
         let detail = inspector_default_detail(&draft);
         assert!(
-            detail.contains("The button at the top right shows or hides all, new ones too."),
+            detail.contains("The button in the window’s header shows or hides all, new ones too."),
             "{detail}"
         );
     }

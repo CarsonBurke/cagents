@@ -202,6 +202,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
             // The queue is the daemon's this window works with, on the device.
             | ProjectCommand::Steward(_)
             | ProjectCommand::Delete
+            // Its terminal opens on the device, and the page here.
+            | ProjectCommand::SetUpGitHub
             // They are listed in this window with the device's gh.
             | ProjectCommand::PullRequests
             // The dialog is this window's while the device's Git resolves and
@@ -263,14 +265,6 @@ pub enum Action {
     },
     Open,
     OpenAt(PathBuf),
-    OpenIn {
-        path: Option<PathBuf>,
-        panel: Panel,
-    },
-    OpenFile {
-        path: PathBuf,
-        fragment: Option<String>,
-    },
     Configure,
     ConfigName(String),
     ConfigHost(String),
@@ -278,34 +272,20 @@ pub enum Action {
     ConfigSave,
     ConfigSaved(Result<(), String>),
     Close,
-    BackToFile,
-    Panel(Panel),
-    DiscardChanges,
-    /// Opens the open file's saved copy with this computer's app.
-    OpenInSystemApp,
     /// Opens a file of the listed folder, by its name there, with this
-    /// computer's app, whether or not Files can show it.
+    /// computer's app.
     OpenListedInSystemApp(PathBuf),
     Path(String),
     Browse,
     Visit(PathBuf),
     Read(PathBuf),
-    Edit(text_editor::Action),
-    /// Shows the open Markdown file rendered, or its text to edit.
-    Preview(bool),
     FilesScrolled {
         offset: f32,
         height: f32,
     },
-    /// A link pressed in the rendered Markdown.
-    Link(String),
-    Save,
-    Git(GitOperation),
-    Pathspec(String),
     WorktreeName(String),
     WorktreeBranch(String),
     CreateWorktreeFromBranch,
-    CommitMessage(String),
     OpenProject,
     /// Opens the dialog as a chooser for a project folder on the device,
     /// which is what Open repository means in a device window.
@@ -313,23 +293,6 @@ pub enum Action {
     Loaded {
         generation: u64,
         result: Result<Reply, String>,
-    },
-    EditorLoaded {
-        generation: u64,
-        result: Result<editor::Reply, String>,
-        /// What a window that is gone left unsaved of the file read.
-        unsaved: Option<Box<unsaved::Recovered>>,
-    },
-    /// The open file was typed in for a moment, so its unsaved text is
-    /// copied to this computer's disk.
-    KeepUnsaved,
-    SaveFailed {
-        generation: u64,
-        failure: FileSaveFailure,
-    },
-    SaveVerified {
-        generation: u64,
-        result: Result<editor::Loaded, String>,
     },
     /// The device's answer to a channel's Recreate of the worktree at `path`.
     Recreated {
@@ -341,10 +304,6 @@ pub enum Action {
     RecreationDue {
         path: PathBuf,
         due: uuid::Uuid,
-    },
-    ImageLoaded {
-        generation: u64,
-        result: Result<iced::widget::image::Handle, String>,
     },
     Device(usize),
     OpenDeviceWindow(usize),
@@ -527,33 +486,6 @@ pub enum OpenFailure {
     },
     Other(String),
 }
-#[derive(
-    Default, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum Panel {
-    #[default]
-    Files,
-    Changes,
-    Worktrees,
-}
-
-impl Panel {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Files => "Files",
-            Self::Changes => "Changes",
-            Self::Worktrees => "Worktrees",
-        }
-    }
-}
-
-pub(super) struct UnconfirmedFileSave {
-    pub(super) root: PathBuf,
-    pub(super) path: PathBuf,
-    /// What was sent to be saved, the last one last.
-    pub(super) submissions: Vec<blake3::Hash>,
-}
-
 #[derive(Default)]
 pub(super) struct FileList {
     /// Where the list is scrolled, and how tall its view is.

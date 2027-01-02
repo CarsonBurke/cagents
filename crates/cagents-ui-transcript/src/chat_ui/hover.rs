@@ -106,31 +106,6 @@ where
     )
 }
 
-/// [`over_pinned`] for actions that need their own width, such as a
-/// message's Copy and time beneath a reply shorter than they are. `top` is
-/// laid out at its natural width, within the room the widget is given, and
-/// the widget takes the wider of it and `base`; both keep to `align_x` within
-/// that width. As tall as `base`, so the row it sits in never moves.
-pub fn over_fitting<'a, Message, Theme, Renderer>(
-    base: impl Into<Element<'a, Message, Theme, Renderer>>,
-    top: impl Into<Element<'a, Message, Theme, Renderer>>,
-    pinned: bool,
-    align_x: iced::Alignment,
-) -> Element<'a, Message, Theme, Renderer>
-where
-    Message: 'a,
-    Theme: 'a,
-    Renderer: core::Renderer + 'a,
-{
-    hover(
-        base.into(),
-        top.into(),
-        pinned,
-        Fit::Natural(align_x),
-        Reveal::OnFocusInTop,
-    )
-}
-
 /// What a row and the actions over it share, for [`over_room`]: how much of
 /// its words' cell the actions take, and where that cell is.
 #[derive(Debug)]
@@ -195,92 +170,25 @@ where
     )
 }
 
-/// Where [`over_under`] floats `top`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Place {
-    /// Beneath `base`, at this part of its width.
-    Beneath(iced::Alignment),
-    /// Beneath `base`, with what `top` draws this far within its own start
-    /// lined up with `base`'s. While that is out of view it is kept in view
-    /// over `base`, and stands at the end there, where a line may be blank.
-    BeneathStart(f32),
-    /// Beside the last line of a `base` that leaves room for it in its row,
-    /// and otherwise beneath its end. Neither covers the words read next.
-    Beside,
-    /// Before a `base` at the end of its row, level with its last line, which
-    /// has this much blank beneath it. Where the row has no room there, it
-    /// goes where it covers neither `base`'s words nor what follows.
-    Before { foot: f32, otherwise: Otherwise },
+/// Where the actions of a message `base` go: right beneath it, `gap` from it
+/// and at its end. That is the one place, so a message is as wide as reaches
+/// the end of its column. What follows it leaves them the room.
+fn beneath(base: Size, top: Size, gap: f32) -> Vector {
+    Vector::new(base.width - top.width, base.height + gap)
 }
 
-/// Where [`Place::Before`] goes in a row with no room before `base`, this far
-/// within `base`'s end.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Otherwise {
-    /// Over the lower corner of a `base` whose last line is blank there.
-    Corner(f32),
-    /// Above it, or over its lower edge while there is no room in view: on
-    /// the blank beneath its last line and the gap that follows.
-    Above(f32),
-}
-
-impl From<iced::Alignment> for Place {
-    fn from(align: iced::Alignment) -> Self {
-        Self::Beneath(align)
-    }
-}
-
-impl Place {
-    /// How far beside `base` it stands, and how far below its last line it
-    /// reaches there.
-    const APART: f32 = 4.0;
-
-    /// Whether `top`, `width` wide, goes beside `base`, on either side of it,
-    /// in a row `room` wide.
-    fn beside(self, base: Size, width: f32, room: f32) -> bool {
-        matches!(self, Self::Beside | Self::Before { .. })
-            && base.width + Self::APART + width <= room
-    }
-
-    /// Where `top` goes from `base`'s top left corner, `gap` from it beneath.
-    fn at(self, base: Size, top: Size, gap: f32, room: f32) -> Vector {
-        let beside = self.beside(base, top.width, room);
-        let level = base.height + Self::APART - top.height;
-        let x = match self {
-            Self::Before { foot, .. } if beside => {
-                return Vector::new(-Self::APART - top.width, level - foot);
-            }
-            Self::Before { otherwise, .. } => {
-                let (within, y) = match otherwise {
-                    Otherwise::Corner(within) => (within, base.height - top.height - Self::APART),
-                    Otherwise::Above(within) => (within, -gap - top.height),
-                };
-                return Vector::new(base.width - top.width - within, y);
-            }
-            Self::Beside if beside => return Vector::new(base.width + Self::APART, level),
-            Self::BeneathStart(inset) => -inset,
-            Self::Beneath(iced::Alignment::Start) => 0.0,
-            Self::Beneath(iced::Alignment::Center) => (base.width - top.width) / 2.0,
-            Self::Beneath(iced::Alignment::End) | Self::Beside => base.width - top.width,
-        };
-        Vector::new(x, base.height + gap)
-    }
-}
-
-/// Reveals `top` as a floating overlay at `place` by `base` on hover,
-/// keyboard focus in `top`, or while `pinned` — without reserving any dead
-/// vertical space under `base` or inflating inter-row gaps. It keeps out of
-/// the way while a mouse button is held, as it is to select text.
+/// Reveals `top` as a floating overlay [`beneath`] `base` on hover, keyboard
+/// focus in `top`, or while `pinned`. It keeps out of the way while a mouse
+/// button is held, as it is to select text. While the end of `base` is below
+/// the view, `top` is held at the view's edge, still at `base`'s end.
 ///
-/// `base` keeps its exact layout size so sibling rows flow with uniform
-/// spacing. When revealed, `top` renders in Iced's overlay layer clipped to
-/// the enclosing viewport, staying reachable as the pointer crosses the small
-/// `gap` from `base` onto `top`.
+/// `base` keeps its exact layout size. When revealed, `top` renders in Iced's
+/// overlay layer clipped to the enclosing viewport, staying reachable as the
+/// pointer crosses from `base` onto `top`.
 pub fn over_under<'a, Message, Theme, Renderer>(
     base: impl Into<Element<'a, Message, Theme, Renderer>>,
     top: impl Into<Element<'a, Message, Theme, Renderer>>,
     pinned: bool,
-    place: Place,
     gap: f32,
 ) -> Element<'a, Message, Theme, Renderer>
 where
@@ -288,7 +196,7 @@ where
     Theme: 'a,
     Renderer: core::Renderer + 'a,
 {
-    hover_under(base.into(), top.into(), pinned, place, gap)
+    hover_under(base.into(), top.into(), pinned, gap)
 }
 
 /// How `top` is laid out over `base`.
@@ -296,8 +204,6 @@ where
 enum Fit {
     /// Within `base`'s bounds, as iced does.
     Within,
-    /// At its own width, both at this part of the wider of the two.
-    Natural(iced::Alignment),
     /// At its own width in this room, which `base` makes for it.
     Room(Rc<Room>),
 }
@@ -458,35 +364,12 @@ where
                     vec![base, top.move_to(iced::Point::new(x, 0.0))],
                 );
             }
-            let align_x = match self.fit {
-                Fit::Within => {
-                    let top = self.top.as_widget_mut().layout(
-                        &mut tree.children[1],
-                        renderer,
-                        &layout::Limits::new(Size::ZERO, base.size()),
-                    );
-                    return layout::Node::with_children(base.size(), vec![base, top]);
-                }
-                Fit::Room(_) => unreachable!("laid out above"),
-                Fit::Natural(align_x) => align_x,
-            };
-            let height = base.size().height;
             let top = self.top.as_widget_mut().layout(
                 &mut tree.children[1],
                 renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(limits.max().width, height)),
+                &layout::Limits::new(Size::ZERO, base.size()),
             );
-            let width = base.size().width.max(top.size().width);
-            let at = |node: layout::Node| {
-                let room = width - node.size().width;
-                let x = match align_x {
-                    iced::Alignment::Start => 0.0,
-                    iced::Alignment::Center => room / 2.0,
-                    iced::Alignment::End => room,
-                };
-                node.move_to(iced::Point::new(x, 0.0))
-            };
-            layout::Node::with_children(Size::new(width, height), vec![at(base), at(top)])
+            layout::Node::with_children(base.size(), vec![base, top])
         }
 
         fn draw(
@@ -789,7 +672,6 @@ fn hover_under<'a, Message, Theme, Renderer>(
     base: Element<'a, Message, Theme, Renderer>,
     top: Element<'a, Message, Theme, Renderer>,
     pinned: bool,
-    place: Place,
     gap: f32,
 ) -> Element<'a, Message, Theme, Renderer>
 where
@@ -809,7 +691,6 @@ where
         base: Element<'a, Message, Theme, Renderer>,
         top: Element<'a, Message, Theme, Renderer>,
         pinned: bool,
-        place: Place,
         gap: f32,
     }
 
@@ -825,7 +706,6 @@ where
         is_top_pressed: bool,
         /// Where the pointer last was over `base`.
         left_base_at: Option<Point>,
-        max_width: f32,
     }
 
     /// How far above or below `top` a way to it may lead, as no hand goes
@@ -912,9 +792,7 @@ where
         state: &'b mut UnderState,
         anchor: Rectangle,
         clip: Rectangle,
-        place: Place,
         gap: f32,
-        max_width: f32,
     }
 
     impl<Message, Theme, Renderer> overlay::Overlay<Message, Theme, Renderer>
@@ -923,37 +801,20 @@ where
         Renderer: core::Renderer,
     {
         fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
-            let max_w = self.max_width.max(self.anchor.width).min(bounds.width);
             let node = self.top.as_widget_mut().layout(
                 self.tree,
                 renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(max_w, bounds.height)),
+                &layout::Limits::new(
+                    Size::ZERO,
+                    Size::new(bounds.width.min(self.clip.width), bounds.height),
+                ),
             );
             let size = node.size();
-            let raw = self.anchor.position()
-                + self
-                    .place
-                    .at(self.anchor.size(), size, self.gap, self.max_width);
+            let at = self.anchor.position() + beneath(self.anchor.size(), size, self.gap);
             let min_x = self.clip.x;
             let max_x = (self.clip.x + self.clip.width - size.width).max(min_x);
-            let clip_bottom = self.clip.y + self.clip.height;
-            let is_above = raw.y + size.height <= self.anchor.y;
-            let raw = match self.place {
-                Place::Before { foot, .. } if is_above && raw.y < self.clip.y => {
-                    Point::new(raw.x, self.anchor.y + self.anchor.height - foot)
-                }
-                _ => raw,
-            };
-            let (x, y) = if raw.y + size.height <= clip_bottom {
-                (raw.x, raw.y)
-            } else {
-                let x = match self.place {
-                    Place::BeneathStart(_) => self.anchor.x + self.anchor.width - size.width,
-                    Place::Beneath(_) | Place::Beside | Place::Before { .. } => raw.x,
-                };
-                (x, (clip_bottom - size.height).max(self.anchor.y))
-            };
-            node.move_to(Point::new(x.clamp(min_x, max_x), y))
+            let lowest = (self.clip.y + self.clip.height - size.height).max(self.anchor.y);
+            node.move_to(Point::new(at.x.clamp(min_x, max_x), at.y.min(lowest)))
         }
 
         fn draw(
@@ -990,35 +851,17 @@ where
         ) {
             let bounds = layout.bounds();
             // Bridge the tiny gap between `base`'s edge and `top` so moving
-            // the pointer straight onto Copy never drops hover. Beside, that
-            // is from any of `base`'s lines, across its own row's empty end.
-            let beside = self
-                .place
-                .beside(self.anchor.size(), bounds.width, self.max_width);
-            let bridge = if beside {
-                let top = self.anchor.y.min(bounds.y);
-                Rectangle {
-                    x: match self.place {
-                        Place::Before { .. } => bounds.x,
-                        _ => bounds.x - Place::APART,
-                    },
-                    y: top,
-                    width: bounds.width + Place::APART,
-                    height: bounds.y + bounds.height - top,
-                }
-            } else {
-                let (top, bottom) = (bounds.y, bounds.y + bounds.height);
-                let y = top.min(self.anchor.y + self.anchor.height);
-                Rectangle {
-                    y,
-                    height: bottom.max(self.anchor.y) - y,
-                    ..bounds
-                }
+            // the pointer straight onto Copy never drops hover.
+            let y = bounds.y.min(self.anchor.y + self.anchor.height);
+            let bridge = Rectangle {
+                y,
+                height: bounds.y + bounds.height - y,
+                ..bounds
             };
             if let Some(at) = cursor.position_over(self.anchor) {
                 self.state.left_base_at = Some(at);
             }
-            // Beneath one end, they are also on the way from the other.
+            // Beneath the end, they are also on the way from the start.
             let on_the_way = self
                 .state
                 .left_base_at
@@ -1130,15 +973,13 @@ where
                 .base
                 .as_widget_mut()
                 .layout(&mut tree.children[0], renderer, limits);
-            let max_width = limits.max().width;
-            tree.state.downcast_mut::<UnderState>().max_width = max_width;
             let top = self.top.as_widget_mut().layout(
                 &mut tree.children[1],
                 renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(max_width, f32::INFINITY)),
+                &layout::Limits::new(Size::ZERO, Size::new(limits.max().width, f32::INFINITY)),
             );
             let base_size = base.size();
-            let place = self.place.at(base_size, top.size(), self.gap, max_width);
+            let place = beneath(base_size, top.size(), self.gap);
             let top = top.move_to(Point::ORIGIN + place);
             // Report strictly `base`'s own size so inter-row spacing stays even.
             layout::Node::with_children(base_size, vec![base, top])
@@ -1388,16 +1229,13 @@ where
                 state.is_top_overlay_active = false;
                 return base_overlay;
             }
-            let max_width = state.max_width;
             let under_overlay = overlay::Element::new(Box::new(UnderOverlay {
                 top: &mut self.top,
                 tree: top_tree,
                 state,
                 anchor,
                 clip: *viewport,
-                place: self.place,
                 gap: self.gap,
-                max_width,
             }));
             match base_overlay {
                 Some(base_overlay) => {
@@ -1412,7 +1250,6 @@ where
         base,
         top,
         pinned,
-        place,
         gap,
     })
 }
@@ -1570,44 +1407,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fitted_actions_keep_their_width_beside_a_shorter_message() {
-        use iced::Alignment;
-        use iced::widget::Space;
-        let layout = |align: Alignment, base: f32| {
-            let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_fitting(
-                Space::new().width(base).height(40.0),
-                Space::new().width(100.0).height(20.0),
-                false,
-                align,
-            );
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &headless_renderer(),
-                &Limits::new(Size::ZERO, Size::new(300.0, 400.0)),
-            );
-            let mut children = node.children().iter().map(|child| child.bounds());
-            (
-                node.size(),
-                children.next().unwrap(),
-                children.next().unwrap(),
-            )
-        };
-        // A message narrower than its actions widens to them, no taller.
-        let (size, base, top) = layout(Alignment::Start, 30.0);
-        assert_eq!(size, Size::new(100.0, 40.0));
-        assert_eq!((base.x, top.x, top.width), (0.0, 0.0, 100.0));
-        // On the right, both keep to the right edge.
-        let (size, base, top) = layout(Alignment::End, 30.0);
-        assert_eq!(size.width, 100.0);
-        assert_eq!((base.x, top.x), (70.0, 0.0));
-        // A wider message is unchanged, its actions at its side.
-        let (size, base, top) = layout(Alignment::End, 200.0);
-        assert_eq!(size, Size::new(200.0, 40.0));
-        assert_eq!((base.x, top.x), (0.0, 100.0));
-    }
-
     /// Two messages one above the other, the pointer going from the first to
     /// the second between two frames, so the second's actions show in the
     /// frame whose update laid out the first's.
@@ -1686,15 +1485,8 @@ mod tests {
             .flat_map(|shape| [(shape, true), (shape, false)])
         {
             let placed = Placed::default();
-            let message = |top: Actions| {
-                over_under(
-                    Space::new().width(200.0).height(40.0),
-                    top,
-                    false,
-                    Place::Beneath(iced::Alignment::Start),
-                    4.0,
-                )
-            };
+            let message =
+                |top: Actions| over_under(Space::new().width(200.0).height(40.0), top, false, 4.0);
             let mut renderer = headless_renderer();
             let mut ui = UserInterface::build(
                 column![message(first()), message(second(Records(placed.clone())))].spacing(100.0),
@@ -1767,7 +1559,6 @@ mod tests {
                         .width(100.0)
                         .height(24.0),
                     false,
-                    Place::Beside,
                     4.0,
                 ),
                 Size::new(400.0, 400.0),
@@ -1872,13 +1663,7 @@ mod tests {
         let mut ui: Ui<'_> = UserInterface::build(
             column![
                 button(&before),
-                over_under(
-                    button(&message),
-                    button(&actions),
-                    false,
-                    Place::Beneath(iced::Alignment::Start),
-                    4.0,
-                ),
+                over_under(button(&message), button(&actions), false, 4.0,),
                 button(&after),
             ],
             Size::new(400.0, 400.0),
@@ -1913,14 +1698,12 @@ mod tests {
 
     #[test]
     fn under_overlay_preserves_base_height_and_only_reveals_when_hovered_or_pinned() {
-        use iced::Alignment;
         use iced::widget::Space;
 
         let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
             Space::new().width(200.0).height(40.0),
             Space::new().width(100.0).height(24.0),
             false,
-            Place::Beneath(Alignment::Start),
             4.0,
         );
         let renderer = headless_renderer();
@@ -1974,7 +1757,7 @@ mod tests {
         assert_eq!(
             overlay_node.bounds(),
             iced::Rectangle {
-                x: 0.0,
+                x: 100.0,
                 y: 44.0,
                 width: 100.0,
                 height: 24.0,
@@ -1982,17 +1765,16 @@ mod tests {
         );
     }
 
-    /// Held at the edge while the message's end is below it, the actions lie
-    /// over its words, so they leave the start of the line readable.
+    /// Held at the edge while the message's end is below it, the actions are at
+    /// the same end, off the start of the line they lie over.
     #[test]
-    fn actions_held_in_view_keep_off_the_start_of_the_line() {
+    fn actions_held_in_view_stay_at_the_end_of_the_column() {
         use iced::widget::Space;
 
         let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
             Space::new().width(200.0).height(100.0),
             Space::new().width(80.0).height(24.0),
             true,
-            Place::BeneathStart(10.0),
             2.0,
         );
         let renderer = headless_renderer();
@@ -2003,7 +1785,7 @@ mod tests {
                 .as_widget_mut()
                 .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
         for (shown, expected) in [
-            (400.0, Point::new(0.0, 102.0)),
+            (400.0, Point::new(120.0, 102.0)),
             (60.0, Point::new(120.0, 36.0)),
         ] {
             let viewport = iced::Rectangle::with_size(Size::new(400.0, shown));
@@ -2022,49 +1804,18 @@ mod tests {
         }
     }
 
-    /// Beside a message that leaves room in its row, on its last line, where
-    /// the pointer gets to them without leaving; beneath the end of another.
+    /// The same end, whether the message is shorter or longer than they are.
     #[test]
-    fn actions_stand_beside_a_short_message() {
+    fn actions_end_where_their_message_does() {
         let actions = Size::new(100.0, 24.0);
-        let at =
-            |width, height, room| Place::Beside.at(Size::new(width, height), actions, 2.0, room);
-        assert_eq!(at(60.0, 20.0, 400.0), Vector::new(64.0, 0.0));
-        assert_eq!(at(296.0, 60.0, 400.0), Vector::new(300.0, 40.0));
-        assert_eq!(at(297.0, 60.0, 400.0), Vector::new(197.0, 62.0));
         assert_eq!(
-            Place::Beneath(iced::Alignment::Start).at(Size::new(60.0, 20.0), actions, 2.0, 400.0),
-            Vector::new(0.0, 22.0)
+            beneath(Size::new(30.0, 36.0), actions, 2.0),
+            Vector::new(-70.0, 38.0)
         );
         assert_eq!(
-            Place::BeneathStart(10.0).at(Size::new(60.0, 20.0), actions, 2.0, 400.0),
-            Vector::new(-10.0, 22.0)
+            beneath(Size::new(400.0, 90.0), actions, 2.0),
+            Vector::new(300.0, 92.0)
         );
-    }
-
-    /// Before a message at the end of its row, level with its last line, or
-    /// within its lower corner where there is no room: never on what follows.
-    #[test]
-    fn actions_stand_before_a_message_at_the_end_of_its_row() {
-        let actions = Size::new(100.0, 24.0);
-        let at = |width, height, otherwise| {
-            Place::Before {
-                foot: 8.0,
-                otherwise,
-            }
-            .at(Size::new(width, height), actions, 2.0, 400.0)
-        };
-        for otherwise in [Otherwise::Corner(28.0), Otherwise::Above(34.0)] {
-            assert_eq!(at(60.0, 36.0, otherwise), Vector::new(-104.0, 8.0));
-            assert_eq!(at(296.0, 90.0, otherwise), Vector::new(-104.0, 62.0));
-        }
-        // With no room before it: over its blank corner, or clear of it.
-        let corner = Otherwise::Corner(28.0);
-        assert_eq!(at(297.0, 90.0, corner), Vector::new(169.0, 62.0));
-        assert_eq!(at(400.0, 90.0, corner), Vector::new(272.0, 62.0));
-        let above = Otherwise::Above(34.0);
-        assert_eq!(at(297.0, 90.0, above), Vector::new(163.0, -26.0));
-        assert_eq!(at(400.0, 36.0, above), Vector::new(266.0, -26.0));
     }
 
     /// While they show, the actions of a row take their room from its words'
@@ -2142,50 +1893,6 @@ mod tests {
         }
     }
 
-    /// With no room above it in view, the actions go over the message's lower
-    /// edge, not over what follows it.
-    #[test]
-    fn actions_with_no_room_above_go_over_the_lower_edge() {
-        use iced::widget::Space;
-
-        let place = Place::Before {
-            foot: 8.0,
-            otherwise: Otherwise::Above(34.0),
-        };
-        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
-            Space::new().width(350.0).height(40.0),
-            Space::new().width(100.0).height(24.0),
-            true,
-            place,
-            2.0,
-        );
-        let renderer = headless_renderer();
-        let mut tree = Tree::new(element.as_widget());
-        let window = Size::new(400.0, 400.0);
-        let node =
-            element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
-        for (down, expected) in [(60.0, 34.0), (26.0, 0.0), (25.0, 57.0), (0.0, 32.0)] {
-            let mut overlay = element
-                .as_widget_mut()
-                .overlay(
-                    &mut tree,
-                    Layout::with_offset(Vector::new(50.0, down), &node),
-                    &renderer,
-                    &iced::Rectangle::with_size(window),
-                    Vector::ZERO,
-                )
-                .expect("pinned actions show");
-            let placed = overlay.as_overlay_mut().layout(&renderer, window);
-            assert_eq!(
-                placed.bounds().position(),
-                Point::new(266.0, expected),
-                "{down} down"
-            );
-        }
-    }
-
     /// A selection can come to a message only drawn since the button went
     /// down. Letting go over its actions still ends it.
     #[test]
@@ -2196,7 +1903,6 @@ mod tests {
             Space::new().width(60.0).height(20.0),
             Space::new().width(100.0).height(24.0),
             false,
-            Place::Beside,
             4.0,
         );
         let renderer = headless_renderer();
@@ -2260,7 +1966,6 @@ mod tests {
             Space::new().width(350.0).height(40.0),
             Space::new().width(100.0).height(24.0),
             false,
-            Place::Beside,
             4.0,
         );
         let renderer = headless_renderer();
@@ -2320,7 +2025,6 @@ mod tests {
             Space::new().width(350.0).height(40.0),
             Space::new().width(100.0).height(24.0),
             false,
-            Place::BeneathStart(10.0),
             2.0,
         );
         let renderer = headless_renderer();
@@ -2374,13 +2078,13 @@ mod tests {
 
         let renderer = headless_renderer();
         let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
-        // A message this far down, at the end of its row.
-        let shown_from = |down: f32, place: Place, width: f32, way: &[(f32, f32)]| {
+        // A message this wide at the end of its row, which leaves the row's
+        // start blank.
+        let shown_after = |width: f32, way: &[(f32, f32)]| {
             let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
                 Space::new().width(width).height(40.0),
                 Space::new().width(100.0).height(24.0),
                 false,
-                place,
                 4.0,
             );
             let mut tree = Tree::new(element.as_widget());
@@ -2389,11 +2093,7 @@ mod tests {
                 &renderer,
                 &Limits::new(Size::ZERO, viewport.size()),
             );
-            // A message at the end of its row leaves the row's start blank.
-            let node = match place {
-                Place::Before { .. } => node.move_to(Point::new(400.0 - width, down)),
-                _ => node,
-            };
+            let node = node.move_to(Point::new(400.0 - width, 0.0));
             let layout = Layout::new(&node);
             let mut shown = false;
             // Each place twice, as the frame drawn there is told of it too.
@@ -2436,48 +2136,26 @@ mod tests {
             }
             shown
         };
-        let shown_after =
-            |place: Place, width: f32, way: &[(f32, f32)]| shown_from(0.0, place, width, way);
-        let before = Place::Before {
-            foot: 8.0,
-            otherwise: Otherwise::Corner(0.0),
-        };
-        // Before it, they are from 196 to 296 across, and from 12 to 36 down.
-        let before_it = |way: &[(f32, f32)]| shown_after(before, 100.0, way);
-        assert!(before_it(&[(350.0, 20.0), (298.0, 22.0), (290.0, 24.0)]));
-        assert!(before_it(&[(302.0, 2.0), (297.0, 3.0), (280.0, 20.0)]));
-        assert!(!before_it(&[(350.0, 20.0), (340.0, 50.0)]));
-        assert!(!before_it(&[(350.0, 20.0), (290.0, 24.0), (150.0, 24.0)]));
-        // Within its corner, they show for as long as the pointer is on it.
-        assert!(shown_after(before, 350.0, &[(100.0, 5.0), (390.0, 30.0)]));
+        // Beneath a short one they are from 300 to 400 across, and from 44 to
+        // 68 down, where its own start is at 340.
+        let short = |way: &[(f32, f32)]| shown_after(60.0, way);
+        assert!(short(&[(370.0, 20.0), (370.0, 42.0), (370.0, 56.0)]));
+        assert!(short(&[(370.0, 20.0), (360.0, 41.0), (310.0, 56.0)]));
+        assert!(!short(&[(370.0, 20.0), (330.0, 20.0)]));
+        assert!(!short(&[(370.0, 20.0), (370.0, 56.0), (370.0, 80.0)]));
 
-        // Above it, they are from 266 to 366 across, and from 32 to 56 down.
-        let above = Place::Before {
-            foot: 8.0,
-            otherwise: Otherwise::Above(34.0),
-        };
-        let above_it = |way: &[(f32, f32)]| shown_from(60.0, above, 350.0, way);
-        assert!(above_it(&[(300.0, 80.0), (300.0, 58.0), (300.0, 40.0)]));
-        assert!(above_it(&[(120.0, 70.0), (160.0, 58.0), (300.0, 40.0)]));
-        assert!(!above_it(&[(300.0, 80.0), (300.0, 40.0), (300.0, 20.0)]));
-        // With its top at the edge of the view they are over its lower edge,
-        // from 32 to 56 down.
-        let at_the_edge = |way: &[(f32, f32)]| shown_from(0.0, above, 350.0, way);
-        assert!(at_the_edge(&[(300.0, 20.0), (300.0, 42.0), (300.0, 52.0)]));
-
-        let shown_after = |way: &[(f32, f32)]| shown_after(Place::Beside, 350.0, way);
-        // They are from 250 to 350 across, and from 44 to 68 down.
-        assert!(shown_after(&[(20.0, 20.0), (200.0, 45.0), (300.0, 56.0)]));
-        assert!(shown_after(&[(20.0, 39.0), (34.0, 41.0)]));
+        let shown_after = |way: &[(f32, f32)]| shown_after(350.0, way);
+        // Beneath a long one, they are as near its end and far from its start.
+        assert!(shown_after(&[(70.0, 20.0), (250.0, 45.0), (350.0, 56.0)]));
+        assert!(shown_after(&[(70.0, 39.0), (84.0, 41.0)]));
         // On to the message beneath, or along its first line away from them.
-        assert!(!shown_after(&[(20.0, 20.0), (30.0, 50.0)]));
-        assert!(!shown_after(&[(200.0, 20.0), (100.0, 50.0)]));
-        assert!(!shown_after(&[(20.0, 20.0), (200.0, 45.0), (200.0, 80.0)]));
+        assert!(!shown_after(&[(70.0, 20.0), (80.0, 50.0)]));
+        assert!(!shown_after(&[(250.0, 20.0), (150.0, 50.0)]));
+        assert!(!shown_after(&[(70.0, 20.0), (250.0, 45.0), (250.0, 80.0)]));
     }
 
     #[test]
     fn hidden_under_overlay_does_not_steal_clicks_below_base() {
-        use iced::Alignment;
         use iced::widget::Space;
 
         let top_button = cosmic::widget::button::custom(Space::new().width(100.0).height(24.0))
@@ -2488,7 +2166,6 @@ mod tests {
             Space::new().width(200.0).height(40.0),
             top_button,
             false,
-            Place::Beneath(Alignment::Start),
             4.0,
         );
         let renderer = headless_renderer();
@@ -2504,7 +2181,7 @@ mod tests {
         // Clicking where the hidden overlay would sit (in the sibling row
         // directly below `base`) while `base` is NOT hovered must neither fire
         // `top` nor capture the click.
-        let below_base = Point::new(20.0, 52.0);
+        let below_base = Point::new(120.0, 52.0);
         let mut messages = Vec::new();
         for event in [
             iced::Event::Mouse(mouse::Event::CursorMoved {

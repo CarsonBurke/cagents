@@ -51,10 +51,8 @@ impl Acp {
                             "{label} cannot take a message mid-turn; queue it for the next turn."
                         ));
                     }
-                    // Steered into a turn that answers a correlated run, it
-                    // would change the reply the run's caller waits for; it
-                    // waits for the next turn instead.
-                    (Some(turn), PromptMode::Steer) if turn.run.is_active() => PromptMode::Queue,
+                    // A turn that waits for an answer would refuse it.
+                    (Some(_), PromptMode::Steer) if self.awaits_answer() => PromptMode::Queue,
                     (Some(_), mode) => mode,
                 };
                 if mode == PromptMode::Send {
@@ -89,7 +87,11 @@ impl Acp {
                         let message =
                             self.waiting_message(text, attachments, prompt.blocks, prompt.items)?;
                         let mut step = Step::default();
-                        self.steer(vec![message], false, &mut step);
+                        // What the turn couldn't take earlier was written
+                        // first, so it goes first, in the same prompt.
+                        let mut messages = self.take_returned();
+                        messages.push(message);
+                        self.steer(messages, false, &mut step);
                         step
                     }
                 };
@@ -155,6 +157,7 @@ impl Acp {
                     self.profile.cancel_stops_background,
                     &mut step,
                 );
+                self.clear_unshown_answer(&mut step.events);
                 step.events.push(self.activity.status(chat::TURN_STOPPING));
                 // A stop forgets what the agent has yet to read, so it waits
                 // like the rest, and the reader can take it back.
@@ -427,8 +430,10 @@ impl Acp {
                     Some(_) if !self.profile.steers => {
                         return Err(format!("{label} cannot take a message mid-turn."));
                     }
-                    Some(turn) if turn.run.is_active() => {
-                        return Err(RUN_TURN_REFUSAL.into());
+                    Some(_) if self.awaits_answer() => {
+                        return Err(format!(
+                            "{label} is waiting for an answer and takes no message until it has one."
+                        ));
                     }
                     Some(_) => {
                         if !self.queue.is_empty() {
@@ -748,21 +753,53 @@ impl Adapter for Acp {
     }
 
     fn observation_deadline(&self) -> Option<Instant> {
-        self.subagents.next_look()
+        let tell = self
+            .turn
+            .as_ref()
+            .and_then(|turn| match turn.unshown_answer {
+                Some(UnshownAnswer::TellAt(at)) => Some(at),
+                _ => None,
+            });
+        [self.subagents.next_look(), tell, self.queue_goes_at()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn observe(&mut self, now: Instant) -> Option<Step> {
-        let mut events = self.subagents.look(now, self.session.as_deref());
-        if !events.is_empty() {
+        let mut step = Step {
+            events: self.subagents.look(now, self.session.as_deref()),
+            ..Step::default()
+        };
+        if !step.events.is_empty() {
             // The last subagent at work may have finished, leaving the turn
             // waiting only on background commands.
-            self.awaits_background(&mut events);
-            self.publish_background(&mut events);
+            self.awaits_background(&mut step.events);
         }
-        (!events.is_empty()).then(|| Step {
-            events,
-            ..Step::default()
-        })
+        if self.queue_goes_midturn(now) {
+            let queued = self.queue.take_all();
+            self.steer(queued, false, &mut step);
+        }
+        self.publish_background(&mut step.events);
+        if let Some(turn) = &mut self.turn
+            && matches!(turn.unshown_answer, Some(UnshownAnswer::TellAt(at)) if at <= now)
+        {
+            turn.unshown_answer = Some(UnshownAnswer::Told);
+            step.events.push(Event::Waiting(true));
+        }
+        (!step.events.is_empty()).then_some(step)
+    }
+
+    fn queue_goes_midturn(&self, now: Instant) -> bool {
+        self.queue_goes_at().is_some_and(|at| at <= now)
+    }
+
+    fn hold_midturn_queue(&mut self) {
+        if let Some(turn) = &mut self.turn {
+            let latest = turn.requests.last().copied();
+            turn.queue_blocked_at
+                .get_or_insert((latest.unwrap_or(turn.first_request), QueueHold::Other));
+        }
     }
 
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {
@@ -863,13 +900,12 @@ impl Adapter for Acp {
             .ok_or("The prompt did not start a turn")?;
         turn.run.start(run, ());
         run_execution::publish_started(run, turn.key.clone(), &mut step.events);
-        // While it answers the run, the turn takes nothing steered into it.
-        step.events.push(self.capabilities());
         Ok(step)
     }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
         let mut step = self.dispatch_command(command)?;
+        self.publish_awaiting(&mut step);
         self.annotate_restart(&mut step);
         Ok(step)
     }
@@ -900,11 +936,12 @@ impl Adapter for Acp {
     fn courier_steers(&self) -> bool {
         self.profile.steers
             && self.activity.turn_started()
-            && self
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn.phase != TurnPhase::Cancelling && !turn.command)
-            && self.courier.can_steer(None::<&()>)
+            && !self.awaits_answer()
+            && self.turn.as_ref().is_some_and(|turn| {
+                turn.phase != TurnPhase::Cancelling
+                    && !turn.command
+                    && self.courier.can_steer(Some(&turn.first_request))
+            })
     }
 
     fn takes_courier_steers(&self) -> bool {
@@ -1000,10 +1037,11 @@ impl Adapter for Acp {
                 id: Some(id),
                 outcome,
             } => {
-                scoped = self
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.requests.contains(&id));
+                // A message the agent refused is no part of the run it was
+                // sent into, and why it was refused is not why the run ends.
+                scoped = self.turn.as_ref().is_some_and(|turn| {
+                    turn.requests.contains(&id) && !turn.refused_steer(id, &outcome)
+                });
                 self.respond(id, outcome, &mut step);
             }
         }
@@ -1011,6 +1049,7 @@ impl Adapter for Acp {
             run_execution::publish_scope(run, &mut step.events);
         }
         self.publish_background(&mut step.events);
+        self.publish_awaiting(&mut step);
         self.annotate_restart(&mut step);
         Ok(step)
     }

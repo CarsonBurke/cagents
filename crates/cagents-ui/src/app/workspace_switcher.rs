@@ -1210,7 +1210,6 @@ impl Cagents {
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
                     ))
-                    .class(cosmic::style::iced::Scrollable::Minimal)
                     .height(Length::Fill),
                 panel_color,
             ),

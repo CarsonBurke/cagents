@@ -169,7 +169,7 @@ fn a_request_shows_everything_approving_it_would_allow() {
         assert!(
             output
                 .human
-                .contains(&format!("automation {verb} {id} --revision 2`")),
+                .contains(&format!("bot {verb} {id} --revision 2`")),
             "{}",
             output.human
         );
@@ -192,7 +192,7 @@ fn a_request_cannot_redraw_the_terminal_and_an_answered_one_offers_no_answer() {
         human.contains("Permissions: The agent's default"),
         "{human}"
     );
-    assert!(human.contains("Approved as automation"), "{human}");
+    assert!(human.contains("Approved as bot"), "{human}");
     assert!(!human.contains("--revision"), "{human}");
 }
 
@@ -434,7 +434,7 @@ fn the_listing_reads_every_page_of_every_open_project() {
     assert!(lines.next().unwrap().ends_with("Request 1    /work/first"));
     assert!(
         output.human.ends_with(&format!(
-            "automation proposals {}` shows what the first would run",
+            "bot proposals {}` shows what the first would run",
             Uuid::from_u128(1)
         )),
         "{}",
@@ -445,7 +445,7 @@ fn the_listing_reads_every_page_of_every_open_project() {
 #[test]
 fn an_answer_carries_the_revision_that_was_read() {
     for (accept, state, said) in [
-        (true, approved(), "Approved “Weekday recap” as automation "),
+        (true, approved(), "Approved “Weekday recap” as bot "),
         (
             false,
             ProposalState::Declined,
@@ -500,11 +500,7 @@ fn a_stale_revision_says_to_look_again_and_other_refusals_are_kept() {
         "{}",
         stale.message
     );
-    assert!(
-        stale
-            .message
-            .contains(&format!("automation proposals {id}`"))
-    );
+    assert!(stale.message.contains(&format!("bot proposals {id}`")));
     assert_eq!(stale.details.unwrap()["current_revision"], 2);
     assert_eq!(answer(2).message, "Fixture refusal");
 }

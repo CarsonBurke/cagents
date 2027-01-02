@@ -916,7 +916,10 @@ pub(super) fn keeps_from_many(answer: &Answer) -> Option<String> {
             Some(1) => has("1 commit that isn't pushed"),
             Some(commits) => has(&format!("{commits} commits that aren't pushed")),
             // The repository has no remote to push them to.
-            None => has("commits that are only on this computer"),
+            None => has(&format!(
+                "commits that are only on {}",
+                crate::device::computer()
+            )),
         },
     }
 }

@@ -32,6 +32,10 @@ impl<T> Tracked<T> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         NEXT.fetch_add(1, Ordering::Relaxed)
     }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.version
+    }
 }
 
 impl<T> From<T> for Tracked<T> {
@@ -293,11 +297,7 @@ fn run_outcome(firing: &Firing) -> Option<String> {
         .as_ref()
         .filter(|_| firing.state == FiringState::Skipped)
     {
-        return Some(if firing.awaited_answer() {
-            crate::automations::WAITED_FOR_ANSWER.into()
-        } else {
-            skip.why().into()
-        });
+        return Some(firing.skipped_as().unwrap_or_else(|| skip.why()).into());
     }
     // One that finished may carry a note on how it started, which says nothing
     // of what came of it. What was cut short as its chat closed does, and that

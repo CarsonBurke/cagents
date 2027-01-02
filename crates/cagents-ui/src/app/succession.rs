@@ -937,7 +937,6 @@ impl Cagents {
             || self.a_download_holds_a_file()
             // The next program opens files while this one still runs, and only
             // finds the copies of unsaved text that a program left behind.
-            || self.device_ui.dirty()
             || self.cards.values().any(|runtime| match runtime {
                 CardRuntime::Repository(editor) => editor.is_dirty(),
                 CardRuntime::Terminal(terminal) => terminal.typing_waiting(),

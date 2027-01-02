@@ -3156,6 +3156,7 @@ mod tests {
             source_width: 1600,
             source_height: 1200,
             scrolled_by: 0,
+            corners: None,
         };
         assert_eq!(super::menu_point(&placement, 200, 350), (400.0, 180.0));
         // A point scrolled out of what is shown opens at its edge.
@@ -3194,6 +3195,7 @@ mod tests {
             source_width: (width * interface_scale) as u32,
             source_height: (height * interface_scale) as u32,
             scrolled_by: 0,
+            corners: None,
         };
         assert_eq!(super::menu_point(&placement, 300, 150), (600.0, 210.0));
     }

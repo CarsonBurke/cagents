@@ -1,9 +1,12 @@
-//! The sessions on linked devices, as `ls --all` lists them beside this
-//! computer's.
+//! The sessions on linked devices, as `ls --all` and `ls --attention` list
+//! them beside this computer's, and as a plain `ls` counts them.
 
 use super::super::{budget, format};
 use super::*;
-use cagents::agent_execution::directory::{Delegation, Shown};
+use cagents::agent_execution::{
+    directory::{Delegation, Shown},
+    topology::SessionFilter,
+};
 use cagents::device_trust::{DeviceSessions, DirectoryRow, RelayState, RowOwner, RowState};
 use std::collections::{BTreeSet, btree_map::Entry as Slot};
 
@@ -16,6 +19,16 @@ pub(super) struct Elsewhere {
     devices: Vec<DeviceSessions>,
     /// Why the devices could not be read.
     unread: Option<String>,
+    /// Where the listing only counts what runs on the devices, how many on
+    /// each it would list, and what it lists.
+    counted: Option<Counted>,
+}
+
+/// How many chats and terminals run on each linked device, as a listing that
+/// leaves them out says.
+#[derive(Debug)]
+struct Counted {
+    on: BTreeMap<String, usize>,
 }
 
 /// Where a listed session of a linked device runs, and what of it a
@@ -101,6 +114,41 @@ impl Elsewhere {
         elsewhere
     }
 
+    /// Takes the devices' sessions out of `directory` again, keeping how many
+    /// of each device's `filter` would list. One that two devices list counts
+    /// once, for the first.
+    pub(super) fn count_only(&mut self, directory: &mut Sessions, filter: SessionFilter) {
+        let mut on: BTreeMap<String, usize> = BTreeMap::new();
+        directory.sessions.retain(|member| {
+            let Some(remote) = self.remotes.get(&member.session.id) else {
+                return true;
+            };
+            if filter.matches(member) {
+                *on.entry(remote.device.clone()).or_default() += 1;
+            }
+            false
+        });
+        self.remotes.clear();
+        // Whether the filter would list those there was no room for is
+        // unknown.
+        if !filter.is_active() {
+            for device in &mut self.devices {
+                let left_out = std::mem::take(&mut device.left_out);
+                if left_out > 0 {
+                    *on.entry(device.device.clone()).or_default() += left_out as usize;
+                }
+            }
+        }
+        self.counted = Some(Counted { on });
+    }
+
+    /// Whether sessions on devices are counted rather than listed.
+    pub(super) fn counts(&self) -> bool {
+        self.counted
+            .as_ref()
+            .is_some_and(|counted| !counted.on.is_empty())
+    }
+
     pub(super) fn get(&self, session: TerminalId) -> Option<&Remote> {
         self.remotes.get(&session)
     }
@@ -118,7 +166,8 @@ impl Elsewhere {
     }
 
     /// A line for each device whose sessions are not all listed, no wider
-    /// than `width`.
+    /// than `width`. Where the listing only counts them, one line has the
+    /// counts and one names the devices it can't count.
     pub(super) fn notes(&self, width: usize) -> impl Iterator<Item = String> + '_ {
         self.unread
             .iter()
@@ -128,7 +177,10 @@ impl Elsewhere {
                     format::plain(error)
                 )
             })
-            .chain(self.devices.iter().filter_map(note))
+            .chain(match &self.counted {
+                None => self.devices.iter().filter_map(note).collect(),
+                Some(counted) => counted.lines(&self.devices),
+            })
             .map(move |note| {
                 let note = format::clip(&note, width.saturating_sub(2));
                 format!("({note})")
@@ -139,7 +191,17 @@ impl Elsewhere {
     /// runs there it lists, and nothing where there is none.
     pub(super) fn report(&self, data: &mut Value) {
         if !self.devices.is_empty() {
-            data["devices"] = self.devices.iter().map(summary).collect();
+            data["devices"] = self
+                .devices
+                .iter()
+                .map(|device| {
+                    let left_out = match &self.counted {
+                        None => 0,
+                        Some(counted) => counted.on.get(&device.device).copied().unwrap_or(0),
+                    };
+                    summary(device, left_out + device.left_out as usize)
+                })
+                .collect();
         }
         if let Some(error) = &self.unread {
             data["devices_unread"] = json!(error);
@@ -165,9 +227,58 @@ impl Elsewhere {
     }
 }
 
+impl Counted {
+    fn lines(&self, devices: &[DeviceSessions]) -> Vec<String> {
+        let total: usize = self.on.values().sum();
+        let count = budget::more(total, budget::CHATS_AND_TERMINALS, "").map(|more| {
+            let on = self.on.iter().map(|(name, count)| (name.clone(), *count));
+            format!(
+                "{more} on linked computers: {}",
+                budget::tally(on.collect(), "computers")
+            )
+        });
+        // Named by what they have in common, so that one line holds them.
+        let named = |says: &str, is: fn(&RelayState) -> bool| {
+            let names: Vec<&str> = devices
+                .iter()
+                .filter(|device| is(&device.state))
+                .map(|device| device.device.as_str())
+                .collect();
+            (!names.is_empty()).then(|| format!("{says}: {}", names.join(", ")))
+        };
+        let uncounted: Vec<String> = [
+            named("out of reach", |state| {
+                matches!(state, RelayState::BackingOff { .. })
+            }),
+            named("still connecting", |state| {
+                matches!(state, RelayState::Connecting)
+            }),
+            named("on an older cagents", |state| {
+                matches!(state, RelayState::NeedsUpdate)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let uncounted = (!uncounted.is_empty())
+            .then(|| format!("not counted, linked computers {}", uncounted.join("; ")));
+        // Only a filtered count leaves these apart.
+        let unread = devices
+            .iter()
+            .filter(|device| device.left_out > 0)
+            .map(|device| {
+                format!(
+                    "{} more on {} not looked at",
+                    device.left_out, device.device
+                )
+            });
+        count.into_iter().chain(unread).chain(uncounted).collect()
+    }
+}
+
 /// `device` as `--json` reports it. Its `state` is `listed` where its
 /// sessions are, but for as many as `left_out` says.
-fn summary(device: &DeviceSessions) -> Value {
+fn summary(device: &DeviceSessions, left_out: usize) -> Value {
     let (state, reason) = match &device.state {
         RelayState::Connected => ("listed", None),
         RelayState::Connecting => ("connecting", None),
@@ -178,8 +289,8 @@ fn summary(device: &DeviceSessions) -> Value {
     if let Some(reason) = reason {
         summary["reason"] = json!(format::plain(reason));
     }
-    if device.left_out > 0 {
-        summary["left_out"] = json!(device.left_out);
+    if left_out > 0 {
+        summary["left_out"] = json!(left_out);
     }
     summary
 }
@@ -250,11 +361,11 @@ fn member(row: DirectoryRow, yours: bool) -> Member {
         },
         exited: row.state == RowState::Exited,
         failure: None,
-        active_at: None,
+        active_at: row.rest.and_then(|rest| rest.active_at),
         limit: None,
         account: None,
-        cache: None,
-        context: None,
+        cache: row.rest.and_then(|rest| rest.cache()),
+        context: row.rest.and_then(|rest| rest.context()),
         request: None,
         background: None,
         standing,

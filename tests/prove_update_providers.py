@@ -913,7 +913,7 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
         path, = (self.root / "home/.codex/sessions").glob(f"*/*/*/rollout-*-{self.session}.jsonl")
         turns = []
         for record in map(json.loads, path.read_text().splitlines()[1:]):
-            payload = record["payload"]
+            payload = {"type": record["type"], **record["payload"]}
             if payload["type"] == "task_started":
                 turns.append([])
             elif payload["type"] == "item_completed":

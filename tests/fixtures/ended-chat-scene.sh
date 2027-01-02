@@ -71,6 +71,17 @@
 #   agy-retried  after pressing Retry once it can
 #   agy-gone     opened again with the saved conversation deleted
 #
+# With `settings`, in a session started with --codex tool-rows, it compares what
+# the box says of the model and the permissions of two such chats, one of them
+# Codex's. The Claude one was begun in other permissions than it has now. Shots:
+#
+#   settings-begun   the first, in those, with its agent there
+#   settings-claude  the same opened again, as after an update
+#   settings-codex   the second, opened that way too
+#   settings-menu    its permissions open
+#   settings-chosen  after choosing Workspace write there
+#   settings-sent    after a message sent in it
+#
 # What the window showed goes to logs/ended-SIDE.txt in the task.
 set -euo pipefail
 trap 'echo "ended-chat-scene: line $LINENO failed" >&2' ERR
@@ -258,6 +269,14 @@ if [ "${1:-}" = antigravity ]; then
     provider=(agy) prompt='Take the long way round'
     echo 150 >"$fx/acp/agy/long-steps"
 fi
+if [ "${1:-}" = settings ]; then
+    provider+=(--permission-mode plan)
+    evidence env cp "$here/../../fixtures/accounts/claude-initialize-models.json" \
+        "$fx/home/.claude/fixture-models.json"
+    evidence env sh -c 'mkdir -p "$CODEX_HOME"; touch "$CODEX_HOME/fixture-rollouts"
+        echo 1 >"$CODEX_HOME/fixture-turn-pause"; printf "%s\n" "$1" >"$CODEX_HOME/fixture-models.json"' sh \
+        '{"data":[{"id":"offline-mini","model":"offline-mini","displayName":"Offline Mini","isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]}],"nextCursor":null}'
+fi
 reply 'The documentation is tidy. Two pages had old links, and both are fixed.'
 evidence cli project open "$project" >/dev/null
 channel=$(evidence cli --json channel spawn --repository "$project" --title 'Tidy the docs' |
@@ -317,7 +336,41 @@ come_back() {
     sleep 8
     press 'Open channel Tidy the docs' || :
 }
+# read_again: as an update does, opens the window and the chat again with no
+# agent to answer for what it said.
+read_again() {
+    evidence cli daemon start >>"$said" 2>&1
+    come_back --restore-existing-only
+}
 
+if [ "${1:-}" = settings ]; then
+    press 'Choose permissions, now Plan'
+    press 'Auto-accept edits'
+    shot settings-begun
+    channel=$(evidence cli --json channel spawn --repository "$project" --title 'Check the build' |
+        jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
+    evidence cli agent spawn --provider codex --model offline-mini --reasoning-effort high \
+        --permission-mode full --surface chat --repository "$project" --channel "$channel" \
+        --name build --prompt 'Check the build' >/dev/null
+    sleep 12
+    end_agent agents
+    sleep 4
+    leave
+    read_again
+    sleep 20
+    shot settings-claude
+    press 'Open channel Check the build'
+    sleep 20
+    shot settings-codex
+    # Before, there is nothing to press.
+    press 'Choose permissions' || exit 0
+    evidence shot settings-menu
+    press 'Workspace write'
+    shot settings-chosen
+    send 'And once more'
+    shot settings-sent
+    exit
+fi
 if [ "${1:-}" = antigravity ]; then
     # Its rounds take 0.15 seconds each.
     evidence drive wait 'Finished 150 rounds' --timeout 120 >/dev/null || sleep 20
@@ -328,12 +381,6 @@ sleep 4
 leave
 if [ "${1:-}" = antigravity ]; then
     saved=$fx/home/.gemini/antigravity-cli/conversations
-    # read_again: opens the window and the chat again, with no agent to answer
-    # for what it said.
-    read_again() {
-        evidence cli daemon start >>"$said" 2>&1
-        come_back --restore-existing-only
-    }
     loads() { grep -c '"method":"session/load"' "$fx/acp/agy/frames.log" || :; }
     loaded=$(loads)
     read_again

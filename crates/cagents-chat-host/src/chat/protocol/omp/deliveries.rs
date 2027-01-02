@@ -59,7 +59,7 @@ pub(super) fn headed(message: &str) -> (String, &str) {
 
 /// Where OMP replaced the conversation so far with `summary`.
 pub(super) fn compacted(id: String, summary: &str) -> Item {
-    notice(id, "Context compacted", summary.trim())
+    notice(id, crate::chat::COMPACTED_NOTICE, summary.trim())
 }
 
 /// A message another agent sent, which its sender is named by twice: OMP's

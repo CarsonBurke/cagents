@@ -770,27 +770,18 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     // Open image from the menu opens the viewer on the same pixels, in the
     // pane that shows them.
     drop(app.image_command(preview, images::ImageCommand::Open));
-    let host = images::ViewerHost::Pane(target);
     let viewer = app
-        .image_viewer(host)
+        .image_viewer(target)
         .unwrap()
-        .selected_image(host)
+        .selected_image(target)
         .unwrap();
-    assert_eq!(viewer, images::ImageRef::Viewer(host, shown.id()));
+    assert_eq!(viewer, images::ImageRef::Viewer(target, shown.id()));
     assert!(
         !app.modal_is_open(),
         "the viewer is the pane's, not a dialog"
     );
-    // Its controls sit under a dialog like the rest of the pane, while the
-    // dialog viewer's are the dialog's own.
+    // Its controls sit under a dialog like the rest of the pane.
     assert!(Action::Image(viewer, images::ImageCommand::Copy).is_from_reader());
-    assert!(
-        !Action::Image(
-            images::ImageRef::Viewer(images::ViewerHost::Dialog, shown.id()),
-            images::ImageCommand::Copy
-        )
-        .is_from_reader()
-    );
     assert!(!Action::ImageCopied(text_copy::Intent::begin(), Ok(None)).is_from_reader());
     assert!(Action::Image(preview, images::ImageCommand::Copy).is_from_reader());
 
@@ -823,7 +814,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     assert_eq!(copied(&mut app, run(press), Ok(())), ["image/png"]);
     assert_eq!(notice(&app).1, "Copied image");
     assert!(
-        app.image_viewer(host).is_some(),
+        app.image_viewer(target).is_some(),
         "copying keeps the viewer open"
     );
     // A text field that took the chord, such as the composer copying its
@@ -21724,7 +21715,7 @@ fn refuse_image_paste(app: &mut Cagents, target: Target) {
 }
 
 /// Gives `app` a session writer on a fresh store in `directory`.
-fn open_session(app: &mut Cagents, directory: &Path) {
+pub(super) fn open_session(app: &mut Cagents, directory: &Path) {
     open_session_at(app, directory.join("state.sqlite3"), "boot-test");
 }
 
@@ -30540,7 +30531,7 @@ fn errors(app: &Cagents) -> Vec<String> {
         .collect()
 }
 
-fn retired(app: &mut Cagents, card: CardId) -> Target {
+pub(super) fn retired(app: &mut Cagents, card: CardId) -> Target {
     let targets = app
         .chat_ui
         .retiring
@@ -33015,7 +33006,7 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
             live_chat(&mut app, None)
         };
         assert_eq!(app.chat_switch_label(card), "Open in terminal");
-        assert!(app.chat_switch_ready(card));
+        assert!(app.chat_switch_blocker(card).is_none());
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         assert!(errors(&app).is_empty(), "{:?}", errors(&app));
         let (target, plan) = local_return(&app);
@@ -33037,7 +33028,10 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
                 .map(|name| (*name).to_owned())
                 .collect()
         );
-        assert!(!app.chat_switch_ready(card), "one return at a time");
+        assert!(
+            app.chat_switch_blocker(card).is_some(),
+            "one return at a time"
+        );
 
         // The fresh CLI shares no conversation with the actor, so doubt about the
         // actor does not keep the card a chat; the actor is given up
@@ -33148,7 +33142,10 @@ fn a_codex_chat_whose_cli_still_runs_is_kept_rather_than_killing_it() {
         CardKind::Chat(_)
     ));
     assert_eq!(app.workspace.pending_close(), None);
-    assert!(app.chat_switch_ready(card), "it can be tried again");
+    assert!(
+        app.chat_switch_blocker(card).is_none(),
+        "it can be tried again"
+    );
     assert!(!app.chat_ui.transition_pending());
 }
 
@@ -33280,7 +33277,10 @@ fn a_return_that_cannot_take_the_chats_place_keeps_the_chat() {
             app.card_state(card).unwrap().kind,
             CardKind::Chat(_)
         ));
-        assert!(app.chat_switch_ready(card), "it can be tried again");
+        assert!(
+            app.chat_switch_blocker(card).is_none(),
+            "it can be tried again"
+        );
         assert!(!app.chat_ui.transition_pending());
     }
 }
@@ -36431,6 +36431,35 @@ fn removed_account_without_available_alternatives_still_offers_accounts() {
     assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(session));
 }
 
+/// Its messages are still in the account's folder, so a chat whose account was
+/// removed opens to them, under the ways to go on with it.
+#[test]
+fn a_chat_whose_account_was_removed_can_still_be_read() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    // No pane is on screen until the window has a size.
+    drop(app.workspace.resize_viewport(1_600.0));
+    let session = chat_runtime(&app, card).session.clone();
+    app.chat_forget(card);
+    app.cards.insert(card, CardRuntime::Loading);
+    let _ = app.open_chat(card, session.clone(), chat::Intent::Restore);
+    let target = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        target,
+        "This Codex account was removed.",
+        chat::Recovery::Account(None),
+    );
+    assert_eq!(chat_runtime(&app, card).session, session);
+    assert!(
+        matches!(
+            chat_runtime(&app, card).saved_view,
+            Some(saved_view::SavedView::Opening(_))
+        ),
+        "its history is being read"
+    );
+    assert!(app.account_recovery_controls(card).is_some());
+}
+
 #[test]
 fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
     let provider = Provider::Antigravity;
@@ -36701,6 +36730,8 @@ fn an_antigravity_draft_keeps_restore_controls_when_its_cached_account_is_listed
 fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.account_ui.alias_addresses_for_test();
+    // With another account to go on with, the chat would ask nothing.
+    app.account_ui.set_cli_for_test(Provider::Codex, false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
@@ -38124,8 +38155,8 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         );
         assert!(app.chat_ui.removed_accounts.contains(&card));
         assert_eq!(
-            app.notices.recent().next().unwrap().notice.message,
-            WORKSPACE_HOLDS_START
+            chat_runtime(&app, card).composer_note(),
+            Some(WORKSPACE_HOLDS_START)
         );
         app.set_workspace_reopening(None);
 
@@ -38150,13 +38181,9 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             assert!(!app.chat_start_pending(card));
             assert!(app.chat_ui.retiring.is_empty());
             assert!(app.chat_ui.removed_accounts.contains(&card));
-            assert!(matches!(
-                app.cards.get(&card),
-                Some(CardRuntime::Failed(failure)) if failure.message() == "The saved account was removed"
-            ));
             assert_eq!(
-                app.notices.recent().next().unwrap().notice.message,
-                WAITING_FOR_WORKSPACE
+                chat_runtime(&app, card).composer_note(),
+                Some(WAITING_FOR_WORKSPACE)
             );
             assert_eq!(saved(&app), CardKind::Chat(source.clone()));
             app.set_workspace_reopening(None);
@@ -40044,7 +40071,7 @@ fn live_codex_app(arguments: &[&str]) -> (Cagents, CardId) {
 fn a_codex_running_on_its_own_stays_in_its_terminal_until_it_ends_for_chat() {
     for arguments in [&[][..], &["resume", KNOWN_THREAD], &["--model", "gpt-5"]] {
         let (mut app, id) = live_codex_app(arguments);
-        assert!(app.chat_switch_ready(id));
+        assert!(app.chat_switch_blocker(id).is_none());
         let before = app.card_state(id).unwrap().clone();
         let CardKind::Terminal(TerminalSession { id: terminal, .. }) = before.kind else {
             unreachable!()
@@ -40075,7 +40102,10 @@ fn a_codex_running_on_its_own_stays_in_its_terminal_until_it_ends_for_chat() {
         app.dialogs.transient_work_close = None;
         assert_eq!(app.card_state(id).unwrap(), &before);
         assert!(app.terminal_switch_progress(id).is_none());
-        assert!(app.chat_switch_ready(id), "it can be switched again");
+        assert!(
+            app.chat_switch_blocker(id).is_none(),
+            "it can be switched again"
+        );
         assert!(errors(&app).is_empty(), "a step to take is no fault");
         assert_eq!(
             attach_failure_details(&app, id).as_deref(),
@@ -40360,9 +40390,9 @@ fn a_codex_ended_for_chat_waits_for_a_person_who_moved_on() {
 #[test]
 fn switching_a_terminal_never_opens_a_conversation_chooser() {
     let (mut app, id) = live_codex_terminal_app();
-    assert!(app.chat_switch_ready(id));
+    assert!(app.chat_switch_blocker(id).is_none());
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
-    assert!(!app.chat_switch_ready(id));
+    assert!(app.chat_switch_blocker(id).is_some());
     assert!(app.chat_switch_blocker(id).unwrap().contains("Connecting"));
     assert!(
         app.notices.entries.is_empty(),
@@ -40391,7 +40421,7 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
     );
     assert!(app.terminal_switch_progress(id).is_none());
     assert!(
-        app.chat_switch_ready(id),
+        app.chat_switch_blocker(id).is_none(),
         "a failed attachment can be retried"
     );
     // Named as its tab names it.
@@ -40486,7 +40516,7 @@ fn a_switch_reports_a_changed_terminal_and_keeps_the_current_pane() {
 
         assert_eq!(app.card_state(card), Some(&current));
         assert!(!app.terminal_switch_pending(card));
-        assert!(app.chat_switch_ready(card));
+        assert!(app.chat_switch_blocker(card).is_none());
         assert_eq!(
             attach_failure_details(&app, card).as_deref(),
             Some("The terminal changed while connecting. Try switching again.")
@@ -40541,7 +40571,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
         .push(malformed_image("/tmp/unsent-attachment.png"));
     let reason = "Send or remove the attached images first.";
     assert_eq!(app.chat_switch_blocker(card).as_deref(), Some(reason));
-    assert!(!app.chat_switch_ready(card));
+    assert!(app.chat_switch_blocker(card).is_some());
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     assert!(!app.chat_start_pending(card));
     assert!(matches!(
@@ -40556,7 +40586,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     );
     let runtime = chat_runtime_mut(&mut app, card);
     runtime.attachments.clear();
-    assert!(app.chat_switch_ready(card));
+    assert!(app.chat_switch_blocker(card).is_none());
 }
 
 #[test]
@@ -42381,6 +42411,7 @@ fn auth_recovery_changed_identity_keeps_sign_in_but_fences_resume() {
                             organization: None,
                             plan: None,
                             disputed_by: None,
+                            sign_in_name: None,
                         }),
                         catalog: None,
                         snapshot: Box::new(account::UsageSnapshot::state(

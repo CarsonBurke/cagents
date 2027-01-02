@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::workspace_widget::CardElement;
+use cagents_ui_kit::pane_frame::{Tiling, pane_frame};
 
 #[cfg(test)]
 thread_local! {
@@ -78,7 +79,7 @@ pub(super) struct GlobalPaneEnv {
     modal_open: bool,
     pub(super) slots_shown: bool,
     pub(super) has_multiple_panes: bool,
-    inspector_toggle: pane_inspector::ToggleReach,
+    inspector_toggle_shortcut: Option<String>,
     review_input: ReviewBarrierProp,
     any_terminal_in_review: bool,
     terminal_review_revision: u64,
@@ -153,6 +154,12 @@ pub(super) enum CardEdgeProps {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CardChromeProps {
     pub(super) edge: CardEdgeProps,
+    pub(super) tiling: Option<Tiling>,
+    /// Whether the window ends at the pane's edge. Its own resize border
+    /// takes the gap there, so the pane is resized from its outline instead.
+    pub(super) at_window_edge: bool,
+    /// Whether the outline marks the pane as the active one.
+    pub(super) active: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -161,7 +168,6 @@ pub(super) struct TerminalPaneProps {
     content: TerminalContentProps,
     footer: Option<TerminalFooterProps>,
     closed_inspector: Option<pane_inspector::ClosedInspectorProps>,
-    trailing_gap_bits: u32,
     chrome: CardChromeProps,
     slot_corner: Option<slots::SlotCornerProps>,
 }
@@ -388,20 +394,13 @@ pub(super) fn wrap_card_chrome_view<'a>(
     props: &CardChromeProps,
     surface: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    // The pane's opaque surface, under its content and its inspector's
-    // slot alike. The window's own background is translucent while the
-    // system theme is frosted, so a slot left bare around a floating
-    // card would show the desktop through it as a lighter column.
-    let surface: Element<'a, Message> = widget::container(surface)
-        .class(cosmic::theme::Container::custom(move |theme| {
-            iced::widget::container::Style {
-                background: Some(iced::Background::Color(pane_surface(theme.cosmic()))),
-                ..Default::default()
-            }
-        }))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+    let pane = pane_frame(surface, props.tiling, props.active);
+    let gap = props.tiling.map_or(0.0, |tiling| tiling.gap());
+    let handle = if props.at_window_edge {
+        gap
+    } else {
+        ((gap - crate::splitter::WIDTH) / 2.0).max(0.0)
+    };
     let edge: Element<'a, Message> = match &props.edge {
         CardEdgeProps::Splitter {
             id: resize_id,
@@ -411,19 +410,27 @@ pub(super) fn wrap_card_chrome_view<'a>(
             maximum,
             default_width,
             disabled,
-        } => Splitter::new(
-            resize_id.clone(),
-            std::borrow::Cow::Owned(label.clone()),
-            width.0,
-            minimum.0,
-            maximum.0,
-            SplitterEdge::Trailing,
-            *disabled,
-            move |width| Message::ResizeCard { card: id, width },
-            move || Message::ResizeCardFinished(id),
-        )
-        .default_width(default_width.0)
-        .into(),
+        } => {
+            let splitter = Splitter::new(
+                resize_id.clone(),
+                std::borrow::Cow::Owned(label.clone()),
+                width.0,
+                minimum.0,
+                maximum.0,
+                SplitterEdge::Trailing,
+                *disabled,
+                move |width| Message::ResizeCard { card: id, width },
+                move || Message::ResizeCardFinished(id),
+            )
+            .default_width(default_width.0)
+            .across(if props.at_window_edge { 0.0 } else { gap });
+            // A gap or an outline already tells the panes apart.
+            match props.tiling {
+                Some(tiling) if tiling.taken_width() > 0.0 => splitter.quiet().into(),
+                _ => splitter.into(),
+            }
+        }
+        CardEdgeProps::Rule if gap > 0.0 => iced::widget::Space::new().into(),
         CardEdgeProps::Rule => widget::container(crate::design::vertical_rule())
             .center_x(Length::Fixed(crate::splitter::WIDTH))
             .height(Length::Fill)
@@ -431,8 +438,9 @@ pub(super) fn wrap_card_chrome_view<'a>(
         CardEdgeProps::None => iced::widget::Space::new().into(),
     };
     crate::interaction::layer(
-        surface,
+        pane,
         widget::container(edge)
+            .padding(Padding::ZERO.right(handle))
             .align_x(Alignment::End)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -466,7 +474,7 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
             surface,
             inspector,
             props.slot_corner.as_ref(),
-            &env.inspector_toggle,
+            env.inspector_toggle_shortcut.as_deref(),
             env.modal_open,
         ),
         None => match &props.slot_corner {
@@ -479,9 +487,9 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
                     None,
                     fade,
                     env.modal_open,
-                    Padding::ZERO.top(pane_inspector::TOGGLE_INSET).right(
-                        f32::from_bits(props.trailing_gap_bits) + pane_inspector::CARD_PADDING,
-                    ),
+                    Padding::ZERO
+                        .top(pane_inspector::TOGGLE_INSET)
+                        .right(pane_inspector::CORNER_INSET),
                     pane_inspector::CORNER_TRIGGER_BAND,
                     false,
                     false,
@@ -490,14 +498,108 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
             None => surface,
         },
     };
-    let pane = wrap_card_chrome_view(id, &props.chrome, surface);
-    match &props.slot_corner {
-        Some(slot) => slots::slot_target_fill_view(slot.picker_target, pane),
-        None => pane,
-    }
+    let surface = match &props.slot_corner {
+        Some(slot) => slots::slot_target_fill_view(slot.picker_target, surface),
+        None => surface,
+    };
+    wrap_card_chrome_view(id, &props.chrome, surface)
 }
 
 impl Cagents {
+    /// How the strip's panes are tiled, or `None` while one alone fills it.
+    pub(super) fn pane_tiling(&self) -> Option<Tiling> {
+        self.workspace.shown().nth(1)?;
+        Some(Tiling {
+            gap: self.settings.pane_gap,
+            radius: self.settings.pane_corner_radius,
+            outline: self.settings.pane_outline_width,
+        })
+    }
+
+    /// The room around the strip of panes. Panes side by side are a gap from
+    /// each other and from the window's bare edges. The title bar, the sidebar
+    /// and the status bar leave room around what they hold, the same on either
+    /// side of it, so panes meet them without adding to it. Each slot of the
+    /// strip ends in its gap, and a gap narrower than the window's resize
+    /// border leaves the last pane's own resize handle outside that border. A
+    /// pane alone reaches the window's edge, its scrollbar against it: the
+    /// border leaves a scroller its press. Only above the window's own rounded
+    /// corner, with no status bar to hold it, does the pane end short.
+    pub(super) fn strip_padding(&self, tiling: Option<Tiling>) -> Padding {
+        let inset = self.trailing_edge_inset();
+        let alone = || {
+            let rounded = !self.settings.show_status_bar && !self.window_corners_sharp();
+            Padding::ZERO.bottom(if rounded { inset } else { 0.0 })
+        };
+        tiling.map_or_else(alone, |tiling| {
+            let gap = tiling.gap();
+            Padding {
+                right: (inset - gap).max(0.0),
+                bottom: if self.settings.show_status_bar {
+                    0.0
+                } else {
+                    gap
+                },
+                ..Padding::ZERO
+            }
+        })
+    }
+
+    /// How wide the strip is with one pane in it, or 0 before it is laid out:
+    /// what the title bar above it measures by, so that its tools stay put as
+    /// a second pane brings its gaps.
+    pub(super) fn untiled_strip_width(&self) -> f32 {
+        let width = self.workspace.viewport_width();
+        if width <= 0.0 {
+            return width;
+        }
+        let padding = self.strip_padding(self.pane_tiling());
+        width + padding.left + padding.right - self.trailing_edge_inset()
+    }
+
+    /// What a browser pane leaves free at its trailing edge: the window's
+    /// resize border, which would take the presses a page means for its own
+    /// scrollbar. The pane's inspector, where it is docked, lies there
+    /// instead.
+    pub(super) fn browser_trailing_inset(&self, card: CardId) -> f32 {
+        if self.pane_tiling().is_some() {
+            // Its slot's gap and the strip's padding keep it clear.
+            return 0.0;
+        }
+        let docked = match self.pane_inspector_layout(card) {
+            Some(crate::design::InspectorLayout::Docked) => {
+                self.pane_inspector_width(card) * self.pane_inspector_progress(card)
+            }
+            _ => 0.0,
+        };
+        (self.trailing_edge_inset() - docked).max(0.0)
+    }
+
+    /// The pane's own corners, for a page whose surface lies above them.
+    #[cfg(target_os = "linux")]
+    pub(super) fn page_corner_style(&self, focused: bool) -> Option<crate::browser::CornerStyle> {
+        let tiling = self.pane_tiling()?;
+        let theme = self.core.system_theme();
+        Some(crate::browser::CornerStyle {
+            radius: tiling.content_radius(),
+            outline: f32::from(tiling.outline),
+            edge: crate::design::pane_edge(theme, focused && self.settings.pane_highlight_active),
+            ground: crate::design::chrome(theme),
+        })
+    }
+
+    /// The width `card`'s content is drawn at now, its slot's animation
+    /// included.
+    pub(super) fn presented_pane_width(&self, card: CardId) -> f32 {
+        let slot = self
+            .workspace
+            .presentation_geometry()
+            .card(card)
+            .map_or(self.workspace.viewport_width(), |card| card.width());
+        let taken = self.pane_tiling().map_or(0.0, Tiling::taken_width);
+        (slot - taken).max(0.0)
+    }
+
     pub(super) fn global_pane_env(&self, has_multiple_panes: bool) -> Rc<GlobalPaneEnv> {
         let system = self.core.system_theme().cosmic();
         Rc::new(GlobalPaneEnv {
@@ -513,7 +615,7 @@ impl Cagents {
             modal_open: self.modal_is_open(),
             slots_shown: self.slots_shown(),
             has_multiple_panes,
-            inspector_toggle: pane_inspector::ToggleReach::of(&self.settings),
+            inspector_toggle_shortcut: self.pane_inspector_toggle_shortcut(),
             review_input: ReviewBarrierProp(self.terminal_ui.review_input.clone()),
             any_terminal_in_review: self.terminal_ui.review_card.is_some(),
             terminal_review_revision: self.terminal_ui.review_revision,
@@ -534,6 +636,7 @@ impl Cagents {
         id: CardId,
         card: Option<&CardState>,
         chrome: Option<&CardChrome>,
+        focused: bool,
         show_resize_splitter: bool,
         default_splitter_width: FloatBits,
     ) -> CardChromeProps {
@@ -572,7 +675,12 @@ impl Cagents {
         } else {
             CardEdgeProps::None
         };
-        CardChromeProps { edge }
+        CardChromeProps {
+            edge,
+            tiling: self.pane_tiling(),
+            at_window_edge: self.workspace.card_at_viewport_edge() == Some(id),
+            active: focused && self.settings.pane_highlight_active,
+        }
     }
 
     pub(super) fn terminal_content_props(
@@ -706,18 +814,17 @@ impl Cagents {
             id,
             card,
             chrome,
+            focused,
             env.has_multiple_panes,
             default_splitter_width,
         );
         let slot_corner = env.slots_shown.then(|| self.slot_corner_props(id));
-        let trailing_gap_bits = self.card_trailing_gap(id).to_bits();
 
         TerminalPaneProps {
             env: Rc::clone(env),
             content,
             footer,
             closed_inspector,
-            trailing_gap_bits,
             chrome: chrome_props,
             slot_corner,
         }
@@ -750,24 +857,13 @@ impl Cagents {
                 // mode with the exact same `TerminalPaneProps` type parameter to
                 // avoid remounting the terminal when toggling the inspector.
                 let pane = self.card_view(id, focused, env.has_multiple_panes);
-                let pane = if env.slots_shown {
-                    self.slot_frame(id, pane)
-                } else {
-                    pane
-                };
                 CardElement::Live(cagents_ui_kit::retained_subtree::live::<
                     TerminalPaneProps,
                     Message,
                 >(pane))
             }
         } else {
-            let pane = self.card_view(id, focused, env.has_multiple_panes);
-            let pane = if env.slots_shown {
-                self.slot_frame(id, pane)
-            } else {
-                pane
-            };
-            CardElement::Live(pane)
+            CardElement::Live(self.card_view(id, focused, env.has_multiple_panes))
         };
 
         if tracing {

@@ -444,7 +444,7 @@ impl Cagents {
         }
         if runtime.image_viewer.is_some() {
             runtime.rest_composer_keys();
-            return self.handle_chat_ui(Action::CloseImage(images::ViewerHost::Pane(target)));
+            return self.handle_chat_ui(Action::CloseImage(target));
         }
         let Some(card) = runtime.request_cards.made(serial) else {
             return Task::none();

@@ -255,7 +255,8 @@ pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
             "Before each run",
             command_in_full(&precheck.command),
             format!(
-                "Runs this on your computer, for up to {}.",
+                "Runs this on {}, for up to {}.",
+                super::devices_row::host().unwrap_or("your computer"),
                 lasting(precheck.timeout_seconds)
             ),
         )
@@ -823,26 +824,20 @@ impl State {
             if matches!(self.pending, Some((_, Pending::ViewRun(_)))) {
                 return Err(crate::ui_controls::placeholder("Loading run…").into());
             }
+            // They came for a run, and the page says why it isn't shown. That
+            // stays where it is, with the keyboard on its button, whatever
+            // becomes of the history.
+            if self.unopened.is_some() {
+                return Ok(Vec::new());
+            }
             return Err(match &self.history_status {
-                HistoryStatus::Failed(history) => {
-                    let (what, error, retry, action) = match (&self.error, self.unopened) {
-                        // They came for the run, not for the history.
-                        (Some(error), Some(run)) => {
-                            ("Couldn't open this run", error, "Try again", run.action())
-                        }
-                        _ => (
-                            "Couldn't load run history",
-                            history,
-                            "Retry",
-                            Action::Refresh,
-                        ),
-                    };
-                    crate::ui_controls::placeholder(what)
+                HistoryStatus::Failed(error) => {
+                    crate::ui_controls::placeholder("Couldn't load run history")
                         .icon(crate::ui_controls::Icon::Warning.handle())
                         .detail(crate::design::failure_cause(error))
                         .action(
-                            crate::ui_controls::button::secondary(retry)
-                                .on_press_maybe((!busy).then_some(action)),
+                            crate::ui_controls::button::secondary("Retry")
+                                .on_press_maybe((!busy).then_some(Action::Refresh)),
                         )
                         .into()
                 }

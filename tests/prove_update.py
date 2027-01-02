@@ -1236,6 +1236,30 @@ class Installed(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "window shows no"):
                 open_from([row], opened=wrong)
 
+    def test_a_control_not_found_is_told_from_one_not_read(self):
+        run = object.__new__(proof.InstalledProof)
+        run.at_desktop = threading.Lock()
+        answer = {}
+        run.rehearse = lambda *args: json.dumps(answer)
+        walk = proof.app.App(run, None)
+
+        def look(*names, forgone=None):
+            answer.update(forgone=forgone, runs=[
+                {"text": name, "role": "button", "x": 1, "y": 2, "width": 3, "height": 4} for name in names])
+            try:
+                with patch.object(proof.app, "until", twice):
+                    return walk.find("Stop the turn")
+            except RuntimeError as error:
+                return str(error)
+            except proof.app.Unexpected as error:
+                return str(error)
+
+        self.assertEqual(look("New tab", "Stop the turn"), "2,4")
+        self.assertIn("but 'Stop before the turn begins'", look("New tab", "Stop before the turn begins"))
+        cut = "it wasn't read to its end within 15s"
+        self.assertIn(cut, look("New tab", forgone=cut))
+        self.assertFalse(walk.named()[1], "such a list proves nothing gone")
+
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
         windows = self.windows()
         windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
@@ -1512,9 +1536,10 @@ class WaitingBot(unittest.TestCase):
 class Bot(unittest.TestCase):
     """One that goes on in one chat, which the window shows."""
 
-    def ran(self, *, pane="new", asked=2, said=(), beside=(), state="succeeded", agent="a", opens=True, runs=1, told=True, version="0.2.20"):
+    def ran(self, *, pane="new", asked=2, again=(), said=(), beside=(), state="succeeded", agent="a", opens=True, runs=1, told=True, version="0.2.20"):
         """What is recorded when it runs once more, after so many `runs`. Its chat says each of `said` in one look
-        after another, and the last of them from then on. `beside` is in the sidebar."""
+        after another, and the last of them from then on. `beside` is in the sidebar. Its chat holds its instructions
+        `asked` times, and was told to carry out those of each of the bots `again`."""
         looks = iter(said)
         says = [next(looks, "")]
         with tempfile.TemporaryDirectory() as folder:
@@ -1541,6 +1566,7 @@ class Bot(unittest.TestCase):
                 return 0, {"data": {"agent": {"session": {"Chat": {"id": "new"}}}}}, "", ""
             run.cli = cli
             run.conversation = lambda _: [{"kind": "user", "text": "Work [torture-sched: T-1 steps=1]"}] * asked + [
+                {"kind": "user", "text": f"{proof.RUNS_AGAIN} They haven't changed: `cagents bot show {bot}`."} for bot in again] + [
                 {"kind": "assistant", "text": "T-1 done"}, {"kind": "user", "text": "[torture-sched: T-10 steps=1]"}]
 
             def look():
@@ -1563,6 +1589,15 @@ class Bot(unittest.TestCase):
                           (dict(said=["Can’t reconnect to this chat"]), "the window says 'Can’t reconnect to this chat'")):
             with self.subTest(**how):
                 self.assertEqual(self.ran(**how)[0], [("bot_left_behind", "windows", f"after the restart: {said}")])
+
+    def test_a_run_that_names_the_instructions_its_chat_has_is_one_of_its_runs(self):
+        self.assertEqual(self.ran(asked=1, again=["b"])[0], [])
+        for how, held in ((dict(asked=1, again=["another"]), 1), (dict(asked=1, again=["b", "b"]), 3),
+                          (dict(asked=0, again=["b"]), 1)):
+            with self.subTest(**how):
+                self.assertEqual(self.ran(**how)[0], [("bot_left_behind", "windows",
+                                                       f"after the restart: its conversation holds {held} of its 2 runs")])
+        self.assertIn(f'const OPENS: &str = "{proof.RUNS_AGAIN} ', (ROOT / "src/chat/run_again.rs").read_text())
 
     def test_what_its_chat_says_for_a_moment_or_another_chat_says_is_no_trouble(self):
         self.assertEqual(self.ran(said=["Claude Code isn’t connected. Send a message to continue.", ""])[0], [])
@@ -1969,6 +2004,7 @@ class AppPass(unittest.TestCase):
     class Service:
         project = Path("/nowhere/project")
         has_desktop = False
+        unread = None
         windows = SimpleNamespace(now=lambda: ["cagents"])
 
         def __init__(self, **answers):
@@ -2158,7 +2194,8 @@ class AppPass(unittest.TestCase):
                          ["the x of a tab that isn't focused doesn't close it"])
         self.assertEqual(self.tabs(closes=lambda focused: not focused)[0],
                          ["the x of the focused tab doesn't close it"])
-        self.assertEqual(self.tabs(focuses=False)[0], ["the window shows no 'Settings pane .*, focused.*'"])
+        [said] = self.tabs(focuses=False)[0]
+        self.assertRegex(said, "^the window shows no 'Settings pane .*, focused.*', but 'Settings pane .*, not focused'")
 
     def in_window(self, **parts):
         """What the parts of a window leave behind, in the order they run in, by what each does to it."""

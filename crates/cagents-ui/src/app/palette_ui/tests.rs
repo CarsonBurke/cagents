@@ -1581,6 +1581,20 @@ fn a_command_is_offered_only_while_it_would_do_something() {
     assert!(offers(&empty, "Open project folder"));
 }
 
+/// A pane in no channel and no open project is named alone.
+#[test]
+fn a_pane_in_no_place_names_none() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.open_utility_card(CardKind::Settings));
+    let entries = app.palette_entries();
+    let labels: Vec<_> = entries
+        .iter()
+        .map(|(label, ..)| label.as_str())
+        .filter(|label| label.starts_with("Focus pane: "))
+        .collect();
+    assert_eq!(labels, ["Focus pane: Settings"]);
+}
+
 /// What a button or a tab's menu does is offered as well, only where that
 /// would do something for the pane or the project in front (#1110).
 #[test]
@@ -1625,6 +1639,20 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     ));
     app.sidebar_model.projects[0].kind = ProjectKind::Folder;
     assert!(!offers(&app, "New worktree"), "a folder has no worktrees");
+    // A bot works in any project, or in none.
+    let new_bot = |app: &Cagents| {
+        let (_, _, message) = app
+            .palette_entries()
+            .into_iter()
+            .find(|(label, ..)| label.as_str() == "New bot")
+            .expect("it is offered");
+        match message {
+            Message::Sidebar(SidebarAction::NewBot { project }) => project,
+            other => panic!("it makes a bot: {other:?}"),
+        }
+    };
+    assert_eq!(new_bot(&app), Some(project.id));
+    assert_eq!(new_bot(&empty), None);
     // An application page works in no folder.
     drop(app.open_utility_card(CardKind::Settings));
     assert!(!offers(&app, "Copy path"));

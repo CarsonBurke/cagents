@@ -1,12 +1,9 @@
-//! Native tools for remote files and source control. They never resolve a
-//! selected device's path through the local filesystem.
+//! Connecting to devices, and browsing their files. A selected device's path
+//! is never resolved through the local filesystem.
 use super::worktree_dialog::{error_note, error_text, field};
 use super::*;
-use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
-use crate::editor::unsaved::{self, UnsavedCopy};
-use crate::fs_safety::FileRevision;
+use crate::device_service::{GitOperation, Operation, ReadFailure, Reply};
 use crate::revision::SharedRevisioned;
-use cosmic::widget::text_editor;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 
@@ -16,24 +13,13 @@ mod types;
 use diagnostics_and_launch::*;
 pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
 use types::*;
-pub use types::{Action, OpenFailure, OpenedSwitch, Panel, SwitchPlacement};
+pub use types::{Action, OpenFailure, OpenedSwitch, SwitchPlacement};
 pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_route};
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
-/// Shown until the open file is edited again.
-const SAVED_ON_DEVICE: &str = "Saved on device";
 /// Shown when the other computer answers an operation with a mismatched reply.
 const UNEXPECTED_DEVICE_REPLY: &str = "Couldn't read the reply from that computer. Try again, or update cagents if the two computers run different versions.";
 /// Why a device isn't asked for something else.
 const WAIT_FOR_OPERATION: &str = "Wait for the current device operation to finish, then try again.";
-/// Over unsaved edits a window that is gone left, for as long as the file is
-/// another version than what they were made to. It can be the older one: a
-/// power cut takes back a save the device's disk didn't confirm.
-const OTHER_ON_DEVICE: &str = "The file on the device isn't the version these unsaved edits were made to. Saving replaces it; discarding the edits shows it.";
-/// How long the open file is typed in before its text is read out to keep a
-/// copy of it, so a long file isn't read out on every key.
-const COPY_DELAY: Duration = Duration::from_millis(100);
-/// Beside the open file's Save while its text is on its way.
-const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;
 const FILE_DIALOG_MAX_HEIGHT: f32 = 820.0;
 
@@ -45,36 +31,6 @@ fn file_rows() -> crate::interaction::UniformRows {
         padding: 0.0,
         rail_in_padding: false,
     }
-}
-
-fn content_matches_str(content: &text_editor::Content<cosmic::Renderer>, expected: &str) -> bool {
-    let line_count = content.line_count();
-    let mut rest = expected;
-    for index in 0..line_count {
-        let is_last = index + 1 == line_count;
-        let matched = content.with_line(index, |line| {
-            let Some(after_text) = rest.strip_prefix(line.text.as_ref()) else {
-                return false;
-            };
-            rest = after_text;
-            if !is_last {
-                let ending = if line.ending == text_editor::LineEnding::None {
-                    text_editor::LineEnding::default().as_str()
-                } else {
-                    line.ending.as_str()
-                };
-                let Some(after_ending) = rest.strip_prefix(ending) else {
-                    return false;
-                };
-                rest = after_ending;
-            }
-            true
-        });
-        if matched != Some(true) {
-            return false;
-        }
-    }
-    rest.is_empty()
 }
 
 fn can_open_entry(entry: &crate::device_service::Entry) -> bool {
@@ -117,40 +73,6 @@ fn selected_device() -> Option<String> {
     crate::device::selected().map(|device| device.name.clone())
 }
 
-/// Which file `path` on this window's device is, for the copy of its unsaved
-/// text. An editor pane of the same file finds the same copy.
-fn device_place(path: PathBuf) -> unsaved::Place {
-    unsaved::Place::new(selected_device(), path)
-}
-
-/// What a read of `place` answers, with the edits of it that a window that is
-/// gone left unsaved.
-fn editor_loaded(
-    generation: u64,
-    place: &unsaved::Place,
-    read: Result<editor::Loaded, String>,
-) -> Action {
-    let unsaved = read
-        .as_ref()
-        .ok()
-        .and_then(|read| unsaved::find_other_than(&read.text, None, place))
-        .map(Box::new);
-    Action::EditorLoaded {
-        generation,
-        result: read.map(editor::Reply::Read),
-        unsaved,
-    }
-}
-
-pub(super) fn file_editor_id() -> widget::Id {
-    widget::Id::new("device-file-editor")
-}
-
-/// The rendered Markdown shown in the editor's place.
-fn file_preview_id() -> widget::Id {
-    widget::Id::new("device-file-preview")
-}
-
 pub(super) struct State {
     pub open: bool,
     configure: bool,
@@ -161,40 +83,6 @@ pub(super) struct State {
     directory: PathBuf,
     entries: Vec<crate::device_service::Entry>,
     file_list: FileList,
-    file: Option<PathBuf>,
-    /// A file of the listed folder that Read refused to show as text, shown
-    /// in the open file's place with a way to open it in this computer's
-    /// app. Never set with `file`.
-    refused: Option<RefusedFile>,
-    original: String,
-    file_revision: Option<FileRevision>,
-    unconfirmed_save: Option<UnconfirmedFileSave>,
-    content: text_editor::Content<cosmic::Renderer>,
-    /// Whether `content` currently differs from `original`, maintained on
-    /// edits and baseline changes so `dirty()` stays O(1) on every frame.
-    content_dirty: bool,
-    /// The version of the file `content` is an edit of, where the device holds
-    /// another one.
-    edited_other: Option<blake3::Hash>,
-    /// Counts what `content` and `original` have been.
-    content_revision: u64,
-    /// The copy of the open file's unsaved text on this computer.
-    unsaved_copy: UnsavedCopy,
-    /// The `content_revision` last handed to `unsaved_copy`.
-    copied_revision: u64,
-    /// Whether an [`Action::KeepUnsaved`] is on its way.
-    copy_due: bool,
-    #[cfg(test)]
-    dirty_recomputes: usize,
-    /// The open Markdown file rendered, while it is read rather than edited.
-    preview: Option<Preview>,
-    output: String,
-    worktree_output: String,
-    panel: Panel,
-    pathspec: String,
-    pathspec_auto: bool,
-    worktree_name: String,
-    worktree_branch: String,
     worktree_source: Option<WorktreeSource>,
     /// A channel's Recreate worktree that the device is carrying out.
     recreating: Option<Recreating>,
@@ -202,11 +90,8 @@ pub(super) struct State {
     /// connection was lost, by the worktree's path: the next listing of its
     /// project says whether it was made.
     unanswered_recreations: BTreeMap<PathBuf, UnansweredRecreation>,
-    commit_message: String,
-    commit_message_edited: bool,
-    /// The folder `commit_message` was typed for.
-    commit_directory: PathBuf,
-    /// Commit messages this window saved for folders not opened since.
+    /// Commit messages typed in the Source control tools this dialog once had
+    /// and not yet put back; see [`Cagents::place_saved_commits`].
     saved_commits: Vec<crate::model::UnsentDeviceCommit>,
     busy: bool,
     /// The device this window is switching to, until the switch settles.
@@ -232,18 +117,9 @@ pub(super) struct State {
     generation: u64,
     pending: Option<Operation>,
     directory_read: Option<DirectoryRead>,
-    image: Option<ImageRequest>,
-    /// The listed file the image open over the window was chosen from, whose
-    /// row takes the keyboard back when the image closes.
-    viewed_entry: Option<PathBuf>,
     /// A device file copy's two versions in conflict, shown in place of the
     /// dialog's tools.
     pub(super) comparison: Option<super::device_copy::Comparison>,
-    linked_file: Option<PathBuf>,
-    linked_fragment: Option<String>,
-    /// The linked file is one the window's last process had open, so the
-    /// keyboard isn't for it unless it was in it.
-    linked_again: bool,
     /// A folder being opened to show where a file in it is, and that file,
     /// whose row takes the keyboard once the folder is listed.
     shown_file: Option<(PathBuf, String)>,
@@ -283,18 +159,14 @@ impl State {
             .take_if(|notice| notice.as_str() == WAIT_FOR_OPERATION);
     }
 
-    /// The commit messages typed in this window and not committed.
+    /// The commit messages that are still to be put back.
     pub(super) fn unsent_commits(&self) -> Vec<crate::model::UnsentDeviceCommit> {
-        let typed = (!self.commit_message.is_empty()).then(|| crate::model::UnsentDeviceCommit {
-            device: selected_device(),
-            directory: self.commit_directory.clone(),
-            message: self.commit_message.clone(),
-        });
-        self.saved_commits.iter().cloned().chain(typed).collect()
+        self.saved_commits.clone()
     }
 
-    /// Takes the commit messages this window saved, as it starts. Each is put
-    /// back once its folder is open; see [`Self::restore_commit_here`].
+    /// Takes the commit messages this window saved for folders of devices, as
+    /// it starts. Each waits for its checkout; see
+    /// [`Cagents::place_saved_commits`].
     pub(super) fn restore_unsent_commits(&mut self, saved: Vec<crate::model::UnsentDeviceCommit>) {
         self.saved_commits = saved;
     }
@@ -305,25 +177,6 @@ impl State {
         let device = selected_device();
         self.saved_commits
             .retain(|saved| saved.device != device || !saved.directory.starts_with(path));
-    }
-
-    /// Puts back the commit message saved for the open folder, unless another
-    /// is being written.
-    fn restore_commit_here(&mut self) {
-        if !self.commit_message.is_empty() {
-            return;
-        }
-        let device = selected_device();
-        if let Some(index) = self
-            .saved_commits
-            .iter()
-            .rposition(|saved| saved.device == device && saved.directory == self.directory)
-        {
-            let saved = self.saved_commits.remove(index);
-            self.commit_directory = saved.directory;
-            self.commit_message = saved.message;
-            self.commit_message_edited = true;
-        }
     }
 
     /// What the Connect dialog still needs before it can connect.
@@ -539,14 +392,12 @@ enum ProjectEntryKind {
     Choose,
     Browse,
     CreatedWorktree,
-    /// Asked to be deleted by a name the window did not list yet.
-    DeletedWorktree,
 }
 
 impl ProjectEntryKind {
     /// Whether it is one worktree's own path rather than a folder in one.
     const fn is_worktree(self) -> bool {
-        matches!(self, Self::CreatedWorktree | Self::DeletedWorktree)
+        matches!(self, Self::CreatedWorktree)
     }
 }
 
@@ -577,7 +428,6 @@ struct PendingProjectPick {
 #[derive(Default)]
 struct DirectoryRead {
     path_edited: bool,
-    pathspec_edited: bool,
     queued_browse: Option<PathBuf>,
 }
 
@@ -773,15 +623,6 @@ impl WorktreeSource {
     }
 }
 
-struct ImageRequest {
-    path: PathBuf,
-    device: Option<String>,
-    /// The listed file it was chosen from, when it was.
-    entry: Option<PathBuf>,
-    // Abort queued/waiting work when the dialog closes. Blocking work retains
-    // its worker permit until it actually finishes, even after cancellation.
-    task: iced::task::Handle,
-}
 impl Default for State {
     fn default() -> Self {
         let devices = crate::device::list().unwrap_or_default();
@@ -795,34 +636,9 @@ impl Default for State {
             directory: PathBuf::new(),
             entries: Vec::new(),
             file_list: FileList::default(),
-            file: None,
-            refused: None,
-            original: String::new(),
-            file_revision: None,
-            unconfirmed_save: None,
-            content: text_editor::Content::new(),
-            content_dirty: false,
-            edited_other: None,
-            content_revision: 0,
-            unsaved_copy: UnsavedCopy::default(),
-            copied_revision: 0,
-            copy_due: false,
-            #[cfg(test)]
-            dirty_recomputes: 0,
-            preview: None,
-            output: String::new(),
-            worktree_output: String::new(),
-            panel: Panel::Files,
-            pathspec: String::new(),
-            pathspec_auto: true,
-            worktree_name: String::new(),
-            worktree_branch: String::new(),
             worktree_source: None,
             recreating: None,
             unanswered_recreations: BTreeMap::new(),
-            commit_message: String::new(),
-            commit_message_edited: false,
-            commit_directory: PathBuf::new(),
             saved_commits: Vec::new(),
             busy: false,
             switching: None,
@@ -838,13 +654,8 @@ impl Default for State {
             generation: 0,
             pending: None,
             directory_read: None,
-            image: None,
-            viewed_entry: None,
             comparison: None,
-            linked_file: None,
-            linked_again: false,
             shown_file: None,
-            linked_fragment: None,
             notice: None,
             devices: std::iter::once("local".to_owned())
                 .chain(devices.iter().map(|device| device.name.clone()))
@@ -878,28 +689,6 @@ impl widget::menu::Action for ListedFileMenu<'_> {
 
     fn message(&self) -> Message {
         Message::Device(Action::OpenListedInSystemApp(self.0.into()))
-    }
-}
-
-/// A file Files can't show: its name in the listed folder, and why.
-pub(super) struct RefusedFile {
-    name: PathBuf,
-    refusal: crate::device_service::ReadRefusal,
-}
-
-/// An open Markdown file as the repository pane's preview renders it: its
-/// items, parsed once from the text it shows, and their highlighted fences.
-pub(super) struct Preview {
-    items: std::sync::Arc<[cosmic::widget::markdown::Item]>,
-    fences: crate::code_fence::Fences,
-}
-
-impl Preview {
-    fn of(text: &str, theme: crate::settings::SyntaxTheme) -> Self {
-        let items = crate::code_fence::parse(text);
-        let mut fences = crate::code_fence::Fences::default();
-        fences.sync(theme, [&items]);
-        Self { items, fences }
     }
 }
 
@@ -1221,10 +1010,11 @@ impl Cagents {
                 .collect::<HashMap<_, _>>()
         });
         let settled = self.device_project_read_settled(project_id, result);
+        let commits = self.place_saved_commits();
         let recreations = locked.map_or_else(Task::none, |locked| {
             self.settle_unanswered_recreations(project_id, &locked, Instant::now())
         });
-        let task = Task::batch([settled, recreations]);
+        let task = Task::batch([settled, commits, recreations]);
         // Whatever this read found, its row says what it waits for, or
         // stops saying so. A read sent before the device came back, on the
         // connection the outage took, leaves it waiting for the probe's next
@@ -1248,6 +1038,70 @@ impl Cagents {
             self.sidebar_model.projects[index].awaiting = awaiting;
         }
         task
+    }
+
+    /// Puts the messages once typed in Browse device files where Source
+    /// control has the one of their checkout. That is the innermost one around
+    /// their folder, so they wait until the device has answered for every
+    /// project. The latest goes first, and one waits while another is written
+    /// there.
+    fn place_saved_commits(&mut self) -> Task<Message> {
+        if self.device_ui.saved_commits.is_empty() {
+            return Task::none();
+        }
+        let mut checkouts = Vec::new();
+        for project in &self.sidebar_model.projects {
+            // A plain folder has nowhere to write one.
+            if project.kind != ProjectKind::Git || self.project_elsewhere(project.id) {
+                continue;
+            }
+            if project.primary.is_none() {
+                if project.unreachable.is_none()
+                    || self.device_ui.disconnected.contains(&project.id)
+                {
+                    return Task::none();
+                }
+                // It can't be read, so it has the checkouts last known, and
+                // a message for one of them isn't another project's.
+                checkouts.push(worktree_ui::project_main_checkout(project));
+            }
+            checkouts.extend(project.worktrees.iter().map(|row| row.path.clone()));
+        }
+        let device = selected_device();
+        let mut placed = BTreeMap::new();
+        let mut waiting = Vec::new();
+        for saved in std::mem::take(&mut self.device_ui.saved_commits)
+            .into_iter()
+            .rev()
+        {
+            let checkout = checkouts
+                .iter()
+                .filter(|checkout| saved.device == device && saved.directory.starts_with(checkout))
+                .max_by_key(|checkout| checkout.components().count())
+                .filter(|checkout| {
+                    self.sidebar_state.commit_is_blank(checkout) && !placed.contains_key(*checkout)
+                });
+            if let Some(checkout) = checkout {
+                placed.insert(
+                    checkout.clone(),
+                    crate::model::UnsentCommit {
+                        message: saved.message,
+                        amend: false,
+                        amends: None,
+                        prepared: None,
+                    },
+                );
+            } else {
+                waiting.push(saved);
+            }
+        }
+        waiting.reverse();
+        self.device_ui.saved_commits = waiting;
+        if placed.is_empty() {
+            return Task::none();
+        }
+        self.sidebar_state.restore_unsent_commits(placed);
+        self.save_unsent_text_soon()
     }
 
     /// The device a lost read waits for, by name, while the window's banner
@@ -1618,15 +1472,10 @@ impl Cagents {
             .held_registry
             .is_some_and(|registry| registry != self.workspace_model.identity)
         {
-            let deleting = entry.kind == ProjectEntryKind::DeletedWorktree;
             self.device_ui.entering = None;
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                if deleting {
-                    "Your projects changed meanwhile. Delete the worktree again."
-                } else {
-                    "Your projects changed meanwhile. Open the project again."
-                },
+                "Your projects changed meanwhile. Open the project again.",
             ));
             return Task::none();
         }
@@ -1637,18 +1486,13 @@ impl Cagents {
         }) else {
             return Task::none();
         };
-        let project_id = project.id;
-        let checkout = project
-            .worktrees
-            .iter()
-            .find(|worktree| {
-                if entry.kind.is_worktree() {
-                    worktree.path == entry.path
-                } else {
-                    entry.path.starts_with(&worktree.path)
-                }
-            })
-            .map(|worktree| worktree.id);
+        let listed = project.worktrees.iter().any(|worktree| {
+            if entry.kind.is_worktree() {
+                worktree.path == entry.path
+            } else {
+                entry.path.starts_with(&worktree.path)
+            }
+        });
         if entry.kind != ProjectEntryKind::Browse && self.navigation_completion_blocked() {
             // The checkouts are listed already. Only the entry waits, so a
             // dialog opened since the choice keeps the window, and the
@@ -1673,15 +1517,12 @@ impl Cagents {
         if entry.kind == ProjectEntryKind::Browse {
             return Task::none();
         }
-        let Some(checkout) = checkout else {
+        if !listed {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 match entry.kind {
                     ProjectEntryKind::CreatedWorktree => {
                         "The device no longer lists this worktree."
-                    }
-                    ProjectEntryKind::DeletedWorktree => {
-                        "The device lists no worktree with this name in the project."
                     }
                     ProjectEntryKind::Choose | ProjectEntryKind::Browse => {
                         "The device could not find a checkout for the selected folder."
@@ -1689,16 +1530,9 @@ impl Cagents {
                 },
             ));
             return Task::none();
-        };
+        }
         if self.refuse_in_deleting_worktree(&entry.path) {
             return Task::none();
-        }
-        if entry.kind == ProjectEntryKind::DeletedWorktree {
-            return self.handle_project_action(project_ui::Action::Command {
-                project_id,
-                worktree_id: Some(checkout),
-                command: sidebar::ProjectCommand::Delete,
-            });
         }
         if entry.kind == ProjectEntryKind::CreatedWorktree {
             return self
@@ -1718,7 +1552,7 @@ impl Cagents {
         self.status = Some(worktree_operations::created_worktree_notice(
             &path, warnings,
         ));
-        self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
+        self.enter_device_worktree(project_id, path)
     }
 
     /// Opens a pull request's existing checkout on the device, reading the
@@ -1735,18 +1569,13 @@ impl Cagents {
         if listed {
             self.open_checkout(path, false, DurableChange::Navigation).1
         } else {
-            self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
+            self.enter_device_worktree(project_id, path)
         }
     }
 
     /// Reads the project again and, once the device lists its worktree at
-    /// `path`, opens it or asks about deleting it.
-    fn enter_device_worktree(
-        &mut self,
-        project_id: ProjectId,
-        path: PathBuf,
-        kind: ProjectEntryKind,
-    ) -> Task<Message> {
+    /// `path`, opens it.
+    fn enter_device_worktree(&mut self, project_id: ProjectId, path: PathBuf) -> Task<Message> {
         let held_registry = self
             .workspace_write_held()
             .then_some(self.workspace_model.identity);
@@ -1765,35 +1594,10 @@ impl Cagents {
         self.device_ui.entering = Some(ProjectEntry {
             repository: repository.clone(),
             path,
-            kind,
+            kind: ProjectEntryKind::CreatedWorktree,
             held_registry,
         });
         self.repository_load_task(repository, Some(project_id), false)
-    }
-
-    /// The creation dialog can't be carried out by a device this old. Its own
-    /// tools still create a worktree there, so they open with what was typed
-    /// and say what an update adds.
-    pub(super) fn open_outdated_device_worktrees(
-        &mut self,
-        project_id: ProjectId,
-        draft: &WorktreeDraft,
-        notice: String,
-    ) -> Task<Message> {
-        let from = draft.base.strip_prefix("refs/heads/").and_then(|branch| {
-            self.sidebar_model
-                .project(project_id)?
-                .worktrees
-                .iter()
-                .find(|worktree| worktree.branch.as_deref() == Some(branch))
-                .map(|worktree| worktree.id)
-        });
-        let opened = self.open_device_worktrees(project_id, from);
-        if let Some(source) = &mut self.device_ui.worktree_source {
-            draft.requested_branch().clone_into(&mut source.branch);
-        }
-        self.device_ui.notice = Some(notice);
-        opened
     }
 
     /// Enters the device project held back by a dialog or a save, now that
@@ -1831,54 +1635,6 @@ impl Cagents {
             });
         }
         self.enter_chosen_device_project()
-    }
-
-    /// Asks about deleting the worktree Device worktrees names `name`, in the
-    /// dialog its row's Delete opens, which says what would be lost and closes
-    /// its panes and sessions with it. One the window doesn't list yet is read
-    /// from the device first.
-    fn delete_named_device_worktree(&mut self, name: &str) -> Task<Message> {
-        if self.refuse_workspace_write() {
-            return Task::none();
-        }
-        if self.device_ui.dirty() {
-            self.device_ui.notice =
-                Some("Save or discard the open file before deleting a worktree.".into());
-            return Task::none();
-        }
-        let name = name.trim();
-        if let Err(error) = crate::device_service::worktree_name(name) {
-            self.device_ui.notice = Some(error);
-            return Task::none();
-        }
-        let main = &self.device_ui.directory;
-        let Some(project) = self.sidebar_model.projects.iter().find(|project| {
-            project.kind != ProjectKind::Folder
-                && worktree_ui::project_main_checkout(project) == *main
-        }) else {
-            self.device_ui.notice = Some(
-                "To delete a worktree, first open its repository's main folder as a project. \
-                 cagents can then show what deleting it would lose."
-                    .into(),
-            );
-            return Task::none();
-        };
-        let project_id = project.id;
-        let path = main.join(".worktrees").join(name);
-        let listed = project
-            .worktrees
-            .iter()
-            .find(|worktree| worktree.path == path)
-            .map(|worktree| worktree.id);
-        drop(self.update_device(Action::Close));
-        match listed {
-            Some(worktree_id) => self.handle_project_action(project_ui::Action::Command {
-                project_id,
-                worktree_id: Some(worktree_id),
-                command: sidebar::ProjectCommand::Delete,
-            }),
-            None => self.enter_device_worktree(project_id, path, ProjectEntryKind::DeletedWorktree),
-        }
     }
 
     /// Opens the device's dialog for a worktree on a new branch from `source`.
@@ -2294,62 +2050,7 @@ impl Cagents {
     /// Shows device folder `path` in the device's files, which stand in for
     /// this computer's file manager in a device window.
     pub(super) fn browse_device_folder(&mut self, path: PathBuf) -> Task<Message> {
-        self.update_device(Action::OpenIn {
-            path: Some(path),
-            panel: Panel::Files,
-        })
-    }
-
-    /// The device's own worktree tools, which stand in for the creation
-    /// dialog on a device too old for it: its list, or a new branch started
-    /// from the worktree `from`.
-    fn open_device_worktrees(
-        &mut self,
-        project_id: ProjectId,
-        from: Option<crate::model::WorktreeId>,
-    ) -> Task<Message> {
-        let Some(project) = self.sidebar_model.project(project_id) else {
-            return Task::none();
-        };
-        if project.kind == ProjectKind::Folder {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "This project is a folder, not a Git repository, so it has no worktrees.",
-            ));
-            return Task::none();
-        }
-        let main = worktree_ui::project_main_checkout(project);
-        let Some(from) = from else {
-            return self.update_device(Action::OpenIn {
-                path: Some(main),
-                panel: Panel::Worktrees,
-            });
-        };
-        let Some(checkout) = project.worktrees.iter().find(|row| row.id == from) else {
-            self.status = Some(TransientNotice::warning(Raised::Asked, CHECKOUT_NOT_LOADED));
-            return Task::none();
-        };
-        let Some(branch) = checkout.branch.clone() else {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "This checkout is detached and has no starting branch.",
-            ));
-            return Task::none();
-        };
-        let source_path = checkout.path.clone();
-        let repository = project.repository.clone();
-        if self.refuse_in_deleting_worktree(&source_path) {
-            return Task::none();
-        }
-        self.open_device_branch_worktree(WorktreeSource {
-            project_id,
-            repository,
-            main,
-            base: branch,
-            branch: String::new(),
-            folder: String::new(),
-            recreates: None,
-        })
+        self.update_device(Action::OpenAt(path))
     }
 
     /// [`Self::browse_device_folder`], with the keyboard on file `name` in it.
@@ -2703,14 +2404,7 @@ impl Cagents {
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
-        if matches!(action, Action::KeepUnsaved) {
-            return self.device_ui.keep_unsaved();
-        }
-        let task = self.handle_device_action(action);
-        match self.device_ui.schedule_unsaved_copy() {
-            Some(copy) => Task::batch([task, copy]),
-            None => task,
-        }
+        self.handle_device_action(action)
     }
 
     fn handle_device_action(&mut self, action: Action) -> Task<Message> {
@@ -2832,50 +2526,17 @@ impl Cagents {
             && !matches!(
                 &action,
                 Action::Loaded { .. }
-                    | Action::EditorLoaded { .. }
-                    | Action::SaveFailed { .. }
-                    | Action::SaveVerified { .. }
                     | Action::Recreated { .. }
-                    | Action::ImageLoaded { .. }
                     | Action::Path(_)
-                    | Action::Pathspec(_)
-                    | Action::CommitMessage(_)
                     | Action::WorktreeName(_)
                     | Action::WorktreeBranch(_)
                     | Action::DeviceOpened { .. }
                     | Action::SwitchDestinationChecked { .. }
                     | Action::ConfigSaved(_)
             )
-            && !matches!(
-                (&action, &self.device_ui.pending),
-                (
-                    Action::Edit(_) | Action::Preview(_),
-                    Some(Operation::Write { .. })
-                )
-            )
             && !(matches!(&action, Action::Close) && self.device_ui.can_close())
             && !(matches!(&action, Action::Browse) && self.device_ui.can_browse())
         {
-            return Task::none();
-        }
-        if matches!(
-            &action,
-            Action::Close
-                | Action::Open
-                | Action::OpenAt(_)
-                | Action::OpenIn { .. }
-                | Action::OpenFile { .. }
-                | Action::Configure
-                | Action::Browse
-                | Action::Visit(_)
-                | Action::Read(_)
-                | Action::OpenProject
-                | Action::ChooseProject
-        ) && self.device_ui.dirty()
-        {
-            self.device_ui.notice = Some(
-                "Unsaved changes: return to the file and save, or discard changes before continuing.".into(),
-            );
             return Task::none();
         }
         // Closing the dialog, or showing anything else in it, closes a
@@ -2885,22 +2546,18 @@ impl Cagents {
             Action::Close
                 | Action::Open
                 | Action::OpenAt(_)
-                | Action::OpenIn { .. }
-                | Action::OpenFile { .. }
                 | Action::Configure
                 | Action::ChooseProject
         ) {
             self.device_ui.comparison = None;
         }
-        let opens =
-            matches!(action, Action::Open | Action::OpenFile { .. }) && !self.device_ui.open;
+        let opens = matches!(action, Action::Open) && !self.device_ui.open;
         let operation = match action {
             Action::Menu(_) | Action::RelayStatusesLoaded { .. } => {
                 unreachable!("device menu handled above")
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::RecreationDue { .. } => unreachable!("recreation handled above"),
-            Action::KeepUnsaved => unreachable!("handled by update_device"),
             Action::HeldWindowReported { .. }
             | Action::WindowHeld(_)
             | Action::WindowReleased(_)
@@ -3190,49 +2847,11 @@ impl Cagents {
                     })
                 });
             }
-            Action::OpenFile { path, fragment } => {
-                let Some((directory, file)) = path.parent().zip(path.file_name()) else {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        "That link doesn't lead to a file on the device.",
-                    ));
-                    return Task::none();
-                };
-                if crate::chat::is_image_path(&path) {
-                    if self.refuse_in_deleting_worktree(&path) {
-                        return Task::none();
-                    }
-                    return self.open_device_image(path, None);
-                }
-                self.device_ui.panel = Panel::Files;
-                self.device_ui.choosing = false;
-                self.device_ui.linked_file = Some(file.into());
-                self.device_ui.linked_again = false;
-                self.device_ui.linked_fragment = fragment;
-                self.device_ui.path = directory.display().to_string();
-                self.device_ui.open = true;
-                self.device_ui.configure = false;
-                Some(Operation::List {
-                    path: directory.to_owned(),
-                })
-            }
-            Action::OpenIn { path, panel } => {
-                if let Some(path) = path {
-                    self.device_ui.path = path.display().to_string();
-                }
-                self.device_ui.panel = panel;
-                return self.update_device(Action::Open);
-            }
             Action::OpenAt(path) => {
-                self.device_ui.panel = Panel::Files;
                 self.device_ui.path = path.display().to_string();
                 return self.update_device(Action::Open);
             }
             Action::ChooseProject => {
-                self.device_ui.panel = Panel::Files;
-                self.device_ui.unconfirmed_save = None;
-                self.device_ui.file = None;
-                self.device_ui.refused = None;
                 self.device_ui.entries.clear();
                 self.device_ui.file_list = FileList::default();
                 // Start at home with no previously loaded folder.
@@ -3269,95 +2888,23 @@ impl Cagents {
                     path: self.device_ui.path.clone().into(),
                 })
             }
-            Action::Panel(panel) => {
-                if panel == Panel::Changes
-                    && self.device_ui.pathspec_auto
-                    && let Some(file) = &self.device_ui.file
-                {
-                    self.device_ui.pathspec = file.display().to_string();
-                }
-                let previous = std::mem::replace(&mut self.device_ui.panel, panel);
-                match panel {
-                    Panel::Files if previous != panel => {
-                        return scroll_file_list(self.device_ui.file_list.scroll.current());
-                    }
-                    Panel::Files => return Task::none(),
-                    Panel::Changes => {
-                        return self.update_device(Action::Git(GitOperation::Status));
-                    }
-                    Panel::Worktrees => {
-                        return self.update_device(Action::Git(GitOperation::Worktrees));
-                    }
-                }
-            }
-            Action::BackToFile => {
-                self.device_ui.panel = Panel::Files;
-                return scroll_file_list(self.device_ui.file_list.scroll.current());
-            }
-            Action::DiscardChanges => {
-                self.device_ui.unconfirmed_save = None;
-                self.device_ui.discard_content_changes();
-                self.device_ui.refresh_preview(self.settings.syntax_theme());
-                self.device_ui.notice = Some("Unsaved changes discarded".into());
-                return Task::none();
-            }
-            Action::OpenInSystemApp => {
-                // Only the open dialog's own button asks, never through
-                // a dialog above it.
-                if !self.device_ui.open || self.modal_over_form_dialogs() {
-                    return Task::none();
-                }
-                let Some(file) = &self.device_ui.file else {
-                    return Task::none();
-                };
-                // Save writes `file` beneath `directory`, the folder the
-                // device listed it in; the file is one of that listing's
-                // entries and not a link, since a linked file stays unread.
-                // The device's copy joins its root and path as Read and Save
-                // do, so the absolute path names the file Save writes.
-                let path = self.device_ui.directory.join(file);
-                // What the dialog says once it has opened depends on
-                // whether its saves can go back to the device.
-                let dialog = super::file_ui::DialogOpen {
-                    saved: Some(blake3::hash(self.device_ui.original.as_bytes())),
-                    unsaved: self.device_ui.dirty(),
-                };
-                return self.copy_device_file_to_system(path, dialog);
-            }
             Action::OpenListedInSystemApp(name) => {
-                if !self.device_ui.open || self.modal_over_form_dialogs() {
+                if !self.device_files_list_active() {
                     return Task::none();
                 }
-                // The open file opens as saved, saying so when it has
-                // unsaved edits.
-                if self.device_ui.file.as_ref() == Some(&name) {
-                    return self.update_device(Action::OpenInSystemApp);
-                }
-                // A file the listing shows, or the one shown as refused. A
-                // linked file stays unopened, as it stays unread: the device
-                // reads files only beneath the folder shown.
+                // A file the listing shows. A linked file stays unopened:
+                // the device reads files only beneath the folder shown.
                 let listed = self.device_ui.entries.iter().any(|entry| {
                     !entry.directory && !entry.symlink && Path::new(&entry.name) == name
                 });
-                let refused = self
-                    .device_ui
-                    .refused
-                    .as_ref()
-                    .is_some_and(|refused| refused.name == name);
-                if !listed && !refused {
+                if !listed {
                     return Task::none();
                 }
                 let path = self.device_ui.directory.join(&name);
                 if self.refuse_in_deleting_worktree(&path) {
                     return Task::none();
                 }
-                // What the dialog says once it has opened depends on
-                // whether its saves can go back to the device.
-                let dialog = super::file_ui::DialogOpen {
-                    saved: None,
-                    unsaved: false,
-                };
-                return self.copy_device_file_to_system(path, dialog);
+                return self.copy_device_file_to_system(path);
             }
             Action::Close => {
                 let was_open = self.device_ui.open;
@@ -3365,9 +2912,6 @@ impl Cagents {
                 self.chat_ui.awaiting_folder = None;
                 self.device_ui.connecting_for = None;
                 let abandon = self.device_ui.busy && self.device_ui.can_close();
-                if let Some(image) = self.device_ui.image.take() {
-                    image.task.abort();
-                }
                 if abandon {
                     if let Some(pick) = self.device_ui.pending_project_pick.take() {
                         pick.request.withdraw();
@@ -3380,9 +2924,6 @@ impl Cagents {
                     self.device_ui.held_project_discovery = None;
                     self.device_ui.project_discovery = None;
                     self.device_ui.shown_file = None;
-                    // Nor does the file a link was opening.
-                    self.device_ui.linked_file = None;
-                    self.device_ui.linked_fragment = None;
                 }
                 if !self.device_ui.busy {
                     self.device_ui.worktree_source = None;
@@ -3404,74 +2945,14 @@ impl Cagents {
             Action::WorktreeName(value) => {
                 if let Some(source) = &mut self.device_ui.worktree_source {
                     source.folder = value;
-                } else {
-                    self.device_ui.worktree_name = value;
                 }
                 return Task::none();
             }
             Action::WorktreeBranch(value) => {
                 if let Some(source) = &mut self.device_ui.worktree_source {
                     source.branch = value;
-                } else {
-                    self.device_ui.worktree_branch = value;
                 }
                 return Task::none();
-            }
-            Action::Pathspec(value) => {
-                self.device_ui.pathspec_auto = false;
-                self.device_ui.pathspec = value;
-                if let Some(read) = &mut self.device_ui.directory_read {
-                    read.pathspec_edited = true;
-                }
-                return Task::none();
-            }
-            Action::CommitMessage(value) => {
-                // One typed while a folder is on its way is for that folder.
-                self.device_ui.commit_directory = match &self.device_ui.pending {
-                    Some(Operation::List { path }) => path.clone(),
-                    _ => self.device_ui.directory.clone(),
-                };
-                self.device_ui.commit_message = value;
-                self.device_ui.commit_message_edited = true;
-                return Task::none();
-            }
-            Action::Edit(action) => {
-                let is_edit = action.is_edit();
-                if !is_edit || self.device_ui.file_revision.is_some() {
-                    self.device_ui.content.perform(action);
-                    if is_edit {
-                        self.device_ui.sync_content_dirty();
-                        // What was saved is no longer what the editor holds.
-                        // A save the device couldn't confirm still warns.
-                        if self.device_ui.notice.as_deref() == Some(SAVED_ON_DEVICE) {
-                            self.device_ui.notice = None;
-                        }
-                    }
-                }
-                return Task::none();
-            }
-            Action::Preview(preview) => {
-                if !preview {
-                    self.device_ui.preview = None;
-                    return iced::widget::operation::focus(file_editor_id())
-                        .map(cosmic::Action::App);
-                }
-                if self.device_ui.markdown() {
-                    self.device_ui.preview = Some(Preview::of(
-                        &self.device_ui.content.text(),
-                        self.settings.syntax_theme(),
-                    ));
-                    return iced::widget::operation::focus(file_preview_id())
-                        .map(cosmic::Action::App);
-                }
-                return Task::none();
-            }
-            Action::Link(uri) => {
-                let Some(file) = &self.device_ui.file else {
-                    return Task::none();
-                };
-                let document = self.device_ui.directory.join(file);
-                return self.open_document_link_from(None, Some(&document), &uri);
             }
             Action::Browse => {
                 if !self.device_ui.can_browse() {
@@ -3490,29 +2971,37 @@ impl Cagents {
             }
             Action::Visit(path) => Some(Operation::List { path }),
             Action::Read(path) => {
-                if crate::chat::is_image_path(&path) {
-                    let entry = path.clone();
-                    let path = self.device_ui.directory.join(path);
-                    if self.refuse_in_deleting_worktree(&path) {
-                        return Task::none();
-                    }
-                    return self.open_device_image(path, Some(entry));
-                }
-                Some(Operation::Read {
-                    root: self.device_ui.directory.clone(),
-                    path,
-                })
-            }
-            Action::Save => {
-                if self.device_ui.file_revision.is_none() {
+                if !self.device_files_list_active() {
                     return Task::none();
                 }
-                self.device_ui.file.as_ref().map(|path| Operation::Write {
-                    root: self.device_ui.directory.clone(),
-                    path: path.clone(),
-                    expected: self.device_ui.original.clone(),
-                    content: self.device_ui.content.text(),
-                })
+                let mut components = path.components();
+                let single_normal = matches!(
+                    (components.next(), components.next()),
+                    (Some(std::path::Component::Normal(_)), None)
+                );
+                if !self.device_ui.directory.is_absolute() || !single_normal {
+                    return Task::none();
+                }
+                let full_path = self.device_ui.directory.join(&path);
+                if full_path.parent() != Some(self.device_ui.directory.as_path())
+                    || full_path.file_name().is_none()
+                {
+                    return Task::none();
+                }
+                self.device_ui.open = false;
+                self.device_ui.file_list.reset_view();
+                self.device_ui.worktree_source = None;
+                self.device_ui.choosing = false;
+                self.device_ui.connecting_for = None;
+                self.chat_ui.awaiting_folder = None;
+                self.device_ui.shown_file = None;
+                self.device_ui.comparison = None;
+                let (opened, task) = self.open_file_in_pane_with_result(None, full_path, None);
+                if opened {
+                    self.input_focus.dialog_opener = None;
+                    return task;
+                }
+                return Task::batch([task, self.focus_after_dialog()]);
             }
             Action::CreateWorktreeFromBranch => {
                 let Some(source) = &self.device_ui.worktree_source else {
@@ -3545,13 +3034,6 @@ impl Cagents {
                     },
                 })
             }
-            Action::Git(GitOperation::RemoveWorktree { name }) => {
-                return self.delete_named_device_worktree(&name);
-            }
-            Action::Git(operation) => Some(Operation::Git {
-                root: self.device_ui.directory.clone(),
-                operation,
-            }),
             Action::OpenProject => Some(Operation::Discover {
                 // The chooser names the trimmed folder on its button.
                 path: if self.device_ui.choosing {
@@ -3581,71 +3063,8 @@ impl Cagents {
                     None => Task::none(),
                 };
             }
-            Action::SaveFailed {
-                generation,
-                failure,
-            } => {
-                if generation != self.device_ui.generation {
-                    return Task::none();
-                }
-                let Some(Operation::Write {
-                    root,
-                    path,
-                    content,
-                    ..
-                }) = self
-                    .device_ui
-                    .pending
-                    .take_if(|operation| matches!(operation, Operation::Write { .. }))
-                else {
-                    return Task::none();
-                };
-                self.device_ui.busy = false;
-                if failure.outcome_unknown {
-                    let save = self.device_ui.unconfirmed_save.get_or_insert_with(|| {
-                        UnconfirmedFileSave {
-                            root,
-                            path,
-                            submissions: Vec::new(),
-                        }
-                    });
-                    let submitted = blake3::hash(content.as_bytes());
-                    save.submissions.retain(|earlier| *earlier != submitted);
-                    save.submissions.push(submitted);
-                }
-                self.device_ui.notice = Some(failure.message);
-                return Task::none();
-            }
-            Action::SaveVerified { generation, result } => {
-                return self.finish_device_save_verification(generation, result);
-            }
-            loaded @ (Action::Loaded { .. } | Action::EditorLoaded { .. }) => {
-                let mut left_unsaved = None;
-                let (generation, result, file_revision) = match loaded {
-                    Action::Loaded { generation, result } => (generation, result, None),
-                    Action::EditorLoaded {
-                        generation,
-                        result,
-                        unsaved,
-                    } => match result {
-                        Ok(editor::Reply::Read(loaded)) => {
-                            // A device that takes no saves leaves them for one
-                            // that does.
-                            left_unsaved = unsaved.filter(|_| loaded.revision.is_some());
-                            (generation, Ok(Reply::Text(loaded.text)), loaded.revision)
-                        }
-                        Ok(editor::Reply::Saved(saved)) => {
-                            let reply = saved
-                                .durability_error
-                                .map_or(Reply::Saved, |error| Reply::SavedUnconfirmed { error });
-                            (generation, Ok(reply), saved.revision)
-                        }
-                        Err(error) => (generation, Err(error), None),
-                    },
-                    _ => unreachable!(),
-                };
+            Action::Loaded { generation, result } => {
                 if generation != self.device_ui.generation
-                    || self.device_ui.image.is_some()
                     || self.device_ui.pending_project_pick.is_some()
                 {
                     return Task::none();
@@ -3688,45 +3107,15 @@ impl Cagents {
                     self.device_ui
                         .shown_file
                         .take_if(|(folder, _)| *folder != path);
-                    // A file link belongs to the directory read this browse supersedes.
-                    self.device_ui.linked_file = None;
-                    self.device_ui.linked_fragment = None;
                     let task = self.start_device_operation(Operation::List { path }, read);
                     if let (Some(Operation::Discover { .. }), Err(error)) = (pending, result) {
                         self.device_ui.notice = Some(error);
                     }
                     return task;
                 }
-                // A file Read can't show as text takes the open file's place,
-                // offering this computer's app, which can.
-                if let (Some(Operation::Read { root, path }), Err(error)) = (&pending, &result)
-                    && let Some(refusal) = crate::device_service::ReadRefusal::recognize(error)
-                {
-                    self.device_ui.linked_file = None;
-                    self.device_ui.linked_fragment = None;
-                    self.device_ui.directory = root.clone();
-                    if self.device_ui.pathspec_auto {
-                        self.device_ui.pathspec = path.display().to_string();
-                    }
-                    // Read replaces only a clean editor, so nothing unsaved
-                    // is lost.
-                    self.device_ui.unconfirmed_save = None;
-                    self.device_ui.file = None;
-                    self.device_ui.file_revision = None;
-                    self.device_ui.preview = None;
-                    self.device_ui.clear_file_content();
-                    self.device_ui.refused = Some(RefusedFile {
-                        name: path.clone(),
-                        refusal,
-                    });
-                    self.device_ui.panel = Panel::Files;
-                    return Task::none();
-                }
                 match result {
                     Err(error) => {
                         self.device_ui.shown_file = None;
-                        self.device_ui.linked_file = None;
-                        self.device_ui.linked_fragment = None;
                         let creating = matches!(
                             pending,
                             Some(Operation::Git {
@@ -3764,83 +3153,13 @@ impl Cagents {
                         if !read.path_edited {
                             self.device_ui.path = path.display().to_string();
                         }
-                        if self.device_ui.directory != path && !read.pathspec_edited {
-                            self.device_ui.pathspec.clear();
-                            self.device_ui.pathspec_auto = true;
-                        }
-                        // The device may name the folder asked for otherwise.
-                        if matches!(&pending, Some(Operation::List { path: asked })
-                            if *asked == self.device_ui.commit_directory)
-                        {
-                            self.device_ui.commit_directory = path.clone();
-                        }
                         self.device_ui.replace_file_entries(path, entries);
-                        self.device_ui.restore_commit_here();
-                        self.device_ui.unconfirmed_save = None;
-                        self.device_ui.file = None;
-                        self.device_ui.refused = None;
-                        self.device_ui.preview = None;
-                        self.device_ui.output.clear();
-                        self.device_ui.worktree_output.clear();
-                        if let Some(file) = self.device_ui.linked_file.clone() {
-                            // A linked file may resolve into a different worktree.
-                            // Recheck removal against the owning device's path.
-                            if self
-                                .refuse_in_deleting_worktree(&self.device_ui.directory.join(&file))
-                            {
-                                self.device_ui.linked_file = None;
-                                self.device_ui.linked_fragment = None;
-                                return scroll_file_list(self.device_ui.file_list.scroll.current());
-                            }
-                            return Task::batch([
-                                scroll_file_list(self.device_ui.file_list.scroll.current()),
-                                self.update_device(Action::Read(file)),
-                            ]);
-                        }
-                        if self.device_ui.panel != Panel::Files {
-                            return self.update_device(Action::Panel(self.device_ui.panel));
-                        }
                         if let Some(focus) =
                             shown_file.and_then(|name| self.focus_listed_file(&name))
                         {
                             return focus;
                         }
                         return scroll_file_list(self.device_ui.file_list.scroll.current());
-                    }
-                    Ok(Reply::Text(text)) if matches!(&pending, Some(Operation::Read { .. })) => {
-                        if let Some(Operation::Read { root, path }) = pending {
-                            self.device_ui.directory = root;
-                            if self.device_ui.pathspec_auto {
-                                self.device_ui.pathspec = path.display().to_string();
-                            }
-                            self.device_ui.file = Some(path);
-                        }
-                        self.device_ui.refused = None;
-                        self.device_ui.unconfirmed_save = None;
-                        self.device_ui.file_revision = file_revision;
-                        let linked = self.device_ui.linked_file.take().is_some()
-                            && !self.device_ui.linked_again;
-                        let fragment = self.device_ui.linked_fragment.take();
-                        // Markdown opens rendered, as in a repository pane,
-                        // unless a link asked for a place in it, which only
-                        // the text can show.
-                        self.device_ui.preview = (self.device_ui.markdown() && fragment.is_none())
-                            .then(|| {
-                                let shown = left_unsaved.as_ref().map_or(&text, |left| &left.text);
-                                Preview::of(shown, self.settings.syntax_theme())
-                            });
-                        self.device_ui.load_file_content(text);
-                        if let Some(left) = left_unsaved {
-                            self.device_ui.recover_unsaved(*left);
-                        }
-                        if let Some(fragment) = fragment {
-                            self.device_ui.jump_to_fragment(&fragment);
-                        }
-                        self.device_ui.panel = Panel::Files;
-                        if linked && self.device_ui.preview.is_none() {
-                            return iced::widget::operation::focus(file_editor_id())
-                                .map(cosmic::Action::App);
-                        }
                     }
                     Ok(Reply::WorktreeCreated { path })
                         if matches!(
@@ -3860,57 +3179,8 @@ impl Cagents {
                             Raised::Asked,
                             "Worktree created on the device.",
                         ));
-                        let enter = self.enter_device_worktree(
-                            source.project_id,
-                            path,
-                            ProjectEntryKind::CreatedWorktree,
-                        );
+                        let enter = self.enter_device_worktree(source.project_id, path);
                         return Task::batch([focus, enter]);
-                    }
-                    Ok(Reply::Text(text)) => {
-                        if matches!(
-                            pending,
-                            Some(Operation::Git {
-                                operation: GitOperation::Commit { .. },
-                                ..
-                            })
-                        ) && !self.device_ui.commit_message_edited
-                        {
-                            self.device_ui.commit_message.clear();
-                        }
-                        if matches!(
-                            pending,
-                            Some(Operation::Git {
-                                operation: GitOperation::Worktrees
-                                    | GitOperation::CreateWorktree { .. },
-                                ..
-                            })
-                        ) {
-                            self.device_ui.worktree_output = text;
-                        } else {
-                            self.device_ui.output = text;
-                        }
-                    }
-                    Ok(reply @ (Reply::Saved | Reply::SavedUnconfirmed { .. })) => {
-                        let Some(Operation::Write { content, .. }) = pending else {
-                            tracing::warn!(
-                                pending = pending.as_ref().map(Operation::kind_name),
-                                reply = reply.kind_name(),
-                                "unexpected device save reply without a pending write"
-                            );
-                            self.device_ui.notice = Some(UNEXPECTED_DEVICE_REPLY.into());
-                            return Task::none();
-                        };
-                        self.device_ui.unconfirmed_save = None;
-                        self.device_ui.set_original(content);
-                        self.device_ui.file_revision = file_revision;
-                        self.device_ui.notice = match reply {
-                            Reply::SavedUnconfirmed { error } => Some(format!(
-                                "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: {error}"
-                            )),
-                            // Edits made while it was saving are unsaved.
-                            _ => (!self.device_ui.dirty()).then(|| SAVED_ON_DEVICE.to_owned()),
-                        };
                     }
                     // It would wait behind the change that waits for space.
                     Ok(Reply::Project { .. }) if self.shared_views.disk_full => {
@@ -3985,30 +3255,6 @@ impl Cagents {
                 }
                 return Task::none();
             }
-            Action::ImageLoaded { generation, result } => {
-                if generation != self.device_ui.generation {
-                    return Task::none();
-                }
-                let Some(image) = self.device_ui.image.take() else {
-                    return Task::none();
-                };
-                self.device_ui.busy = false;
-                self.device_ui.pending = None;
-                match result {
-                    Ok(handle) => {
-                        self.device_ui.open = false;
-                        self.device_ui.viewed_entry = image.entry;
-                        self.chat_ui.image_dialog = Some(chat_ui::images::Gallery::file(
-                            image.path,
-                            image.device.as_deref(),
-                            handle,
-                        ));
-                    }
-                    Err(error) => self.device_ui.notice = Some(error),
-                }
-                // The Cancel the keyboard was on went with the wait.
-                return self.focus_after_dialog();
-            }
         };
         let Some(operation) = operation else {
             return Task::none();
@@ -4023,6 +3269,17 @@ impl Cagents {
         } else {
             started
         }
+    }
+
+    /// Whether the Device files dialog is actively showing its list,
+    /// without a sub-page or modal covering it.
+    fn device_files_list_active(&self) -> bool {
+        self.device_ui.open
+            && !self.modal_over_form_dialogs()
+            && !self.device_ui.choosing
+            && !self.device_ui.configure
+            && self.device_ui.comparison.is_none()
+            && self.device_ui.worktree_source.is_none()
     }
 
     pub(super) fn check_device_project_pick_registry(&mut self) -> Task<Message> {
@@ -4089,23 +3346,12 @@ impl Cagents {
             self.device_ui.path = path.display().to_string();
         }
         self.device_ui.directory = path.clone();
-        if !read.pathspec_edited {
-            self.device_ui.pathspec.clear();
-            self.device_ui.pathspec_auto = true;
-        }
         if !chose {
             // A chosen project's checkout becomes active as it is entered.
             self.active_workspace = Some(path.clone());
         }
-        self.device_ui.unconfirmed_save = None;
-        self.device_ui.file = None;
-        self.device_ui.file_revision = None;
-        self.device_ui.refused = None;
         self.device_ui.entries.clear();
         self.device_ui.file_list = FileList::default();
-        self.device_ui.output.clear();
-        self.device_ui.worktree_output.clear();
-        self.device_ui.panel = Panel::Files;
         let reload = self
             .sidebar_model
             .projects
@@ -4158,8 +3404,6 @@ impl Cagents {
         error: String,
     ) -> Task<Message> {
         let browse = read.queued_browse.take().map_or_else(Task::none, |path| {
-            self.device_ui.linked_file = None;
-            self.device_ui.linked_fragment = None;
             self.start_device_operation(Operation::List { path }, read)
         });
         self.device_ui.notice = Some(error);
@@ -4171,35 +3415,9 @@ impl Cagents {
         operation: Operation,
         read: DirectoryRead,
     ) -> Task<Message> {
-        let checking_save = matches!(
-            &operation,
-            Operation::Write { root, path, .. }
-                if self.device_ui.unconfirmed_save.as_ref().is_some_and(|save|
-                    save.root == *root && save.path == *path)
-        );
-        self.send_device_operation(operation, read, checking_save)
-    }
-
-    fn send_device_operation(
-        &mut self,
-        operation: Operation,
-        read: DirectoryRead,
-        checking_save: bool,
-    ) -> Task<Message> {
         self.device_ui.directory_read = (matches!(operation, Operation::List { .. })
             || (!self.device_ui.choosing && matches!(operation, Operation::Discover { .. })))
         .then_some(read);
-        if let Operation::Git { operation, .. } = &operation {
-            if matches!(operation, GitOperation::Commit { .. }) {
-                self.device_ui.commit_message_edited = false;
-            }
-            self.device_ui.panel = match operation {
-                GitOperation::Worktrees | GitOperation::CreateWorktree { .. } => Panel::Worktrees,
-                GitOperation::CreateWorktreeFromBranch { .. }
-                | GitOperation::RecreateWorktree { .. } => self.device_ui.panel,
-                _ => Panel::Changes,
-            };
-        }
         if matches!(operation, Operation::Discover { .. }) {
             let registry = self.workspace_model.identity;
             self.device_ui.project_discovery = Some(ProjectDiscovery {
@@ -4212,7 +3430,6 @@ impl Cagents {
         self.device_ui.generation = self.device_ui.generation.wrapping_add(1);
         self.device_ui.notice = None;
         let generation = self.device_ui.generation;
-        let writing_file = matches!(operation, Operation::Write { .. });
         if let Operation::Git {
             operation: GitOperation::RecreateWorktree { path, .. },
             ..
@@ -4242,96 +3459,12 @@ impl Cagents {
                 },
             );
         }
-        let operation = match operation {
-            Operation::Write { root, path, .. } if checking_save => Operation::Read { root, path },
-            operation => operation,
-        };
-        if writing_file && !checking_save {
-            let file_revision = self.device_ui.file_revision;
-            let save = Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        crate::device_service::request_versioned_editor_save(
-                            operation,
-                            file_revision,
-                        )
-                    })
-                    .await
-                    .unwrap_or_else(|error| {
-                        Err(FileSaveFailure {
-                            message: error.to_string(),
-                            outcome_unknown: true,
-                        })
-                    })
-                },
-                move |result| {
-                    let action = match result {
-                        Ok(saved) => Action::EditorLoaded {
-                            generation,
-                            result: Ok(editor::Reply::Saved(saved)),
-                            unsaved: None,
-                        },
-                        Err(failure) => Action::SaveFailed {
-                            generation,
-                            failure,
-                        },
-                    };
-                    cosmic::Action::App(Message::Device(action))
-                },
-            );
-            return Task::batch([
-                iced::widget::operation::focus(file_editor_id()).map(cosmic::Action::App),
-                save,
-            ]);
-        }
-        if let Operation::Read { root, path } = operation {
-            let read = Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        let place = device_place(root.join(&path));
-                        let read = crate::device_service::request_editor_read(root, path);
-                        if checking_save {
-                            return Action::SaveVerified {
-                                generation,
-                                result: read,
-                            };
-                        }
-                        editor_loaded(generation, &place, read)
-                    })
-                    .await
-                    .unwrap_or_else(|error| {
-                        let error = error.to_string();
-                        if checking_save {
-                            Action::SaveVerified {
-                                generation,
-                                result: Err(error),
-                            }
-                        } else {
-                            Action::EditorLoaded {
-                                generation,
-                                result: Err(error),
-                                unsaved: None,
-                            }
-                        }
-                    })
-                },
-                move |action| cosmic::Action::App(Message::Device(action)),
-            );
-            return if writing_file {
-                Task::batch([
-                    iced::widget::operation::focus(file_editor_id()).map(cosmic::Action::App),
-                    read,
-                ])
-            } else {
-                read
-            };
-        }
         let request: fn(Operation) -> Result<Reply, String> = match &operation {
             Operation::Git {
                 operation: GitOperation::CreateWorktreeFromBranch { .. },
                 ..
             } => crate::device_service::request_for_reader,
-            // Read as the Files panel reads a folder, a page at a time.
+            // Read as the sidebar's Files reads a folder, a page at a time.
             Operation::List { .. } => source_control_ui::device_folder_reply,
             _ => crate::device_service::request,
         };
@@ -4345,127 +3478,6 @@ impl Cagents {
                 cosmic::Action::App(Message::Device(Action::Loaded { generation, result }))
             },
         )
-    }
-
-    /// Shows the device file `path` in `root` again in Files after a copy
-    /// open in this computer's app saved it or found it changed, when Files
-    /// shows it without edits of its own. With them, its next Save finds the
-    /// file changed. Files may name the same file from another folder, such
-    /// as a project's for a file deeper in it, so the whole paths compare.
-    pub(super) fn reload_device_file_saved_elsewhere(
-        &mut self,
-        root: &std::path::Path,
-        path: &std::path::Path,
-    ) -> Task<Message> {
-        let state = &self.device_ui;
-        let Some(file) = state.file.clone() else {
-            return Task::none();
-        };
-        if !state.open
-            || state.busy
-            || state.dirty()
-            || state.directory.join(&file) != root.join(path)
-        {
-            return Task::none();
-        }
-        self.update_device(Action::Read(file))
-    }
-
-    fn finish_device_save_verification(
-        &mut self,
-        generation: u64,
-        result: Result<editor::Loaded, String>,
-    ) -> Task<Message> {
-        if generation != self.device_ui.generation
-            || !matches!(self.device_ui.pending, Some(Operation::Write { .. }))
-        {
-            return Task::none();
-        }
-        self.device_ui.busy = false;
-        let Some(Operation::Write {
-            root,
-            path,
-            expected,
-            content,
-        }) = self.device_ui.pending.take()
-        else {
-            return Task::none();
-        };
-        let editor::Loaded {
-            text: observed,
-            revision,
-        } = match result {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                self.device_ui.notice = Some(format!(
-                    "Could not verify the previous device save. {error}"
-                ));
-                return Task::none();
-            }
-        };
-        let Some(revision) = revision else {
-            self.device_ui.notice = Some(
-                "Update cagents on the device to verify the previous save. Your edits are still in the editor.".into(),
-            );
-            return Task::none();
-        };
-        if observed != expected || Some(revision) != self.device_ui.file_revision {
-            let matches_submission = self
-                .device_ui
-                .unconfirmed_save
-                .as_ref()
-                .is_some_and(|save| {
-                    save.root == root
-                        && save.path == path
-                        && save
-                            .submissions
-                            .contains(&blake3::hash(observed.as_bytes()))
-                });
-            if !matches_submission {
-                self.device_ui.notice = Some(
-                    "The file changed on the device. Your edits are still in the editor.".into(),
-                );
-                return Task::none();
-            }
-
-            self.device_ui.unconfirmed_save = None;
-            self.device_ui.set_original(observed.clone());
-            self.device_ui.file_revision = Some(revision);
-            if content == observed {
-                self.device_ui.notice = Some("Saved on the device".into());
-                return Task::none();
-            }
-        }
-        // If the device still has the old baseline, an earlier write might
-        // publish before this retry. Keep its submission until an advance
-        // of the baseline or an acknowledgement rules it out.
-        // Keep the snapshot from the Save action. Newer edits remain dirty.
-        // The daemon compares both the verified bytes and file revision.
-        self.send_device_operation(
-            Operation::Write {
-                root,
-                path,
-                expected: observed,
-                content,
-            },
-            DirectoryRead::default(),
-            false,
-        )
-    }
-
-    /// Closes the device image over the window and gives the keyboard back
-    /// where it came from: to the listed file it was chosen from, in the
-    /// Files dialog it replaced, or else to the focused pane.
-    pub(super) fn close_device_image(&mut self) -> Task<Message> {
-        self.chat_ui.image_dialog = None;
-        if let Some(entry) = self.device_ui.viewed_entry.take()
-            && let Some(name) = entry.to_str()
-            && let Some(focus) = self.focus_listed_file(name)
-        {
-            self.device_ui.open = true;
-            return focus;
-        }
-        self.focus_after_dialog()
     }
 
     /// Scrolls the listed file `name` into view and gives it the keyboard.
@@ -4488,51 +3500,13 @@ impl Cagents {
             ),
         )
     }
-
-    /// Reads the device image at `path` to show over the window, chosen
-    /// from the listed file `entry` or, with none, from a link.
-    fn open_device_image(&mut self, path: PathBuf, entry: Option<PathBuf>) -> Task<Message> {
-        if !path.is_absolute() {
-            self.status = Some(TransientNotice::error(
-                Raised::Asked,
-                "That isn't the image's full path on the device, so it can't be opened.",
-            ));
-            return Task::none();
-        }
-        let device = crate::device::selected().map(|device| device.name.clone());
-        self.device_ui.open = true;
-        self.device_ui.configure = false;
-        self.device_ui.notice = None;
-        self.device_ui.linked_file = None;
-        self.device_ui.linked_fragment = None;
-        self.device_ui.directory_read = None;
-        self.device_ui.generation = self.device_ui.generation.wrapping_add(1);
-        let generation = self.device_ui.generation;
-        self.device_ui.pending = Some(Operation::ReadImage {
-            root: "/".into(),
-            path: path.clone(),
-        });
-        self.device_ui.busy = true;
-        let preview_path = path.clone();
-        let preview_device = device.clone();
-        let (task, handle) = Task::perform(
-            chat_ui::images::file_preview(preview_path, preview_device),
-            move |result| {
-                cosmic::Action::App(Message::Device(Action::ImageLoaded { generation, result }))
-            },
-        )
-        .abortable();
-        self.device_ui.image = Some(ImageRequest {
-            path,
-            device,
-            entry,
-            task: handle.abort_on_drop(),
-        });
-        Task::batch([
-            iced::widget::operation::focus(self.device_dialog_focus()).map(cosmic::Action::App),
-            task,
-        ])
+    pub(in crate::app) fn device_switching_label(&self) -> Option<String> {
+        self.device_ui
+            .switching
+            .as_deref()
+            .map(|target| device_label(target).to_owned())
     }
+
     pub(super) fn device_status_control(&self) -> Element<'_, Message> {
         let selected = crate::device::selected()
             .map(|device| device.name.as_str())
@@ -4799,29 +3773,29 @@ impl Cagents {
                 .into(),
             );
         }
-        rows.extend([
-            widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(crate::ui_controls::pointer_moves_focus(
-                    widget::column::with_children(choices)
-                        .spacing(space::XXS)
-                        .padding(design::with_vertical_rail(Padding::ZERO)),
-                ))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(Length::Shrink),
-                // The chooser is a popover, on the elevated surface.
-                design::floating_fill,
-            ))
-            .max_height(280)
-            .into(),
+        let part = |rows| {
+            crate::ui_controls::popover_part(
+                widget::column::with_children(rows).spacing(space::XS),
+                crate::ui_controls::SCROLLING_FRAME,
+            )
+        };
+        let above = part(rows);
+        let list = crate::ui_controls::popover_list(
+            crate::ui_controls::pointer_moves_focus(
+                widget::column::with_children(choices).spacing(space::XXS),
+            ),
+            widget::Id::new("device.menu.list"),
+            280.0,
+            crate::ui_controls::SCROLLING_FRAME,
+        );
+        let mut rows = vec![
             design::horizontal_rule(),
             crate::ui_controls::list_row(Some(Icon::Plus), "Connect to a device")
                 .dense()
                 .menu()
                 .on_press_maybe(enabled.then_some(Message::Device(Action::Configure)))
                 .into(),
-        ]);
+        ];
         if crate::device::is_remote() {
             rows.push(
                 crate::ui_controls::list_row(Some(Icon::Folder), "Browse device files")
@@ -4831,9 +3805,11 @@ impl Cagents {
                     .into(),
             );
         }
-        widget::container(widget::column::with_children(rows).spacing(space::XS))
-            .width(POPOVER_WIDTH)
-            .into()
+        crate::ui_controls::popover_parts(
+            widget::column::with_children(vec![above, list, part(rows)]).spacing(space::XS),
+            POPOVER_WIDTH,
+            crate::ui_controls::SCROLLING_FRAME,
+        )
     }
 
     pub(super) fn device_dialog(&self) -> Element<'_, Message> {
@@ -4853,8 +3829,6 @@ impl Cagents {
             widget::Id::new(WORKTREE_BRANCH_ID)
         } else if self.device_copy_comparison_shown() {
             super::device_copy::comparison_focus()
-        } else if state.image.is_some() {
-            widget::Id::new(IMAGE_CANCEL_ID)
         } else if state.configure {
             widget::Id::new(CONNECT_ADDRESS_ID)
         } else if state.choosing {
@@ -4881,30 +3855,9 @@ impl Cagents {
         if let Some(comparison) = self.device_copy_comparison_layout(size) {
             return comparison;
         }
-        if let Some(image) = &state.image {
-            // However long the path, Cancel stays in reach.
-            return dialog_ui::scrolling_surface_with_actions(
-                widget::column::with_children(vec![
-                    design::heading("Opening image").into(),
-                    design::body(image.path.display().to_string()).into(),
-                    design::caption(image.device.as_deref().unwrap_or("This computer")).into(),
-                ])
-                .spacing(space::M),
-                dialog_ui::closing_actions(
-                    None,
-                    [crate::ui_controls::button::secondary("Cancel")
-                        .id(widget::Id::new(IMAGE_CANCEL_ID))
-                        .on_press(Message::Device(Action::Close))
-                        .into()],
-                ),
-                600.0,
-                dialog_ui::MAX_HEIGHT,
-            );
-        }
         if state.choosing && !state.configure {
             return self.project_chooser_layout(size);
         }
-        let narrow = size.width < 900.0;
         let action = |action| Message::Device(action);
         let button = |label: &str, value: Action| {
             let mut button = crate::ui_controls::button::secondary(label.to_owned());
@@ -4997,42 +3950,19 @@ impl Cagents {
             );
         }
         let icon = |name: Icon, label: &'static str, value: Action, enabled: bool| {
-            let destructive = matches!(
-                &value,
-                Action::DiscardChanges | Action::Git(GitOperation::RemoveWorktree { .. })
-            );
-            let control = crate::ui_controls::icon_button(name, label)
-                .on_press_maybe((!state.busy && enabled).then_some(action(value)));
-            Element::from(if destructive {
-                control.tone(design::Tone::Themed(design::destructive_color))
-            } else {
-                control
-            })
+            Element::from(
+                crate::ui_controls::icon_button(name, label)
+                    .on_press_maybe((!state.busy && enabled).then_some(action(value))),
+            )
         };
-        let modes = crate::ui_controls::segmented_controls(
-            [
-                (Panel::Files, Icon::Folder, "Browse files"),
-                (Panel::Changes, Icon::Diff, "Source control"),
-                (Panel::Worktrees, Icon::Worktree, "Manage worktrees"),
-            ]
-            .into_iter()
-            .map(|(panel, glyph, label)| {
-                crate::ui_controls::icon_button(glyph, label)
-                    .selected(state.panel == panel)
-                    .on_press_maybe((!state.busy).then(|| action(Action::Panel(panel))))
-                    .into()
-            })
-            .collect(),
-        );
         let device = crate::device::selected()
             .map(|device| device.name.as_str())
             .unwrap_or("local");
         let mut rows: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(vec![
-                modes,
-                design::heading(state.panel.label()).into(),
+                design::heading("Files").into(),
                 design::caption(device).width(Length::Fill).into(),
-                crate::ui_controls::icon_button(Icon::Close, "Close device tools")
+                crate::ui_controls::icon_button(Icon::Close, "Close device files")
                     .on_press_maybe(state.can_close().then_some(action(Action::Close)))
                     .into(),
             ])
@@ -5091,7 +4021,7 @@ impl Cagents {
                 .spacing(space::XS)
                 .width(Length::Fill),
                 format!(
-                    "File and Git operations use {} until navigation succeeds",
+                    "The files below are in {} until navigation succeeds",
                     state.directory.display()
                 ),
             ));
@@ -5107,168 +4037,27 @@ impl Cagents {
         }
         if let Some(caption) = state.queued_browse_caption() {
             rows.push(design::caption(caption).into());
-        } else if state.busy && !state.saving() {
-            // A save says so beside the open file's Save.
+        } else if state.busy {
             rows.push(design::caption("Connecting…").into());
         }
         rows.push(design::horizontal_rule());
-        // The output and the file list sit directly on the dialog, between
-        // its controls: what scrolls past their edges fades into it. Each
-        // fills the height its controls leave, so no band is left below.
-        let output = || {
-            crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::container(
-                        design::body(if state.panel == Panel::Worktrees {
-                            &state.worktree_output
-                        } else {
-                            &state.output
-                        })
-                        .font(iced::Font::MONOSPACE)
-                        .width(Length::Fill),
-                    )
-                    .padding(design::with_vertical_rail(Padding::ZERO)),
-                )
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(Length::Fill)
-                .width(Length::Fill),
-                design::dialog_base,
-            )
-        };
-        let body: Element<'_, Message> = match state.panel {
-            Panel::Files => widget::row::with_children(vec![
-                self.device_file_list(narrow),
-                self.device_file_viewer(),
-            ])
-            .spacing(space::L)
-            .height(Length::Fill)
-            .into(),
-            Panel::Changes => widget::column::with_children(vec![
-                widget::row::with_children(vec![
-                    icon(
-                        Icon::Refresh,
-                        "Git status",
-                        Action::Git(GitOperation::Status),
-                        true,
-                    ),
-                    icon(
-                        Icon::Diff,
-                        "Working tree diff",
-                        Action::Git(GitOperation::Diff { staged: false }),
-                        true,
-                    ),
-                    icon(
-                        Icon::Commit,
-                        "Staged diff",
-                        Action::Git(GitOperation::Diff { staged: true }),
-                        true,
-                    ),
-                    crate::ui_controls::field::text("File path", &state.pathspec)
-                        .on_input(|value| Message::Device(Action::Pathspec(value)))
-                        .width(Length::Fill)
-                        .into(),
-                    icon(
-                        Icon::Plus,
-                        "Stage path",
-                        Action::Git(GitOperation::Stage {
-                            paths: vec![state.pathspec.clone().into()],
-                        }),
-                        !state.pathspec.trim().is_empty(),
-                    ),
-                    icon(
-                        Icon::Minus,
-                        "Unstage path",
-                        Action::Git(GitOperation::Unstage {
-                            paths: vec![state.pathspec.clone().into()],
-                        }),
-                        !state.pathspec.trim().is_empty(),
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(space::XS)
-                .into(),
-                widget::row::with_children(vec![
-                    crate::ui_controls::field::text("Commit message", &state.commit_message)
-                        .on_input(|value| Message::Device(Action::CommitMessage(value)))
-                        .width(Length::Fill)
-                        .into(),
-                    icon(
-                        Icon::Commit,
-                        "Commit staged changes",
-                        Action::Git(GitOperation::Commit {
-                            message: state.commit_message.clone(),
-                        }),
-                        !state.commit_message.trim().is_empty(),
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(space::XS)
-                .into(),
-                output(),
-            ])
-            .spacing(space::M)
-            .into(),
-            Panel::Worktrees => widget::column::with_children(vec![
-                widget::row::with_children(vec![
-                    icon(
-                        Icon::Refresh,
-                        "List worktrees",
-                        Action::Git(GitOperation::Worktrees),
-                        true,
-                    ),
-                    crate::ui_controls::field::text("Worktree name", &state.worktree_name)
-                        .on_input(|value| Message::Device(Action::WorktreeName(value)))
-                        .width(Length::Fill)
-                        .into(),
-                    crate::ui_controls::field::text("New branch", &state.worktree_branch)
-                        .on_input(|value| Message::Device(Action::WorktreeBranch(value)))
-                        .width(Length::Fill)
-                        .into(),
-                    icon(
-                        Icon::WorktreeAdd,
-                        "Create worktree under .worktrees",
-                        Action::Git(GitOperation::CreateWorktree {
-                            name: state.worktree_name.clone(),
-                            branch: state.worktree_branch.clone(),
-                        }),
-                        !state.worktree_name.trim().is_empty()
-                            && !state.worktree_branch.trim().is_empty(),
-                    ),
-                    icon(
-                        Icon::Minus,
-                        "Delete worktree",
-                        Action::Git(GitOperation::RemoveWorktree {
-                            name: state.worktree_name.clone(),
-                        }),
-                        !state.worktree_name.trim().is_empty(),
-                    ),
-                ])
-                .align_y(Alignment::Center)
-                .spacing(space::XS)
-                .into(),
-                output(),
-            ])
-            .spacing(space::M)
-            .into(),
-        };
         // The dialog takes the window's height, up to a limit, and its body
-        // fills what its controls leave: the file list and the file scroll on
-        // their own, and the viewer reaches the dialog's bottom edge.
+        // fills what its controls leave: the file list scrolls on its own,
+        // what goes past its edges fading into the dialog it sits on, and
+        // reaches the dialog's bottom edge.
         // Status rows belong to the header so a reload does not replace the
         // body's scrollable or the focused row when a status appears.
         let header = widget::column::with_children(rows).spacing(space::M);
         dialog_ui::surface(
-            widget::column::with_children([header.into(), body])
+            widget::column::with_children([header.into(), self.device_file_list()])
                 .spacing(space::M)
                 .height((size.height.min(FILE_DIALOG_MAX_HEIGHT) - 2.0 * space::L).max(240.0)),
-            1100.0,
+            760.0,
         )
     }
 
     /// The device folder's entries, a folder or file a press away.
-    fn device_file_list(&self, narrow: bool) -> Element<'_, Message> {
+    fn device_file_list(&self) -> Element<'_, Message> {
         let state = &self.device_ui;
         let viewport = &state.file_list;
         // Only a listing that arrived can say the folder is empty: before
@@ -5309,9 +4098,7 @@ impl Cagents {
             )
         };
         widget::container(list)
-            // About a quarter of a full-size dialog, so most names fit
-            // whole and the file keeps the rest.
-            .width(if narrow { 200 } else { 288 })
+            .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
@@ -5331,11 +4118,6 @@ impl Cagents {
         } else {
             crate::file_icon::icon(Path::new(&entry.name)).into()
         };
-        let selected = state
-            .file
-            .as_ref()
-            .or(state.refused.as_ref().map(|refused| &refused.name))
-            .is_some_and(|file| file == Path::new(&entry.name));
         let row = widget::button::custom(
             widget::row::with_children(vec![
                 glyph,
@@ -5348,8 +4130,7 @@ impl Cagents {
         )
         .id(entry_id(&entry.name))
         .name(entry.name.clone())
-        .selected(selected)
-        .class(crate::ui_controls::control_style(selected, None))
+        .class(crate::ui_controls::control_style(false, None))
         .padding([FILE_ROW_PADDING_Y, space::S])
         .height(file_rows().height)
         .width(Length::Fill)
@@ -5392,222 +4173,6 @@ impl Cagents {
             .id(entry_row_id(&entry.name))
             .width(Length::Fill)
             .into()
-    }
-
-    /// The open file: its name and what can be done with it above its text,
-    /// or above it rendered when it is Markdown.
-    fn device_file_viewer(&self) -> Element<'_, Message> {
-        let state = &self.device_ui;
-        let action = |action| Message::Device(action);
-        if let Some(refused) = &state.refused {
-            return self.device_refused_file(refused);
-        }
-        let Some(file) = &state.file else {
-            return widget::container(
-                widget::column::with_children(vec![
-                    crate::ui_controls::passive_icon(Icon::TextFile, 32),
-                    design::caption("Select a file to view it").into(),
-                ])
-                .spacing(space::M)
-                .align_x(Alignment::Center),
-            )
-            .center(Length::Fill)
-            .into();
-        };
-        let dirty = state.dirty();
-        let name = file.display().to_string();
-        let mut header: Vec<Element<'_, Message>> = vec![crate::interaction::tooltip(
-            widget::row::with_children(vec![
-                crate::file_icon::icon(file).into(),
-                crate::ui_controls::FadeText::heading(name.clone())
-                    .edge(crate::ui_controls::FadeEdge::for_file(&name))
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-            state.directory.join(file).display().to_string(),
-        )];
-        let editable = state.file_revision.is_some();
-        if !editable {
-            header.push(design::caption("Update cagents on the device to edit").into());
-        } else if state.saving() {
-            header.push(design::caption(SAVING).into());
-        } else if dirty {
-            header.push(design::caption("Unsaved changes").into());
-        }
-        let previewing = state.preview.is_some();
-        if state.markdown() {
-            header.push(crate::ui_controls::segmented_controls(vec![
-                crate::ui_controls::icon_button(Icon::Preview, "Preview Markdown")
-                    .selected(previewing)
-                    .on_press(action(Action::Preview(true)))
-                    .into(),
-                crate::ui_controls::icon_button(Icon::Edit, "Edit text")
-                    .selected(!previewing)
-                    .on_press(action(Action::Preview(false)))
-                    .into(),
-            ]));
-        }
-        // Save and discard stay in place whether or not they can act, and
-        // say why when they can't.
-        let unavailable = if state.saving() {
-            Some(SAVING)
-        } else if state.busy {
-            Some("Waiting for the device")
-        } else if !dirty {
-            Some("No unsaved changes")
-        } else {
-            None
-        };
-        let file_action =
-            |glyph: Icon, label: &'static str, value: Action| -> Element<'_, Message> {
-                let discard = matches!(value, Action::DiscardChanges);
-                let unavailable = if !discard && !editable {
-                    Some("Update cagents on the device to edit")
-                } else {
-                    unavailable
-                };
-                let mut control = crate::ui_controls::icon_button(glyph, label)
-                    .selected(!discard && dirty)
-                    .on_press_maybe(unavailable.is_none().then(|| action(value)));
-                if let Some(reason) = unavailable {
-                    control = control.disabled_reason(reason);
-                }
-                if discard {
-                    control = control.tone(design::Tone::Themed(design::destructive_color));
-                }
-                control.into()
-            };
-        header.push(crate::ui_controls::toolbar_actions(vec![
-            file_action(
-                Icon::RevertFile,
-                "Discard unsaved changes",
-                Action::DiscardChanges,
-            ),
-            file_action(
-                Icon::Save,
-                if state.edited_other.is_some() {
-                    "Replace the version on the device"
-                } else {
-                    "Save on device"
-                },
-                Action::Save,
-            ),
-            crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
-                .disabled_reason("Waiting for the device")
-                .on_press_maybe((!state.busy).then(|| action(Action::OpenInSystemApp)))
-                .into(),
-        ]));
-        let content: Element<'_, Message> = match &state.preview {
-            Some(preview) => {
-                // Rendered at the editor's size, as a repository pane's
-                // preview is, so switching modes doesn't resize the text.
-                let settings = design::markdown_settings(
-                    &cosmic::theme::active(),
-                    self.settings.editor_font_size(),
-                );
-                let page = widget::scrollable(
-                    widget::container(
-                        crate::code_fence::view(&preview.items, settings, &preview.fences)
-                            .map(|uri| Message::Device(Action::Link(uri))),
-                    )
-                    .padding(space::XL)
-                    .max_width(900),
-                )
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill);
-                widget::container(crate::ui_controls::keyboard_scroll::keyboard_scroll(
-                    page,
-                    file_preview_id(),
-                ))
-                .class(design::surface(None, [design::RADIUS_S; 4], true))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-            }
-            None => crate::ui_controls::field::editor(name, &state.content)
-                .on_surface(crate::design::dialog_base)
-                .font(cagents_ui_terminal::monospace_font(
-                    self.settings.editor_font_family(),
-                ))
-                .size(self.settings.editor_font_size())
-                .id(file_editor_id())
-                .on_action(|value| Message::Device(Action::Edit(value)))
-                .height(Length::Fill)
-                .into(),
-        };
-        // The warning goes with the header, so the text keeps its place, and
-        // the keyboard, when it goes away.
-        let mut above: Vec<Element<'_, Message>> = vec![
-            widget::row::with_children(header)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-        ];
-        if state.edited_other.is_some() {
-            above.push(error_note(OTHER_ON_DEVICE));
-        }
-        widget::column::with_children(vec![
-            widget::column::with_children(above)
-                .spacing(space::S)
-                .into(),
-            content,
-        ])
-        .spacing(space::S)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    }
-
-    /// A file Files can't show, in the open file's place: what it is, why it
-    /// isn't shown, and this computer's app to open it in.
-    fn device_refused_file<'a>(&'a self, refused: &'a RefusedFile) -> Element<'a, Message> {
-        use crate::device_service::ReadRefusal;
-        let busy = self.device_ui.busy;
-        let reason = match refused.refusal {
-            ReadRefusal::Binary => "This file isn't text, so Files can't show it.".to_owned(),
-            ReadRefusal::NotUtf8 => {
-                "This file isn't UTF-8 text, so Files can't show it.".to_owned()
-            }
-            ReadRefusal::TooLarge => format!(
-                "This file is larger than {} KiB, the most Files can show and edit.",
-                crate::device_service::MAX_TEXT_BYTES / 1024
-            ),
-        };
-        let open = crate::ui_controls::button::primary("Open in this computer's app")
-            .disabled_reason("Waiting for the device")
-            .on_press_maybe(
-                (!busy)
-                    .then(|| Message::Device(Action::OpenListedInSystemApp(refused.name.clone()))),
-            );
-        let name = refused.name.display().to_string();
-        widget::container(
-            widget::column::with_children(vec![
-                crate::file_icon::icon(&refused.name).size(32).into(),
-                crate::interaction::tooltip(
-                    crate::ui_controls::FadeText::heading(name.clone())
-                        .edge(crate::ui_controls::FadeEdge::for_file(&name)),
-                    self.device_ui
-                        .directory
-                        .join(&refused.name)
-                        .display()
-                        .to_string(),
-                ),
-                design::caption(reason).into(),
-                widget::container(open).padding([space::S, 0.0]).into(),
-                design::caption("Edits made there stay on this computer.").into(),
-            ])
-            .spacing(space::S)
-            .align_x(Alignment::Center)
-            .max_width(420),
-        )
-        .center(Length::Fill)
-        .into()
     }
 
     fn device_branch_worktree_layout<'a>(
@@ -5699,7 +4264,6 @@ const CONNECT_ADDRESS_ID: &str = "device.connect.address";
 const WORKTREE_BRANCH_ID: &str = "device.worktree.branch";
 /// The focus identity of the field naming the directory the dialog lists.
 pub(super) const DIRECTORY_ID: &str = "device.directory";
-const IMAGE_CANCEL_ID: &str = "device.image.cancel";
 const CHOOSER_FOLDER_ID: &str = "device.project-chooser.folder";
 
 fn relay_state_caption(state: &crate::device_trust::RelayState) -> &'static str {

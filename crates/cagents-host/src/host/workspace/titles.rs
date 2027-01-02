@@ -560,8 +560,9 @@ impl Dormant {
 
 /// The title a window last showed for a chat pane, which it keeps as the
 /// pane's own title while the conversation is resident in it. A provider's
-/// placeholder, the window's fallback names for an agent's pane, or a prompt
-/// that was only an image, names nothing.
+/// placeholder, the window's fallback names for an agent's pane, a prompt that
+/// was only an image, or the line cagents heads another chat's message with,
+/// names nothing.
 fn stored_title(title: &str, provider: crate::agent::Provider) -> Option<String> {
     crate::workspace_model::channel_title(title).filter(|title| {
         ![
@@ -573,6 +574,7 @@ fn stored_title(title: &str, provider: crate::agent::Provider) -> Option<String>
         .contains(&title.as_str())
             && !crate::update::source_inspection::is_untitled(title, true)
             && !crate::workspace_model::image_placeholder_prompt(title)
+            && !crate::agent_execution::mailbox::opens_with_heading(title)
     })
 }
 

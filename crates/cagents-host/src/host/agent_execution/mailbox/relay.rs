@@ -169,11 +169,13 @@ fn linked(host: &SharedHost, peer: uuid::Uuid, lineage: Lineage) -> Result<Linea
 }
 
 /// Answers a [`RelayWatch`] of a connection proved with
-/// [`Relay::Authenticate`].
+/// [`Relay::Authenticate`]. Only with `rests` is it told what waking each
+/// session costs, or that this changed.
 pub(in crate::host) fn serve_watch(
     host: &SharedHost,
     client: ClientId,
     RelayWatch { refused, seen }: RelayWatch,
+    rests: bool,
 ) -> Result<RelayNews, ProtocolError> {
     let peer = relaying(host, client)?;
     watch(
@@ -184,6 +186,7 @@ pub(in crate::host) fn serve_watch(
         Some(Listing {
             seen,
             compared: None,
+            rests,
         }),
     )
 }
@@ -193,6 +196,8 @@ struct Listing {
     seen: Option<[u8; 32]>,
     /// The sessions' generation when they were last compared with `seen`.
     compared: Option<u64>,
+    /// Whether it is told what waking each costs.
+    rests: bool,
 }
 
 /// The mail waiting here for `peer`'s sessions but those `refused`, as soon
@@ -249,7 +254,7 @@ fn watch(
             match turn {
                 Err(at) => due = Some(at),
                 Ok(()) => {
-                    let listed = directory::relayed(host, peer);
+                    let listed = directory::relayed(host, peer, listing.rests);
                     let began_failing = host
                         .peers()
                         .lock()

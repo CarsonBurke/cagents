@@ -164,7 +164,7 @@ impl Fixture {
     /// recorded under the lock, and its connection queues it afterwards.
     fn reply(&self, after: u64) -> Outbound {
         let snapshot = client_snapshot(&self.shared, 1, self.id, after).unwrap();
-        let proof = self.shared.lock().unwrap().proof().clone();
+        let proof = self.shared.proof_arc();
         Outbound::response(
             &proof,
             7,
