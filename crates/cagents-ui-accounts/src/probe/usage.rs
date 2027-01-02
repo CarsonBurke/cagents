@@ -16,9 +16,38 @@ use super::{ProbeOwner, Reading, Reply, Settlement, same_usage_login};
 pub struct Usage {
     pub present: bool,
     pub absent_since: Option<Millis>,
+    /// The login the figures are for, without an address that only names it.
     pub identity: Option<Identity>,
+    /// See [`Identity::sign_in_address`]. It is kept apart from `identity`
+    /// because it can be known while nobody is signed in, and from a shared
+    /// reading whose figures could not be taken.
+    pub address: Option<String>,
     pub snapshot: Option<UsageSnapshot>,
     pub failure: Option<String>,
+}
+
+impl Usage {
+    /// Who the account is, as the shared cache records it.
+    pub fn recorded_identity(&self) -> Option<Identity> {
+        if self.address.is_none() {
+            return self.identity.clone();
+        }
+        Some(Identity {
+            sign_in_address: self.address.clone(),
+            ..self.identity.clone().unwrap_or_default()
+        })
+    }
+}
+
+/// Takes the address that only names a login off it, leaving what logins are
+/// compared by. An account that is `signed_out` is then nobody's, as it is
+/// where no address is known.
+fn take_address(identity: &mut Option<Identity>, signed_out: bool) -> Option<String> {
+    let address = identity.as_mut()?.sign_in_address.take();
+    if signed_out && identity.as_ref() == Some(&Identity::default()) {
+        *identity = None;
+    }
+    address
 }
 
 #[derive(Debug, Default)]
@@ -99,7 +128,7 @@ pub enum LoginWatch {
 pub enum Completion {
     /// Discovery proved the provider absent. Its queued read can be cleared.
     ProviderUnavailable,
-    Applied(Effects),
+    Applied(Box<Effects>),
 }
 
 /// Side effects of one accepted reply, scoped to the account on its receipt.
@@ -210,10 +239,11 @@ impl ProbeOwner {
 
     fn adopt_cached_usage(&mut self, entry: Entry, now: Millis) -> bool {
         let Entry {
-            identity,
+            mut identity,
             mut snapshot,
             inventory_observed_at,
         } = entry;
+        let address = take_address(&mut identity, snapshot.status == UsageStatus::NeedsLogin);
         let at = snapshot.observed_at;
         // A reset used in another window or from a terminal changes its row
         // in the cache without a new observation of the account.
@@ -238,6 +268,11 @@ impl ProbeOwner {
             return false;
         }
 
+        // An entry by a release that records no address says nothing of it.
+        if address.is_some() {
+            self.usage.reading.address = address;
+        }
+        let current = self.snapshot();
         let signed_out = snapshot.status == UsageStatus::NeedsLogin;
         let mut identity = identity.filter(|_| !signed_out);
         let verified = may_act_for(identity.as_ref(), identity.as_ref());
@@ -361,10 +396,11 @@ impl ProbeOwner {
     /// Account registration has already verified this home's login.
     pub fn registered_login(
         &mut self,
-        identity: Option<Identity>,
+        mut identity: Option<Identity>,
         snapshot: Option<UsageSnapshot>,
         now: Millis,
     ) {
+        self.usage.reading.address = take_address(&mut identity, false);
         self.usage.reading.present = true;
         self.usage.cached_login_verified = false;
         self.usage.reading.absent_since = None;
@@ -494,7 +530,7 @@ impl ProbeOwner {
             Settlement::Failed => self.schedule.fail(now),
             Settlement::Abandoned => self.schedule.abandon(),
         }
-        Some(Completion::Applied(effects))
+        Some(Completion::Applied(Box::new(effects)))
     }
 
     fn apply_reading(
@@ -658,12 +694,16 @@ impl ProbeOwner {
             }
             Outcome::Failed(failure) => {
                 self.usage.reading.failure = Some(failure.message);
+                let mut learned = failure.learned.and_then(|learned| learned.identity);
+                if learned.is_some() {
+                    self.usage.reading.address = take_address(&mut learned, true);
+                }
                 // Figures on record keep the login they were read for.
                 if self.snapshot().is_none()
                     && !self
                         .usage
                         .codex_login_changed_after(reading.started_at, now)
-                    && let Some(identity) = failure.learned.and_then(|learned| learned.identity)
+                    && let Some(identity) = learned
                 {
                     self.usage.reading.identity = Some(identity);
                 }
@@ -675,12 +715,18 @@ impl ProbeOwner {
 
     fn apply_answer(
         &mut self,
-        identity: Option<Identity>,
+        mut identity: Option<Identity>,
         snapshot: UsageSnapshot,
         started_at: Millis,
         effects: &mut Effects,
         now: Millis,
     ) {
+        let signed_out = snapshot.status == UsageStatus::NeedsLogin;
+        let address = take_address(&mut identity, signed_out);
+        // Signed out, the account is still known by who it last was.
+        if address.is_some() || !signed_out {
+            self.usage.reading.address = address;
+        }
         let was_signed_out = self
             .snapshot()
             .is_some_and(|current| current.status == UsageStatus::NeedsLogin);
@@ -692,10 +738,7 @@ impl ProbeOwner {
                     .is_none_or(|before| !before.same_login(reported))
             });
         let unchanged_by_login = awaiting_login && !signed_in_here && !was_signed_out;
-        if snapshot.status != UsageStatus::NeedsLogin
-            && !unchanged_by_login
-            && !self.profile_pending
-        {
+        if !signed_out && !unchanged_by_login && !self.profile_pending {
             self.schedule.login_settled();
             self.signing_in_from = None;
             effects.clear_login_terminal = true;

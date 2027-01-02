@@ -938,6 +938,7 @@ fn repeating_a_link_recovers_its_key_without_rewriting_registry_metadata() {
                     organization: Some("Fixture organization".into()),
                     plan: None,
                     disputed_by: None,
+                    sign_in_address: None,
                 },
             );
             registry.set_default(&account);
@@ -1312,6 +1313,7 @@ fn a_home_reporting_another_login_keeps_the_login_it_was_added_with() {
         organization: organization.map(str::to_owned),
         plan: None,
         disputed_by: None,
+        sign_in_address: None,
     };
     let mut registry = Registry::default();
     let added = managed(Provider::Claude, "work@example.com");
@@ -1704,6 +1706,7 @@ fn identity(email: &str) -> Identity {
         organization: None,
         plan: None,
         disputed_by: None,
+        sign_in_address: None,
     }
 }
 

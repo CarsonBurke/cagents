@@ -732,16 +732,13 @@ impl State {
     /// two logins, which that row's own message explains, and the system
     /// account named as such, since other rows can carry its address too.
     fn referred_name(&self, account: &AccountState) -> String {
-        let name = self.name(account, false);
-        if account.account.is_system() && self.registry.label(&account.account).is_none() {
-            let own = format!("{}'s own login", probe::cli_name(account.account.provider));
-            if name == own {
-                name
-            } else {
-                format!("{own} ({name})")
-            }
-        } else {
-            name
+        if !account.account.is_system() || self.registry.label(&account.account).is_some() {
+            return self.name(account, false);
+        }
+        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
+        match account.email(&self.registry) {
+            Some(address) => format!("{own} ({})", self.display_address(address)),
+            None => own,
         }
     }
 
@@ -816,7 +813,19 @@ impl State {
             {
                 return format!("{hint} · {email}");
             }
-            return email;
+            let sharing = self
+                .of(account.account.provider)
+                .filter(|other| {
+                    self.registry.label(&other.account).is_none()
+                        && other
+                            .email(&self.registry)
+                            .is_some_and(|other| other.trim().eq_ignore_ascii_case(address.trim()))
+                })
+                .map(|other| &other.account);
+            return match crate::account::shared_address_hint(&account.account, sharing) {
+                Some(hint) => format!("{hint} · {email}"),
+                None => email,
+            };
         }
         if let Some(hint) = linked_hint {
             return if include_provider {
@@ -855,9 +864,10 @@ impl State {
         };
         let mut hint = PathBuf::from(basename);
         if account.account.provider == Provider::Antigravity {
-            // Antigravity supplies no login address. Where two paths would
-            // have the same label, include just enough of each path to tell
-            // them apart in the picker and in Settings.
+            // Antigravity's login address may not be known, or may be
+            // another's too. Where two paths would have the same label,
+            // include just enough of each path to tell them apart in the
+            // picker and in Settings.
             let same_name = self
                 .of(Provider::Antigravity)
                 .filter(|other| {
@@ -895,8 +905,9 @@ impl State {
 
     /// Which of its provider's accounts that nothing names `account` is, in
     /// the order they were added, when there are several to tell apart.
-    /// Antigravity reports no address, so its accounts are otherwise alike
-    /// until the reader names them.
+    /// Antigravity reports no address of its own accord, and an older one
+    /// doesn't record it either, so its accounts are otherwise alike until
+    /// the reader names them.
     fn unnamed_number(&self, account: &AccountState) -> Option<usize> {
         if account.account.provider != Provider::Antigravity {
             return None;
@@ -1962,7 +1973,7 @@ impl State {
                 Some((
                     state.account.clone(),
                     Entry {
-                        identity: state.usage().identity.clone(),
+                        identity: state.usage().recorded_identity(),
                         snapshot: state.usage().snapshot.clone()?,
                         inventory_observed_at: state.probe.inventory_observed_at(),
                     },
@@ -2317,10 +2328,12 @@ impl AccountState {
             .registry_key()
             .and_then(|key| registry.find(key)?.email.as_deref())
             .or_else(|| {
-                self.usage()
+                let usage = self.usage();
+                usage
                     .identity
                     .as_ref()
                     .and_then(|identity| identity.email.as_deref())
+                    .or(usage.address.as_deref())
             })
     }
 

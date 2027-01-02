@@ -536,6 +536,7 @@ fn one_login_in_two_homes_is_named_once() {
             organization: None,
             plan: None,
             disputed_by: None,
+            sign_in_address: None,
         });
     }
     chat_on(&mut app, &one);

@@ -783,8 +783,9 @@ again affects only that shell.
 ### Signing in
 
 The file starts out empty. A sign-in held only in the keyring, such as one made
-in a terminal outside cagents, is not copied: cagents does not read or move
-credential values. Copying would mean reading Antigravity's private keyring
+in a terminal outside cagents, is not copied: cagents does not move
+credentials, and the only thing it reads in Antigravity's file is the
+account's address. Copying would mean reading Antigravity's private keyring
 entry while the keyring is unlocked and writing it in Antigravity's
 undocumented file format. Instead, sign in once from cagents: choose **Sign
 in** on the Antigravity row in the Accounts pane. The sign-in prints a Google
@@ -866,10 +867,19 @@ each managed account too; see
 In the Accounts pane, **Add account** offers Antigravity, by a new sign-in or
 from a folder, as it does for Claude and Codex, and an account's menu offers
 **Forget account**. Both a new sign-in and an existing home require agy
-1.5.22 or later on the device that owns the home. Unnamed accounts are numbered
-in the order they were added. You can rename them to tell them apart.
-Antigravity reports no address, so cagents cannot tell when two homes use the
-same Google account.
+1.5.22 or later on the device that owns the home.
+
+An account is named by the Google address it is signed in with, like a Claude or
+Codex account, unless you rename it. Antigravity doesn't report the address, so
+each account check reads it from the sign-in file, where agy 1.6.7 writes it.
+A signed-out account keeps the address it last had. Until an address is known,
+such as with an older agy, accounts are numbered in the order they were added.
+
+Two homes signed in with the same address both stay usable. The system home then
+reads **Own login**, and several managed accounts are numbered, before the
+address. Cagents uses the address only as a name: it has no effect on which
+account a chat runs on, and cagents does not warn that the two share one
+allowance.
 
 Cagents passes the selected directory to `agy` as `--gemini_dir` for chats,
 sign-in terminals, account checks and usage. Google sign-in uses the same
@@ -914,8 +924,9 @@ off. Cagents does not set the account preference during account creation.
 The file is readable and writable only by your user (mode 0600), the same
 protection Claude Code's `.credentials.json` and Codex's `auth.json` have. The
 account check that follows every sign-in, and later checks, reset a wider mode
-to 0600. They change only the mode: cagents never reads the file. Unlike a
-keyring entry, the file is protected by file permissions, not by your login
+to 0600. They change only the mode. From its contents they take only the
+account's address, which names the account: no token is kept, logged or sent
+anywhere. Unlike a keyring entry, the file is protected by file permissions, not by your login
 password. Any process running as your user can read it, and so can anyone who
 can read your home directory, such as from an unencrypted disk or a backup.
 Keep `~/.gemini` out of shared backups and synced dotfiles.

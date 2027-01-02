@@ -1271,6 +1271,7 @@ mod offer_context_tests {
             organization: Some("Fixture workspace".into()),
             plan: Some("legacy-subscription".into()),
             disputed_by: None,
+            sign_in_address: None,
         }
     }
 

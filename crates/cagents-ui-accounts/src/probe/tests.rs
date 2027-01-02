@@ -2,7 +2,7 @@ use cagents::account::{
     AccountHome, LiveReport, UsageStatus,
     claude::LiveUpdate,
     codex::LoginUpdate,
-    observations::{Catalog, CatalogObservation, Entry},
+    observations::{Catalog, CatalogObservation, Entry, Failure},
 };
 
 use super::*;
@@ -360,7 +360,7 @@ fn applied(owner: &mut ProbeOwner, reply: Reply, now: Millis) -> Effects {
     else {
         panic!("expected the current reply to settle")
     };
-    effects
+    *effects
 }
 
 #[test]
@@ -479,8 +479,6 @@ fn accepted_usage_and_failures_keep_the_schedule_and_limit_backoff() {
 
 #[test]
 fn a_failed_check_keeps_the_login_and_models_it_read() {
-    use cagents::account::observations::Failure;
-
     let identity = |email: &str| Identity {
         email: Some(email.into()),
         plan: Some("max".into()),
@@ -799,6 +797,109 @@ fn antigravity_busy_releases_manual_refresh_and_signed_out_is_an_answer() {
     assert!(owner.present());
     assert_eq!(owner.schedule().failures(), 0);
     assert!(!owner.schedule().manual_ready(NOW + 2));
+}
+
+/// Antigravity's cached figures are never taken, since nothing vouches for
+/// whose they are. Its sign-in's address is, and only as a name.
+#[test]
+fn an_antigravity_address_names_the_account_and_changes_nothing_else() {
+    let entry = |address: Option<&str>, status, at| {
+        let mut snapshot = UsageSnapshot::state(status, "", at);
+        snapshot.ordinary_usage_allowed = (status == UsageStatus::Ok).then_some(true);
+        Entry {
+            identity: Some(Identity {
+                plan: Some("pro".into()),
+                sign_in_address: address.map(str::to_owned),
+                ..Identity::default()
+            }),
+            snapshot,
+            inventory_observed_at: Some(at),
+        }
+    };
+    // Far enough apart that each check is let through.
+    let at = |minutes: Millis| NOW + minutes * schedule::MANUAL_DEBOUNCE;
+    let address = |owner: &ProbeOwner| owner.usage().address.clone();
+    let [me, you] = ["me@example.test", "you@example.test"].map(|name| Some(name.to_owned()));
+    let mut owner = ProbeOwner::new(Account::managed(
+        Provider::Antigravity,
+        "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+        "/homes/agy".into(),
+    ));
+    let mut unnamed = ProbeOwner::new(owner.account().clone());
+    owner.restore(true, Some(entry(me.as_deref(), UsageStatus::Ok, NOW)), NOW);
+    unnamed.restore(true, Some(entry(None, UsageStatus::Ok, NOW)), NOW);
+    assert_eq!(address(&owner), me);
+    for owner in [&owner, &unnamed] {
+        assert_eq!(owner.identity(), None);
+        assert_eq!(owner.snapshot(), None);
+        assert!(!owner.has_fresh_cached_usage(NOW));
+    }
+
+    // An older release that wrote the entry since left the address out.
+    owner.restore(true, Some(entry(None, UsageStatus::Ok, at(1))), at(1));
+    assert_eq!(address(&owner), me);
+
+    // A check's own answer is the latest word, and what it says of the login
+    // is what it said before there was an address.
+    let reported = |address: Option<String>| Identity {
+        plan: Some("pro".into()),
+        sign_in_address: address,
+        ..Identity::default()
+    };
+    let due = request(&mut owner, Trigger::Manual, at(2));
+    let effects = applied(
+        &mut owner,
+        answer(due, ok(at(2)), Some(reported(you.clone()))),
+        at(2),
+    );
+    assert_eq!(address(&owner), you);
+    assert_eq!(owner.identity(), Some(&reported(None)));
+    assert_eq!(effects.learned_identity, Some(reported(None)));
+    assert_eq!(
+        owner.usage().recorded_identity(),
+        Some(reported(you.clone()))
+    );
+
+    // Signed out, it stays who it was, whether or not the answer says so.
+    for (now, said) in [(at(3), None), (at(4), me.clone())] {
+        let due = request(&mut owner, Trigger::Manual, now);
+        let signed_out = UsageSnapshot::state(UsageStatus::NeedsLogin, "", now);
+        let identity = said.clone().map(|address| Identity {
+            sign_in_address: Some(address),
+            ..Identity::default()
+        });
+        applied(&mut owner, answer(due, signed_out, identity), now);
+        assert_eq!(address(&owner), said.or(you.clone()));
+        assert_eq!(owner.identity(), Some(&reported(None)));
+    }
+
+    // A check whose figures could not be read still names the sign-in.
+    let due = request(&mut owner, Trigger::Manual, at(5));
+    let failure = Failure::after(
+        "No figures",
+        Some(Identity {
+            sign_in_address: you.clone(),
+            ..Identity::default()
+        }),
+        None,
+    );
+    applied(
+        &mut owner,
+        due.answered(Outcome::Failed(failure), false),
+        at(5),
+    );
+    assert_eq!(address(&owner), you);
+    assert_eq!(owner.identity(), Some(&reported(None)));
+
+    // Signed in by an `agy` that says nothing of whose sign-in it is, the
+    // account is not called by an address that may no longer be its.
+    let due = request(&mut owner, Trigger::Manual, at(6));
+    applied(
+        &mut owner,
+        answer(due, ok(at(6)), Some(reported(None))),
+        at(6),
+    );
+    assert_eq!(address(&owner), None);
 }
 
 /// Coming back to a page that says an agent is signed out asks again at once,

@@ -185,6 +185,79 @@ pub fn oauth_token(home: &Path) -> std::path::PathBuf {
     home.join("antigravity-cli/antigravity-oauth-token")
 }
 
+/// Whose sign-in the file at [`oauth_token`] holds, as far as it says.
+#[cfg(any(feature = "ui", feature = "host"))]
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) enum SignInAddress {
+    /// This address's.
+    Given(String),
+    /// It doesn't say. Antigravity has written the address since some release
+    /// before 1.6.7, so an older one's sign-in has none.
+    NotGiven,
+    /// There is no whole sign-in to ask: none was made, it was signed out,
+    /// it can't be read, or `agy` is part way through writing it.
+    Unread,
+}
+
+/// Reads whose sign-in `home` holds, and only that. The same file holds the
+/// account's live tokens, so nothing else in it is kept, the bytes are wiped
+/// once the address is found, and no failure says what the file held. The
+/// file itself is never changed, and a link or another user's is not read.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn sign_in_address(home: &Path) -> SignInAddress {
+    use std::io::Read;
+
+    /// Every other field is skipped over where it stands.
+    #[derive(serde::Deserialize)]
+    struct SignIn {
+        #[serde(default)]
+        id_token_email: Option<serde_json::Value>,
+    }
+
+    let Ok((file, metadata)) =
+        crate::secure_file::open_owned_regular_file_readonly(&oauth_token(home))
+    else {
+        return SignInAddress::Unread;
+    };
+    if metadata.len() > MAX_SIGN_IN_BYTES {
+        return SignInAddress::Unread;
+    }
+    // Sized up front, so that growing it leaves no copy of the tokens behind.
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(MAX_SIGN_IN_BYTES as usize + 1));
+    match file.take(MAX_SIGN_IN_BYTES + 1).read_to_end(&mut bytes) {
+        Ok(read) if read as u64 <= MAX_SIGN_IN_BYTES => {}
+        _ => return SignInAddress::Unread,
+    }
+    match serde_json::from_slice::<SignIn>(&bytes) {
+        Ok(sign_in) => sign_in
+            .id_token_email
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .and_then(shown_address)
+            .map_or(SignInAddress::NotGiven, SignInAddress::Given),
+        Err(error) if error.is_data() => SignInAddress::NotGiven,
+        Err(_) => SignInAddress::Unread,
+    }
+}
+
+/// Well above what a sign-in takes, which is a few kilobytes.
+#[cfg(any(feature = "ui", feature = "host"))]
+const MAX_SIGN_IN_BYTES: u64 = 64 * 1024;
+
+/// `value` if it is fit to name an account by: an address on one line.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn shown_address(value: &str) -> Option<String> {
+    let value = value.trim();
+    let (name, domain) = value.rsplit_once('@')?;
+    // The longest address mail can be sent to.
+    (value.len() <= 254
+        && !name.is_empty()
+        && !domain.is_empty()
+        && !value.contains(|c: char| c.is_whitespace() || c.is_control()))
+    .then(|| value.to_owned())
+}
+
 pub fn rejects_home_option(message: &str) -> bool {
     (message.contains("gemini_dir") || message.contains("gemini-dir"))
         && (message.contains("flag provided but not defined")
@@ -220,7 +293,7 @@ pub(crate) fn supports_file_token_storage(version: &str) -> bool {
 /// that keeps it in a file: that is every version cagents supports from here.
 /// Only these numbers are ever shown, never what the agent sent.
 #[cfg(any(feature = "ui", feature = "host", test))]
-fn keyring_version(version: Option<&str>) -> Option<[u64; 3]> {
+pub(crate) fn keyring_version(version: Option<&str>) -> Option<[u64; 3]> {
     let mut parts = version?
         .trim()
         .trim_start_matches('v')
@@ -1046,6 +1119,65 @@ mod tests {
         settings.push(b' ');
         std::fs::write(&path, &settings).unwrap();
         assert!(!settings_proceed_without_asking(&path));
+    }
+
+    /// Made-up sign-ins, shaped as `agy` 1.6.7 writes one.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_sign_in_file_gives_its_address_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = oauth_token(home.path());
+        assert_eq!(sign_in_address(home.path()), SignInAddress::Unread);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let reads = |contents: &str| {
+            std::fs::write(&path, contents).unwrap();
+            let address = sign_in_address(home.path());
+            assert_eq!(std::fs::read(&path).unwrap(), contents.as_bytes());
+            address
+        };
+        let whole = r#"{"auth_method":"made-up","id_token_email":"me@example.test","token":{"access_token":"made-up","expiry":"made-up"}}"#;
+        let given = || SignInAddress::Given("me@example.test".into());
+        assert_eq!(reads(whole), given());
+        // Reading it changes neither its contents nor its mode.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(sign_in_address(home.path()), given());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        // Wherever `agy` has got to in writing it, no part is taken.
+        for cut in 0..whole.len() {
+            assert_eq!(reads(&whole[..cut]), SignInAddress::Unread, "{cut}");
+        }
+        assert_eq!(reads("not JSON"), SignInAddress::Unread);
+        // An older `agy`'s sign-in, or a field that names nobody.
+        for contents in [
+            r#"{"auth_method":"made-up","token":{"access_token":"made-up"}}"#,
+            r#"{"id_token_email":null}"#,
+            r#"{"id_token_email":""}"#,
+            r#"{"id_token_email":"  "}"#,
+            r#"{"id_token_email":7}"#,
+            r#"{"id_token_email":"nobody"}"#,
+            r#"{"id_token_email":"@example.test"}"#,
+            r#"{"id_token_email":"me@example.test\nand more"}"#,
+            r#""me@example.test""#,
+        ] {
+            assert_eq!(reads(contents), SignInAddress::NotGiven, "{contents}");
+        }
+        let long = format!(r#"{{"id_token_email":"{}@example.test"}}"#, "m".repeat(254));
+        assert_eq!(reads(&long), SignInAddress::NotGiven);
+        let padded = format!("{whole}{}", " ".repeat(MAX_SIGN_IN_BYTES as usize));
+        assert_eq!(reads(&padded), SignInAddress::Unread);
+
+        // A link in its place is not followed, and nothing else is waited on.
+        let elsewhere = home.path().join("elsewhere");
+        std::fs::write(&elsewhere, whole).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert_eq!(sign_in_address(home.path()), SignInAddress::Unread);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(sign_in_address(home.path()), SignInAddress::Unread);
     }
 
     #[test]

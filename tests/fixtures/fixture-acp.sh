@@ -17,6 +17,9 @@
 # `agy` that keeps it in a file is signed out until `agy acp --login` signs
 # it in there.
 #
+# `acp/agy/sign-in-address` names who the next sign-in is by, where
+# reader@antigravity.example won't do.
+#
 # `acp/AGENT/no-allowance` refuses every prompt as a login with no usage
 # allowance, and `acp/agy/hang-probe` makes the account probe's session
 # never answer, as one that times out. `acp/AGENT/background-seconds` holds
@@ -102,7 +105,9 @@ if [ "$shape" = agy ]; then
             # Where the real one keeps it; Resume chat checks this file.
             mkdir -p -- "$HOME/.gemini/antigravity-cli"
             [ -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] ||
-                echo '{}' >"$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+                printf '{"auth_method":"fixture","id_token_email":"%s","token":{}}\n' \
+                    "$(cat -- "$FAKE_ACP_STATE/sign-in-address" 2>/dev/null || echo reader@antigravity.example)" \
+                    >"$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
             if [ -n "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" ]; then
                 rm -f -- "$FAKE_ACP_STATE/keyring-only"
             fi

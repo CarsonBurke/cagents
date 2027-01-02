@@ -2337,7 +2337,11 @@ def command_line(arguments):
         if AGY_HOME and arguments[:1] == ["acp"] and "--login" in arguments:
             unlink_fixture_file("FAKE_ACP_STATE", Path(MARKS) / "signed-out")
             with open_fixture_write("FAKE_ACP_STATE", Path(AGY_HOME) / "antigravity-cli/antigravity-oauth-token", "w") as token:
-                token.write("{}")
+                # Shaped as Antigravity 1.6.7 writes it, and naming nobody real.
+                address = "reader@antigravity.example"
+                if marked("sign-in-address"):
+                    address = (Path(MARKS) / "sign-in-address").read_text().strip()
+                json.dump({"auth_method": "fixture", "id_token_email": address, "token": {}}, token)
             print("Signed in to Antigravity (fixture).")
             return 0
         if arguments[:2] in (["--print", "/usage"], ["-p", "/usage"]):

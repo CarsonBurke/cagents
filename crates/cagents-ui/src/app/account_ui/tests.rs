@@ -2451,8 +2451,37 @@ fn an_antigravity_sign_in_signs_in_the_account_whose_home_it_names() {
     assert!(!is_sign_in(&chat), "an unreadable home is no sign-in");
 }
 
-/// Antigravity reports no address, so several of its accounts are told
-/// apart by the order they were added until the reader names them.
+/// Adds an Antigravity account as signing in to one records it, which is
+/// without an address.
+fn add_antigravity(app: &mut Cagents, key: u128) -> AccountId {
+    let provider = Provider::Antigravity;
+    let key = uuid::Uuid::from_u128(key);
+    let homes = app
+        .account_ui
+        .homes
+        .get_or_insert_with(|| Homes::at("/cagents-fixture/accounts"))
+        .clone();
+    let mut registry = app.account_ui.registry.clone();
+    registry
+        .register(
+            registry::Registered {
+                key,
+                provider,
+                linked_home: None,
+                label: None,
+                email: None,
+                organization: None,
+                added_at: 0,
+            },
+            &[],
+        )
+        .unwrap();
+    app.account_ui.set_registry(registry);
+    Account::managed(provider, key, homes.path(provider, key)).id()
+}
+
+/// Until an address is known of them, several Antigravity accounts are told
+/// apart by the order they were added, unless the reader names them.
 #[test]
 fn several_antigravity_accounts_are_numbered_until_named() {
     let mut app = context_inspector_test_app(false);
@@ -2460,45 +2489,94 @@ fn several_antigravity_accounts_are_numbered_until_named() {
     let addressed = app
         .account_ui
         .add_managed_fixture(Provider::Antigravity, 9100);
-    let homes = app.account_ui.homes.clone().unwrap();
-    let add = |app: &mut Cagents, key: u128| {
-        let key = uuid::Uuid::from_u128(key);
-        let mut registry = app.account_ui.registry.clone();
-        registry
-            .register(
-                registry::Registered {
-                    key,
-                    provider: Provider::Antigravity,
-                    linked_home: None,
-                    label: None,
-                    email: None,
-                    organization: None,
-                    added_at: 0,
-                },
-                &[],
-            )
-            .unwrap();
-        app.account_ui.set_registry(registry);
-        Account::managed(
-            Provider::Antigravity,
-            key,
-            homes.path(Provider::Antigravity, key),
-        )
-        .id()
-    };
     let name = |app: &Cagents, id: &AccountId| {
         app.account_ui
             .display_name(app.account_ui.account(id).unwrap())
     };
-    let first = add(&mut app, 9101);
+    let first = add_antigravity(&mut app, 9101);
     assert_eq!(name(&app, &first), "Antigravity account");
-    let second = add(&mut app, 9102);
+    let second = add_antigravity(&mut app, 9102);
     assert_eq!(name(&app, &first), "Antigravity account 1");
     assert_eq!(name(&app, &second), "Antigravity account 2");
     assert!(!name(&app, &addressed).contains("account"));
     app.account_ui.set_fixture_label(&second, Some("Work"));
     assert_eq!(name(&app, &first), "Antigravity account");
     assert_eq!(name(&app, &second), "Work");
+}
+
+#[test]
+fn antigravity_accounts_are_named_by_their_sign_ins_address() {
+    let mut app = context_inspector_test_app(false);
+    let own = Account::system(Provider::Antigravity).id();
+    let first = add_antigravity(&mut app, 9101);
+    let second = add_antigravity(&mut app, 9102);
+    let sign_in = |app: &mut Cagents, id: &AccountId, address: Option<&str>| {
+        let usage = app.account_ui.account_mut(id).unwrap().usage_for_test();
+        usage.present = true;
+        usage.address = address.map(str::to_owned);
+        usage.identity = Some(Identity::default());
+        usage.snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", NOW));
+    };
+    let names = |app: &Cagents| {
+        [&own, &first, &second].map(|id| {
+            app.account_ui
+                .short_name(app.account_ui.account(id).unwrap())
+        })
+    };
+    sign_in(&mut app, &own, Some("own@example.test"));
+    sign_in(&mut app, &first, Some("work@example.test"));
+    sign_in(&mut app, &second, None);
+    // The one whose address isn't known keeps the name it had.
+    assert_eq!(
+        names(&app),
+        ["own@example.test", "work@example.test", "Account"]
+    );
+    // Signed out, it is still that account.
+    let usage = app.account_ui.account_mut(&first).unwrap().usage_for_test();
+    usage.identity = None;
+    usage.snapshot = Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
+    assert_eq!(names(&app)[1], "work@example.test");
+
+    // One login in several homes says which each is, in whatever case, and
+    // none of them is refused, hidden or counted as another for it.
+    sign_in(&mut app, &own, Some("me@example.test"));
+    sign_in(&mut app, &first, Some("Me@example.test"));
+    assert_eq!(
+        names(&app),
+        ["Own login · me@example.test", "Me@example.test", "Account"]
+    );
+    sign_in(&mut app, &second, Some("me@example.test"));
+    assert_eq!(
+        names(&app),
+        [
+            "Own login · me@example.test",
+            "Account 1 · Me@example.test",
+            "Account 2 · me@example.test"
+        ]
+    );
+    for id in [&own, &first, &second] {
+        let state = &app.account_ui;
+        assert_eq!(state.login_conflict(state.account(id).unwrap()), None);
+    }
+    assert_eq!(
+        app.account_ui
+            .referred_name(app.account_ui.account(&own).unwrap()),
+        "Antigravity's own login (me@example.test)"
+    );
+
+    // A name the reader gave stands in front of the address, and leaves
+    // nothing for the others to be told from.
+    app.account_ui.set_fixture_label(&first, Some("Work"));
+    app.account_ui.set_fixture_label(&second, Some("Side"));
+    assert_eq!(names(&app), ["me@example.test", "Work", "Side"]);
+
+    // Hidden as every address is, but for those on domains nobody has.
+    sign_in(&mut app, &own, Some("me@tides.dev"));
+    assert_eq!(names(&app)[0], "me@tides.dev");
+    app.account_ui.alias_addresses_for_test();
+    let hidden = names(&app);
+    assert!(hidden[0].starts_with("Account "), "{hidden:?}");
+    assert!(!hidden[0].contains("tides"), "{hidden:?}");
 }
 
 #[test]

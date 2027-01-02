@@ -5037,7 +5037,7 @@ impl Cagents {
                 let now = now_ms();
                 let name = identity
                     .as_ref()
-                    .and_then(|identity| identity.email.as_deref())
+                    .and_then(Identity::address)
                     .map(|email| self.account_ui.display_address(email).into_owned())
                     .unwrap_or_else(|| {
                         format!(

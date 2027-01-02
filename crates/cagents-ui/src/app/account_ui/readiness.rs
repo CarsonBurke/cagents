@@ -138,7 +138,7 @@ impl State {
                 Readiness::Checking
             } else {
                 Readiness::SignedOut {
-                    again: usage.identity.is_some(),
+                    again: usage.identity.is_some() || usage.address.is_some(),
                 }
             };
         }

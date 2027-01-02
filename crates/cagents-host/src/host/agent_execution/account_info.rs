@@ -2,7 +2,7 @@
 use super::{SharedHost, caller};
 use crate::{
     account::{
-        Account,
+        Account, Identity,
         cache::{Cache, Entry},
         home::Homes,
         info::{AccountInfo, Caller, Query, RemainingWindow, Report},
@@ -382,7 +382,8 @@ fn apply(info: &mut AccountInfo, entry: Entry, now: u64) {
                     && !registered.claims_same_login(observed)
             })
         });
-    info.observed_identity = entry.identity;
+    // Compared as what it is, then told as what it goes by.
+    info.observed_identity = entry.identity.map(Identity::named);
     info.set_usage(entry.snapshot, now);
 }
 
@@ -450,7 +451,7 @@ impl Accounts {
         let usage = entry.map(|entry| &entry.snapshot);
         let remaining = usage.map_or_else(Vec::new, |usage| RemainingWindow::of(usage, self.now));
         // Named as `cagents account list` names it: its label, or else the
-        // email it was added with, or else the one its CLI last reported.
+        // email it was added with, or else the address last seen on it.
         let named = |name: &String| !name.trim().is_empty();
         let label = self
             .registry
@@ -463,7 +464,10 @@ impl Accounts {
                     .and_then(|key| self.registry.find(key)?.email.clone())
                     .filter(named)
             })
-            .or_else(|| entry?.identity.as_ref()?.email.clone().filter(named));
+            .or_else(|| {
+                let address = entry?.identity.as_ref()?.address()?;
+                Some(address.to_owned()).filter(named)
+            });
         SessionAccount {
             id: account.id(),
             label,
@@ -1084,6 +1088,71 @@ mod tests {
             refreshed_session.tightest().unwrap().window.kind,
             WindowKind::Weekly
         );
+    }
+
+    #[test]
+    fn an_antigravity_account_is_told_by_its_sign_ins_address() {
+        use crate::account::{UsageSnapshot, UsageStatus};
+        let root = tempfile::tempdir().unwrap();
+        let homes = Homes::at(root.path().join("homes"));
+        let store = Store::at(root.path().join("registry"));
+        let cache = Cache::at(root.path().join("cache"));
+        let now = crate::chat::now_ms().unwrap();
+        // One sign-in in two homes.
+        let accounts = ["first", "second"].map(|name| {
+            let home = root.path().join(name);
+            std::fs::create_dir(&home).unwrap();
+            let key = uuid::Uuid::new_v4();
+            store
+                .update(|registry| {
+                    let provider = Provider::Antigravity;
+                    registry.link(provider, key, home.clone(), None, Some(&homes), now)
+                })
+                .unwrap()
+                .1
+                .unwrap();
+            let account = Account::linked(Provider::Antigravity, key, home);
+            let entry = Entry {
+                identity: Some(Identity {
+                    sign_in_address: Some("me@example.test".into()),
+                    ..Identity::default()
+                }),
+                snapshot: UsageSnapshot::state(UsageStatus::Ok, "", now),
+                inventory_observed_at: Some(now),
+            };
+            cache.store_account(&account, entry).unwrap();
+            account
+        });
+        let host = crate::host::AccountReservation::test_host();
+        let loaded = Accounts::load_from(&host, &store, Some(&homes), Some(&cache), now).unwrap();
+        for account in &accounts {
+            let query = Query {
+                provider: Some(Provider::Antigravity),
+                account: Some(account.id()),
+                refresh: false,
+            };
+            let report = read_from(
+                &host,
+                None,
+                query,
+                false,
+                &store,
+                Some(&homes),
+                Some(cache.clone()),
+                now,
+            )
+            .unwrap();
+            let [info] = &report.accounts[..] else {
+                panic!("expected the one account asked for");
+            };
+            // As the CLI receives it, over the wire.
+            let sent = postcard::to_allocvec(&info.observed_identity).unwrap();
+            let told = postcard::from_bytes::<Option<Identity>>(&sent).unwrap();
+            assert_eq!(told.unwrap().email.as_deref(), Some("me@example.test"));
+            assert!(!info.identity_conflict);
+            let session = loaded.session_account(account);
+            assert_eq!(session.label.as_deref(), Some("me@example.test"));
+        }
     }
 
     #[test]

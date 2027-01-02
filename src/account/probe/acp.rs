@@ -24,7 +24,12 @@ use super::{
     antigravity_usage::{Quota, ReadError},
 };
 use crate::{
-    account::{Account, cache::AntigravitySignIn, status_for},
+    account::{
+        Account,
+        cache::{AntigravitySignIn, Cache},
+        status_for,
+    },
+    agent::antigravity::{SignInAddress, sign_in_address},
     chat::{Model, acp_levels},
     fs_safety::{self, Root},
 };
@@ -98,21 +103,26 @@ pub(super) async fn list_antigravity(
     Ok(opened.value.catalog)
 }
 
-/// Probes the selected Antigravity sign-in.
+/// Probes the selected Antigravity sign-in. `cache` is the account's entry
+/// in the shared record, for the address an earlier probe found.
 pub(super) async fn probe_antigravity(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
+    cache: Option<(&Cache, &str)>,
     deadline: Instant,
 ) -> Result<Probed, String> {
     let (home, command) = antigravity_session(account, program, search_path).await?;
     let scoped = !account.is_system();
     let original_sign_in = {
         let home = home.clone();
-        tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
-            .await
-            .ok()
-            .flatten()
+        tokio::task::spawn_blocking(move || {
+            with_private_sign_in(&home, scoped, AntigravitySignIn::read)
+        })
+        .await
+        .ok()
+        .flatten()
+        .flatten()
     };
     let data = home.join(ANTIGRAVITY_PROBE_DATA);
     let usage = super::antigravity_command(account, program, search_path)?;
@@ -125,33 +135,75 @@ pub(super) async fn probe_antigravity(
     )
     .await;
     // A probe follows every sign-in, so the sign-in it made is private by
-    // the time anyone is told it worked.
-    let current_sign_in = tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
-        .await
-        .ok()
-        .flatten();
-    probed.map(|mut probed| {
+    // the time anyone is told it worked. Whose it is, its file says.
+    let cache = cache.map(|(cache, key)| (cache.clone(), key.to_owned()));
+    let named = tokio::task::spawn_blocking(move || {
+        let sign_in = with_private_sign_in(&home, scoped, |home| {
+            (AntigravitySignIn::read(home), sign_in_address(home))
+        });
+        let (mut probed, version) = probed?;
+        let (stamp, address) = sign_in.unwrap_or((None, SignInAddress::Unread));
         if let Some(antigravity) = &mut probed.antigravity {
-            antigravity.sign_in = current_sign_in.filter(|stamp| Some(*stamp) == original_sign_in);
+            antigravity.sign_in = stamp.filter(|stamp| Some(*stamp) == original_sign_in);
         }
-        probed
-    })
+        name_sign_in(&mut probed, version.as_deref(), address, || {
+            let (cache, key) = cache?;
+            let entry = cache.load(super::now_ms()).remove(&key)?;
+            entry.identity?.sign_in_address
+        });
+        Ok(probed)
+    });
+    named
+        .await
+        .map_err(|_| "The probe could not finish".to_owned())?
 }
 
-fn private_sign_in_stamp(home: &Path, scoped: bool) -> Option<AntigravitySignIn> {
+/// Reads something of the sign-in in `home`, an account's own home when
+/// `scoped`, once the file is private to its owner.
+fn with_private_sign_in<T>(home: &Path, scoped: bool, read: impl FnOnce(&Path) -> T) -> Option<T> {
     let _account = if scoped {
         super::super::registry::authorize_antigravity_probe(home).ok()?
     } else {
         None
     };
     keep_sign_in_private(home);
-    AntigravitySignIn::read(home)
+    Some(read(home))
+}
+
+/// Names whose sign-in an Antigravity of `version` answered for, by the
+/// address its sign-in file gives or else the `recorded` one, where that is
+/// still the account's.
+fn name_sign_in(
+    probed: &mut Probed,
+    version: Option<&str>,
+    address: SignInAddress,
+    recorded: impl FnOnce() -> Option<String>,
+) {
+    let signed_out = probed.snapshot.status == UsageStatus::NeedsLogin;
+    // An older Antigravity signs in from the desktop keyring, so a file it
+    // finds in its home can be another login's.
+    let in_keyring = crate::agent::antigravity::keyring_version(version).is_some();
+    let address = match address {
+        SignInAddress::Given(address) if !in_keyring => Some(address),
+        // Someone is signed in, and who can't be told. It may be somebody
+        // other than last time.
+        SignInAddress::Given(_) | SignInAddress::NotGiven if !signed_out => None,
+        // Nobody signed in since the address was recorded, or `agy` is
+        // saving the sign-in just now.
+        _ => recorded(),
+    };
+    if address.is_some() || probed.identity.is_some() {
+        probed
+            .identity
+            .get_or_insert_with(Identity::default)
+            .sign_in_address = address;
+    }
 }
 
 /// Keeps the sign-in Antigravity holds in `home`, its `~/.gemini`, for the
 /// agents cagents starts readable by its owner alone, as Claude Code's and
-/// Codex's are, whatever mode `agy` gave it. Only the file's mode changes:
-/// it is never read, and a link or a file someone else owns is left alone.
+/// Codex's are, whatever mode `agy` gave it. Only the file's mode changes,
+/// and a link or a file someone else owns is left alone.
 fn keep_sign_in_private(home: &Path) {
     use std::os::unix::fs::MetadataExt;
     let path = crate::agent::antigravity::oauth_token(home);
@@ -168,10 +220,10 @@ fn keep_sign_in_private(home: &Path) {
 /// cagents starts read. Antigravity looks for its file sign-in only in the
 /// data directory it runs with, so without this a probe reports signed out
 /// while every conversation is signed in. The sign-in is a link to theirs,
-/// `../antigravity-oauth-token`, never a copy: cagents doesn't read or move
-/// credentials. Anything else in its place, such as a file `agy` saved over
-/// the link when it renewed the sign-in, is replaced by the link again; a
-/// directory there is left alone.
+/// `../antigravity-oauth-token`, never a copy: cagents doesn't move
+/// credentials, and reads no more of them than whose they are. Anything else
+/// in its place, such as a file `agy` saved over the link when it renewed the
+/// sign-in, is replaced by the link again; a directory there is left alone.
 fn share_sign_in(data: &Root) -> io::Result<()> {
     let link = OsStr::new(super::inputs::ANTIGRAVITY_SIGN_IN);
     let target = Path::new("..").join(super::inputs::ANTIGRAVITY_SIGN_IN);
@@ -205,14 +257,14 @@ fn share_sign_in(data: &Root) -> io::Result<()> {
 /// removed afterwards, whether the probe finished, failed or was abandoned by
 /// its timeout, and again before the next probe, for anything a probe cut
 /// short at a moment no cleanup could follow: nothing in `data` is anyone's
-/// conversation.
+/// conversation. The answer comes with the version the agent names itself by.
 async fn probe_antigravity_in(
     data: PathBuf,
     command: Command,
     mut usage: Command,
     deadline: Instant,
     scoped_home: Option<&Path>,
-) -> Result<Probed, String> {
+) -> Result<(Probed, Option<String>), String> {
     let workspace = data.join("workspace");
     let result = open_antigravity_in(data, command, scoped_home, || Ok(())).await;
     let Observed {
@@ -220,7 +272,8 @@ async fn probe_antigravity_in(
         observed_at,
     } = result?;
     if !opened.signed_in {
-        return Ok(signed_out(opened.version.as_deref(), observed_at));
+        let probed = signed_out(opened.version.as_deref(), observed_at);
+        return Ok((probed, opened.version));
     }
     usage.current_dir(&workspace);
     // Keep time to return the sign-in and catalog if quota stalls, including
@@ -230,7 +283,8 @@ async fn probe_antigravity_in(
         .unwrap_or_else(Instant::now);
     let quota =
         super::antigravity_usage::read(usage, opened.version.as_deref(), quota_deadline).await;
-    Ok(probed(opened, observed_at, quota))
+    let version = opened.version.clone();
+    Ok((probed(opened, observed_at, quota), version))
 }
 
 /// Shared scratch-session exchange. No prompt or quota request goes here.
@@ -629,6 +683,7 @@ fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadE
             organization: None,
             plan: opened.tier,
             disputed_by: None,
+            sign_in_address: None,
         }),
         snapshot,
         plan_metadata: Default::default(),
@@ -1177,6 +1232,51 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_is_named_by_its_file_or_else_by_who_it_last_was() {
+        let recorded = || Some("before@example.test".to_owned());
+        let given = || SignInAddress::Given("me@example.test".into());
+        let named = |mut probed: Probed, version, address| {
+            name_sign_in(&mut probed, version, address, recorded);
+            let identity = probed.identity?;
+            // An address names the login, and never stands for one.
+            assert_eq!(identity.email, None);
+            identity.sign_in_address
+        };
+        let signed_in = || {
+            let opened = Opened {
+                signed_in: true,
+                ..Opened::default()
+            };
+            probed(opened, 7, Err(ReadError::Unreadable))
+        };
+        let current = Some("1.6.7");
+        let (me, before) = (Some("me@example.test".to_owned()), recorded());
+
+        assert_eq!(named(signed_in(), current, given()), me);
+        // Mid-write, the last one stands. A whole file that names nobody, as
+        // an older `agy` writes, can be someone else's.
+        assert_eq!(named(signed_in(), current, SignInAddress::Unread), before);
+        assert_eq!(named(signed_in(), current, SignInAddress::NotGiven), None);
+        // Signed out, the file says who it was, or else the record does.
+        assert_eq!(named(signed_out(current, 7), current, given()), me);
+        for address in [SignInAddress::Unread, SignInAddress::NotGiven] {
+            assert_eq!(named(signed_out(current, 7), current, address), before);
+        }
+        // One that signs in from the keyring has no say in the file.
+        let keyring = Some("1.5.15");
+        assert_eq!(named(signed_in(), keyring, given()), None);
+        assert_eq!(named(signed_out(keyring, 7), keyring, given()), before);
+
+        // With no address known, the answer is what it always was.
+        let mut unknown = signed_out(current, 7);
+        name_sign_in(&mut unknown, current, SignInAddress::Unread, || None);
+        assert_eq!(unknown.identity, None);
+        let mut unknown = signed_in();
+        name_sign_in(&mut unknown, current, SignInAddress::Unread, || None);
+        assert_eq!(unknown.identity, Some(Identity::default()));
+    }
+
+    #[test]
     fn a_signed_out_agent_asks_for_sign_in() {
         let current = signed_out(None, 7);
         assert_eq!(current.snapshot.status, UsageStatus::NeedsLogin);
@@ -1307,7 +1407,10 @@ mod tests {
             command
                 .args(["acp", "--disable-telemetry", "--app-data-dir"])
                 .arg(ANTIGRAVITY_PROBE_DATA);
-            probe_antigravity_in(self.data(), command, self.command(), deadline, None).await
+            let (probed, version) =
+                probe_antigravity_in(self.data(), command, self.command(), deadline, None).await?;
+            assert_eq!(version.as_deref(), Some("1.5.18"));
+            Ok(probed)
         }
 
         /// The session files left in the probe's data directory.
@@ -1319,6 +1422,84 @@ mod tests {
                 .map(|entry| entry.unwrap().path())
                 .collect()
         }
+    }
+
+    #[tokio::test]
+    async fn a_probe_names_the_sign_in_it_found_and_keeps_its_name_signed_out() {
+        use crate::account::{AccountHome, cache::Entry};
+        use std::os::unix::fs::PermissionsExt;
+        let agent = Agent::new();
+        let root = agent.directory.path();
+        // `agy` as an account's launch finds it, which passes no fixture
+        // settings of its own.
+        let program = root.join("launcher");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nexport HOME='{root}' XDG_CONFIG_HOME='{root}/config' FAKE_ACP_SHAPE=agy FAKE_ACP_STATE='{root}/state'\nexec '{program}' \"$@\"\n",
+                root = root.display(),
+                program = agent.program.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let account = Account {
+            provider: crate::agent::Provider::Antigravity,
+            home: AccountHome::SystemAt {
+                path: root.join(".gemini"),
+            },
+        };
+        let cache = Cache::at(root.join("cache"));
+        let key = account.cache_key().unwrap();
+        let probe = async || {
+            let deadline = Instant::now() + super::super::TIMEOUT;
+            let probed = probe_antigravity(
+                &account,
+                &program,
+                None,
+                Some((&cache, key.as_str())),
+                deadline,
+            )
+            .await
+            .unwrap();
+            cache
+                .store_account(
+                    &account,
+                    Entry {
+                        identity: probed.identity.clone(),
+                        snapshot: probed.snapshot.clone(),
+                        inventory_observed_at: None,
+                    },
+                )
+                .unwrap();
+            let address = probed
+                .identity
+                .and_then(|identity| identity.address().map(str::to_owned));
+            (probed.snapshot.status, address)
+        };
+        let sign_in = crate::agent::antigravity::oauth_token(&root.join(".gemini"));
+        std::fs::create_dir_all(sign_in.parent().unwrap()).unwrap();
+        let signed_in_as = |address: &str| {
+            let contents = format!(r#"{{"id_token_email":"{address}","token":{{}}}}"#);
+            std::fs::write(&sign_in, contents).unwrap();
+        };
+        signed_in_as("me@example.test");
+        let (status, address) = probe().await;
+        assert_ne!(status, UsageStatus::NeedsLogin);
+        assert_eq!(address.as_deref(), Some("me@example.test"));
+
+        agent.mark("signed-out");
+        std::fs::remove_file(&sign_in).unwrap();
+        let (status, address) = probe().await;
+        assert_eq!(status, UsageStatus::NeedsLogin);
+        assert_eq!(address.as_deref(), Some("me@example.test"));
+
+        // Somebody else signs in to the same home.
+        std::fs::remove_file(root.join("state/signed-out")).unwrap();
+        signed_in_as("you@example.test");
+        let (status, address) = probe().await;
+        assert_ne!(status, UsageStatus::NeedsLogin);
+        assert_eq!(address.as_deref(), Some("you@example.test"));
     }
 
     #[tokio::test]

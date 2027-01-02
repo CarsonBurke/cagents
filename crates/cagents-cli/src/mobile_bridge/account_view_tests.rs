@@ -108,6 +108,77 @@ fn accounts_are_called_what_the_desktop_calls_them() {
     );
 }
 
+/// Antigravity's sign-in file gives the address its CLI doesn't report.
+#[test]
+fn antigravity_accounts_are_called_by_their_sign_ins_address() {
+    let mut registry = Registry::default();
+    let accounts: Vec<_> = std::iter::once(Account::system(Provider::Antigravity))
+        .chain((1..=2).map(|key| {
+            let key = uuid::Uuid::from_u128(key);
+            let account = cagents::account::registry::Registered {
+                key,
+                provider: Provider::Antigravity,
+                linked_home: None,
+                label: None,
+                email: None,
+                organization: None,
+                added_at: 1,
+            };
+            registry.register(account, &[]).unwrap();
+            let home = PathBuf::from(format!("/homes/{key}"));
+            Account::managed(Provider::Antigravity, key, home)
+        }))
+        .collect();
+    let named = |address: &str, status| {
+        let mut entry = signed_in(address, None);
+        let identity = entry.identity.as_mut().unwrap();
+        identity.sign_in_address = identity.email.take();
+        entry.snapshot.status = status;
+        entry
+    };
+    let entries = BTreeMap::from([
+        (accounts[0].id(), named("own@example.test", UsageStatus::Ok)),
+        // Signed out, it is still the account it was.
+        (
+            accounts[1].id(),
+            named("work@example.test", UsageStatus::NeedsLogin),
+        ),
+    ]);
+    let names = |registry: &Registry, entries: &BTreeMap<AccountId, Entry>| {
+        AccountView {
+            registry,
+            entries,
+            now: NOW,
+        }
+        .names(&accounts)
+    };
+    assert_eq!(
+        names(&registry, &entries),
+        [
+            "own@example.test",
+            "work@example.test",
+            "Antigravity account"
+        ]
+    );
+    let shared = accounts
+        .iter()
+        .map(|account| (account.id(), named("me@example.test", UsageStatus::Ok)))
+        .collect();
+    assert_eq!(
+        names(&registry, &shared),
+        [
+            "Own login · me@example.test",
+            "Account 1 · me@example.test",
+            "Account 2 · me@example.test"
+        ]
+    );
+    registry.set_label(&accounts[2], Some("Work".into()));
+    assert_eq!(
+        names(&registry, &shared),
+        ["Own login · me@example.test", "me@example.test", "Work"]
+    );
+}
+
 #[test]
 fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
     let registry = Registry::default();

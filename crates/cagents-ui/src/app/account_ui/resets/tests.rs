@@ -238,6 +238,7 @@ fn a_normal_probe_plan_change_preserves_original_key_reset_recovery() {
             organization: Some("fixture-organization".into()),
             plan: plan.map(str::to_owned),
             disputed_by: None,
+            sign_in_address: None,
         };
         let mut grant = reset(ResetScope::Account);
         grant.id = "codex/next".into();
@@ -541,6 +542,7 @@ fn recovery_rejects_changed_or_unverifiable_logins() {
         organization: Some("fixture-organization".into()),
         plan: Some("plus".into()),
         disputed_by: None,
+        sign_in_address: None,
     };
     let grant = reset(ResetScope::Account);
     let mut state = State::default();
@@ -708,6 +710,7 @@ fn cleared_limits_follow_the_login_across_plan_changes() {
         organization: Some("fixture-organization".into()),
         plan: Some("plus".into()),
         disputed_by: None,
+        sign_in_address: None,
     };
     let grant = reset(ResetScope::Account);
     let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
@@ -761,12 +764,14 @@ fn recovery_matches_the_backend_login_without_rebinding_the_request() {
             organization: organization.map(str::to_owned),
             plan: None,
             disputed_by: None,
+            sign_in_address: None,
         };
         let current = Identity {
             email: Some("reset@example.com".into()),
             organization: Some("FIXTURE-ORGANIZATION".into()),
             plan: Some("pro".into()),
             disputed_by: None,
+            sign_in_address: None,
         };
         let grant = reset(ResetScope::Account);
         let mut state = State::default();

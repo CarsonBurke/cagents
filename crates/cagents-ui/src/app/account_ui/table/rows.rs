@@ -1275,7 +1275,8 @@ pub(super) fn account_cell<'a>(
             .as_ref()
             .and_then(|identity| identity.disputed_by.as_deref())
             .map(|other| state.display_address(other));
-        match (email == row_name, disputed) {
+        // A name that tells two logins of one address apart ends with it.
+        match (row_name.ends_with(&*email), disputed) {
             (true, None) => {}
             (true, Some(other)) => subtitle.push(format!("Also recorded as {other}")),
             (false, None) => subtitle.push(email.into_owned()),
@@ -1473,7 +1474,7 @@ pub(super) fn archived_row<'a>(
     }
     if let Some(email) = account.email(&state.registry) {
         let email = state.display_address(email);
-        if email != name {
+        if !name.ends_with(&*email) {
             details.push(email.into_owned());
         }
     }

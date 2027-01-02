@@ -1164,12 +1164,14 @@ mod tests {
                 organization: actual_org.map(str::to_owned),
                 plan: Some("Max".into()),
                 disputed_by: None,
+                sign_in_address: None,
             };
             let expected = Identity {
                 email: expected_email.map(str::to_owned),
                 organization: expected_org.map(str::to_owned),
                 plan: Some("Pro".into()),
                 disputed_by: None,
+                sign_in_address: None,
             };
             assert_eq!(
                 may_act_for(Some(&actual), Some(&expected)),

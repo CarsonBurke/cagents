@@ -70,8 +70,17 @@ impl AccountView<'_> {
             let shared = accounts
                 .iter()
                 .any(|other| other.id() != account.id() && self.address(other) == Some(address));
-            return match folder.filter(|_| shared) {
-                Some(folder) => format!("{folder} · {login}"),
+            let sharing = accounts.iter().filter(|other| {
+                self.registry.label(other).is_none()
+                    && self
+                        .address(other)
+                        .is_some_and(|other| other.trim().eq_ignore_ascii_case(address.trim()))
+            });
+            return match folder
+                .filter(|_| shared)
+                .or_else(|| account::shared_address_hint(account, sharing))
+            {
+                Some(hint) => format!("{hint} · {login}"),
                 None => login,
             };
         }
@@ -86,14 +95,14 @@ impl AccountView<'_> {
     }
 
     /// The address `account` was added with, and otherwise the one its CLI
-    /// last reported.
+    /// last reported or its sign-in file gave.
     fn address(&self, account: &Account) -> Option<&str> {
         account
             .registry_key()
             .and_then(|key| self.registry.find(key)?.email.as_deref())
             .or_else(|| {
                 let entry = self.entries.get(&account.id())?;
-                entry.identity.as_ref()?.email.as_deref()
+                entry.identity.as_ref()?.address()
             })
     }
 

@@ -118,6 +118,7 @@ fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
                     organization: None,
                     plan: None,
                     disputed_by: None,
+                    sign_in_address: None,
                 }),
             })
             .is_err()

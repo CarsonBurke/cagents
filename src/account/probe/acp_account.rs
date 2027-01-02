@@ -111,6 +111,7 @@ fn probed(provider: Provider, opened: Opened, observed_at: u64) -> Probed {
             organization: None,
             plan: None,
             disputed_by: None,
+            sign_in_address: None,
         }),
         snapshot: UsageSnapshot::state(
             UsageStatus::Ok,

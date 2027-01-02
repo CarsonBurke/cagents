@@ -512,6 +512,10 @@ async fn run_reading(
                     &key,
                     entry.snapshot.observed_at,
                     entry.snapshot.plan_display_name.clone(),
+                    entry
+                        .identity
+                        .as_ref()
+                        .and_then(|identity| identity.sign_in_address.clone()),
                     ran.as_deref(),
                     catalog.clone(),
                 )
@@ -551,7 +555,13 @@ async fn run_reading(
         })
         .await;
         if let Ok(Some(error)) = published {
-            return Outcome::Failed(error.detail().into());
+            // The figures keep the login they were read for. Its address is
+            // read anew, and only names the account.
+            let identity = outcome.identity_mut().map(|identity| Identity {
+                sign_in_address: identity.sign_in_address.take(),
+                ..Identity::default()
+            });
+            return Outcome::Failed(Failure::after(error.detail(), identity, None));
         }
     }
     outcome
@@ -892,7 +902,7 @@ async fn probe_cli(
         }
         Provider::Omp => Err("Omp does not report account usage".into()),
         Provider::Antigravity => {
-            Ok(acp::probe_antigravity(account, program, search_path, deadline).await?)
+            Ok(acp::probe_antigravity(account, program, search_path, cache, deadline).await?)
         }
         Provider::Muse => Ok(muse::probe_muse(account, program, search_path).await?),
         Provider::OpenCode | Provider::Vibe => {
