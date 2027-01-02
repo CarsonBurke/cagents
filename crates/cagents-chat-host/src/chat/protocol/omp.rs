@@ -21,6 +21,7 @@ mod deliveries;
 mod earlier;
 mod parse;
 use parse::*;
+pub(super) mod saved_history;
 pub(super) mod saved_outcome;
 
 /// The largest image OMP is sent inline; a larger one goes by its path.
@@ -3053,6 +3054,33 @@ impl Omp {
         }
     }
 
+    /// The items of a page of the session file. A call it has no result for
+    /// is `unanswered`.
+    fn page_items(&mut self, messages: &[(Value, String)], unanswered: ToolStatus) -> Vec<Item> {
+        // An old page's calls must not push out those still running.
+        let calls = std::mem::take(&mut self.calls);
+        let call_order = std::mem::take(&mut self.call_order);
+        let mut items: Vec<Item> = Vec::new();
+        let mut rows = HashMap::new();
+        for (message, key) in messages {
+            for item in self.saved_items(message, key) {
+                // A call's result takes the place of the call.
+                let row = *rows.entry(item.id.clone()).or_insert(items.len());
+                if row == items.len() {
+                    items.push(item);
+                } else {
+                    items[row] = item;
+                }
+            }
+        }
+        self.calls = calls;
+        self.call_order = call_order;
+        items
+            .iter_mut()
+            .for_each(|item| earlier::settle(item, unanswered));
+        items
+    }
+
     /// Reads on toward the page someone waits for.
     fn earlier_page(&mut self, now: Instant) -> Option<Step> {
         let earlier = self.earlier.as_mut()?;
@@ -3071,25 +3099,7 @@ impl Omp {
             }
         };
         let messages = earlier.take_page();
-        // An old page's calls must not push out those still running.
-        let calls = std::mem::take(&mut self.calls);
-        let call_order = std::mem::take(&mut self.call_order);
-        let mut items: Vec<Item> = Vec::new();
-        let mut rows = HashMap::new();
-        for (message, key) in &messages {
-            for item in self.saved_items(message, key) {
-                // A call's result takes the place of the call.
-                let row = *rows.entry(item.id.clone()).or_insert(items.len());
-                if row == items.len() {
-                    items.push(item);
-                } else {
-                    items[row] = item;
-                }
-            }
-        }
-        self.calls = calls;
-        self.call_order = call_order;
-        items.iter_mut().for_each(earlier::settle);
+        let items = self.page_items(&messages, ToolStatus::Stopped);
         if !has_earlier {
             self.earlier = None;
         } else if items.is_empty() {

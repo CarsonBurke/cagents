@@ -49,6 +49,8 @@ pub(crate) use omp::explicit_session_directory as omp_explicit_session_directory
 pub use omp::prompt_namespace as omp_prompt_namespace;
 #[cfg(not(feature = "host"))]
 pub(crate) use omp::prompt_namespace as omp_prompt_namespace;
+#[cfg(feature = "host")]
+pub use omp::session_file as omp_session_file;
 #[doc(hidden)]
 #[cfg(feature = "host")]
 pub use omp::{
@@ -1145,6 +1147,12 @@ impl Provider {
             )),
             _ => self.session_root(launch),
         }
+    }
+
+    /// Whether cagents can read a conversation back from where the provider
+    /// saves it, without running its agent.
+    pub fn conversation_can_be_read(self) -> bool {
+        !matches!(self, Self::OpenCode | Self::Vibe)
     }
 
     /// Resolve account/profile roots exclusively from the preserved launch.
