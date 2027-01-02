@@ -51,7 +51,7 @@ pub(super) struct Face {
 
 impl Face {
     /// What to press, or what that led to.
-    fn button(&self) -> Option<Button> {
+    pub(super) fn button(&self) -> Option<Button> {
         self.pressed
             .clone()
             .or_else(|| self.status.as_ref()?.button())
