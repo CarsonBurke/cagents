@@ -232,7 +232,7 @@ private fun bracketed(text: String, at: Int, lines: Boolean, words: Words): Int?
     val math = when (end) {
         MathEnd.Parenthesis -> !isWords(tex) && patterns.none { it in tex }
         // Over several lines, or alone on its own, it is math whatever it holds.
-        else -> tex.any { it in "\\^_=+<>\n" } ||
+        else -> '\n' in tex || (tex.any { it in "\\^_=+<>" } && !isOption(tex)) ||
             (lines && (at == 0 || text[at - 1] == '\n') && (after == null || after == '\n'))
     }
     return if (math) close + 2 else null
@@ -266,6 +266,27 @@ private val addressMarks = listOf("](", "]:", "://")
 /** Whether [tex] is nothing but words, at least one of them longer than TeX's usual names. */
 private fun isWords(tex: String): Boolean =
     tex.all { it in 'a'..'z' || it in 'A'..'Z' || it == ' ' } && tex.split(' ').any { it.length > 2 }
+
+/**
+ * Whether [tex] reads as what a command's usage puts in brackets, such as
+ * `--output=FILE` or `<path>`: it has two dashes together, or a word longer than
+ * TeX's usual names outside braces, and neither a superscript nor a command.
+ * An equation in words, as `Profit = Revenue - Cost`, has space around its signs,
+ * which an option's value is joined by.
+ */
+private fun isOption(tex: String): Boolean {
+    if ('^' in tex || tex.zipWithNext().any { (c, next) -> c == '\\' && (next in 'a'..'z' || next in 'A'..'Z') }) return false
+    if ("--" in tex) return true
+    if (" = " in tex || " + " in tex) return false
+    var depth = 0
+    var letters = 0
+    for (c in tex) {
+        if (c == '{') depth++ else if (c == '}') depth--
+        letters = if (depth <= 0 && c.isLetter()) letters + 1 else 0
+        if (letters > 2) return true
+    }
+    return false
+}
 
 /** What a regular expression has and TeX doesn't. */
 private val patterns = listOf("[^", ".*", ".+", "]+", "]*", "]?", ")+", ")*")

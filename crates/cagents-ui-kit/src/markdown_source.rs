@@ -1207,7 +1207,8 @@ enum Math {
 /// task box. So TeX's delimiters are math only where they are not joined to
 /// a word on the outside, hold balanced TeX that typesets, and, for `\[`
 /// in one line, have what makes it math rather than a word in brackets. `\(`
-/// holding nothing but words, as in "\( and \)", is not math either.
+/// holding nothing but words, as in "\( and \)", is not math either, nor is
+/// an [`option`] in brackets, as in "tool \[--output=FILE\]".
 fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>, dollars: bool) -> Math {
     if closer != Closer::Dollars && dollars {
         return Math::Not;
@@ -1258,7 +1259,7 @@ fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>, dollars: bool) 
             Closer::Parenthesis => !words(source) && !pattern(source),
             // Alone on its line, it is display math whatever it holds.
             _ => {
-                source.contains(['\\', '^', '_', '=', '+', '<', '>'])
+                (source.contains(['\\', '^', '_', '=', '+', '<', '>']) && !option(source))
                     || (prose.content_start == Some(at) && text[end..].trim().is_empty())
             }
         }
@@ -1294,6 +1295,38 @@ fn pattern(source: &str) -> bool {
     ["[^", ".*", ".+", "]+", "]*", "]?", ")+", ")*"]
         .iter()
         .any(|pattern| source.contains(pattern))
+}
+
+/// Whether `source` reads as what a command's usage puts in brackets, an
+/// option or a placeholder such as `--output=FILE`, `<path>` or `MAX_SIZE`,
+/// rather than TeX: it has two dashes together, or a word longer than TeX's
+/// usual one or two letter names outside braces, and neither a superscript
+/// nor a command. An equation in words, as `Profit = Revenue - Cost`, is TeX:
+/// it has space around its signs, which an option's value is joined by.
+fn option(source: &str) -> bool {
+    let command = |(at, _): (usize, &str)| {
+        let after = source.as_bytes().get(at + 1);
+        after.is_some_and(u8::is_ascii_alphabetic)
+    };
+    if source.contains('^') || source.match_indices('\\').any(command) {
+        return false;
+    }
+    if source.contains("--") {
+        return true;
+    }
+    if [" = ", " + "].iter().any(|sign| source.contains(sign)) {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut words = source.split(|character: char| {
+        match character {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        depth > 0 || !character.is_alphabetic()
+    });
+    words.any(|word| word.chars().nth(2).is_some())
 }
 
 /// Whether `source` is nothing but words, at least one of them longer than

@@ -11,7 +11,7 @@ use cosmic::widget::markdown::{self, Bullet, Item, Run, Text};
 use pulldown_cmark::{Event, Options, Parser};
 
 use crate::{
-    markdown_source,
+    markdown_source::{self, CRLF, LINE},
     math::{self, Delimiters, Formula},
 };
 
@@ -298,10 +298,15 @@ fn trim(runs: &mut Vec<Run>) {
     }
 }
 
-/// The lines of `parts`, the paragraphs that `source`, a paragraph starting
-/// on line `start`, was split into at its display math.
-pub(super) fn lines_of(parts: &[Item], source: &str, start: u32) -> Vec<RangeInclusive<u32>> {
-    let source = math::lines(Cow::Borrowed(source));
+/// The lines of `parts`, the paragraphs that `written`, a paragraph as the
+/// parser was given it, was split into at its display math. `line_of` is the
+/// line a byte of `written` is on.
+pub(super) fn lines_of(
+    parts: &[Item],
+    written: &str,
+    line_of: impl Fn(usize) -> u32,
+) -> Vec<RangeInclusive<u32>> {
+    let source = math::lines(Cow::Borrowed(written));
     // Where each part of the text ends and the next begins.
     let mut formulas = Vec::new();
     let mut end = 0;
@@ -326,7 +331,15 @@ pub(super) fn lines_of(parts: &[Item], source: &str, start: u32) -> Vec<RangeInc
             Some(from..to)
         }));
     }
-    let line = |byte: usize| start + source[..byte].matches('\n').count() as u32;
+    // Where the lines of `source` start in `written`.
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(
+            written
+                .match_indices(['\n', LINE, CRLF])
+                .map(|(index, end)| index + end.len()),
+        )
+        .collect();
+    let line = |byte: usize| line_of(starts[source[..byte].matches('\n').count()]);
     let mut at = 0;
     formulas
         .iter()

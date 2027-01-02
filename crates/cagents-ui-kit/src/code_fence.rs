@@ -557,10 +557,16 @@ pub fn parse_with_lines(
 
     let options = markdown::OPTIONS | markdown::FRONT_MATTER;
     let read = math::readable(source, options);
+    // The line ends of display math were put on one line as `LINE` and `CRLF`.
+    // One the file has itself ends no line, and the two hold the same ends in
+    // the same order.
+    let ends = ['\n', LINE, CRLF];
     let mut line_starts = vec![0usize];
     line_starts.extend(
-        read.match_indices(['\n', LINE, CRLF])
-            .map(|(index, end)| index + end.len()),
+        read.match_indices(ends)
+            .zip(source.matches(ends))
+            .filter(|(_, written)| *written == "\n")
+            .map(|((index, end), _)| index + end.len()),
     );
     let line_of = |offset: usize| -> u32 {
         let one_based = line_starts.partition_point(|&start| start <= offset);
@@ -594,7 +600,9 @@ pub fn parse_with_lines(
         }
         match &items[first..] {
             [_] => lines.push(start..=end),
-            parts => lines.extend(math::lines_of(parts, &read[range], start)),
+            parts => lines.extend(math::lines_of(parts, &read[range.clone()], |byte| {
+                line_of(range.start + byte)
+            })),
         }
     }
     (Arc::from(items), Arc::from(lines))
@@ -1229,6 +1237,17 @@ mod tests {
         let source = "---\n```\n---\n".to_owned() + &"> ".repeat(20_000) + "deep\n";
         let (items, _) = parse_with_lines(&source);
         assert!(matches!(&items[..], [markdown::Item::Paragraph(_)]));
+    }
+
+    /// Display math's line ends are handed to the parser as U+2028 and U+2029,
+    /// and one the file holds itself was counted as a line as well.
+    #[test]
+    fn a_line_separator_in_the_file_ends_no_line() {
+        let source = "One\u{2028}two.\n\nA\u{2029}b\n$$\na\n$$\nafter\u{2028}it.\n\nEnd\n";
+        let expected = [1..=1, 3..=3, 4..=6, 7..=7, 9..=9];
+        assert_eq!(parse_with_lines(source).1.as_ref(), expected);
+        let crlf = source.replace('\n', "\r\n");
+        assert_eq!(parse_with_lines(&crlf).1.as_ref(), expected);
     }
 
     #[test]
