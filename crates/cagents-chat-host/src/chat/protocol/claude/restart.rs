@@ -129,13 +129,49 @@ impl Claude {
         if mode != BYPASS {
             self.stay_in_mode(step);
         }
+        self.publish_next_mode(step);
     }
 
     /// The person answered for [`BYPASS`], chosen before, by staying in the
-    /// mode shown or naming one this process takes.
+    /// mode in force or naming one this process takes.
     pub(super) fn stay_in_mode(&mut self, step: &mut Step) {
         self.withdraw_restart(step);
         self.settle_restart_wait(step);
+        self.publish_next_mode(step);
+    }
+
+    /// Whether the conversation is to go on in [`BYPASS`]: it waits for a new
+    /// process, or the one started for it has yet to confirm the mode.
+    fn bypass_ahead(&self) -> bool {
+        if self.bypass_awaited {
+            // Whatever takes the conversation on meanwhile gives it this mode,
+            // which it mustn't have without a rule Claude may have taken or is
+            // still to answer for; see [`Self::withdraw_unconfirmed`].
+            return self.unconfirmed_permissions.is_empty()
+                && !self.controls.values().any(changes_permissions);
+        }
+        let mut asked = self
+            .restore_settings
+            .iter()
+            .chain(self.controls.values())
+            .filter(|request| request["subtype"] == "set_permission_mode")
+            .peekable();
+        self.next_mode_told
+            && !self.ready
+            && self.reported_permission_mode.as_deref() != Some(BYPASS)
+            && asked.peek().is_some()
+            && asked.all(|request| request["mode"] == BYPASS)
+    }
+
+    /// Shows [`BYPASS`] as the next mode from when it waits until it is in
+    /// force or given up.
+    pub(super) fn publish_next_mode(&mut self, step: &mut Step) {
+        let ahead = self.bypass_ahead();
+        if ahead != self.next_mode_told {
+            self.next_mode_told = ahead;
+            step.events
+                .push(Event::NextPermissionMode(ahead.then(|| BYPASS.to_owned())));
+        }
     }
 
     /// Whether Claude has yet to answer for a mode the person chose, rather
@@ -330,7 +366,7 @@ impl Claude {
                 id,
                 &wait,
                 format!(
-                    "Claude Code takes this mode only in a new process, and what runs in the background would end with this one.\n\n{running}To switch sooner, ask Claude to stop it. To stay in the mode shown, choose any mode other than {}.",
+                    "Claude Code takes this mode only in a new process, and what runs in the background would end with this one.\n\n{running}To switch sooner, ask Claude to stop it. To keep the mode Claude is in, choose any mode other than {}.",
                     mode_label()
                 ),
             )));
@@ -487,7 +523,7 @@ impl Claude {
     }
 
     /// The same conversation in a new process launched in [`BYPASS`]. The
-    /// mode shown, and the one it would reopen in, stay as they were until
+    /// mode in force, and the one it would reopen in, stay as they were until
     /// that process confirms the new one.
     pub(super) fn restarted(&mut self) -> Result<super::super::ProviderRestart, String> {
         let mut left = Step::default();
@@ -649,6 +685,8 @@ impl Claude {
                 held_state,
                 next_held_turn,
                 bypass_refused_as_root,
+                // Still told, until the new process confirms the mode.
+                next_mode_told,
                 launch_mode,
                 courier,
                 held_stop_notice,

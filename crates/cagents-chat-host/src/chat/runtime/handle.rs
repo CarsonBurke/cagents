@@ -1843,6 +1843,13 @@ impl Handle {
         next.or(now)
     }
 
+    /// The permission mode a conversation of `provider` may hand on to what it
+    /// starts; see [`handed_on`](crate::chat::permission_mode::handed_on).
+    pub fn permission_mode_to_hand_on(&self, provider: crate::agent::Provider) -> Option<String> {
+        let (now, next) = self.permission_modes();
+        crate::chat::permission_mode::handed_on(provider, now, next)
+    }
+
     /// As [`Self::permission_mode_ahead`], for one looked at again and again: a
     /// helper is asked for its snapshot only where that changed since `seen`,
     /// the generation the mode was read at last. Where it doesn't answer, the

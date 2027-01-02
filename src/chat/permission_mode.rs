@@ -158,6 +158,20 @@ pub fn changes_between_turns(provider: Provider) -> bool {
     provider == Provider::Codex
 }
 
+/// The permission mode a conversation of `provider` may hand on to what it
+/// starts, in `now` with `next` to follow. A `next` that allows more counts
+/// only for Codex, whose turn is answered by it from the moment it is chosen.
+/// Any other agent is started again for it, and has `now` until then.
+pub fn handed_on(provider: Provider, now: Option<String>, next: Option<String>) -> Option<String> {
+    next.filter(|next| {
+        changes_between_turns(provider)
+            || now.as_deref().is_some_and(|now| {
+                crate::agent_execution::permission::allows_no_more(provider, now, next)
+            })
+    })
+    .or(now)
+}
+
 /// Puts Codex's `modes` in the order of what they allow, the least first: by
 /// the sandbox, then by how rarely Codex asks. Other providers list their own
 /// in the order they mean them to have.
@@ -203,6 +217,16 @@ pub fn turn_keeps(
     access: Option<&GrantedAccess>,
 ) -> Option<String> {
     let turn_mode = now.or_else(|| access.and_then(|grant| grant.turn_mode.as_deref()));
+    if !changes_between_turns(provider) {
+        // The agent is started again for it, once nothing runs, and goes on
+        // asking or not as before until then.
+        return turn_mode.map(|mode| {
+            format!(
+                "{} stays until the work under way ends.",
+                label(provider, mode)
+            )
+        });
+    }
     let asks = !turn_mode.is_some_and(|mode| never_asks(provider, mode));
     if asks && skips_approvals(next) {
         return None;
@@ -664,6 +688,45 @@ mod tests {
         assert_eq!(
             keeps(Some("yolo"), "readOnly").as_deref(),
             Some("This turn keeps YOLO.")
+        );
+    }
+
+    /// Only Codex answers a turn by a wider mode from the moment it is chosen.
+    #[test]
+    fn an_agent_started_again_for_a_mode_keeps_the_one_it_has_until_then() {
+        let keeps = |now, next| turn_keeps(Provider::Antigravity, now, next, None);
+        assert_eq!(
+            keeps(Some("default"), "bypassPermissions").as_deref(),
+            Some("Ask before edits stays until the work under way ends.")
+        );
+        assert_eq!(
+            keeps(Some("bypassPermissions"), "default").as_deref(),
+            Some("Always proceed stays until the work under way ends.")
+        );
+        assert_eq!(keeps(None, "default"), None);
+
+        // So what it starts meanwhile gets no more than that either.
+        let hands_on = |provider, now: Option<&str>, next: &str| {
+            handed_on(provider, now.map(str::to_owned), Some(next.to_owned()))
+        };
+        for (now, next, mode) in [
+            ("default", "bypassPermissions", "default"),
+            ("bypassPermissions", "default", "default"),
+            ("acceptEdits", "plan", "plan"),
+        ] {
+            assert_eq!(
+                hands_on(Provider::Antigravity, Some(now), next).as_deref(),
+                Some(mode)
+            );
+        }
+        assert_eq!(hands_on(Provider::Antigravity, None, "default"), None);
+        assert_eq!(
+            hands_on(Provider::Codex, Some("readOnly"), "yolo").as_deref(),
+            Some("yolo")
+        );
+        assert_eq!(
+            handed_on(Provider::Antigravity, Some("auto".into()), None).as_deref(),
+            Some("auto")
         );
     }
 

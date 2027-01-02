@@ -586,6 +586,142 @@ fn keeping_a_plan_in_planning_withdraws_the_switch() {
     assert!(adapter.take_restart().is_none());
 }
 
+/// What `step` says of the mode the conversation goes on in next.
+fn next_modes(step: &Step) -> Vec<Option<&str>> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::NextPermissionMode(mode) => Some(mode.as_deref()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The mode is told as the next one from when it waits for a new process until
+/// that one confirms it, or nothing waits for it any more.
+#[test]
+fn the_mode_is_told_as_the_next_one_while_it_waits() {
+    let mut adapter = asking();
+    let request = choose(&mut adapter, BYPASS);
+    assert!(next_modes(&request).is_empty(), "this process may take it");
+    let refused = refuse_unlaunched(&mut adapter, &request.writes[0]);
+    assert_eq!(next_modes(&refused), [Some(BYPASS)]);
+    assert!(next_modes(&end_turn(&mut adapter)).is_empty(), "said once");
+    let mut restart = restarted(&mut adapter);
+    assert!(next_modes(&restart.initial).is_empty(), "it still waits");
+    let start = restart.initial.writes[0].clone();
+    let launched = json!({"claude_code_version":"2.1.325","current_permission_mode":BYPASS});
+    let started = answer(restart.adapter.as_mut(), &start, launched);
+    assert_eq!(modes(&started), [BYPASS]);
+    assert_eq!(next_modes(&started), [None]);
+    assert!(restart.adapter.settle_mode_at_exit().is_empty());
+
+    // Another choice withdraws it, as an approved plan or staying in it does.
+    let mut adapter = asking();
+    choose_bypass(&mut adapter);
+    assert_eq!(next_modes(&choose(&mut adapter, "plan")), [None]);
+    let mut adapter = asking();
+    choose_bypass(&mut adapter);
+    adapter
+        .receive(
+            json!({"type":"control_request","request_id":"plan","request":{
+            "subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"plan-call",
+            "requires_user_interaction":true,"input":{"plan":"Plan"}}}),
+        )
+        .unwrap();
+    let kept = adapter
+        .answer("plan".into(), chat::DENY.into(), vec![])
+        .unwrap();
+    assert_eq!(next_modes(&kept), [None]);
+
+    // A process that ends first leaves the mode it had.
+    let mut adapter = asking();
+    choose_bypass(&mut adapter);
+    assert_eq!(
+        adapter.settle_mode_at_exit(),
+        [Event::NextPermissionMode(None)]
+    );
+    assert!(adapter.settle_mode_at_exit().is_empty());
+
+    // So does one that starts for the mode, and one that refuses it.
+    let starting = || {
+        let mut adapter = at_rest();
+        choose_bypass(&mut adapter);
+        restarted(&mut adapter)
+    };
+    assert_eq!(
+        starting().adapter.settle_mode_at_exit(),
+        [Event::NextPermissionMode(None)]
+    );
+    let mut restart = starting();
+    let start = restart.initial.writes[0].clone();
+    let asks = json!({"claude_code_version":"2.1.325","current_permission_mode":"default"});
+    let started = answer(restart.adapter.as_mut(), &start, asks);
+    assert!(next_modes(&started).is_empty(), "it is still to be asked");
+    let refused = refuse(
+        restart.adapter.as_mut(),
+        &started.writes[0],
+        "bypass_disabled",
+        "It is disabled by settings",
+    );
+    assert_eq!(next_modes(&refused), [None]);
+
+    // And the mode chosen while it starts is what it goes on in.
+    let mut restart = starting();
+    let chosen = choose(restart.adapter.as_mut(), "auto");
+    assert_eq!(next_modes(&chosen), [None]);
+}
+
+/// Whoever takes the conversation on meanwhile would run actions unasked
+/// without a rule that Claude hasn't confirmed.
+#[test]
+fn the_mode_is_not_told_while_a_rule_is_unconfirmed() {
+    let mut adapter = at_rest();
+    adapter.permissions = Some(reported_settings());
+    adapter.command(deny_rule()).unwrap();
+    adapter.retire_permission_requests(&mut Step::default());
+    let refused = choose_bypass(&mut adapter);
+    assert_eq!(written(&refused), ["get_settings"]);
+    assert!(next_modes(&refused).is_empty());
+    let read = answer(
+        &mut adapter,
+        &refused.writes[0],
+        json!({"effective":{},"sources":[
+            {"source":"flagSettings","settings":{"permissions":{"deny":["Read(.env)"]}}}
+        ]}),
+    );
+    assert_eq!(next_modes(&read), [Some(BYPASS)]);
+
+    // Nor while Claude has yet to answer for one changed since.
+    for read_first in [false, true] {
+        let mut adapter = asking();
+        adapter.permissions = Some(reported_settings());
+        choose_bypass(&mut adapter);
+        let change = if read_first {
+            // The change waits for a read that was asked for before.
+            let read = adapter.command(Command::RefreshPermissions).unwrap();
+            assert!(next_modes(&read).is_empty(), "a read changes nothing");
+            assert_eq!(next_modes(&adapter.command(deny_rule()).unwrap()), [None]);
+            let none = json!({"effective":{},"sources":[]});
+            answer(&mut adapter, &read.writes[0], none)
+        } else {
+            let change = adapter.command(deny_rule()).unwrap();
+            assert_eq!(next_modes(&change), [None]);
+            change
+        };
+        let taken = answer(&mut adapter, &change.writes[0], json!({}));
+        assert!(next_modes(&taken).is_empty(), "it is read back first");
+        let read = answer(
+            &mut adapter,
+            &taken.writes[0],
+            json!({"effective":{},"sources":[
+                {"source":"flagSettings","settings":{"permissions":{"deny":["Read(.env)"]}}}
+            ]}),
+        );
+        assert_eq!(next_modes(&read), [Some(BYPASS)]);
+    }
+}
+
 /// The bypass a new process is still to be asked for must not go out after a
 /// mode the person chose meanwhile, nor what they queued before Claude has
 /// answered for that mode.

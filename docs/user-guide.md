@@ -3437,13 +3437,18 @@ A chat offers what its agent supports:
 - **OMP**: messages while it works, attachments, compaction, and a choice of model
   and thinking.
 - **Claude**: messages while it works, attachments, models and slash commands,
-  compaction and permissions.
+  compaction and permissions. Choosing **YOLO** in a chat that started in another
+  mode restarts Claude on the same chat once any running turn and its background
+  work end. Until then the control beside the message box says **Next turn**, and
+  the chat asks as before.
 - **Codex**: what your version of Codex offers. Images need a model that reads
   them.
 - **Antigravity**: its models, thinking levels and modes, approvals, stop, and
   images where it accepts them. Choosing **Always proceed**, or leaving it for a
   mode that asks, restarts Antigravity on the same chat once any running turn
-  ends, and the chat keeps that choice when it is reopened. Antigravity may still
+  ends, and the chat keeps that choice when it is reopened. Until it restarts, the
+  control beside the message box says **Next turn**, and the chat asks, or doesn't,
+  as before. Antigravity may still
   ask, for a subagent's edits and, on accounts an organization manages, for `.env`
   files and what is in `.git` and `.vscode`. While a turn runs, cagents allows
   those for you, one at a time, where they are the project's own files and your

@@ -1831,6 +1831,8 @@ struct Claude {
     /// refused it: the conversation goes on in a new one once it is at rest.
     /// Only their own choice sets it; what the session reports never does.
     bypass_awaited: bool,
+    /// [`BYPASS`] is shown as the mode the conversation goes on in next.
+    next_mode_told: bool,
     /// The person allowed something for the session, which this process alone
     /// remembers.
     allowed_for_session: bool,

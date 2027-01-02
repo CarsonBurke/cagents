@@ -1156,6 +1156,9 @@ impl Acp {
 
     fn fail(&mut self, message: String, step: &mut Step) {
         self.stage = Stage::Failed;
+        if self.mode_ahead().is_some() {
+            step.events.push(Event::NextPermissionMode(None));
+        }
         step.events.push(Event::Error {
             message,
             fatal: true,
@@ -1278,6 +1281,17 @@ impl Acp {
             || self.compaction.pending()
             || self.first_model_deadline.is_some()
             || self.reply_pending()
+    }
+
+    /// The mode this conversation is to go on in once its process was started
+    /// again for it: one that still waits for that, or the one this process was
+    /// started for, until it is ready in it.
+    fn mode_ahead(&self) -> Option<&str> {
+        self.restart_to.as_deref().or_else(|| {
+            self.chosen_mode
+                .as_deref()
+                .filter(|_| self.resumed_in_place && !self.was_ready)
+        })
     }
 
     /// Whether the agent has yet to answer a request that counts. The reply
@@ -1994,6 +2008,9 @@ impl Acp {
         }
         if self.stage == Stage::Failed {
             return;
+        }
+        if self.mode_ahead().is_some() {
+            step.events.push(Event::NextPermissionMode(None));
         }
         self.was_ready = true;
         self.antigravity_authorized_mode = self
