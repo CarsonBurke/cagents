@@ -4498,6 +4498,43 @@ fn a_resumed_conversation_replays_into_one_bounded_history() {
     );
 }
 
+/// OpenCode 1.17.13 saves the text of an attached file in the message it came
+/// with, and says that it is for the model when it sends the message again.
+#[test]
+fn a_replayed_message_leaves_out_what_was_added_for_the_model() {
+    let text = |text: &str, audience: Value| {
+        let mut content = json!({"type": "text", "text": text});
+        if !audience.is_null() {
+            content["annotations"] = json!({"audience": audience});
+        }
+        content
+    };
+    let items = replayed_in_a_row(
+        &[
+            text("Look at this.", Value::Null),
+            text(
+                r#"Called the Read tool with the following input: {"filePath":"/work/a.rs"}"#,
+                json!(["assistant"]),
+            ),
+            text(
+                "<path>/work/a.rs</path>\n1: fn main() {}",
+                json!(["assistant"]),
+            ),
+            json!({"type": "resource_link", "uri": "file:///work/a.rs", "name": "a.rs"}),
+        ],
+        Some("msg_1"),
+    );
+    assert_eq!(replayed_texts(&items), ["Look at this."]);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].content.attached_file(), Some("/work/a.rs"));
+
+    // What the reader may see too stays, whoever else it is for.
+    for audience in [json!(["user"]), json!(["assistant", "user"]), json!([])] {
+        let items = replayed_in_a_row(&[text("Shown.", audience)], Some("msg_1"));
+        assert_eq!(replayed_texts(&items), ["Shown."]);
+    }
+}
+
 #[test]
 fn a_replayed_message_keeps_its_attached_file_and_image() {
     let mut replay = history::Replay::default();
