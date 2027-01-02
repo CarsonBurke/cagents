@@ -4,7 +4,7 @@ use super::*;
 use cagents::{
     agent_execution::Target,
     automations::{
-        MAX_HISTORY_PAGE, REMOVED_SINCE, SAVED_OTHERWISE,
+        MAX_HISTORY_PAGE, REMOVED_SINCE, SAVED_OTHERWISE, Summary,
         share::{
             Gathered, HOLDS_AS_WRITTEN, MAX_AUTOMATIONS, MAX_FILE_BYTES, OpenProject, Project,
             Shared, gather, read, remotes_of, write,

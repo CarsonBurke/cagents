@@ -3596,12 +3596,12 @@ mod tests {
         assert!(matches!(
             trigger,
             AutomationCommand::Trigger {
-                id: parsed_id,
+                id: ref parsed_id,
                 input: Some(ref msg),
                 stdin: false,
                 source: Some(ref src),
                 ..
-            } if parsed_id == Uuid::from_u128(7)
+            } if *parsed_id == cagents::automations::BotRef::Id(Uuid::from_u128(7))
                 && msg == "New WhatsApp message"
                 && src == "wacli-ai"
         ));
