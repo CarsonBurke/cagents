@@ -156,6 +156,11 @@ pub(super) fn begin_chat_command(
     let (handle, provider) =
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
+    if provider == crate::agent::Provider::Antigravity
+        && matches!(command, chat::Command::Branch { .. })
+    {
+        super::super::agent_execution::sandbox::stays_with_copy(host, chat_id)?;
+    }
     let only_asks = command.only_asks(provider);
     // Whether the person says something with it. Send now does, though the
     // messages it hurries were given earlier: a Stop holds those back.

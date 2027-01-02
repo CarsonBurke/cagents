@@ -933,7 +933,9 @@ fn start_publishing_inner(
         &process_launch.recipe.unset_environment,
         false,
     )?;
-    if process_launch.provider == Provider::Codex && !saved_history_only {
+    let forks_told =
+        process_launch.provider == Provider::Codex || process_launch.provider.speaks_acp();
+    if forks_told && !saved_history_only {
         super::super::agent_execution::continuation::opens_fork(host, &requested_source);
     }
     // A person used an automation's chat, and what they set there isn't for the

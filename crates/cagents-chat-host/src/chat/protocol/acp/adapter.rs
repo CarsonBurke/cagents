@@ -763,10 +763,15 @@ impl Adapter for Acp {
                 Some(UnshownAnswer::TellAt(at)) => Some(at),
                 _ => None,
             });
-        [self.subagents.next_look(), tell, self.queue_goes_at()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.subagents.next_look(),
+            tell,
+            self.queue_goes_at(),
+            self.fork_until,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn observe(&mut self, now: Instant) -> Option<Step> {
@@ -790,6 +795,7 @@ impl Adapter for Acp {
             turn.unshown_answer = Some(UnshownAnswer::Told);
             step.events.push(Event::Waiting(true));
         }
+        self.fork_overdue(now, &mut step);
         (!step.events.is_empty()).then_some(step)
     }
 

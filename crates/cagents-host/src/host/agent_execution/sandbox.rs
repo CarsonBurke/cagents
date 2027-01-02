@@ -182,6 +182,36 @@ pub(in crate::host) fn keep(
     agent.map_or(Ok(false), |agent| keep_for(host, &registry, &agent, recipe))
 }
 
+/// Refuses a copy of the conversation of `chat` that would leave the sandbox
+/// this one is in. A copy is launched as its chat was, and of an agent that an
+/// earlier version accepted only the registry knows the setting.
+pub(in crate::host) fn stays_with_copy(
+    host: &SharedHost,
+    chat: TerminalId,
+) -> Result<(), ProtocolError> {
+    let launch = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&chat)
+            .map(|record| record.current_session().launch)
+    };
+    let Some(mut launch) = launch.filter(|launch| !names_sandbox(&launch.recipe.arguments)) else {
+        return Ok(());
+    };
+    let conversation = launch.session_id.as_deref();
+    keep(host, [chat], conversation, &mut launch.recipe)
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, error, true))?;
+    if names_sandbox(&launch.recipe.arguments) {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "This chat runs in Antigravity's sandbox, and a copy of it wouldn't.",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 /// What the terminal `session` runs in place of its own recipe: `execution`,
 /// or either of them with the sandbox setting of the agent it belongs to.
 pub(in crate::host) fn terminal_recipe(

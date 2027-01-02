@@ -873,6 +873,8 @@ struct Acp {
     /// it lets go of one on request (`session/close`).
     forks: bool,
     closes: bool,
+    /// Until when the agent's answer to a request for a copy is waited for.
+    fork_until: Option<Instant>,
     load_session: bool,
     title: Option<String>,
     /// Where the agent keeps its conversations' logs, for one that
@@ -994,6 +996,7 @@ impl Acp {
             list_titles: false,
             forks: false,
             closes: false,
+            fork_until: None,
             load_session: false,
             title: None,
             logs: None,

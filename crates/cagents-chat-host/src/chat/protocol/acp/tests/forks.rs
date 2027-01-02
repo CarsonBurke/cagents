@@ -124,3 +124,63 @@ fn a_refused_fork_says_why_and_the_chat_goes_on() {
     let busy = fork(&mut acp).unwrap_err();
     assert!(busy.contains("still working"), "{busy}");
 }
+
+#[test]
+fn a_copy_opens_without_an_answer_to_its_close() {
+    let (mut acp, _) = ready_with(json!({"close": {}, "fork": {}}));
+    let asked = fork(&mut acp).unwrap();
+    let made = acp
+        .receive(reply(&asked, json!({"sessionId": COPY})))
+        .unwrap();
+    let close = only_write(&made).clone();
+    let until = acp.observation_deadline().unwrap();
+    assert!(acp.observe(until - Duration::from_millis(1)).is_none());
+    let opened = acp.observe(until).unwrap();
+    assert_eq!(opened.events.last(), Some(&Event::Forked(COPY.into())));
+    assert_eq!(acp.observation_deadline(), None);
+    // What it answers later opens nothing again.
+    assert!(
+        acp.receive(reply(&close, json!({})))
+            .unwrap()
+            .events
+            .is_empty()
+    );
+
+    // One that is never made doesn't keep another from being asked for.
+    fork(&mut acp).unwrap();
+    let until = acp.observation_deadline().unwrap();
+    let given_up = acp.observe(until).unwrap();
+    assert!(
+        matches!(&given_up.events[..], [Event::Error { fatal: false, .. }]),
+        "{:?}",
+        given_up.events
+    );
+    assert!(fork(&mut acp).is_ok());
+}
+
+/// A mode counts from when it is chosen where it allows less, and from when
+/// the agent has it where it allows more.
+#[test]
+fn a_copy_takes_a_stricter_mode_that_is_still_on_its_way() {
+    for (has, chosen, expected) in [
+        ("accept-edits", "plan", "plan"),
+        ("plan", "accept-edits", "plan"),
+    ] {
+        let (mut acp, _) = ready_with(json!({"close": {}, "fork": {}}));
+        let session = acp.session_id().to_owned();
+        let told = json!({"sessionUpdate": "current_mode_update", "currentModeId": has});
+        acp.receive(update(&session, told)).unwrap();
+        let asked = fork(&mut acp).unwrap();
+        let made = acp
+            .receive(reply(&asked, json!({"sessionId": COPY})))
+            .unwrap();
+        let close = only_write(&made).clone();
+        let mode = chosen.to_owned();
+        acp.command(Command::SetPermissionMode { mode }).unwrap();
+        let opened = acp.receive(reply(&close, json!({}))).unwrap();
+        let [Event::ForkMade(made), Event::Forked(_)] = &opened.events[..] else {
+            panic!("{:?}", opened.events);
+        };
+        assert_eq!(made.permission_mode.as_deref(), Some(expected), "{chosen}");
+    }
+}

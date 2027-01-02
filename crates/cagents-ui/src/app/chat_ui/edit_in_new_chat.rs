@@ -9,6 +9,9 @@ const NOT_WHOLE: &str = "This chat no longer has all of that message, so it can'
 const UNREADY: &str = "This chat isn't ready yet. Edit this message once it is.";
 const COPYING: &str = "Starting a new chat from before this message…";
 const NO_CHAT: &str = "A new chat can't start from this one, so this message can't be edited.";
+/// Said where the chat's permission mode is one cagents can't launch a chat in.
+pub(super) const COPY_NOT_OPENED: &str =
+    "The new chat wasn't opened, because cagents can't start it in this chat's permission mode.";
 /// What the copy's name ends with, once however often it is copied.
 const EDITED: &str = " (edited)";
 /// Said when the daemon went before it could tell.
@@ -129,7 +132,8 @@ impl Runtime {
     }
 
     /// The chat that opens the conversation `id`, a copy of this one, as this
-    /// one was launched.
+    /// one was launched. `None` where it can't be launched in the permission
+    /// mode this one has.
     pub(super) fn copy_named(&self, id: &str) -> Option<chat::Session> {
         let mut copy = self.session.clone();
         copy.reset_owned_codex_listener();
@@ -147,8 +151,10 @@ impl Runtime {
                 let effort = self.snapshot.reasoning.as_deref();
                 chat::apply_model_settings(recipe, provider, Some(model), effort);
             }
-            if let Some(mode) = &self.snapshot.permission_mode {
-                chat::apply_native_permission_mode(recipe, provider, mode);
+            if let Some(mode) = &self.snapshot.permission_mode
+                && !chat::apply_native_permission_mode(recipe, provider, mode)
+            {
+                return None;
             }
         }
         Some(copy)

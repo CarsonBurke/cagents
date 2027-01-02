@@ -3195,9 +3195,9 @@ the tab's menu to end the agent, which can take half a minute.
 In a Codex, OMP or Antigravity chat, choose **Fork chat** in the message box's
 **+** menu to go on in a separate chat, and leave this one as it is. With Codex,
 pick a completed turn or **Fork entire chat**. With Antigravity the new chat
-holds the whole conversation, with this chat's model and permission mode.
-Antigravity 1.6.7 can do this, and an older one that can't doesn't show the
-choice. With OMP, pick one of your messages: the new chat
+holds the whole conversation, with this chat's model and permission mode. Wait
+until the agent has finished. An Antigravity from before it could copy chats
+doesn't show **Fork chat**; 1.6.7 can. With OMP, pick one of your messages: the new chat
 starts before it, with that message as a draft to edit. A long one from further
 back than is loaded, a long one that starts like another, one with files or
 hidden characters, and any draft that OMP suggests by itself aren't put in the
