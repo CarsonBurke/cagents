@@ -495,7 +495,7 @@ pub fn pressed_tint(theme: &Theme) -> f32 {
 ///
 /// The two are told apart by strength alone, so a list never shows both at
 /// once for the same question. In a menu or a list steered by the keyboard
-/// the pointer moves the chosen row, or draws nothing of its own; a menu's
+/// the pointer moves the chosen row, or draws an edge and no fill; a menu's
 /// current choice has a check mark and no fill, so its only fill is the row
 /// Enter takes. A high-contrast theme draws an edge around what is chosen as
 /// well: see [`chosen_edge`].

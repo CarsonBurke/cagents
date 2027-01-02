@@ -656,7 +656,7 @@ impl Cagents {
                     .align_y(Alignment::Center),
                 )
                 .name(format!("Open {}", project.name))
-                .class(sidebar::navigation_row_style(false))
+                .class(sidebar::sidebar_button_style(false))
                 .padding([space::S, design::list::INSET])
                 .width(Length::Fill)
                 .on_press(Message::Sidebar(SidebarAction::OpenRepository {
