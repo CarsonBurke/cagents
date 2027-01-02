@@ -2026,7 +2026,8 @@ class Agent:
         if not two_agents:
             # What it does without asking is only in its own conversation.
             own = Steps(child)
-            own.write("I'll see what the checks run before I run them.")
+            own.add({"sessionUpdate": "agent_thought_chunk", "content": {
+                "type": "text", "text": "I'll see what the checks run before I run them."}})
             own.add({"sessionUpdate": "tool_call", "toolCallId": "call_read",
                      "status": "completed", "rawInput": {"CommandLine": "cat Makefile"},
                      "rawOutput": {"output": "check:\n\tcargo test --workspace\n"}})

@@ -1,5 +1,5 @@
 //! A subagent's transcript, read from its own conversation.
-use super::super::saved_history::fixture::{answers, runs};
+use super::super::saved_history::fixture::{answers, bytes, count, runs};
 use super::*;
 
 const SESSION: &str = "c25e32a9-5629-4617-889f-844d0916b3ff";
@@ -34,6 +34,7 @@ fn rows(events: &[Event]) -> Vec<String> {
         }
         for item in event.subagent_items().map_or(&[][..], |(_, items)| items) {
             rows.push(match &item.content {
+                ItemContent::Text { text, thinking, .. } if *thinking => format!("Thought: {text}"),
                 ItemContent::Text { text, .. } => text.clone(),
                 ItemContent::Command {
                     command, status, ..
@@ -69,9 +70,18 @@ fn a_subagent_shows_what_its_conversation_has_as_it_works() {
     let (session, turn) = with_a_subagent(&mut acp);
     let records = AgyRecords::new(home.path(), &session);
     records.spawn(3, "call_1", Some(CHILD));
-    write(&records, 0, answers("I'll look first."), true);
+    let said = [bytes(3, "What changed?"), bytes(1, "I'll look first.")].concat();
+    let said = (15, [count(4, 3), bytes(20, said)].concat());
+    write(&records, 0, said, true);
     write(&records, 1, runs("a", "git log", "", 2), false);
-    assert_eq!(looked(&mut acp), ["I'll look first.", "git log Running"]);
+    assert_eq!(
+        looked(&mut acp),
+        [
+            "Thought: What changed?",
+            "I'll look first.",
+            "git log Running"
+        ]
+    );
     // Nothing is told twice.
     assert_eq!(looked(&mut acp), Vec::<String>::new());
 

@@ -278,11 +278,11 @@ impl Records {
     }
 }
 
-/// What the subagent wrote, shown as its parent's own words are.
+/// What the subagent thought or wrote.
 fn written(child: &str, update: &Value) -> Option<Item> {
-    let (voice, phase) = match update["sessionUpdate"].as_str()? {
-        "agent_thought_chunk" => ("thought", Phase::Commentary),
-        "agent_message_chunk" => ("message", Phase::Final),
+    let (voice, thinking) = match update["sessionUpdate"].as_str()? {
+        "agent_thought_chunk" => ("thought", true),
+        "agent_message_chunk" => ("message", false),
         _ => return None,
     };
     let message = update["messageId"].as_str()?;
@@ -294,8 +294,8 @@ fn written(child: &str, update: &Value) -> Option<Item> {
                 .as_str()?
                 .trim_matches('\n')
                 .to_owned(),
-            thinking: false,
-            phase,
+            thinking,
+            phase: Phase::Final,
         },
         started_at: None,
         at: None,
