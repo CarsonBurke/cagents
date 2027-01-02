@@ -64,7 +64,8 @@ impl Cagents {
         id: ChannelId,
         panes: Vec<CardId>,
     ) -> Task<Message> {
-        self.channel_ui.strip_move = None;
+        // Another move can start before the last one's pane is answered for.
+        self.end_strip_move();
         let (Some(strip), Some(&last)) = (self.active_workspace.clone(), panes.last()) else {
             return self.show_channel(id, DurableChange::Content);
         };
@@ -107,15 +108,83 @@ impl Cagents {
     /// Ends the last move once its new pane no longer waits for the daemon's
     /// answer: the daemon lists it, it was closed, or none was placed. A later
     /// refusal is about something else, and the panes stay where they went.
+    ///
+    /// Only now are its file and pull request panes shared with the channel's
+    /// other windows, so a move that is refused puts back panes that no other
+    /// window was shown. While writes are held, that waits.
     pub(in crate::app) fn settle_strip_move(&mut self) {
         let waits = self.channel_ui.strip_move.as_ref().is_some_and(|moved| {
             moved.opened.is_some_and(|card| {
                 self.open_in_channel(moved.channel, card) && !self.listed_in_registry(card)
             })
         });
-        if !waits {
-            self.channel_ui.strip_move = None;
+        if !waits && !self.workspace_write_held() {
+            self.end_strip_move();
         }
+    }
+
+    fn end_strip_move(&mut self) {
+        if let Some(moved) = self.channel_ui.strip_move.take() {
+            self.share_strip_pages(moved.channel, &moved.cards);
+        }
+    }
+
+    /// Shares those of `cards` that [`Self::release_strip_pages`] releases and
+    /// that are still open in `channel`. Publishing comes at once: a view read
+    /// before then doesn't list them, which would keep them here again.
+    fn share_strip_pages(&mut self, channel: ChannelId, cards: &[CardId]) {
+        if self.workspace_write_held() {
+            return;
+        }
+        let stayed = cards
+            .iter()
+            .copied()
+            .filter(|&card| self.open_in_channel(channel, card))
+            .collect::<Vec<_>>();
+        if self.release_strip_pages(&stayed) {
+            self.persist();
+        }
+    }
+
+    /// Stops keeping the file, pull request and web panes among `cards`, moved
+    /// from a strip into a channel, in this window alone, so that the channel
+    /// shares them. They were kept only because the strip took no new shared
+    /// pane. One that a view has listed or retired was closed elsewhere and
+    /// stays for what is unfinished in it. Returns whether any was released.
+    ///
+    /// Chats and terminals kept here have reasons of their own, such as a
+    /// saved conversation opened to be read.
+    pub(in crate::app) fn release_strip_pages(&mut self, cards: &[CardId]) -> bool {
+        let released = cards
+            .iter()
+            .copied()
+            .filter(|card| {
+                self.durable.local_only_cards.contains(card)
+                    && self.card_state(*card).is_some_and(|card| {
+                        matches!(
+                            card.kind,
+                            CardKind::Repository(_)
+                                | CardKind::PullRequests(_)
+                                | CardKind::Browser(_)
+                        )
+                    })
+                    && !self.pane_is_shared(*card)
+                    && !self.shared_views.closed.contains(card)
+                    && !self
+                        .workspace_model
+                        .views
+                        .iter()
+                        .any(|view| view.retired.contains(card))
+            })
+            .collect::<Vec<_>>();
+        for &card in &released {
+            self.shared_views.retained.remove(&card);
+            Arc::make_mut(&mut self.durable)
+                .local_only_cards
+                .remove(&card);
+            self.clear_retained_editor_change(card);
+        }
+        !released.is_empty()
     }
 
     fn open_in_channel(&self, channel: ChannelId, card: CardId) -> bool {
@@ -151,7 +220,8 @@ impl Cagents {
     /// `None` when they stay in the channel. Once the daemon lists one of
     /// them, every window shows it there. Going back would take the person
     /// out of another pane they are using, or the strip can't be held, where
-    /// its panes would be out of sight. A refusal for want of a connection is
+    /// its panes would be out of sight. They are shared there unless the
+    /// channel itself was refused. A refusal for want of a connection is
     /// retried, so the move goes on waiting.
     pub(in crate::app) fn take_refused_strip_move(
         &mut self,
@@ -162,9 +232,25 @@ impl Cagents {
         if self.shared_views.transient_seed_failures.contains(&scope) {
             return None;
         }
-        let mut moved = self.channel_ui.strip_move.take_if(|moved| {
+        let moved = self.channel_ui.strip_move.take_if(|moved| {
             moved.channel == channel && refused.is_none_or(|card| moved.opened == Some(card))
         })?;
+        match self.refused_strip_move(moved) {
+            Ok(back) => Some(back),
+            Err(stayed) => {
+                if refused.is_some() {
+                    self.share_strip_pages(channel, &stayed.cards);
+                }
+                None
+            }
+        }
+    }
+
+    /// What puts the panes of a refused move back, or the move itself when
+    /// they stay where they went.
+    fn refused_strip_move(&mut self, mut moved: StripMove) -> Result<StripReturn, StripMove> {
+        let channel = moved.channel;
+        let scope = Scope::Channel(channel);
         moved
             .cards
             .retain(|&card| self.open_in_channel(channel, card));
@@ -174,7 +260,7 @@ impl Cagents {
                 .iter()
                 .any(|&card| self.view_listed_pane(&scope, card))
         {
-            return None;
+            return Err(moved);
         }
         let front = self.workspace.focused();
         let in_use = front.is_some_and(|card| {
@@ -182,10 +268,16 @@ impl Cagents {
                 && !(moved.opened == Some(card) && self.refused_pane_is_idle(card))
         });
         if self.shows_channel(channel) && (in_use || !self.may_follow()) {
-            return None;
+            return Err(moved);
         }
-        self.worktree_protections.protect_next(&moved.strip).ok()?;
-        Some(StripReturn { moved, front })
+        if self
+            .worktree_protections
+            .protect_next(&moved.strip)
+            .is_err()
+        {
+            return Err(moved);
+        }
+        Ok(StripReturn { moved, front })
     }
 
     /// Ends the last move because the daemon refused to make its `channel`. The
