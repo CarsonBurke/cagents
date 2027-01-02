@@ -1361,11 +1361,18 @@ pub enum SnapshotRead {
 /// Two seconds covers the coarsest timestamps a worktree may sit on (FAT's).
 pub const SNAPSHOT_RACY_WINDOW: Duration = Duration::from_secs(2);
 
+/// Either the raw output of `git ls-files`, or just the tracked count read
+/// directly from `.git/index` when the caller did not ask for file paths.
+enum SnapshotFiles {
+    Listed(ProcessOutput),
+    TrackedCount(usize),
+}
+
 /// The reads [`RepositoryService::snapshot_if_changed`] decides on.
 struct SnapshotListing {
     status: StatusSnapshot,
     status_hash: [u8; 32],
-    files: ProcessOutput,
+    files: SnapshotFiles,
     remotes_command: CommandSpec,
     remotes: ProcessOutput,
     refs: ProcessOutput,

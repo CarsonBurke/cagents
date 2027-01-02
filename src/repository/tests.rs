@@ -4652,7 +4652,6 @@ fn snapshot_collects_status_counts_files_remotes_and_refs() {
         success(&refs),
         no_operation(),
         success(b"4\t1\tsrc/main.rs\0"),
-        success(b""),
     ]);
     let snapshot = service
         .snapshot(worktree.path(), &CancellationToken::new())
@@ -4678,9 +4677,232 @@ fn snapshot_collects_status_counts_files_remotes_and_refs() {
     assert!(snapshot.remotes.is_empty());
     assert_eq!(snapshot.local_refs.len(), 1);
     let commands = service.executor.commands.lock().unwrap();
+    assert_eq!(commands.len(), 6);
     assert_eq!(commands[1].arguments.last(), Some(&OsString::from("-z")));
     assert!(commands[5].arguments.contains(&OsString::from("--cached")));
-    assert!(!commands[6].arguments.contains(&OsString::from("--cached")));
+}
+
+#[test]
+fn complete_snapshot_skips_numstat_for_areas_without_entries() {
+    let worktree = tempfile::tempdir().unwrap();
+    let run = |status_extra: &[u8], numstats: Vec<Result<ProcessOutput, ProcessFailure>>| {
+        let mut status = status_headers();
+        status.extend_from_slice(status_extra);
+        let mut outputs = vec![
+            success(&status),
+            success(b"H a.rs\0"),
+            exit(1, b""),
+            success(b""),
+            no_operation(),
+        ];
+        outputs.extend(numstats);
+        let service = fake_service(outputs);
+        let snapshot = service
+            .snapshot(worktree.path(), &CancellationToken::new())
+            .unwrap();
+        let numstat_commands: Vec<bool> = service
+            .executor
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| command.arguments.contains(&OsString::from("--numstat")))
+            .map(|command| command.arguments.contains(&OsString::from("--cached")))
+            .collect();
+        (snapshot, numstat_commands)
+    };
+
+    // Clean tree: 0 numstat commands.
+    let (_, ran) = run(b"", vec![]);
+    assert!(
+        ran.is_empty(),
+        "clean tree should skip both numstats: {ran:?}"
+    );
+
+    // Staged only: only --cached --numstat runs.
+    let (_, ran) = run(
+        b"1 M. N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 a.rs\0",
+        vec![success(b"2\t1\ta.rs\0")],
+    );
+    assert_eq!(ran, vec![true]);
+
+    // Unstaged only: only unstaged --numstat runs.
+    let (_, ran) = run(
+        b"1 .M N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 a.rs\0",
+        vec![success(b"3\t0\ta.rs\0")],
+    );
+    assert_eq!(ran, vec![false]);
+
+    // Both staged and unstaged: both run.
+    let (_, ran) = run(
+        b"1 MM N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 a.rs\0",
+        vec![success(b"1\t0\ta.rs\0"), success(b"2\t0\ta.rs\0")],
+    );
+    assert_eq!(ran, vec![true, false]);
+}
+
+#[test]
+fn discover_uses_single_rev_parse_and_fast_worktree_root_lookup() {
+    use super::test_fixture::git::git;
+
+    struct CountingExecutor {
+        commands: Mutex<Vec<Vec<OsString>>>,
+    }
+    impl ProcessExecutor for CountingExecutor {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            self.commands
+                .lock()
+                .unwrap()
+                .push(command.arguments.clone());
+            super::test_fixture::git::IsolatedExecutor.execute(command, cancellation)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "-b", "main", "checkout"]);
+    let root = directory.path().join("checkout").canonicalize().unwrap();
+    git(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    git(&root, &["worktree", "add", "-b", "linked", "../linked"]);
+    let linked = directory.path().join("linked").canonicalize().unwrap();
+
+    let executor = Arc::new(CountingExecutor {
+        commands: Mutex::new(Vec::new()),
+    });
+    let service = RepositoryService::new("git", Arc::clone(&executor));
+    let cancel = CancellationToken::new();
+
+    // Normal worktree discovery: 1 combined rev-parse + 1 --show-toplevel.
+    let info = service.discover(&root, &cancel).unwrap();
+    assert_eq!(info.worktree_root.as_deref(), Some(root.as_path()));
+    assert!(!info.is_bare);
+    let rev_parses = executor
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|args| args.iter().any(|arg| arg == "rev-parse"))
+        .count();
+    assert_eq!(
+        rev_parses, 2,
+        "expected 1 combined discovery rev-parse + 1 show-toplevel"
+    );
+
+    // Discovery from linked worktree's `.git` dir uses git_directories fast path
+    // in worktree_root_of (no per-worktree `--git-dir` rev-parse loop).
+    let linked_info = service.discover(&linked, &cancel).unwrap();
+    executor.commands.lock().unwrap().clear();
+    let reopened = service.discover(&linked_info.git_dir, &cancel).unwrap();
+    assert_eq!(reopened.worktree_root.as_deref(), Some(linked.as_path()));
+    assert!(
+        executor
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|args| !(args.iter().any(|a| a == "--git-dir")
+                && !args.iter().any(|a| a == "--is-bare-repository"))),
+        "worktree_root_of should match via git_directories without per-candidate --git-dir forks"
+    );
+}
+
+#[test]
+fn snapshot_without_files_reads_index_count_without_ls_files() {
+    use super::test_fixture::git::git;
+
+    struct RecordingExecutor {
+        commands: Mutex<Vec<Vec<OsString>>>,
+    }
+    impl ProcessExecutor for RecordingExecutor {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            self.commands
+                .lock()
+                .unwrap()
+                .push(command.arguments.clone());
+            super::test_fixture::git::IsolatedExecutor.execute(command, cancellation)
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    git(&root, &["init", "-b", "main"]);
+    fs::write(root.join("one.txt"), "one\n").unwrap();
+    fs::write(root.join("two.txt"), "two\n").unwrap();
+    git(&root, &["add", "one.txt", "two.txt"]);
+    git(&root, &["commit", "-m", "initial"]);
+
+    let executor = Arc::new(RecordingExecutor {
+        commands: Mutex::new(Vec::new()),
+    });
+    let service = RepositoryService::new("git", Arc::clone(&executor));
+    let cancel = CancellationToken::new();
+    let racy_after = std::time::SystemTime::now() + Duration::from_secs(1);
+
+    let SnapshotRead::Changed {
+        snapshot,
+        digest: Some(digest_without_files),
+    } = service
+        .snapshot_settled_before_with_files(
+            &root,
+            SnapshotOptions::default(),
+            None,
+            false,
+            racy_after,
+            &cancel,
+        )
+        .unwrap()
+    else {
+        panic!("expected changed snapshot");
+    };
+    assert_eq!(snapshot.files.tracked_count, 2);
+    assert!(snapshot.files.paths.is_empty());
+    assert!(
+        !executor
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|args| args.iter().any(|arg| arg == "ls-files")),
+        "include_files=false should read tracked_count from .git/index without running ls-files"
+    );
+
+    // Repeating with include_files=false returns Unchanged.
+    let repeat = service
+        .snapshot_settled_before_with_files(
+            &root,
+            SnapshotOptions::default(),
+            Some(&digest_without_files),
+            false,
+            racy_after,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(repeat, SnapshotRead::Unchanged);
+
+    // Switching to include_files=true must NOT treat the prior files=false
+    // digest as Unchanged, and must return the full file list.
+    let SnapshotRead::Changed { snapshot: full, .. } = service
+        .snapshot_settled_before_with_files(
+            &root,
+            SnapshotOptions::default(),
+            Some(&digest_without_files),
+            true,
+            racy_after,
+            &cancel,
+        )
+        .unwrap()
+    else {
+        panic!("switching from files=false to files=true must return Changed");
+    };
+    assert_eq!(full.files.tracked_count, 2);
+    assert_eq!(full.files.paths, vec![path("one.txt"), path("two.txt")]);
 }
 
 #[test]
