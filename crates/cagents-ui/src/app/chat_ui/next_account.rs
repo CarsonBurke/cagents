@@ -575,11 +575,7 @@ impl Cagents {
     /// `None` where none is, or where the message goes as any other: into the
     /// turn under way, or as a command that cagents or the agent answers
     /// without a turn of the conversation.
-    pub(super) fn send_on_next_account(
-        &mut self,
-        target: Target,
-        mode: PromptMode,
-    ) -> Option<Task<Message>> {
+    pub(super) fn send_on_next_account(&mut self, target: Target) -> Option<Task<Message>> {
         self.leave_removed_choice(target);
         let runtime = self.chat_runtime(target)?;
         let next = runtime.next_account.as_ref()?;
@@ -589,8 +585,10 @@ impl Cagents {
             return None;
         }
         let text = runtime.composer.text();
-        if mode != PromptMode::Send
-            || self.chat_start_pending(target.card)
+        // One meant for the turn, or to go after it, can have waited for a
+        // picture or for its last dictated words until that had ended. Between
+        // turns it goes as any other.
+        if self.chat_start_pending(target.card)
             || !runtime.rests_between_turns()
             || !runtime.followups.is_empty()
             || text.trim().is_empty() && runtime.attachments.is_empty()
@@ -604,7 +602,15 @@ impl Cagents {
         let revision = runtime.revision;
         let chosen = next.chosen;
         let refusal = match runtime.lost_on_move(next, true) {
-            None => return Some(self.send_on_account(target, account, revision, mode, chosen)),
+            None => {
+                return Some(self.send_on_account(
+                    target,
+                    account,
+                    revision,
+                    PromptMode::Send,
+                    chosen,
+                ));
+            }
             Some(LostOnMove::Schedule(why)) => why,
             Some(LostOnMove::Background(why, left)) => {
                 if let Some(next) = self
