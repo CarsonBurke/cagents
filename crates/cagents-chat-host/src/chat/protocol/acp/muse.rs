@@ -40,6 +40,7 @@ pub static PROFILE: Profile = Profile {
     steers: false,
     cancel_stops_background: false,
     backgrounds_commands: false,
+    appends_output: false,
     subagents: true,
     // "quiet-heron", for one; see `agent::muse::Opening`.
     picks_names: true,

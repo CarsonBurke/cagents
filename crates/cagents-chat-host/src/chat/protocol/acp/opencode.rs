@@ -27,6 +27,7 @@ pub static PROFILE: Profile = Profile {
     steers: false,
     cancel_stops_background: false,
     backgrounds_commands: false,
+    appends_output: false,
     subagents: false,
     picks_names: false,
     thoughts_narrate: false,
