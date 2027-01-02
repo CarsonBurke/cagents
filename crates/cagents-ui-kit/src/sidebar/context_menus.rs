@@ -419,6 +419,7 @@ pub(super) fn context_controls_with_display<'a>(
                 selected_undeletable,
                 known_pull_request,
                 unborn,
+                stewarded: None,
                 steward,
                 pull_requests,
                 fold,

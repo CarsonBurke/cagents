@@ -79,13 +79,14 @@ impl State {
     }
 
     /// What the steward key does with the pull request now, if anything.
-    fn steward_toggle(&self) -> Option<steward_ui::Command> {
+    pub(super) fn steward_toggle(&self) -> Option<steward_ui::Command> {
         let open = self
             .target
             .as_ref()
             .is_some_and(|target| target.pull_request.state.0 == "OPEN");
         let item = self.queue_item().filter(|_| open)?;
-        steward_ui::toggle(self.steward.as_deref()?, &[item])
+        let queue = self.steward.as_deref()?;
+        steward_ui::toggle_if(queue, &[item], |_| self.steward_takes(queue))
     }
 
     /// Carries out what the box or its keys ask for, other than edits.

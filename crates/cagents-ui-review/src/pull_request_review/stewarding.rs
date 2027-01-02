@@ -80,6 +80,14 @@ impl State {
         Some(item)
     }
 
+    /// Whether a bot takes this project's work. The item names no project where
+    /// its branch is a fork's.
+    pub(super) fn steward_takes(&self, queue: &Queue) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| queue.taken.includes(&target.worktree))
+    }
+
     /// The queue with its entry of this pull request.
     fn stewarded(&self) -> Option<(&Queue, &Entry)> {
         let queue = self.steward.as_deref()?;
@@ -117,7 +125,9 @@ impl State {
             .target
             .as_ref()
             .is_some_and(|target| target.pull_request.state.0 == "OPEN");
-        let mut choices = steward_ui::choices(self.steward.as_deref()?, &self.queue_item()?);
+        let queue = self.steward.as_deref()?;
+        let mut choices =
+            steward_ui::choices_if(queue, &self.queue_item()?, self.steward_takes(queue));
         if !open {
             // A merged or closed pull request can still be inspected or taken
             // off the queue, never queued for stewarding anew, which setting up
@@ -373,6 +383,31 @@ mod tests {
             assert!(state.queue_item().unwrap().project.as_os_str().is_empty());
             assert!(state.stewarded().is_none());
             assert!(state.steward_note().is_none());
+        }
+    }
+
+    #[test]
+    fn a_forks_pull_request_is_stewarded_where_a_bot_takes_its_projects_work() {
+        for (taken, marks) in [
+            (Taken::Projects(vec!["/repo/.git".into()]), true),
+            (Taken::Projects(vec!["/other/.git".into()]), false),
+        ] {
+            let mut state = reviewing_branch("/repo/.git", Some("fork"), Some("r"), "feat");
+            state.set_steward(Some(Arc::new(Queue {
+                taken,
+                ..Default::default()
+            })));
+            let texts =
+                crate::pull_request_review::tests::element_texts(state.more_choices(false, false));
+            assert_eq!(texts.iter().any(|text| text == "Steward"), marks);
+            assert_eq!(texts.iter().any(|text| text == "Set up PR merger"), !marks);
+            assert_eq!(
+                matches!(
+                    state.steward_toggle(),
+                    Some(Command::Ask(Request::Mark { .. }))
+                ),
+                marks
+            );
         }
     }
 

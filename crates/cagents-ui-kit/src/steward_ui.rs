@@ -69,7 +69,7 @@ pub fn mode_detail(mode: Mode) -> &'static str {
 fn set_up() -> Choice {
     Choice {
         label: "Set up PR merger",
-        detail: "Turn it on to steward work",
+        detail: "Have it take this work",
         icon: Icon::MergedPullRequest,
         command: Some(Command::OpenPrMerger),
         divided: false,
@@ -78,6 +78,12 @@ fn set_up() -> Choice {
 
 /// What can be done with `item` as the queue has it.
 pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
+    choices_if(queue, item, queue.taken.includes(&item.project))
+}
+
+/// As [`choices`], for an item that may not name its project. `taken` is
+/// whether a bot takes the work of that.
+pub fn choices_if(queue: &Queue, item: &ItemRef, taken: bool) -> Vec<Choice> {
     let mark = |mode: Mode| Choice {
         label: mode.label(),
         detail: mode_detail(mode),
@@ -90,7 +96,7 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
     };
     // Nothing would come of marking work that no bot takes.
     let marks = || {
-        if queue.taken.includes(&item.project) {
+        if taken {
             vec![mark(Mode::Soft), mark(Mode::Merge)]
         } else {
             vec![set_up()]
@@ -253,16 +259,28 @@ pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
 
 /// What one key does with `items` together: mark those that aren't on the queue
 /// yet or came off it finished, or once all of them wait there, take them off.
-/// Nothing where an agent has them all, or no bot would take them.
+/// Where no bot would take what isn't there yet, it goes to the one to set up.
+/// Nothing where an agent has them all.
 pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
+    toggle_if(queue, items, |item| queue.taken.includes(&item.project))
+}
+
+/// As [`toggle`], for items that may not name their project. `taken` is whether
+/// a bot takes the work of an item's.
+pub fn toggle_if(
+    queue: &Queue,
+    items: &[ItemRef],
+    taken: impl Fn(&ItemRef) -> bool,
+) -> Option<Command> {
     let mut waiting = Vec::new();
     let mut unmarked = Vec::new();
+    let mut untaken = false;
     for item in items {
         match queue.of(item) {
             Some(entry) if entry.is_held() => {}
             Some(entry) if entry.state == State::Queued => waiting.push(entry.id),
-            Some(_) | None if queue.taken.includes(&item.project) => unmarked.push(item.clone()),
-            Some(_) | None => {}
+            Some(_) | None if taken(item) => unmarked.push(item.clone()),
+            Some(_) | None => untaken = true,
         }
     }
     if !unmarked.is_empty() {
@@ -278,7 +296,7 @@ pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
     } else if !waiting.is_empty() {
         Some(Command::Ask(Request::Remove { ids: waiting }))
     } else {
-        None
+        untaken.then_some(Command::OpenPrMerger)
     }
 }
 
@@ -291,6 +309,7 @@ pub fn toggle_words(command: &Command, again: bool) -> (&'static str, &'static s
             if again { "Steward again" } else { mode.label() },
             mode_detail(*mode),
         ),
+        Command::OpenPrMerger => (set_up().label, set_up().detail),
         _ => (Mode::Soft.label(), mode_detail(Mode::Soft)),
     }
 }
@@ -495,7 +514,7 @@ pub type Shared = Option<Arc<Queue>>;
 #[doc(hidden)]
 pub mod test_support {
     use super::*;
-    use crate::candidates::steward::{Taken, Taker};
+    use crate::candidates::steward::Taker;
     use uuid::Uuid;
 
     pub fn branch(name: &str) -> ItemRef {
@@ -535,6 +554,7 @@ mod tests {
         test_support::{branch, entry},
         *,
     };
+    use crate::candidates::steward::Taken;
 
     fn labels(queue: &Queue, item: &ItemRef) -> Vec<&'static str> {
         choices(queue, item)
@@ -660,7 +680,9 @@ mod tests {
             labels(&queue, &branch("done")),
             ["Open its chat", "Set up PR merger", "Take off the queue"]
         );
-        assert_eq!(toggle(&queue, &[branch("new")]), None);
+        let key = toggle(&queue, &[branch("new")]).unwrap();
+        assert_eq!(key, Command::OpenPrMerger);
+        assert_eq!(toggle_words(&key, false).0, "Set up PR merger");
         assert_eq!(
             toggle(&queue, &[branch("new"), branch("one")]),
             Some(Command::Ask(Request::Remove {

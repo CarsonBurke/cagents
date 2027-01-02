@@ -1497,8 +1497,8 @@ there and takes it off. All three ops answer with `stewarding`:
 - `text` says it as the desktop does. One queued there to be merged as well
   says "Steward and merge": show `text` rather than words of the phone's own.
 - `notes` say which automation takes it, that none does, or why it can't go on.
-- `can_mark` says that `work.steward` would queue it, for the first time or,
-  once finished or failed, again. The phone can't ask for the merge, and one
+- `can_mark` says that `work.steward` would queue it for a bot that takes its
+  project's work, for the first time or, once finished or failed, again. The phone can't ask for the merge, and one
   queued again no longer asks for the merge it had been queued with. An item
   that waits or is worked on already stays as it is, however it was queued.
 - `can_remove` says that `work.unsteward` would take it off, which leaves the
