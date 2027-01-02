@@ -463,6 +463,7 @@ impl Cagents {
                 let reported_limit = limit_changed && runtime.usage_limit.is_some();
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
+                let colour_details = colour_pending_details(runtime);
                 let session = runtime.session.clone();
                 let snapshot = handle.snapshot();
                 if ended {
@@ -510,6 +511,7 @@ impl Cagents {
                     crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake tasks");
                 Task::batch([
                     self.observe_update_resume_advance(target.card),
+                    colour_details,
                     save_accepted,
                     refresh_limits,
                     refresh_login,

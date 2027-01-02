@@ -2893,6 +2893,14 @@ impl CachedItem {
     }
 
     /// The texts an opened step shows.
+    fn tool_texts(&self) -> impl Iterator<Item = &tool_text::ToolText> {
+        self.tool_input
+            .iter()
+            .chain(&self.tool_output)
+            .chain(&self.patches)
+    }
+
+    /// The texts an opened step shows.
     fn tool_texts_mut(&mut self) -> impl Iterator<Item = &mut tool_text::ToolText> {
         self.tool_input
             .iter_mut()

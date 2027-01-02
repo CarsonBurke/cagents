@@ -632,18 +632,24 @@ impl LineRanges {
     }
 }
 
+/// Shared latest-source cell for [`lines`], updated in place on each layout
+/// so retained settled lines always read the current block without pinning
+/// stale historical prefixes.
+pub type SharedLineSource = Rc<std::cell::RefCell<Arc<str>>>;
+
 /// A line column keeps one factory and prepares widgets only for its mounted
 /// window. The input offsets also locate offscreen Find hits and reader anchors.
 pub fn lines<'a, Message: 'static>(
+    text: Arc<str>,
     ranges: LineRanges,
     revision: u64,
     estimate: f32,
     logical: Option<(u64, usize)>,
-    build: impl Fn(Range<usize>) -> Element<'a, Message> + 'a,
+    build: impl Fn(Range<usize>, SharedLineSource) -> Element<'a, Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(Column {
         rows: Rows::Lines(LineRows {
-            source: Lines::new(ranges, revision, estimate, logical),
+            source: Lines::new(text, ranges, revision, estimate, logical),
             build: Box::new(build),
             window: 0..0,
             mounted: Vec::new(),
@@ -658,6 +664,7 @@ pub fn lines<'a, Message: 'static>(
 
 #[derive(Clone)]
 struct Lines {
+    text: Arc<str>,
     ranges: LineRanges,
     revision: u64,
     estimate: f32,
@@ -667,6 +674,7 @@ struct Lines {
 
 impl Lines {
     fn new(
+        text: Arc<str>,
         ranges: LineRanges,
         revision: u64,
         estimate: f32,
@@ -676,6 +684,7 @@ impl Lines {
         let mut namespace = cagents_ui_kit::fingerprint::hasher();
         ("physical-code-line", logical.map(|(identity, _)| identity)).hash(&mut namespace);
         Self {
+            text,
             ranges,
             revision,
             estimate,
@@ -706,7 +715,7 @@ struct SharedRows<'a, Message> {
 
 struct LineRows<'a, Message> {
     source: Lines,
-    build: Box<dyn Fn(Range<usize>) -> Element<'a, Message> + 'a>,
+    build: Box<dyn Fn(Range<usize>, SharedLineSource) -> Element<'a, Message> + 'a>,
     window: Range<usize>,
     mounted: Vec<Row<'a, Message>>,
 }
@@ -731,7 +740,7 @@ impl<'a, Message: 'static> Rows<'a, Message> {
         matches!(self, Self::RetainedShared(_) | Self::RetainedPassive(_))
     }
 
-    fn mount(&mut self, window: Range<usize>) {
+    fn mount(&mut self, window: Range<usize>, line_text: Option<&SharedLineSource>) {
         match self {
             Self::Explicit(_) | Self::RetainedShared(_) | Self::RetainedPassive(_) => {}
             Self::Shared(shared) => {
@@ -796,7 +805,12 @@ impl<'a, Message: 'static> Rows<'a, Message> {
                             logical: None,
                             descendants: LogicalRanges::default(),
                             source: Source::Once(None),
-                            content: Some((lines.build)(range)),
+                            content: Some((lines.build)(
+                                range,
+                                line_text
+                                    .expect("line rows always prepare a shared source")
+                                    .clone(),
+                            )),
                         }
                     };
                     lines.mounted.push(row);
@@ -1023,6 +1037,9 @@ struct State {
     aliases: HashMap<Id, Vec<usize>>,
     /// Line positions come from this range index instead of `positions`.
     lines: Option<Lines>,
+    /// Shared latest-source handle for `Rows::Lines`, updated in place so
+    /// retained settled lines always read the current block.
+    line_text: Option<SharedLineSource>,
     /// How many times the column has been laid out, and at which of those
     /// layouts the rows around the viewport were last visited.
     layouts: u64,
@@ -1170,9 +1187,32 @@ impl State {
         }
     }
 
-    fn prepare_lines(&mut self, lines: &Lines, revision: u64, constraint_changed: bool) {
+    fn prepare_lines(
+        &mut self,
+        lines: &Lines,
+        revision: u64,
+        constraint_changed: bool,
+    ) -> SharedLineSource {
+        let same_logical = self.lines.as_ref().is_some_and(|previous| {
+            previous.logical.map(|(identity, _)| identity)
+                == lines.logical.map(|(identity, _)| identity)
+        });
+        let live_text = match &self.line_text {
+            Some(cell) if same_logical => {
+                let mut slot = cell.borrow_mut();
+                if !Arc::ptr_eq(&slot, &lines.text) {
+                    *slot = lines.text.clone();
+                }
+                Rc::clone(cell)
+            }
+            _ => {
+                let cell = Rc::new(std::cell::RefCell::new(lines.text.clone()));
+                self.line_text = Some(Rc::clone(&cell));
+                cell
+            }
+        };
         if !constraint_changed && self.descriptors == revision {
-            return;
+            return live_text;
         }
         note_layout_change();
         let previous = self.lines.replace(lines.clone());
@@ -1180,11 +1220,12 @@ impl State {
         self.shape_revision = 0;
         if !constraint_changed
             && let Some(previous) = &previous
+            && previous.revision == lines.revision
             && previous.estimate == lines.estimate
             && previous.logical == lines.logical
             && Arc::ptr_eq(&previous.ranges.0, &lines.ranges.0)
         {
-            return;
+            return live_text;
         }
 
         self.offsets = PrefixSums::uniform(lines.ranges.len(), lines.estimate.max(0.0));
@@ -1202,7 +1243,7 @@ impl State {
             self.aliased.clear();
             self.logical.take();
             self.realized = 0..0;
-            return;
+            return live_text;
         }
 
         // An append may change the line count or extend the last measured
@@ -1223,6 +1264,7 @@ impl State {
             );
             true
         });
+        live_text
     }
 }
 
@@ -1516,23 +1558,32 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
         state.typography = typography;
         state.axis = self.axis;
         state.constraint = constraint;
+        let mut live_line_text = None;
         match &self.rows {
             Rows::Explicit(rows) => {
                 state.mounted_elements = None;
+                state.line_text = None;
                 state.prepare_rows(rows, self.stamp, constraint_changed);
             }
             Rows::Shared(shared) => {
                 state.mounted_elements = None;
+                state.line_text = None;
                 state.prepare_rows(&shared.descriptors, self.stamp, constraint_changed);
             }
             Rows::Lines(lines) => {
                 state.mounted_elements = None;
-                state.prepare_lines(&lines.source, self.stamp.revision, constraint_changed);
+                live_line_text = Some(state.prepare_lines(
+                    &lines.source,
+                    self.stamp.revision,
+                    constraint_changed,
+                ));
             }
             Rows::RetainedShared(shared) => {
+                state.line_text = None;
                 state.prepare_rows(&shared.descriptors, self.stamp, constraint_changed);
             }
             Rows::RetainedPassive(descriptors) => {
+                state.line_text = None;
                 state.prepare_rows(descriptors, self.stamp, constraint_changed);
             }
         }
@@ -1813,7 +1864,7 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                     break;
                 }
                 state.realized = range.clone();
-                self.rows.mount(range.clone());
+                self.rows.mount(range.clone(), live_line_text.as_ref());
                 let same_mounted = state.mounted.len() == tree.children.len()
                     && state.mounted.len() == range.len()
                     && state.mounted.iter().zip(range.clone()).all(

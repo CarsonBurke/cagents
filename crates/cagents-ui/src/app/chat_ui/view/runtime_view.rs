@@ -3329,7 +3329,7 @@ impl Runtime {
             let enabled = !transitioning
                 && self.commands.is_idle()
                 && !self.choosing_attachments()
-                && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty());
+                && (!self.composer.is_blank() || !self.attachments.is_empty());
             content.push(
                 crate::ui_controls::button::primary("Retry")
                     .on_press_maybe(enabled.then(|| action(Action::RetryRefusedView(target))))
@@ -3339,9 +3339,7 @@ impl Runtime {
             let enabled = !transitioning
                 && self.commands.is_idle()
                 && !self.choosing_attachments()
-                && (!self.is_draft()
-                    || !self.composer.text().trim().is_empty()
-                    || !self.attachments.is_empty());
+                && (!self.is_draft() || !self.composer.is_blank() || !self.attachments.is_empty());
             // The refusal's notice above says what to do; Retry follows it.
             content.push(
                 crate::ui_controls::button::primary("Retry")
@@ -3464,11 +3462,12 @@ impl Runtime {
             );
         }
         // The draft is copied out only where its text is shown or searched:
-        // `text()` allocates the whole draft, and this runs on every frame.
+        // `contains()` scans editor lines in place without allocating the whole
+        // draft on every frame.
         if let Some(provided) = self.provider_draft()
             && !provided.trim().is_empty()
             && self.placed_offer.as_deref() != Some(provided)
-            && !self.composer.text().contains(provided)
+            && !self.composer.contains(provided)
         {
             content.push(
                 widget::button::custom(design::body("Append provider's suggested draft"))
@@ -3514,25 +3513,52 @@ impl Runtime {
             let (_, viewport, _) = completion_extent(rows.len());
             // While its keys move the highlight, the composer keeps focus and
             // names the highlighted row to a screen reader.
-            let ids = completion_row_ids(target.card, &rows);
+            let ids = std::rc::Rc::new(completion_row_ids(target.card, &rows));
             suggestions = source.is_some().then(|| ids[highlighted].clone());
-            let rows = rows
-                .into_iter()
-                .zip(ids)
-                .enumerate()
-                .map(|(index, (row, id))| {
-                    let message = source
-                        .as_ref()
-                        .map(|source| action(Action::Complete(target, choice(source, &row), None)));
-                    completion_row(row, id, index == highlighted, show_skill_badge, message)
-                })
-                .collect::<Vec<_>>();
+            let keys: Vec<u64> = {
+                let mut seen = HashMap::<(completion::Kind, &str), usize>::new();
+                rows.iter()
+                    .map(|row| {
+                        use std::hash::{Hash, Hasher};
+                        let repeat = seen.entry((row.kind, &row.insertion)).or_default();
+                        let mut hash = crate::fingerprint::hasher();
+                        (row.kind, row.insertion.as_ref(), *repeat).hash(&mut hash);
+                        *repeat += 1;
+                        hash.finish()
+                    })
+                    .collect()
+            };
+            let keep = keys[highlighted];
+            let ids_for_controls = std::rc::Rc::clone(&ids);
+            let column = crate::ui_controls::culled_column(keys, move |index| {
+                let row = rows[index].clone();
+                let message = source.as_ref().map(|source| {
+                    action(Action::Complete(
+                        target,
+                        completion::Choice {
+                            source: Arc::clone(source),
+                            insertion: row.insertion.to_string(),
+                        },
+                        None,
+                    ))
+                });
+                completion_row(
+                    row,
+                    ids[index].clone(),
+                    index == highlighted,
+                    show_skill_badge,
+                    message,
+                )
+            })
+            .estimate(COMPLETION_ROW)
+            .keep_built([keep])
+            .controls(move |index| ids_for_controls[index].clone());
             Some(crate::interaction::overflow_fade_y(
                 crate::interaction::track_scroll_y(
                     widget::scrollable(crate::ui_controls::listbox::listbox(
                         // The scrollbar's rail lies within the trailing
                         // inset, so the rows are inset alike at both sides.
-                        widget::column::with_children(rows)
+                        widget::container(column)
                             .padding([COMPLETION_INSET, crate::ui_controls::SCROLLING_FRAME]),
                         completion_listbox_id(target.card),
                         "Suggestions",
