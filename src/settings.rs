@@ -2648,6 +2648,19 @@ fn normalize_legacy_sidebar_width(width: f32) -> f32 {
 }
 
 impl AppSettings {
+    /// Takes what the background service goes by from `other`, apart from
+    /// trusted projects and deleting finished worktrees.
+    #[cfg(feature = "ui")]
+    pub fn keep_daemon_settings(&mut self, other: &Self) {
+        self.notify_merged_worktrees = other.notify_merged_worktrees;
+        self.managed_worktree_directory
+            .clone_from(&other.managed_worktree_directory);
+        self.work_stale_after_days = other.work_stale_after_days;
+        self.credit_cagents_in_commits = other.credit_cagents_in_commits;
+        self.send_problems_back = other.send_problems_back;
+        self.resume_sessions_after_reboot = other.resume_sessions_after_reboot;
+    }
+
     /// The palette terminals draw with. `Auto` takes a named app theme's own
     /// palette. Under an app theme whose colors COSMIC supplies, it takes
     /// Dark or Light, whichever matches the tone of `app_pane`, drawn on that

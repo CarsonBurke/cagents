@@ -399,6 +399,9 @@ pub fn reset(
         let off = replaced.as_deref().map(turned_off).unwrap_or_default();
         let read = file_read(path, Ok(replaced));
         keep_worktree_cleanup(&read, &mut settings);
+        if let Some(file) = &read.settings {
+            settings.keep_daemon_settings(file);
+        }
         keep_trust(read, off, &mut settings);
     }
     // Values there that can't be used would leave projects untrusted or
@@ -432,7 +435,6 @@ fn keep_worktree_cleanup(read: &FileRead, settings: &mut AppSettings) {
     } else if let Some(file) = &read.settings {
         settings.delete_finished_worktrees = file.delete_finished_worktrees;
         settings.delete_finished_worktrees_after_hours = file.delete_finished_worktrees_after_hours;
-        settings.managed_worktree_directory = file.managed_worktree_directory.clone();
     }
 }
 

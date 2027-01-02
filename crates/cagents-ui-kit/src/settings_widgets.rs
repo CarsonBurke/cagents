@@ -96,11 +96,29 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
 
     /// Shows `line` in place of the control, for a setting that is changed
     /// somewhere else. Everything that finds the setting still does.
-    pub fn set_elsewhere(mut self, line: String) -> Self {
-        self.control = design::body(line)
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into();
+    pub fn set_elsewhere(self, line: String) -> Self {
+        self.replaced_by(
+            design::body(line)
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
+    /// Adds a sentence to what is said of the setting.
+    pub fn also(mut self, sentence: String) -> Self {
+        self.detail = if self.detail.is_empty() {
+            sentence.into()
+        } else {
+            format!("{} {sentence}", self.detail).into()
+        };
+        self
+    }
+
+    /// Shows `control`, under the setting's name, in place of the one it has.
+    /// Everything that finds the setting still does.
+    pub fn replaced_by(mut self, control: Element<'a, Message>) -> Self {
+        self.control = control;
         self.beside.clear();
         self.error = None;
         self.warning = None;

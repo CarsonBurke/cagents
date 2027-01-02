@@ -242,6 +242,18 @@ pub enum SettingsField {
 }
 
 impl SettingsField {
+    /// What the background service goes by, so a window that works with a
+    /// device shows and changes the device's. Trusted projects and deleting
+    /// finished worktrees are the device's too, and have pages of their own.
+    pub const OF_THE_DAEMON: [Self; 6] = [
+        Self::NotifyMergedWorktrees,
+        Self::ManagedWorktreeDirectory,
+        Self::WorkStaleAfterDays,
+        Self::CreditCagentsInCommits,
+        Self::SendProblemsBack,
+        Self::ResumeSessionsAfterReboot,
+    ];
+
     /// The shortcut table in `KeyboardShortcuts::actions` order.
     pub const SHORTCUTS: [Self; 69] = [
         Self::ShortcutNewTerminal,
