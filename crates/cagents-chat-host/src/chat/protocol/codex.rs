@@ -2808,6 +2808,8 @@ fn message_phase(value: &Value) -> Phase {
 /// one of them would misreport, so they are commands the view names by what
 /// ran. The label is what the action was applied to; the view supplies the
 /// verb, from the action.
+///
+/// The actions are spelled as the app-server or as a rollout spells them.
 fn command_intent(actions: &Value) -> (CommandAction, String) {
     let unclassified = (CommandAction::Run, String::new());
     let Some(actions) = actions.as_array() else {
@@ -2829,7 +2831,7 @@ fn command_intent(actions: &Value) -> (CommandAction, String) {
                     (None, None) => String::new(),
                 },
             )),
-            Some("listFiles") => Some((
+            Some("listFiles" | "list_files") => Some((
                 CommandAction::List,
                 path.map(str::to_owned).unwrap_or_default(),
             )),

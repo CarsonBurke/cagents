@@ -28,6 +28,7 @@ use std::{
     os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -2227,23 +2228,34 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
         // agent's message there has its plan too.
         "UserMessage" | "AgentMessage" | "Plan" => return None,
         "Reasoning" => return None,
-        "CommandExecution" => ItemContent::Command {
-            label: String::new(),
-            command: command_line(&item["command"]),
-            working_directory: recorded_path(&item["cwd"]),
-            action: CommandAction::Run,
-            status: status(),
-            exit_code: item["exit_code"]
-                .as_i64()
-                .and_then(|code| i32::try_from(code).ok()),
-            duration_ms: None,
-            output: bounded(&terminal_output::display(
-                item["aggregated_output"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .into(),
-            )),
-        },
+        "CommandExecution" => {
+            let working_directory = recorded_path(&item["cwd"]);
+            let (action, mut label) = super::command_intent(&item["parsed_cmd"]);
+            // A live chat is told the whole path of the file read.
+            if action == CommandAction::Read && !label.is_empty() {
+                let path = Path::new(&working_directory).join(&label);
+                label = path.to_string_lossy().into_owned();
+            }
+            ItemContent::Command {
+                label,
+                command: command_line(&item["command"]),
+                working_directory,
+                action,
+                status: status(),
+                exit_code: item["exit_code"]
+                    .as_i64()
+                    .and_then(|code| i32::try_from(code).ok()),
+                duration_ms: Duration::deserialize(&item["duration"])
+                    .ok()
+                    .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
+                output: bounded(&terminal_output::display(
+                    item["aggregated_output"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .into(),
+                )),
+            }
+        }
         "FileChange" => ItemContent::Changes {
             changes: recorded_changes(&item["changes"]),
             status: status(),
@@ -2483,6 +2495,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// As the live chat tells them, from the same command on the app-server.
+    #[test]
+    fn a_saved_command_keeps_what_it_did_and_how_long_it_took() {
+        let shown = |command: &str, parsed: Value, actions: Value| {
+            let saved = json!({"type":"CommandExecution","id":"c1","status":"completed",
+                "command":["/bin/bash","-lc",command],"cwd":"file:///repo","parsed_cmd":parsed,
+                "aggregated_output":"out","exit_code":0,"duration":{"secs":72,"nanos":350_999_999}});
+            let live = json!({"type":"commandExecution","id":"c1","status":"completed",
+                "command":command,"cwd":"/repo","commandActions":actions,
+                "aggregatedOutput":"out","exitCode":0,"durationMs":72_350});
+            let saved = turn_item(&saved).unwrap().1;
+            let live = super::super::parse_item(&live, true, "turn")
+                .unwrap()
+                .remove(0);
+            assert_eq!(saved, live.content);
+            let ItemContent::Command { action, label, .. } = saved else {
+                panic!("{saved:?}");
+            };
+            (action, label)
+        };
+        assert_eq!(
+            shown(
+                "cat src/a.rs",
+                json!([{"type":"read","cmd":"cat src/a.rs","name":"a.rs","path":"src/a.rs"}]),
+                json!([{"type":"read","command":"cat src/a.rs","name":"a.rs","path":"/repo/src/a.rs"}]),
+            ),
+            (CommandAction::Read, "/repo/src/a.rs".into())
+        );
+        assert_eq!(
+            shown(
+                "rg login src",
+                json!([{"type":"search","cmd":"rg login src","query":"login","path":"src"}]),
+                json!([{"type":"search","command":"rg login src","query":"login","path":"src"}]),
+            ),
+            (CommandAction::Search, "login in src".into())
+        );
+        assert_eq!(
+            shown(
+                "ls src",
+                json!([{"type":"list_files","cmd":"ls src","path":"src"}]),
+                json!([{"type":"listFiles","command":"ls src","path":"src"}]),
+            ),
+            (CommandAction::List, "src".into())
+        );
+        assert_eq!(
+            shown(
+                "make",
+                json!([{"type":"unknown","cmd":"make"}]),
+                json!([{"type":"unknown","command":"make"}]),
+            ),
+            (CommandAction::Run, String::new())
+        );
     }
 
     #[test]
