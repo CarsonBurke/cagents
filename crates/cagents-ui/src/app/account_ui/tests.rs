@@ -2229,8 +2229,10 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
         unread_usage(&muse, NOW),
         account::MUSE_LIMITS_NOT_REPORTED_YET
     );
-    let mut state = State::default();
-    state.now_ms = NOW;
+    let mut state = State {
+        now_ms: NOW,
+        ..State::default()
+    };
     let muse_id = Account::system(Provider::Muse).id();
     let muse_state = state.account_mut(&muse_id).unwrap();
     muse_state.usage_for_test().present = true;
@@ -2256,11 +2258,11 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
         unread_usage(&muse, NOW),
         "Muse hasn't said how much is used."
     );
-    // Claude without windows reports no usage limits, whereas an unreported
+    // Claude Code without windows reports no usage limits, whereas an unreported
     // provider explains that it doesn't report them.
     assert_eq!(
         unread_usage(&state_with(Some(snapshot(Vec::new(), NOW))), NOW),
-        "Claude reports no usage limits for this account"
+        "Claude Code reports no usage limits for this account"
     );
     let mut opencode = AccountState::new(Account::system(Provider::OpenCode));
     opencode.usage_for_test().present = true;
