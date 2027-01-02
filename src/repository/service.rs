@@ -23,18 +23,30 @@ struct PublishingConfig {
 }
 
 impl PublishingConfig {
-    fn remote(&self, branch: &ValidatedBranchName) -> Option<&RemoteRecord> {
+    fn remote(&self, branch: &ValidatedBranchName) -> Option<RemoteRecord> {
         let branch = branch.as_str();
         let selected = self
             .values
             .get(&format!("branch.{branch}.pushremote"))
             .or_else(|| self.values.get("remote.pushdefault"))
             .or_else(|| self.values.get(&format!("branch.{branch}.remote")));
-        let named = |name: &str| self.remotes.iter().find(|remote| remote.name == name);
+        let named = |name: &str| {
+            let remote = self.remotes.iter().find(|remote| remote.name == name);
+            remote.cloned()
+        };
         match selected {
-            Some(name) => named(name),
+            // Git takes an address in place of a name. `gh pr checkout` sets
+            // one for a pull request from a fork that no remote names.
+            Some(name) => named(name).or_else(|| {
+                crate::github::remote_repository_key(name).map(|_| RemoteRecord {
+                    name: name.clone(),
+                    fetch_url: Some(name.clone()),
+                    push_url: None,
+                    gh_resolved: None,
+                })
+            }),
             None => named("origin").or(match self.remotes.as_slice() {
-                [only] => Some(only),
+                [only] => Some(only.clone()),
                 _ => None,
             }),
         }
@@ -3735,7 +3747,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// The repository a local branch publishes to, independent of the forge's
-    /// default base repository (which can be the upstream of a fork).
+    /// default base repository (which can be the upstream of a fork). One that
+    /// its branch gives by address is named by that, as Git does.
     pub fn branch_remote(
         &self,
         worktree: &Path,
@@ -3743,7 +3756,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<Option<RemoteRecord>, RepositoryError> {
         let config = self.publishing_config(worktree, cancellation)?;
-        Ok(config.remote(branch).cloned())
+        Ok(config.remote(branch))
     }
 
     /// What [`Self::branch_remote`] answers for each checkout and its branch,
@@ -3766,7 +3779,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             .filter(|config| !config.is_conditional())
                     })
                 {
-                    return config.remote(&branch).cloned();
+                    return config.remote(&branch);
                 }
                 self.branch_remote(worktree, &branch, cancellation)
                     .ok()
