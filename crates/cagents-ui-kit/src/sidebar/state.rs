@@ -245,12 +245,15 @@ impl SidebarState {
         compact: bool,
     ) -> Vec<&'a SidebarWorktree> {
         let nav = &*self.nav;
-        let mut drawn = listed_worktrees(
-            project,
-            nav,
-            &project_filter_query(nav, compact),
-            nav.drawn_worktrees(project, compact),
-        );
+        let query = project_filter_query(nav, compact);
+        let mut drawn = if !query.is_empty() {
+            let prepared = crate::search_match::PreparedQuery::new(&query);
+            let whole = project.search_rank_prepared(&query, &prepared).is_some();
+            nav.drawn_worktrees_ranked_sorted(project, &query, &prepared, whole)
+                .0
+        } else {
+            nav.drawn_unfiltered_worktrees_in_display_order(project)
+        };
         ordered_members(&mut drawn, project, nav, compact, |worktree| {
             SelectionRow::Worktree(project.id, worktree.id)
         });

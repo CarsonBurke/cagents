@@ -669,6 +669,14 @@ impl Cagents {
             && !self.standing_answers().is_empty()
     }
 
+    pub(in crate::app) fn has_status_bar_answer(&self) -> bool {
+        self.answer().is_some()
+    }
+
+    pub(in crate::app) fn notice_row_attended(&self) -> bool {
+        self.notice_row.attended
+    }
+
     /// The status bar's answer, in what room its other contents leave. Always
     /// in place, so that a screen reader hears what comes to it, and apart from
     /// it what the phone popover over the status bar comes to say.

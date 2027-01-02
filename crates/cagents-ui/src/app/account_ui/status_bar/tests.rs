@@ -2070,3 +2070,66 @@ fn escape_closes_the_new_chats_menu_before_the_popover() {
         assert_eq!(app.accounts_popup_is_open(), stays);
     }
 }
+
+#[test]
+fn retained_status_bar_skips_rebuilds_when_unchanged_and_invalidates_on_change() {
+    use iced::advanced::layout;
+    use iced::advanced::widget::Tree;
+
+    let mut app = app();
+    account(&mut app, Provider::Claude, 1, 0.85);
+    let renderer = crate::app::tests::headless_renderer();
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(1400.0, 40.0));
+
+    let before = STATUS_BAR_BUILDS.with(std::cell::Cell::get);
+    let mut element = app.status_bar().expect("status bar shown");
+    let mut tree = Tree::new(element.as_widget());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(STATUS_BAR_BUILDS.with(std::cell::Cell::get) - before, 1);
+
+    // Unchanged frames skip building the status bar and Shedding layout.
+    for _ in 0..5 {
+        element = app.status_bar().expect("status bar shown");
+        tree.diff(element.as_widget_mut());
+        let _ = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+    }
+    assert_eq!(
+        STATUS_BAR_BUILDS.with(std::cell::Cell::get) - before,
+        1,
+        "unchanged status bar frames must reuse the retained subtree"
+    );
+
+    // Changing status bar state invalidates and rebuilds once.
+    account(&mut app, Provider::Codex, 2, 0.50);
+    element = app.status_bar().expect("status bar shown");
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        STATUS_BAR_BUILDS.with(std::cell::Cell::get) - before,
+        2,
+        "account state change must invalidate retained status bar"
+    );
+
+    // Opening and closing a popover transitions cleanly to live and back to retained.
+    drop(app.update(Message::AccountUi(Action::AccountList(PopupScope::All))));
+    element = app.status_bar().expect("status bar shown");
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(STATUS_BAR_BUILDS.with(std::cell::Cell::get) - before, 2);
+
+    drop(app.update(Message::ChromeUi(chrome_ui::Action::Close)));
+    element = app.status_bar().expect("status bar shown");
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(STATUS_BAR_BUILDS.with(std::cell::Cell::get) - before, 3);
+}
