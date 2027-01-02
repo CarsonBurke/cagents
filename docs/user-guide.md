@@ -272,7 +272,9 @@ use cagents on that device or ask an agent.
   brings them back, as does
   [`cagents work restore`](#restore-what-a-removal-kept). Unsaved editor changes
   aren't in the snapshot. Their editor stays open in its channel, but its file is
-  deleted; save first to have them in the snapshot too. What a snapshot can't
+  deleted; save first to have them in the snapshot too. The worktree's other
+  panes close in every window. One with unsaved work in another window stays open
+  there, in the project's main checkout once the channel is gone. What a snapshot can't
   hold, such as an ignored `.env` or a nested repository, is lost; the dialog
   names the first few and counts the rest. It names files you discarded there
   too, as they can't be put back afterwards. Ignored build and dependency folders,

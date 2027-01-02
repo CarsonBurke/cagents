@@ -1187,6 +1187,34 @@ impl Cagents {
         Task::batch([emptied, self.sync_chrome()])
     }
 
+    /// Retires `card`, whose worktree the daemon has just deleted along with
+    /// whatever ran there. Its shared pane goes too: nothing else would take
+    /// it out of the other windows, and its channel would never be found
+    /// empty. A pane another window has changed meanwhile goes only here.
+    pub(super) fn retire_deleted_worktree_card(
+        &mut self,
+        card: CardId,
+    ) -> (super::chat_ui::KeptWork, Task<Message>) {
+        if self.try_prepare_shared_removal_quietly(card) {
+            self.owe_closed_terminal_receipt(card);
+        }
+        let kept = self.keep_unsent_on_close(card);
+        self.chat_discard(card);
+        self.teardown_removed_card(card);
+        let operation_id = self.record_detached_close(card);
+        let receipt = self.commit_terminal_release(card);
+        if let Some(state) = self.card_state_mut(card) {
+            state.existence = Existence::Closed {
+                tombstone: crate::model::Tombstone {
+                    operation_id,
+                    closed_at_unix_ms: unix_millis(),
+                    reason: Some(super::project_ui::WORKTREE_REMOVED.into()),
+                },
+            };
+        }
+        (kept, receipt)
+    }
+
     fn close_card_as(&mut self, card: CardId, allow_active: bool, unasked: bool) -> Task<Message> {
         // Any pane waits behind a chat's question, so no second dialog opens
         // underneath it and takes its keys. A chat whose close is held goes on

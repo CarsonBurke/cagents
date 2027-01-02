@@ -2628,14 +2628,14 @@ impl Cagents {
                         // The daemon has already closed every terminal and chat in
                         // the directory, so their cards are tombstoned here without
                         // a second close request: dropping a runtime only detaches.
+                        // Their panes are still in the shared views, which takes
+                        // a removal from this window.
                         let mut kept = Vec::new();
+                        let mut receipts = Vec::new();
                         for &id in &ids {
-                            kept.push((id, self.keep_unsent_on_close(id)));
-                            self.chat_discard(id);
-                            self.teardown_removed_card(id);
-                            if let Some(card) = self.card_state_mut(id) {
-                                card.existence = removed_existence(WORKTREE_REMOVED);
-                            }
+                            let (work, receipt) = self.retire_deleted_worktree_card(id);
+                            kept.push((id, work));
+                            receipts.push(receipt);
                         }
                         // A card filed under the worktree without running in it -
                         // an adopted terminal or a provider sign-in, whose
@@ -2782,6 +2782,7 @@ impl Cagents {
                         return Task::batch([
                             select,
                             emptied,
+                            Task::batch(receipts),
                             refresh,
                             self.lifecycle_sweep(),
                             self.sync_chrome(),

@@ -4244,6 +4244,7 @@ impl Cagents {
             .flatten();
         let focused = self.durable.channels[index].focused;
         let mut retained_scope = None;
+        let mut worktree_gone = false;
         let channel = Arc::make_mut(&mut self.durable).channels.remove(index);
         self.channel_ui.deferred_project_deletions.remove(&id);
         if self.channel_ui.deletion_asked(id) {
@@ -4280,7 +4281,7 @@ impl Cagents {
                     || self.editor_holds_unsaved_work(card))
             {
                 self.retain_local_pane(card);
-                let scope = self
+                let filed = self
                     .durable
                     .card_scopes
                     .get(&card)
@@ -4290,8 +4291,14 @@ impl Cagents {
                         self.card_state(card)
                             .and_then(|state| self.card_worktree(state))
                             .map(Path::to_path_buf)
-                    })
-                    .or_else(|| fallback.clone());
+                    });
+                // A worktree deleted along with its channel has no row left
+                // to show the pane from, so the main checkout takes it.
+                let there = filed
+                    .clone()
+                    .filter(|scope| super::worktree_ui::worktree_directory_available(scope));
+                worktree_gone |= filed.is_some() && there.is_none();
+                let scope = there.or_else(|| fallback.clone()).or(filed);
                 if let Some(scope) = scope {
                     Arc::make_mut(&mut self.durable)
                         .card_scopes
@@ -4334,7 +4341,11 @@ impl Cagents {
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
                 Raised::Background,
-                "A channel was deleted in another window. Your unsaved work and running chats stay in its worktree.",
+                if worktree_gone {
+                    "A channel was deleted in another window, and its worktree is gone. Your unsaved work and running chats stay in the project's main checkout."
+                } else {
+                    "A channel was deleted in another window. Your unsaved work and running chats stay in its worktree."
+                },
             ));
         }
         Some(if was_active {
