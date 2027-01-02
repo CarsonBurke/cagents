@@ -855,6 +855,7 @@ impl Cagents {
                 && open(self)
                 && !self.pane_close_owned(card)
                 && !self.terminal_close_state.held_chats.contains_key(&card)
+                && !self.close_held(card)
             {
                 kept.push(card);
             }
@@ -1241,6 +1242,11 @@ impl Cagents {
         {
             return Task::none();
         }
+        // Before its removal is captured, which takes what its start settles.
+        if self.terminal_start_unsettled(card) {
+            self.hold_close(card, CloseWait::Start, unasked);
+            return Task::none();
+        }
         if !self.prepare_shared_removal(card)
             && !self.close_despite_refused_capture(card, allow_active, unasked)
         {
@@ -1261,10 +1267,6 @@ impl Cagents {
                 Task::none()
             };
             return Task::batch([out_of_sight, release]);
-        }
-        if self.pending_terminal_spawn(card) {
-            self.hold_close(card, CloseWait::Start, unasked);
-            return Task::none();
         }
         if let Some(CardState {
             kind: CardKind::Terminal(session),
@@ -1622,6 +1624,17 @@ impl Cagents {
             && self.terminal_start_in_flight(card)
             && terminal_continuity(self.card_state(card))
                 .is_some_and(|continuity| continuity.live_proof().is_none())
+    }
+
+    /// Whether `card`'s start is under way, or over here while the registry
+    /// has yet to list the pane with what it started. One it couldn't save is
+    /// for the person to retry.
+    pub(super) fn terminal_start_unsettled(&self, card: CardId) -> bool {
+        self.pending_terminal_spawn(card)
+            || (terminal_continuity(self.card_state(card))
+                .is_some_and(|continuity| continuity.live_proof().is_some())
+                && self.terminal_save_reservation(card).is_some()
+                && !self.terminal_save_failed(card))
     }
 
     pub(super) fn request_card_removal(&mut self, card: CardId) -> Task<Message> {

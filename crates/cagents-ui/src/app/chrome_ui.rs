@@ -1675,7 +1675,7 @@ impl Cagents {
             Popup::Notices => {
                 let listed = self.listed_notices();
                 let mut ring = Vec::new();
-                if !listed.is_empty() {
+                if listed.iter().any(Listed::can_be_dismissed) {
                     ring.push(Cow::Borrowed(NOTICES_DISMISS_ALL_ID));
                 }
                 ring.push(Cow::Borrowed(NOTICES_CLOSE_ID));
@@ -1708,7 +1708,9 @@ impl Cagents {
                             continue;
                         }
                     };
-                    ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
+                    if entry.notice.can_be_dismissed() {
+                        ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
+                    }
                     ring.extend(
                         self.entry_actions(entry)
                             .into_iter()
@@ -3048,7 +3050,7 @@ impl Cagents {
             notice.view(source, self.chrome_ui.notice_details.open(source))
         }));
         let listed = self.listed_notices();
-        let dismissible = !listed.is_empty();
+        let dismissible = listed.iter().any(Listed::can_be_dismissed);
         for listed in listed {
             let entry = match listed {
                 Listed::One(entry) => entry,
@@ -3153,12 +3155,14 @@ impl Cagents {
             notices.push(super::notice_surface_with_footer(
                 entry.notice.severity,
                 body,
-                Some(super::notice_surface_quiet_action(
-                    "Dismiss",
-                    "Dismiss notice",
-                    widget::Id::new(notice_dismiss_id(entry.id)),
-                    Message::DismissNotice(entry.id),
-                )),
+                entry.notice.can_be_dismissed().then(|| {
+                    super::notice_surface_quiet_action(
+                        "Dismiss",
+                        "Dismiss notice",
+                        widget::Id::new(notice_dismiss_id(entry.id)),
+                        Message::DismissNotice(entry.id),
+                    )
+                }),
                 footer,
             ));
         }

@@ -707,7 +707,8 @@ impl NoticeLog {
     }
 
     pub(super) fn clear(&mut self) {
-        self.entries.clear();
+        self.entries
+            .retain(|entry| !entry.notice.can_be_dismissed());
     }
 
     /// Newest first: the log reads downward from the most recent event.
@@ -993,6 +994,12 @@ impl TransientNotice {
     pub(super) fn until_dismissed(mut self) -> Self {
         self.kept = true;
         self
+    }
+
+    /// Whether the person can put it away. One on a press that waits stays
+    /// until that is carried out or called off, for it is where that is done.
+    pub(super) fn can_be_dismissed(&self) -> bool {
+        !matches!(self.key, Some(NoticeKey::HeldPress(_)))
     }
 
     /// How long the notice stays when nobody dismisses it: `None` for a

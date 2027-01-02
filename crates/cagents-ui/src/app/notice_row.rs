@@ -129,6 +129,16 @@ pub(super) enum Listed<'a> {
     Joined(Vec<&'a LoggedNotice>),
 }
 
+impl Listed<'_> {
+    pub(super) fn can_be_dismissed(&self) -> bool {
+        match self {
+            Self::One(entry) => entry.notice.can_be_dismissed(),
+            // They failed.
+            Self::Joined(_) => true,
+        }
+    }
+}
+
 /// Whose words the row has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {

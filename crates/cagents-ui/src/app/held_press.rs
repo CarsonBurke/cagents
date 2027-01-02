@@ -28,6 +28,8 @@ pub(super) enum Press {
         terminal: TerminalId,
         /// Whether it closes without asking what its terminal runs.
         unasked: bool,
+        /// Whether its tab was closed, which only puts an agent at work away.
+        tab: bool,
         wait: CloseWait,
     },
     /// Staging or unstaging a file, which Git is too busy for.
@@ -129,6 +131,7 @@ impl Cagents {
             card,
             terminal: session.id,
             unasked,
+            tab: false,
             wait,
         };
         self.resolve_notice(NoticeKey::CloseKept(card));
@@ -146,6 +149,17 @@ impl Cagents {
         );
     }
 
+    /// The close of `card`, if it was just held, was of its tab.
+    pub(super) fn held_close_is_of_tab(&mut self, closed: CardId) {
+        for held in &mut self.held_presses.held {
+            if let Press::Close { card, tab, .. } = &mut held.press
+                && *card == closed
+            {
+                *tab = true;
+            }
+        }
+    }
+
     /// Whether `card` closes by itself once it can.
     pub(super) fn close_held(&self, card: CardId) -> bool {
         self.held_presses
@@ -156,7 +170,7 @@ impl Cagents {
 
     /// Whether a press waits for something that ends soon, which an update
     /// taking the window now would forget. Views that don't answer are no
-    /// reason to stay on this version.
+    /// reason to stay on this version, nor is a file left to be looked at.
     pub(super) fn presses_held(&self) -> bool {
         self.held_presses.held.iter().any(|held| {
             !matches!(
@@ -164,7 +178,7 @@ impl Cagents {
                 Press::Close {
                     wait: CloseWait::Views,
                     ..
-                }
+                } | Press::Compare { .. }
             )
         })
     }
@@ -186,7 +200,9 @@ impl Cagents {
                     return Standing::Gone;
                 }
                 match wait {
-                    CloseWait::Start => self.terminal_start_in_flight(*card),
+                    CloseWait::Start => {
+                        self.terminal_start_in_flight(*card) || self.terminal_start_unsettled(*card)
+                    }
                     CloseWait::Views => self.terminal_views_unanswered(*card),
                 }
             }
@@ -226,10 +242,7 @@ impl Cagents {
             .iter()
             .map(|held| (held.id, self.press_standing(&held.press)))
             .collect();
-        // The person is in the middle of something else, which the press could
-        // change under them, or an update is about to take the window.
-        let covered =
-            self.modal_is_open() || self.chrome_ui.is_open() || self.window_exit.update_prepared;
+        let covered = self.held_presses_covered();
         let mut ready = Vec::new();
         for (id, standing) in standing {
             match standing {
@@ -241,6 +254,15 @@ impl Cagents {
             }
         }
         Task::batch(ready)
+    }
+
+    /// Whether the person is in the middle of something else, which the press
+    /// could change under them, or an update is about to take the window.
+    fn held_presses_covered(&self) -> bool {
+        self.modal_is_open()
+            || self.chrome_ui.is_open()
+            || self.palette.is_open()
+            || self.window_exit.update_prepared
     }
 
     fn take_held_press(&mut self, id: u64) -> Option<Press> {
@@ -282,16 +304,23 @@ impl Cagents {
             .iter()
             .find(|held| held.id == id)
             .is_some_and(|held| self.press_standing(&held.press) == Standing::Ready)
-            && !self.modal_is_open()
-            && !self.chrome_ui.is_open()
-            && !self.window_exit.update_prepared;
+            && !self.held_presses_covered();
         if !ready {
             return Task::none();
         }
         match self.take_held_press(id) {
-            Some(Press::Close { card, unasked, .. }) => {
+            Some(Press::Close {
+                card, unasked, tab, ..
+            }) => {
+                if tab && let Some(away) = self.put_away(card) {
+                    return away;
+                }
                 self.reset_shared_removal_for_new_close(card);
-                self.continue_card_close(card, unasked)
+                let closing = self.continue_card_close(card, unasked);
+                if tab {
+                    self.held_close_is_of_tab(card);
+                }
+                closing
             }
             Some(Press::Stage(stage)) => self.stage_held(stage),
             Some(Press::Compare { comparison, .. }) => self.open_comparison(comparison).0,

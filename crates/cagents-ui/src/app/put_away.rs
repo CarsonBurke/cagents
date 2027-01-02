@@ -190,7 +190,10 @@ impl Cagents {
         if !away.is_empty() {
             tasks.push(self.hide_tabs(&away));
         }
-        tasks.extend(ending.into_iter().map(|card| self.begin_card_close(card)));
+        for card in ending {
+            tasks.push(self.begin_card_close(card));
+            self.held_close_is_of_tab(card);
+        }
         Task::batch(tasks)
     }
 

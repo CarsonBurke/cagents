@@ -4052,6 +4052,10 @@ async fn closing_a_starting_terminal_waits_for_its_start() {
         "{message}"
     );
 
+    // Its notice is where it is called off, so it isn't put away.
+    drop(app.update(Message::DismissAllNotices));
+    assert!(held_notice(&app).is_some());
+
     // Pressed again it waits still, once.
     drop(app.update(Message::CloseCard(card)));
     assert_eq!(carry_held_presses(&mut app).await, 0);

@@ -1941,9 +1941,11 @@ impl Cagents {
                 keyboard.chain(self.update_update_ui(update))
             }
             // A tab whose chat goes on without the person is only put away.
-            Message::CloseCard(id) => self
-                .put_away(id)
-                .unwrap_or_else(|| self.end_chat_asking(id)),
+            Message::CloseCard(id) => self.put_away(id).unwrap_or_else(|| {
+                let closing = self.end_chat_asking(id);
+                self.held_close_is_of_tab(id);
+                closing
+            }),
             Message::EndCard(id) => self.end_chat_asking(id),
             Message::CloseCardUnasked(id) => self.close_card_unasked(id),
             Message::Slots(action) => self.handle_slots(action),
@@ -3918,7 +3920,9 @@ impl Cagents {
                     self.put_update_failure_aside(None),
                     self.put_update_news_aside(None),
                 ]);
-                self.status = None;
+                if (self.status.as_ref()).is_none_or(TransientNotice::can_be_dismissed) {
+                    self.status = None;
+                }
                 self.notices.clear();
                 // An update or save-health notice can keep the popup open
                 // after the Dismiss all control that held focus is gone.
