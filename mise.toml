@@ -210,6 +210,14 @@ run = [
   "scripts/check-update-sources",
 ]
 
+[tasks."check:providers"]
+description = "Compare what the installed agent CLIs offer with what was last gone through (no login, network or model call)"
+usage = '''
+flag "--record" help="Write down what they offer and their versions, once it has been gone through"
+arg "[provider]..." var=#true help="Providers, such as antigravity; default: every one"
+'''
+run = "/usr/bin/python3 -I -B scripts/provider-surface ${usage_record:+--record} ${usage_provider-}"
+
 [tasks."check:bundled"]
 description = "Check every bundled asset's current hash is the last its append-only list records"
 run = "scripts/check-bundled-assets"
