@@ -1732,6 +1732,7 @@ fn unpushed_commits_and_uncommitted_edits_guard_merge() {
     {
         let wt = &mut app.sidebar_model.projects[0].worktrees[0];
         wt.ahead = Some(2);
+        wt.upstream = Some("origin/feature".into());
         wt.dirty = Some(crate::repository::DirtyState {
             unstaged: 1,
             ..Default::default()
@@ -1765,7 +1766,7 @@ fn unpushed_commits_and_uncommitted_edits_guard_merge() {
     assert!(confirmed(&app).is_some());
 
     // Board head_comparison unpushed=false suppresses a stale upstream ahead
-    // count (e.g. a branch whose upstream is origin/main rather than the PR).
+    // count.
     let mut synced = board_item_for_pr1();
     synced.worktree.as_mut().unwrap().path = "/r/wt-feature".into();
     synced.head_comparison = Some(crate::work::HeadComparison {
@@ -1817,6 +1818,7 @@ fn unpushed_commits_and_uncommitted_edits_guard_merge() {
     {
         let wt = &mut app.sidebar_model.projects[0].worktrees[0];
         wt.ahead = Some(5);
+        wt.upstream = Some("origin/feature".into());
         wt.dirty = Some(crate::repository::DirtyState {
             staged: 2,
             ..Default::default()
@@ -1826,6 +1828,28 @@ fn unpushed_commits_and_uncommitted_edits_guard_merge() {
     drop(answer_now(&mut app, question(Vec::new(), None)));
     assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
     assert!(confirmed(&app).is_some());
+}
+
+/// A branch made from `origin/main` may track it. How many commits it is ahead
+/// of that is the pull request's own size, so it says nothing about a push,
+/// also where the Work board has no row to tell.
+#[test]
+fn commits_ahead_of_another_branch_are_not_called_unpushed() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "feature", "/r/wt-feature");
+    for upstream in ["origin/main", "origin/my-feature"] {
+        let wt = &mut app.sidebar_model.projects[0].worktrees[0];
+        wt.ahead = Some(2);
+        wt.upstream = Some(upstream.into());
+        drop(app.open_merge_question(asking()));
+        drop(answer_now(&mut app, question(Vec::new(), None)));
+        assert_eq!(
+            app.merge_pull_request_focus(),
+            Some(confirm_focus_id()),
+            "{upstream}"
+        );
+        assert!(confirmed(&app).is_some(), "{upstream}");
+    }
 }
 
 /// An active agent inside a nested worktree (e.g. `/r/.worktrees/other-task`)
@@ -1900,6 +1924,7 @@ fn fork_pr_with_missing_head_repository_and_same_branch_name_does_not_match_loca
     {
         let wt = &mut app.sidebar_model.projects[0].worktrees[0];
         wt.ahead = Some(4);
+        wt.upstream = Some("origin/main".into());
         wt.dirty = Some(crate::repository::DirtyState {
             unstaged: 2,
             ..Default::default()
@@ -1944,7 +1969,11 @@ fn fork_pr_with_missing_head_repository_and_same_branch_name_does_not_match_loca
 fn matching_fresh_pr_head_oid_suppresses_stale_board_unpushed_warning() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
     add_sidebar_worktree(&mut app, "o", "r", "feature", "/r/wt-feature");
-    app.sidebar_model.projects[0].worktrees[0].ahead = Some(2);
+    {
+        let wt = &mut app.sidebar_model.projects[0].worktrees[0];
+        wt.ahead = Some(2);
+        wt.upstream = Some("origin/feature".into());
+    }
 
     let mut item = board_item_for_pr1();
     item.worktree.as_mut().unwrap().path = "/r/wt-feature".into();

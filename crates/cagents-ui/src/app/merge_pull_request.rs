@@ -1302,7 +1302,19 @@ impl Cagents {
                                 .is_some_and(|pr| pr.contains_local_head && head.oid == pr.head_oid)
                         }))
             });
-            if !synced_with_pr && let Some(ahead) = worktree.ahead.filter(|&count| count > 0) {
+            // Counted against another branch, as one made from `origin/main`
+            // that tracks it, it says nothing about the pull request's.
+            let counted_against_pr = head_branch.is_some_and(|branch| {
+                worktree.upstream.as_deref().is_some_and(|upstream| {
+                    upstream
+                        .strip_suffix(branch)
+                        .is_some_and(|remote| remote.ends_with('/'))
+                })
+            });
+            if !synced_with_pr
+                && counted_against_pr
+                && let Some(ahead) = worktree.ahead.filter(|&count| count > 0)
+            {
                 has_unpushed = true;
                 unpushed_count = Some(unpushed_count.map_or(ahead, |best| best.max(ahead)));
             }

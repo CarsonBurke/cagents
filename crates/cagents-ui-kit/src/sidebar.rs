@@ -2390,6 +2390,8 @@ pub struct SidebarWorktree {
     pub untracked_omitted: bool,
     pub ahead: Option<u64>,
     pub behind: Option<u64>,
+    /// What they were counted against, as `origin/topic`.
+    pub upstream: Option<String>,
     pub created_at_unix_ms: Option<i64>,
     /// Actual filesystem evidence, independent of report timestamps used for ordering.
     checkout_birth_time: Option<i64>,
@@ -2402,11 +2404,15 @@ pub struct SidebarWorktree {
 }
 
 /// How many commits a branch is ahead of its upstream and behind it, once
-/// they were counted.
-fn compared(tracking: &TrackingState) -> (Option<u64>, Option<u64>) {
+/// they were counted, and that upstream.
+fn compared(tracking: &TrackingState) -> (Option<u64>, Option<u64>, Option<&str>) {
     match tracking {
-        TrackingState::Compared { ahead, behind, .. } => (Some(*ahead), Some(*behind)),
-        TrackingState::NoUpstream | TrackingState::Unknown { .. } => (None, None),
+        TrackingState::Compared {
+            upstream,
+            ahead,
+            behind,
+        } => (Some(*ahead), Some(*behind), Some(upstream.as_str())),
+        TrackingState::NoUpstream | TrackingState::Unknown { .. } => (None, None, None),
     }
 }
 
@@ -2429,6 +2435,8 @@ impl SidebarWorktree {
             checkout_birth_time,
             deletion,
             chrome,
+            // Not drawn.
+            upstream: _,
             // Drawn through `chrome.pull_request`.
             head_repository: _,
             pull_request_state: _,
@@ -2530,6 +2538,7 @@ impl SidebarWorktree {
             untracked_omitted: false,
             ahead,
             behind,
+            upstream: None,
             created_at_unix_ms: None,
             checkout_birth_time: None,
             head_repository: None,
@@ -2557,7 +2566,8 @@ impl SidebarWorktree {
     }
 
     pub fn from_repository(record: &WorktreeRecord, status: Option<&StatusSnapshot>) -> Self {
-        let (ahead, behind) = status.map_or((None, None), |status| compared(&status.tracking));
+        let (ahead, behind, upstream) =
+            status.map_or((None, None, None), |status| compared(&status.tracking));
 
         let mut row = Self::new(
             record.id,
@@ -2574,6 +2584,7 @@ impl SidebarWorktree {
             ahead,
             behind,
         );
+        row.upstream = upstream.map(str::to_owned);
         row.unborn = status.is_some_and(|status| matches!(status.head, HeadState::Unborn { .. }));
         row.untracked_omitted = status.is_some_and(|status| status.untracked_omitted);
         row.refresh_status_chrome();
@@ -2601,6 +2612,7 @@ impl SidebarWorktree {
             // They were counted for the branch it was on.
             self.ahead = None;
             self.behind = None;
+            self.upstream = None;
             self.branch = branch;
             self.detached = record.detached;
             self.unborn = false;
@@ -2628,39 +2640,31 @@ impl SidebarWorktree {
 
     /// Whether the row already shows what [`Self::apply_status`] would.
     pub fn shows_status(&self, status: &StatusSnapshot) -> bool {
-        let (ahead, behind) = compared(&status.tracking);
         self.shows(
             status,
-            ahead,
-            behind,
+            &status.tracking,
             matches!(status.head, HeadState::Unborn { .. }),
         )
     }
 
-    fn shows(
-        &self,
-        changes: &StatusSnapshot,
-        ahead: Option<u64>,
-        behind: Option<u64>,
-        unborn: bool,
-    ) -> bool {
+    fn shows(&self, changes: &StatusSnapshot, tracking: &TrackingState, unborn: bool) -> bool {
         self.untracked_omitted == changes.untracked_omitted
             && self.dirty.as_ref() == Some(&changes.dirty)
-            && self.ahead == ahead
-            && self.behind == behind
+            && (self.ahead, self.behind, self.upstream.as_deref()) == compared(tracking)
             && self.unborn == unborn
     }
 
     fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
-        let (ahead, behind) = compared(&status.tracking);
         let unborn = matches!(status.head, HeadState::Unborn { .. });
-        if self.shows(changes, ahead, behind, unborn) {
+        if self.shows(changes, &status.tracking, unborn) {
             return;
         }
+        let (ahead, behind, upstream) = compared(&status.tracking);
         self.dirty = Some(changes.dirty.clone());
         self.untracked_omitted = changes.untracked_omitted;
         self.ahead = ahead;
         self.behind = behind;
+        self.upstream = upstream.map(str::to_owned);
         self.unborn = unborn;
         self.refresh_status_chrome();
     }
