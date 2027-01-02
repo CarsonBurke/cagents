@@ -4021,7 +4021,7 @@ fn held_notice(app: &Cagents) -> Option<&TransientNotice> {
 
 /// Carries out the presses that wait no longer, as the app does after every
 /// update. How many it did.
-async fn carry_held_presses(app: &mut Cagents) -> usize {
+pub(in crate::app) async fn carry_held_presses(app: &mut Cagents) -> usize {
     use cosmic::iced::futures::StreamExt;
     let task = app.settle_held_presses();
     let Some(mut stream) = iced::runtime::task::into_stream(task) else {
