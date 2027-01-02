@@ -2623,6 +2623,32 @@ fn an_automation_stops_when_a_run_in_its_chat_is_interrupted() {
     assert!(!paused.enabled && paused.blocked.is_some(), "{paused:?}");
     assert_eq!(paused.active_firing, Some(firing.id));
 
+    // A helper that a restart couldn't reach may still be at it.
+    {
+        use crate::daemon::holder_registry::{self as holders, Kind};
+        let agent = fixture.registry.lock().unwrap().agent(run.agent).unwrap();
+        let chat = fixture.chat_id(run.agent);
+        let native = holders::directory(Kind::Native).unwrap();
+        crate::secure_file::prepare_private_directory(&native).unwrap();
+        let process = holders::Process::read(std::process::id() as i32).unwrap();
+        let helper = holders::Record {
+            version: 4,
+            build: Some(holders::BuildIdentity::current(Kind::Native)),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::daemon::read_boot_id().unwrap(),
+            terminal: chat,
+            holder: process.clone(),
+            root: process,
+        };
+        let record = fixture.host.lock().unwrap().chats.remove(&chat).unwrap();
+        helper.create(&native).unwrap();
+        assert!(agent_execution::may_be_at_work(&fixture.host, &agent));
+        helper.remove_record(&native).unwrap();
+        assert!(!agent_execution::may_be_at_work(&fixture.host, &agent));
+        fixture.host.lock().unwrap().chats.insert(chat, record);
+    }
+
     let prompts = fixture.prompts();
     fixture.turn_on();
     soon("the run being let go of", || {
@@ -2644,6 +2670,34 @@ fn an_automation_stops_when_a_run_in_its_chat_is_interrupted() {
     let next = fixture.succeed(600);
     assert_ne!(next.agent, run.agent);
     agent_execution::reconcile_agent_run(&fixture.host, &next, true).unwrap();
+}
+
+/// One that is stopped can be removed as it is. Its chat is the person's.
+#[test]
+fn an_automation_stopped_at_a_run_can_be_removed() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_stopped_at_a_run_can_be_removed",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let run = fixture.cut_short("exit-before-result", 200);
+    let firing = fixture.firing(run.id);
+    let stopped = fixture.saved();
+    assert!(
+        stopped.blocked.is_some() && firing.release_pending,
+        "{stopped:?}"
+    );
+    service::remove(&fixture.host, stopped.id, stopped.revision).unwrap();
+    let registry = fixture.registry.lock().unwrap();
+    assert!(registry.automation(stopped.id).is_err());
+    assert!(registry.automation_update_blockers().unwrap().is_empty());
+    let firing = registry.automation_firing(firing.id).unwrap();
+    assert!(!firing.release_pending, "{firing:?}");
+    assert!(registry.automation_chat_detached(run.agent).unwrap());
+    assert!(!registry.agent(run.agent).unwrap().closed);
 }
 
 /// An agent can still be at the work of a run that was lost sight of. Turning

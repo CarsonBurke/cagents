@@ -80,15 +80,21 @@ pub fn switch<'a, Message: 'static>(
 }
 
 /// Why a bot that is `blocked` over a run or `active` in one can't be run by
-/// hand or removed yet. Turning it on lets go of what blocks it.
+/// hand yet. Turning it on lets go of what blocks it.
 pub fn held_reason(blocked: bool, active: bool) -> Option<&'static str> {
     if blocked {
         Some("Turn it on first")
     } else if active {
-        Some("Wait for its current run to end, or open the run to end it")
+        Some("Wait for its run to end, or open the run")
     } else {
         None
     }
+}
+
+/// Why a bot that is `blocked` over a run or `active` in one can't be removed
+/// yet. Removing it lets go of what blocks it as well.
+pub fn remove_refused(blocked: bool, active: bool) -> Option<&'static str> {
+    held_reason(false, active && !blocked)
 }
 
 /// What a listed bot offers, as far as the list knows it.
@@ -97,8 +103,9 @@ pub struct Offers {
     enabled: bool,
     /// Whether a run can be started by hand, unless it is held.
     runs: Runs,
-    /// Why it can't be run by hand or removed now.
-    held: Option<&'static str>,
+    /// Whether it can't be run by hand now.
+    held: bool,
+    removable: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -122,17 +129,19 @@ impl Offers {
             }
             _ => Runs::ByHand,
         };
+        let (blocked, active) = (row.blocked.is_some(), row.active_firing.is_some());
         Self {
             enabled: row.enabled,
             runs,
-            held: held_reason(row.blocked.is_some(), row.active_firing.is_some()),
+            held: held_reason(blocked, active).is_some(),
+            removable: remove_refused(blocked, active).is_none(),
         }
     }
 
     /// What it names in its menu, in order, and whether each can be chosen.
     pub fn listed(self) -> impl Iterator<Item = (BotAction, bool)> {
         let run = match self.runs {
-            Runs::ByHand => Some(self.held.is_none()),
+            Runs::ByHand => Some(!self.held),
             Runs::No => None,
         };
         let turn = if self.enabled {
@@ -147,7 +156,7 @@ impl Offers {
                 (BotAction::Edit, true),
                 (BotAction::Duplicate, true),
                 (BotAction::Export, true),
-                (BotAction::Remove, self.held.is_none()),
+                (BotAction::Remove, self.removable),
             ])
     }
 }

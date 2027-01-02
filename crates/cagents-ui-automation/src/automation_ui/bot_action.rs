@@ -30,7 +30,7 @@ impl OnPage for BotAction {
             Self::Edit => Some(Action::Edit),
             Self::Duplicate => Some(Action::Duplicate),
             Self::Export => Some(Action::Export(automation.id)),
-            Self::Remove => held_reason(blocked, active)
+            Self::Remove => remove_refused(blocked, active)
                 .is_none()
                 .then_some(Action::Remove),
         }

@@ -429,7 +429,7 @@ impl State {
         // Its runs may still be read beneath what it is.
         let busy = (busy && !self.fills_page()) || self.selected_unconfirmed();
         let shown = Seen::of(selected);
-        let held = self.held(selected);
+        let refused = remove_refused(selected.blocked.is_some(), selected.active_firing.is_some());
         let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(5);
         controls.extend(self.header_progress(busy).map(progress_indicator));
         if let Some(runs) = run_by_hand(selected) {
@@ -455,7 +455,7 @@ impl State {
                 .on_press_maybe((!busy).then_some(Action::Edit))
                 .into(),
         );
-        controls.push(self.more_control(selected, held, busy));
+        controls.push(self.more_control(selected, refused, busy));
         let on = match self.pending {
             Some((_, Pending::Turn { on })) => on,
             _ => self.stays_on(selected),
@@ -491,7 +491,7 @@ impl State {
             )
     }
 
-    /// Why `selected` can't be run by hand or removed yet.
+    /// Why `selected` can't be run by hand yet.
     fn held(&self, selected: &Automation) -> Option<&'static str> {
         held_reason(selected.blocked.is_some(), selected.active_firing.is_some())
     }

@@ -2023,7 +2023,8 @@ A run that was cut off pauses its automation, unless that answers permission pro
 or works through the steward queue. Turn it on to carry on: the chat of that run stays
 open and is yours, its prompt isn't sent again, and the next run starts a new chat. If
 the agent may still be at work there, runs are skipped until it is done, or until you end
-that chat or write in it.
+that chat or write in it. You can also remove such an automation without
+turning it on.
 
 ### Keep one chat across runs
 

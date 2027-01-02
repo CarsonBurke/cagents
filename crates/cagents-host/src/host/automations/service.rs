@@ -658,11 +658,17 @@ pub(super) fn remove(host: &SharedHost, id: Uuid, revision: u64) -> Result<(), S
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .automation(id)?;
-    retire_reuse_under_control(host, &automation, revision)?;
+    // What one is blocked over doesn't keep it: see `remove_automation`.
+    if automation.blocked.is_none() {
+        retire_reuse_under_control(host, &automation, revision)?;
+    }
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove_automation(id, revision, now()?)?;
+    if automation.blocked.is_some() {
+        end_unopened(host, &registry, &automation);
+    }
     if automation.definition.is_project_agnostic()
         && let Some(dirs) = crate::instance::project_dirs()
     {
@@ -962,7 +968,7 @@ fn end_unopened(
     let unopened = |held| {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let firing = registry.automation_firing(held)?;
-        let Some(agent) = firing.agent.filter(|_| firing.release_pending) else {
+        let Some(agent) = firing.agent.filter(|_| !firing.state.is_active()) else {
             return Ok(None);
         };
         let agent = registry.agent(agent)?;

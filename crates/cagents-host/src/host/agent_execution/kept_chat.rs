@@ -225,7 +225,14 @@ pub(in crate::host) fn may_be_at_work(host: &SharedHost, agent: &Agent) -> bool 
             .chats
             .get(&session.id)
             .is_some_and(|record| record.handle().lost_helper());
-    held || !(rests && known) && state.is_live(&session.id)
+    if held || !(rests && known) && state.is_live(&session.id) {
+        return true;
+    }
+    let hosted = state.hosts_chat(session.id);
+    drop(state);
+    // Its helper can have outlived a restart that couldn't reach it, which
+    // leaves nothing of it here.
+    !hosted && super::super::chat::has_native_owner(session).unwrap_or(true)
 }
 
 /// What in the chat of `agent` a run waits for that has to have its process

@@ -7171,24 +7171,15 @@ fn an_automation_stopped_at_a_run_leads_to_that_run() {
 }
 
 #[test]
-fn an_automation_says_why_it_cannot_be_removed_yet() {
-    let mut held = automation();
-    assert_eq!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some()),
-        None
-    );
-    held.active_firing = Some(Uuid::new_v4());
-    assert!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some())
-            .unwrap()
-            .contains("cancel it")
-    );
-    held.blocked = Some("Its session could not be closed".into());
-    assert!(
-        held_reason(held.blocked.is_some(), held.active_firing.is_some())
-            .unwrap()
-            .contains("needs your attention")
-    );
+fn a_bot_says_why_it_cannot_be_run_or_removed_yet() {
+    let under_way = Some("Wait for its run to end, or open the run");
+    assert_eq!(held_reason(false, false), None);
+    assert_eq!(remove_refused(false, false), None);
+    assert_eq!(held_reason(false, true), under_way);
+    assert_eq!(remove_refused(false, true), under_way);
+    // One that was stopped at a run can be removed as it is.
+    assert_eq!(held_reason(true, true), Some("Turn it on first"));
+    assert_eq!(remove_refused(true, true), None);
 }
 
 /// What a bot was stopped over ends with a press of its switch, which its

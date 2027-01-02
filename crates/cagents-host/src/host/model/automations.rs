@@ -3245,8 +3245,11 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let automation = read_automation(&tx, id)?;
+        let mut automation = read_automation(&tx, id)?;
         require_revision(&automation, expected_revision)?;
+        if automation.blocked.is_some() {
+            let_go_of_ended_runs(&tx, &mut automation)?;
+        }
         remove_in(&tx, &self.validated_schema_cookie, automation, now_ms)?;
         tx.commit().map_err(|error| error.to_string())
     }
@@ -3574,6 +3577,26 @@ fn let_go_of_chats(tx: &Transaction<'_>, automation: &mut Automation) -> Result<
         }
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Lets go of every run of `automation` that is over, whose chats are the
+/// person's from then on. For one that is removed: nothing can start beside an
+/// agent that is still at work.
+fn let_go_of_ended_runs(tx: &Transaction<'_>, automation: &mut Automation) -> Result<(), String> {
+    let_go_of_chats(tx, automation)?;
+    automation.blocked = None;
+    let held: Vec<_> = automation.held().collect();
+    for held in held {
+        let mut firing = read_firing(tx, held)?;
+        if firing.state.is_active() {
+            continue;
+        }
+        firing.release_pending = false;
+        subagents_done(&mut firing);
+        write_firing(tx, &firing)?;
+        automation.release(held);
     }
     Ok(())
 }
