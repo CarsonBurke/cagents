@@ -907,6 +907,16 @@ fn a_session_with_a_cold_cache_says_so_only_where_it_matters() {
     );
 }
 
+/// `--fields` takes every name a row reports, so a script can ask for just
+/// what it read in `--json`.
+#[test]
+fn every_field_of_a_row_can_be_selected() {
+    let row = session_row(&live(entry()), None, Detail::Complete, 0);
+    for field in row.as_object().unwrap().keys() {
+        assert!(FIELDS.contains(&field.as_str()), "{field}");
+    }
+}
+
 /// A provider's own words for when a limit resets are never left out of a
 /// row, so they are cut to what a date would take.
 #[test]

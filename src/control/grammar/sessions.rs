@@ -84,6 +84,7 @@ pub const FIELDS: &[&str] = &[
     "state",
     "exited",
     "needs",
+    "asked_at_ms",
     "background",
     "title",
     "project",
