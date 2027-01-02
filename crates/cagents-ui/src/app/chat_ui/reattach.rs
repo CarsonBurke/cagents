@@ -239,15 +239,17 @@ impl Runtime {
     /// or withholds its error in the transcript to match.
     ///
     /// A hidden pane catches up when it is shown, as every shown pane's
-    /// failures are reconciled after each update.
-    pub(super) fn set_rejoin(&mut self, rejoin: Rejoin) {
+    /// failures are reconciled after each update. Answers whether this is
+    /// another way than before.
+    pub(super) fn set_rejoin(&mut self, rejoin: Rejoin) -> bool {
         if self.rejoin == rejoin {
-            return;
+            return false;
         }
         self.rejoin = rejoin;
         if self.visible.load(Ordering::Relaxed) {
             self.reconcile_failure_ui();
         }
+        true
     }
 
     /// The chat outlived this reader's grant. Another client can restart
@@ -1053,9 +1055,7 @@ impl Cagents {
             return Task::none();
         }
         // This comes after the update's own projection.
-        let owed = self
-            .shared_projection
-            .owe(crate::app::projection_state::OwedProjection::full());
+        let owed = self.shared_projection.owe(OwedProjection::full());
         Task::batch([self.pump_reattach(now), owed])
     }
 
@@ -1124,6 +1124,7 @@ impl Cagents {
         // attach to it, however often it asks. The daemon's banner says what
         // to do, and the daemon that answers after it is asked again.
         let mut tasks = Vec::new();
+        let mut asked = Vec::new();
         for (hidden, _, card) in due {
             // While this window is actively handing over to the replacement
             // version's program, don't compete with it by opening local
@@ -1167,6 +1168,7 @@ impl Cagents {
             }
             let intent = self.reattach_intent(card, &session, detached);
             let task = self.start_chat(card, *session, intent, None, false);
+            asked.push(card);
             let started = self.chat_ui.attempt(card).map(|attempt| attempt.target);
             let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) else {
                 continue;
@@ -1198,6 +1200,7 @@ impl Cagents {
                 Step::Held(since) => now.saturating_duration_since(since) < SETTLED_AFTER,
             }
         });
+        self.owe_rows(asked);
         tasks.push(self.show_reattaching());
         self.report_reattach();
         tasks.push(self.arm_reattach(now));
@@ -1391,6 +1394,7 @@ impl Cagents {
     fn show_reattaching(&mut self) -> Task<Message> {
         let away = self.daemon_out_of_reach();
         let reattach = &self.chat_ui.reattach;
+        let mut changed = Vec::new();
         let mut told = Vec::new();
         let mut given_up = Vec::new();
         for (card, runtime) in &mut self.cards {
@@ -1408,7 +1412,9 @@ impl Cagents {
                     _ => Rejoin::Left,
                 };
                 let quiet = runtime.reconnects_quietly();
-                runtime.set_rejoin(rejoin);
+                if runtime.set_rejoin(rejoin) {
+                    changed.push(*card);
+                }
                 if !runtime.disconnected || runtime.reconnects_quietly() {
                     continue;
                 }
@@ -1427,12 +1433,36 @@ impl Cagents {
                 lost.held_quiet = None;
             }
             self.chat_loss_shows(card);
+            if !changed.contains(&card) {
+                changed.push(card);
+            }
+        }
+        self.owe_rows(changed);
+        if !given_up.is_empty() {
+            // A first message given up on comes back to its draft, which
+            // replaces what the pane shows.
+            self.owe_projection(OwedProjection::full());
         }
         Task::batch(
             given_up
                 .into_iter()
                 .map(|target| self.give_up_put_off(target)),
         )
+    }
+
+    /// Owes the sidebar rows of `cards`. What one conversation's wake starts
+    /// here reaches others, and the wake itself owes only the row of its own.
+    fn owe_rows(&mut self, cards: Vec<CardId>) {
+        if cards.is_empty() {
+            return;
+        }
+        self.owe_projection(OwedProjection {
+            projection: Projection::SidebarStatus(SidebarStatusScope::Cards(cards)),
+            camera_only: false,
+            reconcile_row_selection: false,
+            model_update: false,
+            save_view: false,
+        });
     }
 
     /// Arms the timer for the earliest attempt still to come, unless one
@@ -4119,6 +4149,49 @@ pub(super) mod tests {
         let due = app.chat_ui.reattach.due(card).expect("another attempt");
         assert!(before + DELAYS[1] <= due && due <= Instant::now() + DELAYS[1]);
         assert!(chat_runtime(&app, card).rejoin.follows());
+    }
+
+    /// One chat's loss also looks at the others that wait, and the sidebar
+    /// says what became of those as well, in whichever channel they are.
+    #[test]
+    fn a_disconnect_wake_projects_the_rows_of_the_other_chats_it_tells() {
+        use crate::agent::{Activity, ActivityState};
+        use crate::app::{channel_open_workload as workload, projection_oracle};
+        for incompatible in [false, true] {
+            let (mut app, _, _directory) = workload::large_workspace(&workload::Scale {
+                worktrees: 4,
+                channels: 4,
+                chats: 4,
+                side_by_side: 1,
+                loose_terminals: 0,
+                closed_cards: 0,
+                historical_views: 0,
+            });
+            let chats = workload::attach_open_chats(&mut app);
+            let (target, other) = (chats[1].0, chats[2].0.card);
+            let working = Activity::new(Provider::Claude, ActivityState::Working);
+            app.observe_agent_activity_for_card(other, Some(working));
+            if incompatible {
+                drop(app.update(Message::DaemonHealth(Health::Incompatible {
+                    since: std::time::SystemTime::now(),
+                    actual: 1,
+                })));
+            }
+            lose_quietly(&mut app, other, Instant::now() - DELAYS[0]);
+            drop(app.project_workspace(false));
+            app.owed_projection = None;
+            assert_eq!(activity(&app, other), Some(ActivityState::Working));
+            if !incompatible {
+                spend_quick_attempts(&mut app, other);
+            }
+
+            drop(app.update(Message::ChatUi(Action::Wakes(vec![(
+                target,
+                Wake::Disconnected("fixture: the daemon went away".into()),
+            )]))));
+            assert_eq!(activity(&app, other), None);
+            projection_oracle::assert_projected(&mut app);
+        }
     }
 
     /// The timer is the only thing that makes a waiting attempt, so a dialog

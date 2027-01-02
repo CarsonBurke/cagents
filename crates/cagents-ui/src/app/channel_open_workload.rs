@@ -379,7 +379,7 @@ fn opening_a_channel_while_a_save_is_in_flight_copies_no_card() {
 
 /// Connects every open chat in `app` to a fixture client handle and returns
 /// `(target, handle)` pairs in durable card order.
-fn attach_open_chats(
+pub(super) fn attach_open_chats(
     app: &mut Cagents,
 ) -> Vec<(chat_ui::Target, Arc<crate::chat::client::ClientHandle>)> {
     let open = app
