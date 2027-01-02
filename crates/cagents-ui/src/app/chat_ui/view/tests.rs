@@ -16147,7 +16147,11 @@ fn footer_effort_labels_and_default_row_use_person_facing_names() {
         reasoning_rows(&model, Some("medium"))[0],
         (None, "Default (Medium)".into())
     );
-    assert_eq!(effort_label("future-effort"), "future-effort");
+    assert_eq!(effort_label("ultra"), "Ultra");
+    assert_eq!(effort_label("future-effort"), "Future effort");
+    for worded in ["Budget 3", "32k-budget", "Extended (32k_budget)", ""] {
+        assert_eq!(effort_label(worded), worded);
+    }
 }
 
 #[test]
@@ -16320,6 +16324,7 @@ fn footer_staged_choice_tooltip_keeps_running_values_separate() {
         observed_at: 1,
         default_model: None,
         reasoning_defaults: [("next".into(), "high".into())].into(),
+        effort_descriptions: Default::default(),
     };
     assert_eq!(
         reasoning_default(snapshot, &snapshot.models[1], Some(&catalog)),
@@ -16547,6 +16552,7 @@ fn draft_footer_suppresses_catalog_default_but_keeps_high_override() {
         observed_at: 1,
         default_model: Some("offline-mini".into()),
         reasoning_defaults: [("offline-mini".into(), "medium".into())].into(),
+        effort_descriptions: Default::default(),
     };
     assert_eq!(
         footer_model_label(
@@ -16725,6 +16731,7 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         observed_at: 1,
         default_model: default.map(str::to_owned),
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     let codex = [model("gpt-5.4", "GPT-5.4"), model("gpt-5.5", "GPT-5.5")];
     let codex_catalog = catalog(&codex, Some("gpt-5.5"));
@@ -20758,7 +20765,7 @@ fn the_effort_control_selects_a_level() {
         generation: 1,
     };
     let high = card_control_id(target.card, "chat-reasoning-choice-2");
-    let mut control = reasoning_control(target, &model, Some("high"), Some(Some("low")));
+    let mut control = reasoning_control(target, &model, Some("high"), Some(Some("low")), None);
     let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&high));
     assert_eq!(laid.description("Low"), Some("Selected"));
     assert_eq!(laid.description("Default (High)"), None);
@@ -20815,6 +20822,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         &dozen,
         Some("Budget 3"),
         Some(Some("Budget 2")),
+        None,
     ))
     .width(design::MODEL_POPUP_WIDTH)
     .into();
@@ -20875,6 +20883,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         &long_label,
         None,
         Some(Some("Extended reasoning budget")),
+        None,
     ))
     .width(design::MODEL_POPUP_WIDTH)
     .into();
@@ -20907,6 +20916,61 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         long_bounds.y > default_bounds.y,
         "{default_bounds:?} vs {long_bounds:?}"
     );
+}
+
+/// Codex says what each of its levels is for, which a name such as "Ultra"
+/// does not.
+#[test]
+fn a_described_effort_level_says_what_it_is_for() {
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let model = chat::Model {
+        id: "gpt-6.3-astra".into(),
+        label: "GPT-6.3-Astra".into(),
+        reasoning: [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ]
+        .map(str::to_owned)
+        .into(),
+    };
+    let catalog = crate::account::cache::Catalog {
+        models: vec![model.clone()],
+        observed_at: 1,
+        default_model: None,
+        reasoning_defaults: Default::default(),
+        effort_descriptions: [(
+            model.id.clone(),
+            [(
+                "ultra".to_owned(),
+                "Maximum reasoning with automatic task delegation".to_owned(),
+            )]
+            .into(),
+        )]
+        .into(),
+    };
+    let mut control: Element<'_, Message> = widget::container(reasoning_control(
+        target,
+        &model,
+        Some("medium"),
+        Some(Some("low")),
+        Some(&catalog),
+    ))
+    .width(design::MODEL_POPUP_WIDTH)
+    .into();
+    let laid = PickerLayout::of(&mut control);
+    assert_eq!(
+        laid.description("Ultra"),
+        Some("Maximum reasoning with automatic task delegation")
+    );
+    assert_eq!(laid.description("Persistent"), None);
 }
 
 /// The rail keeps the providers' own order whichever one the conversation

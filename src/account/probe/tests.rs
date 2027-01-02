@@ -279,7 +279,8 @@ fn codex_models() -> Observed<RpcResult> {
         value: Ok(json!({"data": [
             {"model":"mini", "displayName":"Mini", "isDefault":true,
              "defaultReasoningEffort":"medium", "supportedReasoningEfforts":[
-                 {"reasoningEffort":"medium"}, {"reasoningEffort":"high"}]},
+                 {"reasoningEffort":"medium", "description":""},
+                 {"reasoningEffort":"high", "description":"Greater reasoning depth"}]},
             {"model":"other", "defaultReasoningEffort":"high",
              "supportedReasoningEfforts":[{"reasoningEffort":"high"}]}
         ]})),
@@ -302,6 +303,13 @@ fn codex_catalog_keeps_advertised_default_efforts_for_drafts() {
     assert_eq!(catalog.default_effort(Some("mini")), Some("medium"));
     assert_eq!(catalog.default_effort(Some("other")), Some("high"));
     assert_eq!(catalog.observed_at, 7);
+    // And what it says each level is for, where it does.
+    assert_eq!(
+        catalog.effort_description("mini", "high"),
+        Some("Greater reasoning depth")
+    );
+    assert_eq!(catalog.effort_description("mini", "medium"), None);
+    assert_eq!(catalog.effort_description("other", "high"), None);
 }
 
 /// Codex flags its built-in default in `model/list` even when
@@ -2128,6 +2136,7 @@ fn a_failed_quota_read_keeps_earlier_figures_and_publishes_the_new_plan_and_cata
         observed_at: now,
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     assert!(cache.retain_antigravity_quota(
         key,
@@ -2539,6 +2548,7 @@ fn a_replaced_cli_is_asked_for_its_models_again() {
             observed_at: now,
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         }
         .into()
     };

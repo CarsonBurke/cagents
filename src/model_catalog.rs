@@ -948,6 +948,7 @@ mod tests {
                 observed_at: 1_000,
                 default_model: default.map(Into::into),
                 reasoning_defaults: BTreeMap::new(),
+                effort_descriptions: Default::default(),
             },
             reasoning_observed_at: None,
             probed: true,

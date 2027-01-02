@@ -202,8 +202,17 @@ impl Catalog {
         self.reasoning_defaults.get(model).map(String::as_str)
     }
 
-    /// A live list can omit defaults that a probe already reported. Keep
-    /// those observations while their models and effort levels remain valid.
+    /// What the provider says `effort` is for on `model`.
+    pub fn effort_description(&self, model: &str, effort: &str) -> Option<&str> {
+        self.effort_descriptions
+            .get(model)?
+            .get(effort)
+            .map(String::as_str)
+    }
+
+    /// A live list can omit defaults that a probe already reported, and never
+    /// says what a level is for. Keep those observations while their models
+    /// and effort levels remain valid.
     pub fn inherit_defaults(&mut self, previous: &Self) {
         if self.default_model.is_none() {
             self.default_model = previous
@@ -220,6 +229,23 @@ impl Catalog {
                 self.reasoning_defaults
                     .entry(id.clone())
                     .or_insert_with(|| effort.clone());
+            }
+        }
+        for (id, described) in &previous.effort_descriptions {
+            let Some(model) = self.models.iter().find(|model| &model.id == id) else {
+                continue;
+            };
+            let mut kept = described
+                .iter()
+                .filter(|(effort, _)| model.reasoning.contains(effort))
+                .peekable();
+            if kept.peek().is_some() {
+                let described = self.effort_descriptions.entry(id.clone()).or_default();
+                for (effort, description) in kept {
+                    described
+                        .entry(effort.clone())
+                        .or_insert_with(|| description.clone());
+                }
             }
         }
     }
@@ -2450,6 +2476,7 @@ mod tests {
             observed_at,
             default_model: None,
             reasoning_defaults: BTreeMap::new(),
+            effort_descriptions: Default::default(),
         }
     }
 
@@ -2593,16 +2620,26 @@ mod tests {
         known
             .reasoning_defaults
             .insert("model".into(), "medium".into());
+        known.effort_descriptions.insert(
+            "model".into(),
+            [
+                ("medium".into(), "Everyday tasks".into()),
+                ("high".into(), "Complex problems".into()),
+            ]
+            .into(),
+        );
         cache.store_catalog(Provider::Codex, known.clone()).unwrap();
         assert_eq!(cache.catalogs(u64::MAX)[&Provider::Codex], known);
         let mut partial = known.clone();
         partial.observed_at = 2;
         partial.default_model = None;
         partial.reasoning_defaults.clear();
+        partial.effort_descriptions.clear();
         cache.store_catalog(Provider::Codex, partial).unwrap();
         let restored = cache.catalogs(u64::MAX).remove(&Provider::Codex).unwrap();
         assert_eq!(restored.default_effort(None), Some("medium"));
         assert_eq!(restored.default_effort(Some("model")), Some("medium"));
+        assert_eq!(restored.effort_descriptions, known.effort_descriptions);
         let mut changed = restored.clone();
         changed
             .reasoning_defaults
@@ -2614,8 +2651,14 @@ mod tests {
             "new reports win"
         );
         changed.reasoning_defaults.clear();
+        changed.effort_descriptions.clear();
         changed.models[0].reasoning = vec!["high".into()];
         changed.inherit_defaults(&restored);
+        assert_eq!(
+            changed.effort_description("model", "high"),
+            Some("Complex problems")
+        );
+        assert_eq!(changed.effort_description("model", "medium"), None);
         assert_eq!(
             changed.default_effort(None),
             None,
@@ -2633,6 +2676,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.default_effort(None), None);
+        assert!(legacy.effort_descriptions.is_empty());
     }
 
     #[test]

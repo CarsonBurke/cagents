@@ -537,8 +537,15 @@ pub(super) fn reasoning_control<'a>(
     model: &'a chat::Model,
     default: Option<&str>,
     chosen: Option<Option<&str>>,
+    catalog: Option<&'a crate::account::cache::Catalog>,
 ) -> Element<'a, Message> {
     let rows = reasoning_rows(model, default);
+    // What the provider says a level is for.
+    let described = |effort: Option<&str>| {
+        catalog?
+            .effort_description(&model.id, effort?)
+            .map(crate::hidden_text::shown_line)
+    };
     let choice_id = |index: usize, effort: Option<&str>| {
         card_control_id(
             target.card,
@@ -566,6 +573,8 @@ pub(super) fn reasoning_control<'a>(
                 // The default's segment is too narrow to say which level it is.
                 if effort.is_none() && default.is_some() {
                     segment = segment.tooltip(title);
+                } else if let Some(described) = described(effort) {
+                    segment = segment.tooltip(described);
                 }
                 segment
             })
@@ -590,7 +599,7 @@ pub(super) fn reasoning_control<'a>(
             };
             picker_choice_row(
                 visible_title,
-                None,
+                described(effort),
                 tag,
                 false,
                 title,

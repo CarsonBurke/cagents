@@ -149,6 +149,8 @@ pub fn resolve_model_label<'a>(
 }
 
 /// Provider identifiers stay in the protocol; people see these names everywhere.
+/// An identifier not known here, such as Codex's `ultra`, reads as the others
+/// do. An ACP agent's levels can be worded for people already.
 pub fn effort_label(effort: &str) -> Cow<'_, str> {
     match effort {
         "low" => "Low".into(),
@@ -158,7 +160,19 @@ pub fn effort_label(effort: &str) -> Cow<'_, str> {
         "max" => "Max".into(),
         "minimal" => "Minimal".into(),
         "none" => "None".into(),
-        _ => effort.into(),
+        _ if effort
+            .bytes()
+            .any(|byte| !byte.is_ascii_lowercase() && !matches!(byte, b'-' | b'_')) =>
+        {
+            effort.into()
+        }
+        _ => {
+            let mut words = effort.replace(['-', '_'], " ");
+            if let Some(first) = words.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            words.into()
+        }
     }
 }
 

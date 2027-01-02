@@ -842,6 +842,7 @@ fn observed_catalog(models: Vec<Model>, observed_at: u64) -> Option<CatalogObser
             observed_at,
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         }
         .into()
     })
@@ -2897,6 +2898,28 @@ fn codex_catalog(
                 .catalog
                 .reasoning_defaults
                 .insert(id.to_owned(), effort.to_owned());
+        }
+        let described: std::collections::BTreeMap<_, _> = entry["supportedReasoningEfforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|level| {
+                let description = level["description"].as_str()?.trim();
+                (!description.is_empty())
+                    .then(|| {
+                        Some((
+                            level["reasoningEffort"].as_str()?.into(),
+                            description.into(),
+                        ))
+                    })
+                    .flatten()
+            })
+            .collect();
+        if !described.is_empty() {
+            catalog
+                .catalog
+                .effort_descriptions
+                .insert(id.to_owned(), described);
         }
     }
     let Some(config) = config.and_then(|read| read.value.as_ref().ok()?.get("config")) else {

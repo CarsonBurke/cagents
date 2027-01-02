@@ -492,6 +492,7 @@ fn a_failed_check_keeps_the_login_and_models_it_read() {
             observed_at: NOW,
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         },
         reasoning_observed_at: None,
         probed: true,
@@ -645,6 +646,7 @@ fn an_older_full_reply_preserves_live_rejection_and_its_catalog_still_arrives() 
         observed_at: NOW + 1,
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     });
     let result = due.answered(
         Outcome::Answered {
@@ -754,6 +756,7 @@ fn catalog_and_usage_compare_their_own_times_to_the_codex_login_change() {
             observed_at: catalog_at,
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         };
         let effects = applied(
             &mut owner,

@@ -3619,6 +3619,7 @@ async fn collected_quota_interleaving(provider: Provider, case: CollectedProbeCa
         }],
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     let known_catalog = catalog(
         if matches!(case, CollectedProbeCase::DelayedPastSlackWithNewerCatalog) {
@@ -4724,6 +4725,7 @@ fn model_catalog_clock_rollback_preserves_newer_current_observations() {
         }],
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
         let mut state = State::default();
@@ -4768,6 +4770,7 @@ fn model_catalog_clock_rollback_recovers_through_each_admitted_source() {
         models: vec![model(id)],
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     for provider in [Provider::Claude, Provider::Codex] {
         for source in ["loaded", "probe", "live"] {
@@ -4887,6 +4890,7 @@ fn listed_models_are_kept_newest_first_and_shared() {
         observed_at,
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     };
     let now = now_ms();
     let _ = app.update(Message::AccountUi(Action::Loaded(Box::new(Loaded {

@@ -139,6 +139,7 @@ fn an_open_form_reads_and_takes_the_models_it_offers() {
             observed_at: crate::chat::now_ms().unwrap(),
             default_model: None,
             reasoning_defaults: Default::default(),
+            effort_descriptions: Default::default(),
         }
         .into()
     };

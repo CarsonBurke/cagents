@@ -2424,6 +2424,7 @@ mod tests {
                         observed_at: now - age,
                         default_model: None,
                         reasoning_defaults: Default::default(),
+                        effort_descriptions: Default::default(),
                     }
                     .into()
                 };
@@ -2727,6 +2728,7 @@ mod tests {
                 observed_at: entry.snapshot.observed_at,
                 default_model: None,
                 reasoning_defaults: Default::default(),
+                effort_descriptions: Default::default(),
             }
             .into();
             let quota = complete.then(|| cache::CompleteAntigravityQuota {
