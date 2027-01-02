@@ -589,12 +589,21 @@ fn is_account_move_refused(message: &str) -> bool {
 const NOT_ON_LAUNCH_PATH: &str = "was found on the PATH cagents starts agents with.";
 const NOT_AT_PATH: &str = "exists.";
 
+/// The provider that a launch of `program` runs: by its own executable, or by
+/// the separate one its chats run, such as Mistral Vibe's `vibe-acp`.
+fn launched_provider(program: &str) -> Option<Provider> {
+    Provider::from_program(program).or_else(|| {
+        let name = std::path::Path::new(program).file_name()?.to_str()?;
+        Provider::from_acp_program(name)
+    })
+}
+
 /// What a start reports when the daemon finds no executable `program` to
 /// launch, in the provider's name where it is one of cagents' providers.
 /// A window recognizes it with [`not_installed_provider`] to say where the
 /// provider is missing and which one it can start instead.
 pub fn provider_not_installed(program: &str) -> String {
-    let name = Provider::from_program(program).map_or(program, |provider| provider.label());
+    let name = launched_provider(program).map_or(program, |provider| provider.label());
     let looked = if program.contains('/') {
         NOT_AT_PATH
     } else {
@@ -613,7 +622,7 @@ pub fn not_installed_provider(message: &str) -> Option<Provider> {
         .strip_suffix(NOT_ON_LAUNCH_PATH)
         .or_else(|| rest.strip_suffix(NOT_AT_PATH))?
         .strip_suffix("` ")?;
-    Provider::from_program(program).filter(|provider| provider.label() == name)
+    launched_provider(program).filter(|provider| provider.label() == name)
 }
 
 /// How the daemon prefixes an error from reopening an agent's conversation.
@@ -639,7 +648,7 @@ pub fn is_launch_failure(provider: Provider, message: &str) -> bool {
     let Some((program, detail)) = rest.split_once(": ") else {
         return false;
     };
-    if Provider::from_program(program.trim()) != Some(provider) {
+    if launched_provider(program.trim()) != Some(provider) {
         return false;
     }
     let lower = detail.to_ascii_lowercase();
@@ -2286,6 +2295,28 @@ mod tests {
             connection_cause(Provider::Claude, &claude),
             "Claude Code isn't installed."
         );
+    }
+
+    /// A chat can run another executable than the provider's terminal does.
+    #[test]
+    fn a_missing_chat_executable_is_reported_as_its_provider() {
+        let report = provider_not_installed("vibe-acp");
+        assert_eq!(
+            report,
+            "Mistral Vibe couldn't start: no executable `vibe-acp` was found on the PATH cagents starts agents with."
+        );
+        let named = provider_not_installed("/opt/bin/vibe-acp");
+        for report in [&report, &named] {
+            assert_eq!(not_installed_provider(report), Some(Provider::Vibe));
+            assert!(is_launch_failure(Provider::Vibe, report));
+            let parsed = Failure::parse(Provider::Vibe, report).expect("a known failure");
+            assert_eq!(parsed.kind, FailureKind::NotInstalled);
+            assert_eq!(parsed.summary, "Mistral Vibe isn't installed");
+        }
+        assert!(is_launch_failure(
+            Provider::Vibe,
+            "Cannot start vibe-acp: Permission denied (os error 13)"
+        ));
     }
 
     #[test]
