@@ -872,6 +872,12 @@ impl Adapter for Claude {
                             self.release_reader_held(&mut step);
                         }
                         if mode == PromptMode::Queue {
+                            if resumes
+                                && self.interruption.is_some()
+                                && let Some(held) = self.held.last()
+                            {
+                                self.written_since_stop.push(held.input.preview.id.clone());
+                            }
                             self.queue_for_restart(&mut step)?;
                         }
                         step
@@ -887,6 +893,29 @@ impl Adapter for Claude {
                     self.held.remove(at);
                     if self.held.is_empty() {
                         self.held_state = BufferedState::NextTurn;
+                    }
+                    if let Some(at) = self
+                        .written_since_stop
+                        .iter()
+                        .position(|since| *since == id)
+                    {
+                        self.written_since_stop.remove(at);
+                        if self.written_since_stop.is_empty() {
+                            // Nothing is left that says the rest may go.
+                            self.leave_held_to_reader();
+                        }
+                    }
+                    let deferred_generation = self.attention_generation.wrapping_sub(1);
+                    if let Some(ended) = self.deferred_attention.get_mut(&deferred_generation)
+                        && let Some(at) = ended
+                            .written_since_stop
+                            .iter()
+                            .position(|since| *since == id)
+                    {
+                        ended.written_since_stop.remove(at);
+                        if ended.written_since_stop.is_empty() {
+                            self.leave_held_to_reader();
+                        }
                     }
                     let mut step = Step::default();
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
