@@ -3063,10 +3063,9 @@ impl Runtime {
                     };
                     // A presented row may span several of the store's parts.
                     // Prefetch around the row containing its pivot.
-                    let history_pivot = (!snapshot.items.is_empty()).then(|| scroll::Pivot {
-                        index: self.prose_layout.middle.unwrap_or(snapshot.items.len() / 2),
-                        items: snapshot.items.len(),
-                    });
+                    let middle = self.prose_layout.middle;
+                    let history_pivot =
+                        scroll::Pivot::of(snapshot, middle.unwrap_or(snapshot.items.len() / 2));
                     let history_landing = self.landing_item().map(str::to_owned);
                     let history_answer = self.newest_answer().map(str::to_owned);
                     let history_window_layout = Some(self.history_layout());
