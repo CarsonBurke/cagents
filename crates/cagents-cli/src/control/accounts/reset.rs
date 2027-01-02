@@ -1480,7 +1480,7 @@ mod tests {
             accounts: vec![account],
             diagnostics: vec![],
         };
-        let info = super::super::human(&report, false, None, None, None);
+        let info = super::super::human(&report, false, None, None, None, &[]);
         let outcome = ConsumeOutcome {
             status: ConsumeStatus::Reset,
             message: None,
@@ -1541,7 +1541,7 @@ mod tests {
             Some("Reset availability could not be refreshed: Claude did not answer in time".into());
         let mut unread_report = report.clone();
         unread_report.accounts[0].set_usage(unread, snapshot.observed_at);
-        let info = super::super::human(&unread_report, false, None, None, None);
+        let info = super::super::human(&unread_report, false, None, None, None, &[]);
         assert!(
             info.contains("  1 Session reset · couldn't be checked"),
             "{info}"

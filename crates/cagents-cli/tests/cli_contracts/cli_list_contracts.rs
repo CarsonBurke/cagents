@@ -2128,10 +2128,9 @@ fn a_busy_machines_sessions_list_in_a_bounded_page() {
     assert_eq!(page["data"]["omitted"], 145);
 }
 
-/// A labelled account is named by its label, cut short when long; labels
-/// that read alike keep their provider, or within one provider their key,
-/// beside them. `--json` still names each
-/// account by its ID and gives its whole label.
+/// A labelled account is named by its label, cut short when long, beside its
+/// provider. Labels of one provider that read alike keep their key beside
+/// them. `--json` still names each account by its ID and gives its whole label.
 #[test]
 fn session_listings_name_accounts_by_their_labels() {
     let human = output(Listing::AccountSessions, true, false);
@@ -2142,23 +2141,23 @@ fn session_listings_name_accounts_by_their_labels() {
             "SESSION   PROVIDER  STATE  ACCOUNT                   CONTEXT",
             "10000000  claude    idle   b31315e3                  no pane",
             "20000000  claude    idle   work                      no pane",
-            "30000000  claude    idle   personal (claude)         no pane",
-            "40000000  codex     idle   personal (codex)          no pane",
+            "30000000  claude    idle   personal                  no pane",
+            "40000000  codex     idle   personal                  no pane",
             "50000000  codex     idle   Team plan shared with t…  no pane",
             "(project Fixture at /fixture; not run in an open project, so listing all of them)",
             "",
-            "ACCOUNT                   LEFT           RESETS",
-            "b31315e3                  88% of Weekly  in 2 days",
+            "PROVIDER  ACCOUNT                   LEFT           RESETS",
+            "claude    b31315e3                  88% of Weekly  in 2 days",
         ],
         "{human}"
     );
     assert_eq!(
         lines[10..14],
         [
-            "work                      6% of Weekly   in 2 days",
-            "personal (claude)         41% of Weekly  in 2 days",
-            "personal (codex)          73% of Weekly  in 2 days",
-            "Team plan shared with t…  50% of Weekly  in 2 days",
+            "claude    work                      6% of Weekly   in 2 days",
+            "claude    personal                  41% of Weekly  in 2 days",
+            "codex     personal                  73% of Weekly  in 2 days",
+            "codex     Team plan shared with t…  50% of Weekly  in 2 days",
         ],
         "{human}"
     );
