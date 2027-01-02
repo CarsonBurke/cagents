@@ -548,6 +548,7 @@ impl Claude {
             settings: confirmed,
             // Read from the adapter, which goes on being held to them.
             limits: serde_json::Map::new(),
+            named: false,
         });
         fresh.session_id = Some(session);
         fresh.resumed = saved;
@@ -636,6 +637,7 @@ impl Claude {
                 permissions_wanted,
                 unconfirmed_permissions,
                 titles,
+                naming,
                 resumed,
                 begins_anew,
                 cwd,

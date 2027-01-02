@@ -411,6 +411,37 @@ impl Registry {
         Ok(result)
     }
 
+    /// Whether `session` goes by a name that no title of its conversation
+    /// would take the place of: one somebody gave it, or that of the bot or
+    /// the saved command it was started by.
+    pub(in crate::host) fn has_given_name(&self, session: TerminalId) -> Result<bool, String> {
+        let names = self.saved_names(session)?;
+        if [names.person, names.agent, names.channel]
+            .iter()
+            .flatten()
+            .any(|name| !name.trim().is_empty())
+        {
+            return Ok(true);
+        }
+        // An agent gets its session only once it has started.
+        let started_as = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(a.record, '$.origin.Automation.id') IS NOT NULL
+                        OR EXISTS(SELECT 1 FROM agent_runs r JOIN command_runs c ON c.run = r.id
+                                   WHERE r.agent = a.id)
+                   FROM live_agents a
+                  WHERE a.session_id = ?1
+                     OR a.id = (SELECT agent FROM agent_launches WHERE session_id = ?1)",
+            )
+            .and_then(|mut read| {
+                read.query_row([session.to_string()], |row| row.get(0))
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(started_as.unwrap_or(false))
+    }
+
     /// The channel name of an open console agent from its accepted record and
     /// first task, used before its paired conversation reports one of its own.
     pub(in crate::host) fn console_agent_title(
