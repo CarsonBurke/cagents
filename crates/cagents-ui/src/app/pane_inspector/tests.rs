@@ -1405,9 +1405,41 @@ fn showing_every_inspector_shows_one_even_where_none_can_dock() {
     assert_eq!(app.pane_inspector_layout(narrow), over);
     assert_eq!(app.pane_inspector_layout(terminal), None);
 
+    // Put away by Escape it is only deferred, as every one is that opened by
+    // default with no room. None shows, so one press shows it again.
+    drop(app.update(Message::ClosePaneInspector(narrow)));
+    app.settle_pane_inspectors();
+    for card in [narrow, terminal] {
+        assert!(app.pane_inspectors.is_deferred(card) && app.pane_inspectors.keeps_open(card));
+    }
+    assert_eq!(app.strip_inspectors_state(), Some(false));
+    toggle_all(&mut app);
+    assert_eq!(app.pane_inspector_layout(narrow), over);
+
     toggle_all(&mut app);
     assert_eq!(app.pane_inspector_layout(narrow), None);
     assert_eq!(app.strip_inspectors_state(), Some(false));
+    assert!(!app.pane_inspectors.keeps_open(narrow) && !app.pane_inspectors.keeps_open(terminal));
+}
+
+/// Beside a focused page, where no other pane has room either, the first of
+/// them shows its inspector.
+#[test]
+fn showing_every_inspector_from_a_page_shows_a_narrow_panes() {
+    let (mut app, terminal, page) = page_app(&CardKind::Settings);
+    app.workspace
+        .set_card_width(terminal, crate::workspace::CardWidth::Fraction(0.25))
+        .unwrap();
+    app.sync_pane_inspectors();
+    assert_eq!(app.workspace.focused(), Some(page));
+    assert!(app.pane_too_narrow(terminal));
+    drop(app.update(Message::ToggleAllInspectors));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(terminal),
+        Some(InspectorLayout::Overlay)
+    );
+    assert_eq!(app.workspace.focused(), Some(page));
 }
 
 #[test]

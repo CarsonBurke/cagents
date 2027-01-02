@@ -1528,12 +1528,13 @@ impl Cagents {
             .filter(|card| self.pane_has_inspector(*card))
     }
 
-    /// Whether any pane in the strip keeps its inspector open, or `None`
-    /// when no pane there has one.
+    /// Whether any pane in the strip shows its inspector, or `None` when no
+    /// pane there has one. One deferred for want of room isn't shown, so the
+    /// control over all of them never offers to hide what nobody sees.
     pub(super) fn strip_inspectors_state(&self) -> Option<bool> {
         let mut panes = self.strip_inspector_panes().peekable();
         panes.peek()?;
-        Some(panes.any(|card| self.pane_inspectors.keeps_open(card)))
+        Some(panes.any(|card| self.pane_inspectors.is_open(card)))
     }
 
     /// Moves keyboard focus out of any closing inspector in `closing` that
@@ -1588,10 +1589,11 @@ impl Cagents {
             .map(cosmic::Action::App)
     }
 
-    /// Closes every pane's inspector if any pane in the strip keeps one open,
-    /// and opens every one otherwise; see [`Self::set_every_inspector`]. Where
-    /// every pane there is too narrow to dock its inspector, the focused one
-    /// shows its over the content, so the press is seen to do something.
+    /// Closes every pane's inspector if any pane in the strip shows one, and
+    /// opens every one otherwise; see [`Self::set_every_inspector`]. Where
+    /// every pane there is too narrow to dock its inspector, the focused one,
+    /// or the first beside a focused page, shows its over the content, so the
+    /// press is seen to do something.
     pub(super) fn toggle_all_pane_inspectors(&mut self) -> Task<Message> {
         match self.strip_inspectors_state() {
             Some(true) => self.set_every_inspector(false),
@@ -1600,10 +1602,18 @@ impl Cagents {
                     .strip_inspector_panes()
                     .all(|card| self.pane_too_narrow(card));
                 let every = self.set_every_inspector(true);
-                match self.focused_inspector_pane().filter(|_| none_docks) {
-                    Some(card) => Task::batch([every, self.set_pane_inspector_open(card, true)]),
-                    None => every,
+                if !none_docks {
+                    return every;
                 }
+                let first = self.strip_inspector_panes().next();
+                let over = match self.focused_inspector_pane() {
+                    Some(card) => self.set_pane_inspector_open(card, true),
+                    // The page keeps the keyboard, as nothing covers it.
+                    None => first
+                        .and_then(|card| self.uncover_inspector(card))
+                        .unwrap_or_else(Task::none),
+                };
+                Task::batch([every, over])
             }
             None => Task::none(),
         }
