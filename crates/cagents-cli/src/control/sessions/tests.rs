@@ -41,8 +41,8 @@ fn fits(line: &str, width: usize) -> bool {
     let Some((age, rest)) = activity.split_once("; cache cold (553k tokens)") else {
         return false;
     };
-    // ID, provider, state, label (or four columns and a key), and gaps.
-    columns.width() <= 36 + 8 + 7 + 15 + 4 * 2
+    // ID, provider, state, label (or ten columns and a key), and gaps.
+    columns.width() <= 36 + 8 + 7 + 21 + 4 * 2
         && title.width() <= MIN_TITLE_WIDTH
         && age.width() <= "18 hr ago".len()
         && matches!(rest, "" | "; resets in 5 hr")
