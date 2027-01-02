@@ -580,7 +580,11 @@ wrap_load_handler! {
                 let arrival = arrival(transition_type);
                 let unverified = !self.pane.1
                     && browser.as_deref().is_some_and(|browser| host::unverified(self.pane.0, browser));
-                host::send(Event::Document { pane: self.pane.0, arrival, unverified }, Vec::new());
+                let posted = browser.as_deref().is_some_and(page_posted);
+                host::send(
+                    Event::Document { pane: self.pane.0, arrival, unverified, posted },
+                    Vec::new(),
+                );
                 host::restore_scroll(self.pane.0, frame);
                 if let Some(browser) = browser.and_then(|browser| browser.host()) {
                     send_history(self.pane.0, &browser);
@@ -635,6 +639,14 @@ wrap_load_handler! {
 fn page_status(browser: &Browser) -> Option<::std::os::raw::c_int> {
     let entry = browser.host()?.visible_navigation_entry()?;
     Some(entry.http_status_code())
+}
+
+/// Whether the page `browser` shows answered a form sent to its server.
+fn page_posted(browser: &Browser) -> bool {
+    browser
+        .host()
+        .and_then(|host| host.visible_navigation_entry())
+        .is_some_and(|entry| entry.has_post_data() == 1)
 }
 
 /// How a main frame's new document came, from the navigation's transition.
