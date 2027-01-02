@@ -1323,9 +1323,7 @@ impl Cagents {
             self.read_automation_devices(),
         ]);
         if let Some(selected) = self.automation_ui.selected_automation() {
-            self.bot_inspector
-                .cache
-                .insert(selected.id, selected.clone());
+            self.bot_inspector.shown_on_page(selected);
         }
         self.resolve_draft_notice();
         let bot_channels = self.sync_bot_channels();
