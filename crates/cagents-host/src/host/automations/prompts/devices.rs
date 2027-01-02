@@ -31,7 +31,7 @@ use crate::{
     automations::{
         FiringState, TriggerId,
         prompts::{
-            self as shared, Decision, Offered, Outcome, PromptContext, Said,
+            self as shared, Decision, Offered, Outcome, PromptContext, Said, Unclear,
             remote::{Answer, Answered, Decider, Named, Reply, Request, Verdict, Waiting},
         },
     },
@@ -922,16 +922,27 @@ impl Desk {
         &mut self,
         registry: &agent_execution::SharedRegistry,
         turn: &Turn,
-        said: Result<Said, String>,
+        said: Result<Said, Unclear>,
         by: By,
         now: u64,
     ) {
         let (key, request) = (&turn.key, &turn.request);
+        let look = self.looks.remove(key);
+        if let Err(unclear) = said
+            && self.ledger.ask_again(key, request, unclear)
+        {
+            let why = unclear.to_string();
+            (self.unused).push(Unused::of(failed(key, request, &why, by, now)));
+            return;
+        }
+        if said.is_ok() {
+            self.ledger.cleared_up(key);
+        }
+        let said = said.map_err(|unclear| unclear.to_string());
         let resolved = said.and_then(|said| {
             let verdict = Verdict::of(request, &said)?;
             Ok((shared::resolve(request, &said)?.outcome, verdict))
         });
-        let look = self.looks.remove(key);
         let current = self.ledger.is_current(key, request);
         let (outcome, verdict) = match resolved {
             Ok(resolved) => resolved,
@@ -1163,7 +1174,7 @@ impl Desk {
             Reply::NotAllowed => return Err(End::Stopped(vec![by])),
             _ => return Err(out_of_turn()),
         };
-        let input = shared::input(key.0, &context);
+        let input = shared::input(key.0, &context, self.ledger.unclear(&key));
         let fired = owner.when_free(host, registry, &self.by, now, |broker| {
             let device = Some(self.device.as_str());
             let Active {

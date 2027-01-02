@@ -46,14 +46,14 @@ impl Cagents {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         browser::{BrowserHandle, BrowserLifecycle, PageWindow},
         model::{ChannelId, ProjectChannel},
     };
 
-    fn page_runtime(opener: Option<CardId>) -> CardRuntime {
+    pub(in crate::app) fn page_runtime(opener: Option<CardId>) -> CardRuntime {
         CardRuntime::Browser(Box::new(BrowserRuntime {
             handle: BrowserHandle::fixture(),
             ime: None,

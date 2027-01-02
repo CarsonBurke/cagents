@@ -2,6 +2,7 @@
 //! it: its jobs run again, or an agent asked.
 
 use super::*;
+use crate::ui_controls::CommonAction;
 use crate::{
     github::{LogPart, ReviewMutationOutcome, names_a_problem},
     pull_request_review::quotation,
@@ -546,7 +547,7 @@ impl State {
         }
         if !log.loading && (log.failed.is_some() || empty) {
             shown = shown.push(
-                crate::ui_controls::button::secondary("Try again")
+                crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                     .on_press(super::super::Action::Activity(Action::ReadLogAgain(job))),
             );
         }

@@ -1487,6 +1487,16 @@ fn worktrees_of<'a>(
     })
 }
 
+/// The panes the channels among `targets` close.
+fn cards_of<'a>(
+    targets: impl IntoIterator<Item = &'a (impl std::borrow::Borrow<Target> + 'a)>,
+) -> impl Iterator<Item = CardId> {
+    targets
+        .into_iter()
+        .filter_map(|target| target.borrow().consent.as_ref())
+        .flat_map(channel_ui::Consent::cards)
+}
+
 pub(super) fn focus_id() -> widget::Id {
     widget::Id::new("dialog.sidebar-selection.confirm")
 }
@@ -1867,9 +1877,10 @@ impl Cagents {
                     error: None,
                     _checks: checks,
                 };
+                let running = self.read_terminals_running(cards_of(&dialog.targets));
                 self.sidebar_selection_ui.resolving = None;
                 self.sidebar_selection_ui.dialog = Some(dialog);
-                Task::batch([self.focus_sidebar_selection(), check])
+                Task::batch([self.focus_sidebar_selection(), check, running])
             }
             Err(error) => {
                 self.status = Some(TransientNotice::warning(Raised::Asked, error));
@@ -2190,6 +2201,7 @@ impl Cagents {
                 .flat_map(|consent| consent.working_agents(&self.sidebar_state))
                 .collect::<Vec<_>>();
             rows.extend(self.stopped_cards(&working).map(super::notice_warning));
+            rows.extend(self.terminals_running_row(cards_of(&going), &working));
             rows.extend(
                 channel_ui::unsaved_editors_notice(
                     going

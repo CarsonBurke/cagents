@@ -26,7 +26,7 @@ fn pending_start_failure_does_not_promise_a_fresh_terminal() {
     app.workspace_model.views = vec![view];
     app.fail_runtime(card, "completion save refused".into());
     let details = app.terminal_details(card).unwrap();
-    assert_eq!(details.consequence, "Retry to reconnect or start it again.");
+    assert_eq!(details.consequence, "Try again to reconnect or restart it.");
     assert!(!details.copy_text().contains("new terminal"));
 }
 
@@ -46,7 +46,7 @@ fn creation_failure_copies_its_classification_and_next_step_without_backend_text
     let report = app.terminal_details(card).unwrap().copy_text();
     assert!(report.contains("Code: start_failed"));
     assert!(report.contains(&format!("Terminal: {}", session.id)));
-    assert!(report.contains("Fix the problem above, then choose Retry."));
+    assert!(report.contains("Fix the problem above, then choose Try again."));
     assert!(!report.contains("backend-secret"));
     assert!(!app.terminal_creation_without_transcript(card));
     drop(app.terminal_transcript_probes());
@@ -60,7 +60,7 @@ fn creation_failure_copies_its_classification_and_next_step_without_backend_text
     let details = app.terminal_details(card).unwrap();
     let report = details.copy_text();
     assert!(report.contains("Code: terminal_directory_missing"));
-    assert!(report.contains("Restore the folder and choose Retry"));
+    assert!(report.contains("Restore the folder and choose Try again"));
     assert!(!report.contains("pin terminal launch directory"));
     assert!(details.exit.is_none());
     assert!(app.terminal_creation_without_transcript(card));
@@ -187,7 +187,7 @@ fn a_lost_terminal_names_what_retry_will_actually_do() {
         (agent(&[]), retry_picker("Claude Code").as_str()),
         (
             LaunchRecipe::shell(cwd.clone()).unwrap(),
-            "Retry starts a new shell in this pane.",
+            "Try again starts a new shell in this pane.",
         ),
         (
             LaunchRecipe {
@@ -353,7 +353,7 @@ fn terminal_creation_and_retry_notices_keep_user_requests_during_an_outage() {
         result: Err(DAEMON_OUTAGE_ERROR.into()),
     }));
     let notice = app.status.take().unwrap();
-    assert!(notice.message.contains("Retry didn't start anything."));
+    assert!(notice.message.contains("Nothing was started."));
     assert_eq!(notice.details.as_deref(), Some(DAEMON_OUTAGE_ERROR));
     assert!(!notice.replaced_by(&DAEMON_OUTAGE));
 }
@@ -399,13 +399,13 @@ fn a_refused_retry_keeps_what_the_pane_knew_and_says_this_press_did_nothing() {
         // Every missing terminal says the same thing about this press.
         assert_eq!(after.consequence, before.consequence);
         let said = after.retry_refusal.as_deref().unwrap();
-        assert!(said.starts_with("Retry didn't start anything."), "{said}");
+        assert!(said.starts_with("Nothing was started."), "{said}");
         assert!(after.copy_text().contains(said));
         let notice = app.status.as_ref().unwrap();
         let pane = app.notice_pane_name(card).unwrap();
         assert_eq!(
             notice.message,
-            format!("{pane}: Retry didn't start anything. {}", before.message)
+            format!("{pane}: Nothing was started. {}", before.message)
         );
         assert_eq!(
             notice.details.as_deref(),
@@ -556,7 +556,7 @@ fn a_retry_refused_because_terminals_are_still_restoring_says_so() {
         let pane = app.notice_pane_name(card).unwrap();
         assert_eq!(
             app.status.as_ref().unwrap().message,
-            format!("{pane}: Retry didn't start anything. {}", details.message)
+            format!("{pane}: Nothing was started. {}", details.message)
         );
     }
 }
@@ -589,12 +589,12 @@ fn a_retry_refused_because_the_folder_is_gone_says_so() {
     assert_eq!(details.consequence, RESTORE_FOLDER);
     assert_eq!(
         details.retry_refusal,
-        Some(format!("Retry didn't start anything. {RESTORE_FOLDER}"))
+        Some(format!("Nothing was started. {RESTORE_FOLDER}"))
     );
     let pane = app.notice_pane_name(card).unwrap();
     assert_eq!(
         app.status.as_ref().unwrap().message,
-        format!("{pane}: Retry didn't start anything. This terminal's folder is missing.")
+        format!("{pane}: Nothing was started. This terminal's folder is missing.")
     );
 }
 /// Once restoring has finished, a press can be refused for another reason.
@@ -722,7 +722,7 @@ fn a_pane_that_says_to_open_a_new_terminal_offers_one() {
             "{consequence}"
         );
         // What stands in Retry's way can still go away.
-        assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+        assert_eq!(rendered_button(&app, card, "Try again"), Some((true, None)));
     }
 }
 #[test]
@@ -1148,7 +1148,7 @@ fn a_refused_restart_of_an_ended_terminal_draws_each_control_once() {
             occurred_at_unix_ms: 1,
         },
     };
-    app.fail_runtime(card, "The device refused the Retry".into());
+    app.fail_runtime(card, "The device refused the Try again".into());
     let buttons: Vec<_> = rendered_buttons(&app, card)
         .into_iter()
         .map(|(label, ..)| label)
@@ -1207,7 +1207,7 @@ fn retry_is_disabled_when_recovery_refuses_to_replay_the_observed_launch() {
     assert!(details.expects_no_launch());
     assert!(app.terminal_retry_unavailable(card));
     assert_eq!(
-        rendered_button(&app, card, "Retry"),
+        rendered_button(&app, card, "Try again"),
         Some((false, Some(RETRY_UNAVAILABLE.to_owned())))
     );
     assert_eq!(
@@ -1238,7 +1238,7 @@ fn retry_is_disabled_when_recovery_refuses_to_replay_the_observed_launch() {
         Some(serde_json::json!({"version": 3, "recipe": session.launch}).to_string());
     app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
     assert_eq!(app.terminal_details(card).unwrap().consequence, RETRY_FRESH);
-    assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+    assert_eq!(rendered_button(&app, card, "Try again"), Some((true, None)));
 
     // A launch that names no conversation has nothing stale to reopen,
     // so Retry reruns it from the beginning, and says so.
@@ -1259,7 +1259,7 @@ fn retry_is_disabled_when_recovery_refuses_to_replay_the_observed_launch() {
     app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
     assert_eq!(app.terminal_details(card).unwrap().consequence, RETRY_FRESH);
     assert!(!app.terminal_retry_unavailable(card));
-    assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+    assert_eq!(rendered_button(&app, card, "Try again"), Some((true, None)));
     assert_eq!(rendered_button(&app, card, "Open new terminal"), None);
 
     // Nor without an observed launch, as before.
@@ -1270,7 +1270,7 @@ fn retry_is_disabled_when_recovery_refuses_to_replay_the_observed_launch() {
     app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
     assert_eq!(app.terminal_details(card).unwrap().consequence, RETRY_FRESH);
     assert!(!app.terminal_retry_unavailable(card));
-    assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+    assert_eq!(rendered_button(&app, card, "Try again"), Some((true, None)));
     assert_eq!(rendered_button(&app, card, "Open new terminal"), None);
 }
 #[test]
@@ -1586,7 +1586,7 @@ fn native_owner_retry_consequence_matches_open_conversation_admission() {
     };
     assert_eq!(
         failed.consequence, "Open the existing chat in the chat view.",
-        "Retry switches to the chat, whatever the daemon no longer lists"
+        "Try again switches to the chat, whatever the daemon no longer lists"
     );
     drop(app.retry_card(card));
     assert!(app.chat_start_pending(card));
@@ -2213,10 +2213,13 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
     assert!(says(&shown, "This agent is still running."), "{shown:?}");
     assert!(says(&shown, "the first reason"), "{shown:?}");
     assert!(!says(&shown, "daemon restarted"), "{shown:?}");
-    assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+    assert_eq!(rendered_button(&app, card, "Try again"), Some((true, None)));
     assert!(rendered_button(&app, card, "Close").is_some());
     let copied = app.terminal_details(card).unwrap().copy_text();
-    assert!(copied.contains("Retry reconnects the console."), "{copied}");
+    assert!(
+        copied.contains("Try again reconnects the console."),
+        "{copied}"
+    );
     assert!(!copied.contains("the first reason"), "{copied}");
 
     drop(app.retry_card(card));
@@ -2232,7 +2235,7 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
     assert!(
         notice
             .message
-            .ends_with("Retry couldn't reconnect the console."),
+            .ends_with("The console couldn't be reconnected."),
         "{}",
         notice.message
     );
@@ -2295,7 +2298,7 @@ fn agent_terminal_refused_for_closed_project_offers_reopen_project() {
         rendered_button(&app, card, "Reopen project"),
         Some((true, None))
     );
-    assert_eq!(rendered_button(&app, card, "Retry"), None);
+    assert_eq!(rendered_button(&app, card, "Try again"), None);
 
     // Runtime failure refusal also classifies as PROJECT_CLOSED and offers Reopen project.
     app.fail_runtime(card, refusal.into());
@@ -2339,7 +2342,7 @@ fn setup_terminals_name_the_command_that_runs_them_again() {
         );
         // Retry can still attach to a start that went on, or start one whose
         // commands are trusted again.
-        assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+        assert_eq!(rendered_button(&app, card, "Try again"), Some((true, None)));
         assert_eq!(
             rendered_button(&app, card, "Open new terminal"),
             Some((true, None))
@@ -2367,7 +2370,7 @@ fn setup_terminals_name_the_command_that_runs_them_again() {
         SETUP_RUNS_ONCE
     );
     assert_eq!(
-        rendered_button(&app, card, "Retry"),
+        rendered_button(&app, card, "Try again"),
         Some((false, Some(SETUP_RUNS_ONCE.to_owned())))
     );
     assert_eq!(

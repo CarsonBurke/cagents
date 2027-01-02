@@ -380,6 +380,28 @@ impl Operation for EndCodexForChat {
     type Reply = EndCodexForChatReply;
 }
 
+/// Reads what runs in each of these terminals, for a question about closing
+/// them; see [`crate::terminal::running`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalsRunning {
+    pub terminals: Vec<TerminalId>,
+}
+
+/// Those that could be read. As JSON, so a terminal can gain fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalsRunningReply(
+    #[serde(with = "automation_reply_json")] pub Vec<crate::terminal::running::Running>,
+);
+
+impl Operation for TerminalsRunning {
+    const CAPABILITY: Capability = Capability::TerminalsRunning;
+    type Reply = TerminalsRunningReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Removes the name an agent gave a pane or channel, which then shows the
 /// person's name if they gave it one, or else its automatic title. Only the
 /// person may send it: an agent's connection is refused, and removes its own
@@ -3435,6 +3457,53 @@ mod tests {
             frames.insert(name.into(), hex(&bytes).into());
         }
         let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn terminals_running_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1. The reply is JSON, so a
+        // terminal can gain fields without changing how these frames read.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/terminal.running.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = TerminalsRunning::CAPABILITY;
+        let terminal = TerminalId::from_uuid(uuid::Uuid::from_u128(1));
+        let asked = TerminalsRunning {
+            terminals: vec![terminal],
+        };
+        let running = TerminalsRunningReply(vec![crate::terminal::running::Running {
+            terminal,
+            programs: vec!["npm run dev".into()],
+        }]);
+        let request = NamedEnvelope::new(337, 46, proof.clone(), feature, &asked).unwrap();
+        assert_eq!(request.decode_payload::<TerminalsRunning>().unwrap(), asked);
+        let response = NamedEnvelope::new(337, 46, proof, feature, &running).unwrap();
+        assert_eq!(
+            response.decode_payload::<TerminalsRunningReply>().unwrap(),
+            running
+        );
+        let bytes = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "request": bytes(request),
+            "response": bytes(response),
+        });
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
             let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
             std::fs::write(&path, &text).unwrap();

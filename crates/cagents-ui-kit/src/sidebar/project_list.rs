@@ -2664,7 +2664,7 @@ fn stand_in_row(
     let control = stand_in_menu(
         control,
         [
-            ("Try again", Icon::Refresh, retry.clone()),
+            (CommonAction::TryAgain.label(), Icon::Refresh, retry.clone()),
             ("Rename project", Icon::Rename, rename),
             ("Close panes", Icon::Close, close_panes.clone()),
             ("Remove project", Icon::Delete, remove.clone()),
@@ -2738,7 +2738,7 @@ fn unreadable_description(name: &str, reason: &str, reloading: bool) -> String {
         if reloading {
             "Trying again"
         } else {
-            "Try again"
+            CommonAction::TryAgain.label()
         }
     )
 }
@@ -2819,7 +2819,7 @@ fn recovery_actions(
     let mut try_again = crate::ui_controls::button::secondary(if reloading {
         "Trying again…"
     } else {
-        "Try again"
+        CommonAction::TryAgain.label()
     })
     .name(description)
     .on_press_maybe(retry);
@@ -3703,7 +3703,11 @@ pub(super) fn project_menu(
             header,
             [
                 (fold_label, fold_icon, folds),
-                ("Try again", Icon::Refresh, retry_project(entity)),
+                (
+                    CommonAction::TryAgain.label(),
+                    Icon::Refresh,
+                    retry_project(entity),
+                ),
                 ("Rename project", Icon::Rename, Some(rename_project(entity))),
                 ("Close panes", Icon::Close, close_panes),
                 ("Remove project", Icon::Delete, Some(remove_project(entity))),

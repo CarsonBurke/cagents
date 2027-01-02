@@ -5141,7 +5141,7 @@ fn stop_hosted(terminal: TerminalId, proof: &HostSessionProof) -> Result<(), Str
     match outcome {
         CloseOutcome::Closed | CloseOutcome::ClosedWithBasis(_) => Ok(()),
         CloseOutcome::NotHosted | CloseOutcome::NotHostedWithBasis(_) => Ok(()),
-        CloseOutcome::Active
+        CloseOutcome::Active(_)
         | CloseOutcome::Stale
         | CloseOutcome::SourceChanged
         | CloseOutcome::Kept(_)
@@ -5224,7 +5224,7 @@ fn retry_failed_check<'a>(
     account: &AccountState,
     now: Millis,
 ) -> crate::ui_controls::button::Button<'a, Message> {
-    crate::ui_controls::button::quiet("Try again")
+    crate::ui_controls::button::quiet(CommonAction::TryAgain.label())
         .on_press_maybe(
             account
                 .schedule()

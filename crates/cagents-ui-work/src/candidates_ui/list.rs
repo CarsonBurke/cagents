@@ -34,8 +34,8 @@ use crate::{
     sidebar::{AttentionState, MARK_DONE_LABEL, RowDeletion, WorktreePullRequestState},
     steward_ui,
     ui_controls::{
-        self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
-        MarkSweep, hover_reveal, icon_button,
+        self, Calendar, CheckState as Checked, ChecksSummary, Close, CommonAction, FadeText, Holds,
+        Icon, MarkSweep, hover_reveal, icon_button,
         listbox::{listbox, option_id, walked_option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover_choice, popover_scroll,
         row_mark, scrolling_popover, scrolling_width, trailing_keeping, trailing_yielding,
@@ -1017,12 +1017,12 @@ impl<'a> View<'a> {
             icon: crate::external_editor::icon(editor),
             command: RowCommand::OpenEditor(editor.id.clone()),
         }));
-        let reveal = match self.folders.device {
-            Some(device) => format!("Browse files on {device}"),
-            None => "Show in file manager".to_owned(),
-        };
         open.extend([
-            Choice::new(reveal, Icon::OpenFolder, RowCommand::Reveal),
+            Choice::new(
+                CommonAction::folder_label(self.folders.device),
+                CommonAction::ShowInFileManager.icon(),
+                RowCommand::Reveal,
+            ),
             Choice::new("Open on GitHub", Icon::Browser, RowCommand::OpenOnGitHub),
             Choice::new(
                 "Open Linear issue",
@@ -1031,7 +1031,11 @@ impl<'a> View<'a> {
             ),
         ]);
         let copy = vec![
-            Choice::new("Copy branch name", Icon::Copy, RowCommand::CopyBranch),
+            Choice::new(
+                CommonAction::CopyBranch.label(),
+                CommonAction::CopyBranch.icon(),
+                RowCommand::CopyBranch,
+            ),
             Choice::new("Copy path", Icon::CopyPath, RowCommand::CopyPath),
         ];
         let delete = vec![Choice::new(

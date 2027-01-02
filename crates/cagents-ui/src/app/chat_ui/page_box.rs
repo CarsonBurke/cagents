@@ -522,7 +522,7 @@ impl Cagents {
         } else if runtime.attachment_inserts.count() != 0 {
             Some("An attachment is still being added. Send again once it is there.")
         } else if runtime.attachment_inserts.unsent.is_some() {
-            Some("An attachment couldn't be added. Retry or discard it, then send again.")
+            Some("An attachment couldn't be added. Try again or discard it, then send again.")
         } else {
             None
         };

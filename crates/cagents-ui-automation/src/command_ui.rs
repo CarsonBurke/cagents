@@ -21,7 +21,7 @@ use crate::{
         provider_of,
     },
     model::AgentId,
-    ui_controls::Calendar,
+    ui_controls::{Calendar, CommonAction},
 };
 use cosmic::{
     Element,
@@ -1690,7 +1690,7 @@ impl State {
             Catalog::Failed(error) => placeholder("Couldn't load commands")
                 .icon(Icon::Warning.handle())
                 .detail(crate::design::failure_cause(error))
-                .action(button::secondary("Try again").on_press(Action::Reload))
+                .action(button::secondary(CommonAction::TryAgain.label()).on_press(Action::Reload))
                 .into(),
             Catalog::Read => placeholder("No commands yet")
                 .icon(Icon::Command.handle())
@@ -1711,7 +1711,7 @@ impl State {
                     "Commands couldn't be loaded. {}",
                     crate::design::failure_cause(error)
                 )),
-                crate::ui_controls::button::secondary("Try again")
+                crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                     .on_press(Action::Reload)
                     .into(),
             ])
@@ -1821,7 +1821,7 @@ impl State {
                     "Runs couldn't be loaded. {}",
                     crate::design::failure_cause(error)
                 )),
-                crate::ui_controls::button::secondary("Try again")
+                crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                     .on_press_maybe((!self.busy()).then_some(Action::ReloadHistory))
                     .into(),
             ])

@@ -259,7 +259,7 @@ impl Runtime {
                 Some((cached, None)) if cached.image_unavailable && cached.image_passing => (
                     widget::column::with_children(vec![
                         design::caption("Preview unavailable").into(),
-                        design::caption("Try again").into(),
+                        design::caption(CommonAction::TryAgain.label()).into(),
                     ])
                     .align_x(Alignment::Center)
                     .into(),
@@ -329,7 +329,7 @@ impl Runtime {
                 let image = ImageRef::Transcript(self.target, handle.id());
                 let path = clipboard::has_copyable_path(self, &item.content);
                 crate::interaction::context_menu_lazy(tile, move || {
-                    clipboard::menu(image, path, false)
+                    clipboard::menu(image, path, None)
                 })
             }
             None => tile,

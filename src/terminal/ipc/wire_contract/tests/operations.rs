@@ -102,6 +102,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         StartUpdate,
         StewardQueue,
         TerminalHookActivity,
+        TerminalsRunning,
         UpdateInterruptionImpact,
         UpdateStatus,
         UsageReport,

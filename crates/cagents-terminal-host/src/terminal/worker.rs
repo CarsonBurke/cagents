@@ -312,6 +312,7 @@ enum Command {
     },
     PrepareUpgrade(Sender<Result<UpgradeSnapshot, InputHandoffRefusal>>),
     PreviewUpgrade(Sender<Result<UpgradePreview, String>>),
+    RunningPrograms(Sender<close_processes::Running>),
     Carry {
         socket: PathBuf,
         reply: Sender<Result<Carried, String>>,

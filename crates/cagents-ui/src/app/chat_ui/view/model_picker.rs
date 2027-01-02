@@ -1,6 +1,7 @@
 //! Model list, reasoning effort controls, and footer model-label helpers.
 
 use super::*;
+use crate::launch_form::common_effort;
 pub(in crate::app) use crate::launch_form::{resolve_model_label, resolve_model_label_parts};
 
 /// Keep the provider's alias as a choice while naming the model it resolves to.
@@ -509,7 +510,7 @@ const REASONING_MAX_SEGMENT_LABEL_CHARS: usize = 8;
 const REASONING_MAX_SEGMENT_TOTAL_CHARS: usize = 32;
 /// Maximum height of the scrollable full-width reasoning list when a provider
 /// advertises too many or too-long reasoning labels for one segmented row.
-const REASONING_LIST_CEILING: f32 = 168.0;
+const REASONING_LIST_CEILING: f32 = 240.0;
 
 /// Whether `rows` fit comfortably on a single horizontal segmented row inside
 /// the model picker without crushing segment labels.
@@ -537,8 +538,15 @@ pub(super) fn reasoning_control<'a>(
     model: &'a chat::Model,
     default: Option<&str>,
     chosen: Option<Option<&str>>,
+    catalog: Option<&'a crate::account::cache::Catalog>,
 ) -> Element<'a, Message> {
     let rows = reasoning_rows(model, default);
+    // What the provider says a level is for.
+    let described = |effort: Option<&str>| {
+        catalog?
+            .effort_description(&model.id, effort?)
+            .map(crate::hidden_text::shown_line)
+    };
     let choice_id = |index: usize, effort: Option<&str>| {
         card_control_id(
             target.card,
@@ -566,6 +574,8 @@ pub(super) fn reasoning_control<'a>(
                 // The default's segment is too narrow to say which level it is.
                 if effort.is_none() && default.is_some() {
                     segment = segment.tooltip(title);
+                } else if let Some(described) = described(effort) {
+                    segment = segment.tooltip(described.clone()).description(described);
                 }
                 segment
             })
@@ -588,20 +598,30 @@ pub(super) fn reasoning_control<'a>(
                 ),
                 _ => (title.clone(), None),
             };
-            picker_choice_row(
-                visible_title,
-                None,
-                tag,
-                false,
-                title,
-                choice_id(index, effort),
-                selected,
-                action(Action::Reasoning(
+            let row = crate::ui_controls::option_row(visible_title)
+                .tag_maybe(tag)
+                .name(title)
+                .id(choice_id(index, effort))
+                .selected(selected)
+                .on_press(action(Action::Reasoning(
                     target,
                     model.id.clone(),
                     effort.map(str::to_owned),
-                )),
-            )
+                )));
+            let Some(described) = described(effort) else {
+                return row.into();
+            };
+            let row = row.accessible_description(if selected {
+                format!("Selected. {described}").into()
+            } else {
+                described.clone()
+            });
+            // Most levels say enough by their name.
+            if effort.and_then(common_effort).is_some() {
+                crate::interaction::tooltip_beside(row, described)
+            } else {
+                row.description(described).into()
+            }
         })
         .collect();
     crate::ui_controls::popover_list(
@@ -643,7 +663,15 @@ pub(super) fn model_list<'a>(
             .position(|offer| offer.provider == browsing)
             .map_or(offers, |index| &offers[index..=index])
     };
-    let groups = model_rows(listed_offers, query, draft);
+    let mut groups = model_rows(listed_offers, query, draft);
+    for (provider, rows) in &mut groups {
+        let in_use = (*provider == current.0).then_some(current.1).flatten();
+        let listed: Vec<_> = rows.iter().filter_map(|row| row.model).collect();
+        rows.retain(|row| {
+            row.model
+                .is_none_or(|model| !model.repeats(listed.iter().copied(), in_use.as_slice()))
+        });
+    }
     let matches = groups.iter().map(|(provider, _)| *provider).collect();
     // Only a search has a best match; Enter on an empty one would move the
     // conversation to whatever happens to be listed first.

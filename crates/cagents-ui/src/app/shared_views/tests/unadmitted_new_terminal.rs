@@ -338,7 +338,7 @@ fn a_new_terminal_that_fails_to_start_says_it_did_not_open_and_why() {
     assert_eq!(
         failure.creation_guidance(),
         Some(
-            "Restore the folder and choose Retry, or close this pane and open a terminal in another folder."
+            "Restore the folder and choose Try again, or close this pane and open a terminal in another folder."
         )
     );
     assert_eq!(

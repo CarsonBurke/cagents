@@ -16,7 +16,7 @@ fn with_registry<T: Default>(
 ) -> Result<T, ProtocolError> {
     let unavailable = || {
         retryable_unavailable(
-            "Cannot check which account this conversation came from. Retry when the workspace is available.",
+            "Cannot check which account this conversation came from. Try again when the workspace is available.",
         )
     };
     let Some(registry) = host

@@ -571,12 +571,15 @@ pub fn call(content: &cagents::chat::ItemContent) -> Option<Vec<Signal>> {
 /// A tool call other than a shell command, such as a forge MCP server's.
 /// `succeeded` is as for [`command`].
 pub fn tool(name: &str, input: &str, output: &str, succeeded: Option<bool>) -> Vec<Signal> {
-    let lower = name.to_ascii_lowercase();
+    let forge_name = name.to_ascii_lowercase();
+    let tool_name = own_tool_name(name);
+    let lower = tool_name.to_ascii_lowercase();
     let mut signals = Vec::new();
-    let forge = lower.contains("pull_request") || lower.contains("pullrequest");
+    let forge = forge_name.contains("pull_request") || forge_name.contains("pullrequest");
     if forge {
         // `create_pull_request_review` creates no pull request.
-        let relation = if succeeded == Some(false) {
+        // `get_pull_request_reviews` only looks, as `gh pr view` does.
+        let relation = if succeeded == Some(false) || only_reads(tool_name) {
             Relation::Mentioned
         } else if lower.contains("review") || lower.contains("comment") {
             Relation::Reviewed
@@ -599,6 +602,297 @@ pub fn tool(name: &str, input: &str, output: &str, succeeded: Option<bool>) -> V
         signals.push(signal(key_reference(&key), Relation::Mentioned));
     }
     dedupe(signals)
+}
+
+/// Strips a Codex `"server / "` or MCP `"mcp__server__"` prefix so server
+/// words (`github-read-write`, `code-review`) and version suffixes (`__v2`)
+/// are not misread as the tool's own name.
+fn own_tool_name(name: &str) -> &str {
+    let tool = name.split_once(" / ").map_or(name, |(_, tool)| tool);
+    tool.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__").map(|(_, tool)| tool))
+        .unwrap_or(tool)
+}
+
+const READ_VERBS: &[&str] = &[
+    "check",
+    "count",
+    "describe",
+    "fetch",
+    "find",
+    "get",
+    "has",
+    "inspect",
+    "is",
+    "list",
+    "lookup",
+    "query",
+    "read",
+    "retrieve",
+    "search",
+    "show",
+    "summarize",
+    "view",
+];
+
+// Unambiguous action verbs that mutate state regardless of following nouns.
+const IMPERATIVE_WRITE_VERBS: &[&str] = &[
+    "add", "approve", "assign", "close", "create", "delete", "dismiss", "lock", "mark", "post",
+    "publish", "remove", "reopen", "resolve", "set", "submit", "unlock", "write",
+];
+
+// Verbs that can also serve as noun modifiers (`merge_status`, `update_time`,
+// `edit_history`, `comment_count`, `review_comments`, `reply_count`, `list_open`).
+const CONTEXTUAL_WRITE_VERBS: &[&str] = &[
+    "comment", "edit", "merge", "open", "reply", "review", "update",
+];
+
+const MODIFIED_NOUN_HEADS: &[&str] = &[
+    "ability",
+    "check",
+    "checks",
+    "comments",
+    "count",
+    "counts",
+    "date",
+    "detail",
+    "details",
+    "diff",
+    "diffs",
+    "edits",
+    "event",
+    "events",
+    "history",
+    "info",
+    "list",
+    "log",
+    "logs",
+    "mergeability",
+    "metadata",
+    "replies",
+    "reviews",
+    "state",
+    "states",
+    "status",
+    "statuses",
+    "summary",
+    "thread",
+    "threads",
+    "time",
+    "timestamp",
+    "timestamps",
+    "updates",
+];
+
+fn is_word_in(word: &str, list: &[&str]) -> bool {
+    list.iter()
+        .any(|candidate| word.eq_ignore_ascii_case(candidate))
+}
+
+fn is_conjunction(word: &str) -> bool {
+    ["and", "or", "then"]
+        .iter()
+        .any(|conj| word.eq_ignore_ascii_case(conj))
+}
+
+fn is_write_verb_at(words: &[&str], index: usize) -> bool {
+    let word = words[index];
+    if is_word_in(word, IMPERATIVE_WRITE_VERBS) {
+        return true;
+    }
+    if word.eq_ignore_ascii_case("request") {
+        let is_pull_request = index > 0 && words[index - 1].eq_ignore_ascii_case("pull");
+        return !is_pull_request;
+    }
+    if is_word_in(word, CONTEXTUAL_WRITE_VERBS) {
+        let next = words.get(index + 1).copied();
+        let used_as_noun_modifier = next.is_some_and(|head| is_word_in(head, MODIFIED_NOUN_HEADS));
+        return !used_as_noun_modifier;
+    }
+    false
+}
+
+fn is_preposition(word: &str) -> bool {
+    [
+        "about", "after", "against", "as", "at", "between", "by", "for", "from", "in", "into",
+        "of", "on", "onto", "to", "under", "with",
+    ]
+    .iter()
+    .any(|prep| word.eq_ignore_ascii_case(prep))
+}
+
+/// Whether the forge tool `name` only looks something up, by its own verb
+/// structure past any server prefix: `mcp__github__get_pull_request_comments`,
+/// Codex's `github / get_pull_request`, `getPullRequestComments`,
+/// `pullRequestRead`, `PRGetComments`, `pull_request_merge_status_get`, or
+/// `GITHUB_GET_A_PULL_REQUEST`.
+fn only_reads(name: &str) -> bool {
+    let words: Vec<&str> = tool_words(own_tool_name(name)).collect();
+    if words.is_empty() {
+        return false;
+    }
+
+    // Coordinated compound tools (`find_and_update_pull_request`,
+    // `get_pull_request_and_comment`, `get_pull_request_and_request_review`,
+    // `read_and_review_pull_request`) are never pure reads when the token
+    // immediately after `and`/`or`/`then` acts as a write verb, whereas
+    // `get_pull_request_and_review_comments` or `..._and_merge_status` only
+    // names another read noun phrase.
+    for (index, word) in words.iter().enumerate() {
+        if is_conjunction(word) && index + 1 < words.len() && is_write_verb_at(&words, index + 1) {
+            return false;
+        }
+    }
+
+    // Verb-first tools place their imperative verb before `pull`/`pullrequest`
+    // (`get_pull_request_comment_reply`, `is_pull_request_merged`,
+    // `GITHUB_CHECK_IF_A_PULL_REQUEST_HAS_BEEN_MERGED`, `PRGetComments`,
+    // `review_pull_request_from_search`, `comment_on_pull_request_after_read`).
+    let resource_start = words
+        .iter()
+        .position(|word| {
+            ["pull", "pullrequest"]
+                .iter()
+                .any(|noun| word.eq_ignore_ascii_case(noun))
+        })
+        .unwrap_or(words.len());
+    for index in 0..resource_start {
+        if is_preposition(words[index]) {
+            break;
+        }
+        if is_write_verb_at(&words, index) {
+            return false;
+        }
+        if is_word_in(words[index], READ_VERBS) {
+            return true;
+        }
+    }
+
+    // Resource-first tools (`pullRequestRead`, `pull_request_review_get_by_id`,
+    // `pull_request_reviews_for_user_list`, `pull_request_merge_status_get_v2_alpha`,
+    // `pull_request_update_history_list`, `pull_request_view_update`,
+    // `pull_request_mark_as_read`) put their verb after the `pull_request`
+    // subject. Only strip trailing prepositional modifiers (`from_search`,
+    // `after_read`, `as_read`, `by_id`) once an action verb has appeared so
+    // `pull_request_reviews_for_user_list` keeps its trailing `list`.
+    let after_subject = words[resource_start..]
+        .iter()
+        .position(|word| {
+            !["pull", "pullrequest", "request"]
+                .iter()
+                .any(|noun| word.eq_ignore_ascii_case(noun))
+        })
+        .map_or(words.len(), |offset| resource_start + offset);
+    let mut tail_end = words.len();
+    let mut seen_verb = false;
+    for (offset, word) in words[after_subject..].iter().enumerate() {
+        if seen_verb && is_preposition(word) {
+            tail_end = after_subject + offset;
+            break;
+        }
+        let is_sub_resource_noun = ["comment", "comments", "review", "reviews"]
+            .iter()
+            .any(|noun| word.eq_ignore_ascii_case(noun));
+        if !is_sub_resource_noun
+            && (is_word_in(word, READ_VERBS)
+                || is_word_in(word, IMPERATIVE_WRITE_VERBS)
+                || is_write_verb_at(&words, after_subject + offset))
+        {
+            seen_verb = true;
+        }
+    }
+    let action_slice = &words[after_subject..tail_end];
+
+    // If `action_slice` starts with a transitive read verb (not `view`/`read`,
+    // which also name nouns in `pull_request_view_update` / `pull_request_read_update`),
+    // trailing contextual words like `reply` in `pull_request_get_comment_reply`
+    // are noun objects rather than write verbs.
+    let leading_transitive_read = action_slice.first().is_some_and(|word| {
+        is_word_in(word, READ_VERBS)
+            && !word.eq_ignore_ascii_case("read")
+            && !word.eq_ignore_ascii_case("view")
+    });
+
+    let mut has_read = false;
+    for index in 0..action_slice.len() {
+        let word = action_slice[index];
+        // In resource-first names like `pull_request_review_get_by_id` or
+        // `pull_request_comment_get_by_id`, `review`/`comment` name the
+        // sub-resource unless immediately followed by a conjunction (`and`/`or`/`then`).
+        let followed_by_conj = action_slice
+            .get(index + 1)
+            .is_some_and(|next| is_conjunction(next));
+        let sub_resource = !followed_by_conj
+            && ["comment", "comments", "review", "reviews"]
+                .iter()
+                .any(|noun| word.eq_ignore_ascii_case(noun));
+        if sub_resource {
+            continue;
+        }
+        // `reply` after a `comment`/`review` sub-resource (e.g.
+        // `pull_request_read_comment_reply`, `pull_request_comment_reply_get`,
+        // `pull_request_review_reply_read`) is a noun when not joined by a
+        // conjunction or `to`.
+        let reply_noun = word.eq_ignore_ascii_case("reply")
+            && index > 0
+            && ["comment", "comments", "review", "reviews"]
+                .iter()
+                .any(|noun| action_slice[index - 1].eq_ignore_ascii_case(noun))
+            && !followed_by_conj
+            && !action_slice
+                .get(index + 1)
+                .is_some_and(|next| next.eq_ignore_ascii_case("to"));
+        if reply_noun {
+            continue;
+        }
+        if is_word_in(word, IMPERATIVE_WRITE_VERBS)
+            || (!leading_transitive_read && is_write_verb_at(action_slice, index))
+        {
+            return false;
+        }
+        if is_word_in(word, READ_VERBS) {
+            has_read = true;
+        }
+    }
+    has_read
+}
+
+/// Splits a forge tool name into words across non-alphanumeric separators,
+/// camelCase (`pullRequestRead` -> `pull`, `Request`, `Read`), and acronym
+/// boundaries (`PRGetComments` -> `PR`, `Get`, `Comments`).
+fn tool_words(tool: &str) -> impl Iterator<Item = &str> {
+    tool.split(|letter: char| !letter.is_ascii_alphanumeric())
+        .filter(|segment| !segment.is_empty())
+        .flat_map(split_camel_and_acronym)
+}
+
+fn split_camel_and_acronym(segment: &str) -> impl Iterator<Item = &str> {
+    let bytes = segment.as_bytes();
+    let mut start = 0;
+    let mut index = 1;
+    std::iter::from_fn(move || {
+        if start >= bytes.len() {
+            return None;
+        }
+        while index < bytes.len() {
+            let prev = bytes[index - 1];
+            let curr = bytes[index];
+            let next = bytes.get(index + 1).copied();
+            let boundary = curr.is_ascii_uppercase()
+                && (!prev.is_ascii_uppercase()
+                    || next.is_some_and(|next| next.is_ascii_lowercase()));
+            if boundary {
+                let word = &segment[start..index];
+                start = index;
+                index += 1;
+                return Some(word);
+            }
+            index += 1;
+        }
+        let word = &segment[start..];
+        start = bytes.len();
+        Some(word)
+    })
 }
 
 /// Prose the user or an agent wrote, or a report delivered to the

@@ -30,7 +30,7 @@ pub const PROTOCOL_VERSION: u32 = 32;
 /// What a pane says once the host that served its window hangs: the window
 /// noticed, or the host said so in an [`Event::Failed`] before it ended.
 pub const HUNG: &str =
-    "The browser stopped responding. Retry, or open the page in your system browser.";
+    "The browser stopped responding. Try again, or open the page in your system browser.";
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -1166,6 +1166,9 @@ pub enum Event {
         /// stand.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unverified: bool,
+        /// It answered a form, which its address alone doesn't bring back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        posted: bool,
     },
     /// Whether the page can't load more: the person went to another server on
     /// this computer since, and Chromium no longer takes the certificate they
@@ -1906,6 +1909,7 @@ mod tests {
             pane: PaneId(7),
             arrival: Arrival::History,
             unverified: false,
+            posted: false,
         };
         let text = serde_json::to_string(&document).unwrap();
         assert_eq!(text, r#"{"type":"document","pane":7,"arrival":"history"}"#);

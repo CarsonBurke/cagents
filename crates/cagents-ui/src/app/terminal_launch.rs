@@ -18,7 +18,7 @@ use super::{
 };
 
 pub(super) const SHARED_TERMINAL_DISCONNECTED: &str =
-    "This terminal isn't connected. Use Retry or Close on its pane.";
+    "This terminal isn't connected. Press Try again or Close on its pane.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TerminalStartMode {

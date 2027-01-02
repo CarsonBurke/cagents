@@ -15,6 +15,7 @@
 //! or [`LiveRead::retry`], which the application calls only for a pane on
 //! screen, and schedules the next with [`LiveRead::next`].
 
+use crate::ui_controls::CommonAction;
 use std::time::{Duration, Instant};
 
 use cosmic::{
@@ -349,7 +350,7 @@ impl<Message> Retry<Message> {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Trying => "Trying again…",
-            Self::Ready(_) | Self::Blocked => "Try again",
+            Self::Ready(_) | Self::Blocked => CommonAction::TryAgain.label(),
         }
     }
 

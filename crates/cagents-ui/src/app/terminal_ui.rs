@@ -172,15 +172,14 @@ mod tests {
                 ("Clear scrollback", true),
                 ("Find", true),
                 ("New terminal", true),
-                ("Open folder", false),
+                ("Show in file manager", false),
                 ("Open link", true),
                 ("Copy link", true),
             ]
         );
-        // "Open link" and its hint estimate 241.5 pixels, which the native
-        // menu truncates; every row takes the widest row's width.
+        // Every row takes the width of the widest, "Show in file manager".
         assert!(
-            menu.iter().all(|(_, _, width)| *width == 241.0),
+            menu.iter().all(|(_, _, width)| *width == 250.0),
             "every row is the menu's width: {menu:?}"
         );
         app.terminal_ui
@@ -207,11 +206,11 @@ mod tests {
                 .iter()
                 .map(|(label, enabled, _)| (label.as_str(), *enabled))
                 .collect::<Vec<_>>(),
-            [("New terminal", true), ("Open folder", true)]
+            [("New terminal", true), ("Show in file manager", true)]
         );
         assert!(
-            menu.iter().all(|(_, _, width)| *width == 240.0),
-            "the native menu's narrowest width: {menu:?}"
+            menu.iter().all(|(_, _, width)| *width == 250.0),
+            "every row is the menu's width: {menu:?}"
         );
     }
 
@@ -256,7 +255,7 @@ mod tests {
         assert!(app.terminal_ui.context.is_none());
         assert!(
             iced::runtime::task::into_stream(task).is_some(),
-            "Open folder should schedule opening the terminal's working directory"
+            "it should schedule opening the terminal's working directory"
         );
     }
 
@@ -1574,6 +1573,8 @@ pub(super) struct TerminalContextMenuProps {
     pub(super) selection: Option<crate::terminal::SearchMatch>,
     pub(super) link: Option<Url>,
     pub(super) can_open_folder: bool,
+    /// What opening it is called, which says the computer it is on.
+    pub(super) folder_label: std::borrow::Cow<'static, str>,
 }
 
 impl TerminalContextMenuProps {
@@ -1665,7 +1666,7 @@ pub(super) fn terminal_menu_view(
         menu_divider(),
         command("New terminal", Action::NewTerminal(card)),
         menu_item(
-            "Open folder",
+            context.folder_label.clone(),
             None,
             context
                 .can_open_folder
@@ -2269,6 +2270,9 @@ impl Cagents {
             selection: context.selection,
             link: context.link.clone(),
             can_open_folder: self.terminal_context_directory(card).is_some(),
+            folder_label: crate::ui_controls::CommonAction::folder_label(
+                crate::device::selected().map(|device| device.name.as_str()),
+            ),
         })
     }
 

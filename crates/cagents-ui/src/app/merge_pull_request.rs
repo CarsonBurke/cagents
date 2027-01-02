@@ -1618,7 +1618,7 @@ impl Dialog {
                 .focus_stop(self.doing == Doing::Merging)
                 .into()
         } else if self.may_ask_again() {
-            button::secondary("Try again")
+            button::secondary(CommonAction::TryAgain.label())
                 .id(confirm_focus_id())
                 .on_press(Message::MergePullRequest(Action::AskAgain))
                 .into()

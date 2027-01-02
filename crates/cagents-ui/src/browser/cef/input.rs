@@ -150,6 +150,36 @@ pub(super) fn edits_field(request: &Request) -> bool {
     }
 }
 
+/// Whether `request` is the person doing something in the page, rather than
+/// pointing at it or scrolling it.
+pub(super) fn uses_page(request: &Request) -> bool {
+    match request {
+        Request::Pointer {
+            action: wire::Pointer::Press { .. },
+            ..
+        }
+        | Request::Touch {
+            action: wire::Touch::Press,
+            ..
+        }
+        | Request::DropFiles { .. } => true,
+        // A page that has the keyboard hears the Ctrl of a shortcut of the
+        // window's too.
+        Request::Key {
+            pressed: true, key, ..
+        } => !matches!(
+            key.as_str(),
+            "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "CapsLock" | "NumLock"
+        ),
+        // One that leaves the page ends its composing, if it had any.
+        Request::Ime { ime, .. } => match ime {
+            wire::Ime::Preedit { text, .. } | wire::Ime::Commit { text } => !text.is_empty(),
+            wire::Ime::Cancel => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether `key` is the text it types rather than a key's name, as the host
 /// tells them apart.
 fn types_text(key: &str) -> bool {

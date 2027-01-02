@@ -523,7 +523,7 @@ fn a_refusal_that_names_what_would_be_lost_is_said_in_full() {
 fn an_update_that_lost_a_console_names_its_agent() {
     let failure = |missing: usize| {
         notice::present_update_failure(&failed_job(&format!(
-            "Update recovery is unverified: 1 of 4 original terminals were verified; missing {missing}, unexpected 0, changed 0. Couldn't reconnect the console of “Fix sign-in”, which is still running. Why: it did not start. Press Retry in the pane to reconnect. The daemon is Ready and answering. Keep the checkpoint and saved panes."
+            "Update recovery is unverified: 1 of 4 original terminals were verified; missing {missing}, unexpected 0, changed 0. Couldn't reconnect the console of “Fix sign-in”, which is still running. Why: it did not start. Press Try again in the pane to reconnect. The daemon is Ready and answering. Keep the checkpoint and saved panes."
         )))
     };
     let one = failure(1);
@@ -533,7 +533,7 @@ fn an_update_that_lost_a_console_names_its_agent() {
     );
     assert_eq!(
         one.notice.message,
-        "Update to 9.8.7 needs attention — couldn't reconnect the console of “Fix sign-in”, which is still running. Press Retry in the pane to reconnect."
+        "Update to 9.8.7 needs attention — couldn't reconnect the console of “Fix sign-in”, which is still running. Press Try again in the pane to reconnect."
     );
     assert!(
         one.record

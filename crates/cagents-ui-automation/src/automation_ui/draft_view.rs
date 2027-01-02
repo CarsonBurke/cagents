@@ -1,6 +1,7 @@
 //! Automation draft dialog layout, form sections, and decision rows.
 
 use super::*;
+use crate::ui_controls::CommonAction;
 
 /// What a decision's prompt asked, as its row says it: without the marks for
 /// what the record leaves out, and with only the end of a file's path. The
@@ -522,7 +523,7 @@ impl Draft {
                 .push_maybe(
                     self.command_read
                         .is_some()
-                        .then(|| button("Try again", Action::ReadCommand, true)),
+                        .then(|| button(CommonAction::TryAgain.label(), Action::ReadCommand, true)),
                 )
                 .into(),
             None => crate::design::description("Reading what it says…").into(),

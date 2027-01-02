@@ -1817,6 +1817,8 @@ impl Cagents {
                 browsers.push(browser);
             }
         }
+        // An import's engine is in no tab.
+        drop(self.browser_import.browser.take());
         for mut browser in browsers {
             browser.handle.shutdown();
         }

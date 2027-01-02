@@ -1372,6 +1372,11 @@ pub(super) struct Consent {
 }
 
 impl Consent {
+    /// The panes deleting closes.
+    pub(super) fn cards(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.panes.iter().map(|(card, _)| *card)
+    }
+
     /// The chats deleting stops and closes.
     pub(super) fn chats(&self) -> usize {
         self.showing(|source| matches!(source, PaneSource::Chat(_)))
@@ -3114,6 +3119,7 @@ impl Cagents {
                 },
             )
         });
+        let cards: Vec<_> = consent.cards().collect();
         self.channel_ui.dialog = Some(Deletion {
             channel: id,
             title,
@@ -3122,7 +3128,9 @@ impl Cagents {
             failure: self.channel_ui.failed.get(&id).cloned(),
             kept,
         });
-        iced::widget::operation::focus(self.channel_dialog_focus()).map(cosmic::Action::App)
+        let running = self.read_terminals_running(cards);
+        let focus = iced::widget::operation::focus(self.channel_dialog_focus());
+        Task::batch([focus.map(cosmic::Action::App), running])
     }
 
     /// Whether this editor holds work that closing it would lose: unsaved
@@ -4564,6 +4572,7 @@ impl Cagents {
         ];
         let working = dialog.consent.working_agents(&self.sidebar_state);
         rows.extend(self.stopped_cards(&working).map(super::notice_warning));
+        rows.extend(self.terminals_running_row(dialog.consent.cards(), &working));
         if let Some(kept) = &dialog.kept {
             rows.push(design::caption(kept.as_str()).into());
         }

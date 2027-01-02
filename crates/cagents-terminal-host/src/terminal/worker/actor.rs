@@ -1904,6 +1904,12 @@ impl Worker {
                     std::time::Instant::now() + std::time::Duration::from_secs(3),
                 ));
             }
+            Command::RunningPrograms(reply) => match self.running() {
+                Ok(running) => {
+                    let _ = reply.send(running);
+                }
+                Err(error) => tracing::debug!(%error, "what a terminal runs could not be read"),
+            },
             Command::Carry { socket, reply } => {
                 let carried = self.carry(&socket);
                 let succeeded = carried.is_ok();
@@ -3465,6 +3471,24 @@ impl Worker {
         // command from inheriting an idle shell's authority.
         let idle_shell = self.launch.is_interactive_shell() && root.original_executable();
         Ok(jobs || foreground != root.process.group || !idle_shell)
+    }
+
+    /// What the terminal runs, read without stopping anything.
+    fn running(&self) -> Result<close_processes::Running, String> {
+        let root = self
+            .child_identity
+            .as_ref()
+            .ok_or("Child identity unavailable")?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let family = match self.child.exited_within(Duration::ZERO) {
+            Ok(true) => close_processes::left_by(root, &self.child.pinned_family_snapshot()),
+            _ => ObservedFamily::observe(root, deadline)?.members().to_vec(),
+        };
+        Ok(close_processes::Running {
+            family,
+            typed_in: self.launch.is_interactive_shell(),
+            foreground: self.foreground_group(),
+        })
     }
 
     /// What preparing an update would find, read without stopping anything.

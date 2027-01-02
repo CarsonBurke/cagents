@@ -2846,7 +2846,7 @@ pub(super) mod tests {
         let said = |app: &Cagents| {
             super::super::tests::chat_runtime(app, card)
                 .composer_note()
-                .is_some_and(|note| note.starts_with("Press Retry above, then send."))
+                .is_some_and(|note| note.starts_with("Press Try again above, then send."))
         };
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         assert!(said(&app));

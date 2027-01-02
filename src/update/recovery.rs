@@ -413,7 +413,7 @@ impl Census {
                 let reason = unfinished::one_line(reason, REASON_CHARS);
                 said.push_str(&format!(" Why: {}.", reason.trim_end_matches('.')));
             }
-            *detail = format!("{said} Press Retry in the pane to reconnect. {detail}");
+            *detail = format!("{said} Press Try again in the pane to reconnect. {detail}");
         }
         outcome
     }
@@ -2982,7 +2982,7 @@ mod tests {
         let failure = census.receipt(outcome).unwrap().failure().to_string();
         assert!(
             failure.contains(
-                "Couldn't reconnect the console of “Fix sign-in”, which is still running. Why: the console did not start. Press Retry in the pane to reconnect. The background service is Ready"
+                "Couldn't reconnect the console of “Fix sign-in”, which is still running. Why: the console did not start. Press Try again in the pane to reconnect. The background service is Ready"
             ),
             "{failure}"
         );

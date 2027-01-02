@@ -43,6 +43,7 @@ fn catalog(label: &str) -> Catalog {
         observed_at: NOW,
         default_model: None,
         reasoning_defaults: Default::default(),
+        effort_descriptions: Default::default(),
     }
 }
 

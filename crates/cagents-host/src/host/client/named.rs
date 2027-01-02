@@ -30,10 +30,10 @@ use crate::terminal_ipc::named::{
     RoutingUsage, SearchFiles, SendAsking, SendOnce, SessionListing, SessionListingV2,
     ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
     StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
-    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
-    WorktreeCreation,
+    TerminalHookActivity, TerminalsRunning, UpdateInterruptionImpact, UpdateStatus,
+    UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -357,6 +357,7 @@ fn dispatch(
         Some(terminals::EndCodexForChat::CAPABILITY) => {
             terminals::end_codex_for_chat(host, client_id, frame, proof)
         }
+        Some(TerminalsRunning::CAPABILITY) => terminals::running(host, client_id, frame, proof),
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)

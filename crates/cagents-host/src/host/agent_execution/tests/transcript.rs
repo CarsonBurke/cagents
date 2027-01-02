@@ -828,10 +828,11 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
         .find(|member| member.session.id == session.id)
         .expect("a saved pane stays its channel's member");
     assert!(member.exited, "its provider is not running: {member:?}");
-    // An agent's chat is named for its task, over what its pane saved.
+    // An agent's chat goes by its conversation's title, which its pane saved,
+    // over the words of its task.
     assert_eq!(
         member.session.title.as_deref(),
-        Some("Read the owned fixture")
+        Some("Find the flaky login test")
     );
     assert_eq!(member.session.channel, Some(channel));
     assert!(member.active_at.is_some(), "the saved conversation's time");
@@ -901,6 +902,40 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
     // The ordinary project listing still shows only running sessions.
     let live = directory(&host, &Authority::default(), Scope::All).unwrap();
     assert!(live.sessions.iter().all(|entry| entry.id != session.id));
+
+    // What an older window called the pane before it knew its agent's name is
+    // no title, so the words of its task name it.
+    {
+        let owned = registry(&host).unwrap();
+        let mut model = owned.lock().unwrap();
+        let scope = Placement::Channel(channel);
+        let before = model.saved_pane(pane).unwrap().unwrap();
+        let expected_revision = model.view_revision(&scope).unwrap();
+        model
+            .apply(&ModelEdit::ChangeView {
+                scope,
+                expected_revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update {
+                    pane: Pane {
+                        title: "Agent".into(),
+                        ..before.clone()
+                    },
+                    before,
+                },
+            })
+            .unwrap();
+        assert_eq!(model.saved_pane(pane).unwrap().unwrap().title, "Agent");
+    }
+    let listed = members(&host, &Authority::default(), Some(channel)).unwrap();
+    assert_eq!(
+        listed
+            .sessions
+            .iter()
+            .find(|member| member.session.id == session.id)
+            .and_then(|member| member.session.title.as_deref()),
+        Some("Read the owned fixture")
+    );
 
     // Closed, it is in no listing, though something still records that it
     // waits for usage.

@@ -895,7 +895,7 @@ fn the_viewer_holds_the_transcript_area_and_keeps_the_composer_in_place() {
         }
         assert!(open.text.iter().any(|text| text == "1 / 2"));
         // Every command is an icon at any width; only the zoom reads out.
-        for word in ["Copy", "Open externally", "Open in another app"] {
+        for word in ["Copy", "Open externally", "Open in default app"] {
             assert!(
                 !open.text.iter().any(|text| text == word),
                 "{width}: {:?}",
@@ -1126,7 +1126,7 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
         "Previous image",
         "Next image",
         "Copy image",
-        "Open in another app",
+        "Open in default app",
         "Zoom out",
         "Fit to the viewer",
         "Zoom in",
@@ -1146,7 +1146,7 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
             attachment.external(),
             Some(External::Stored { reference, .. }) if Some(&reference) == stored.reference.as_ref()
         ));
-        let (_, disabled, _) = find(&buttons(&attachment, runtime.target), "Open in another app");
+        let (_, disabled, _) = find(&buttons(&attachment, runtime.target), "Open in default app");
         assert!(!disabled, "a stored image opens in another app");
         // One whose stored copy the viewer couldn't read couldn't be given
         // to another app either, and the control says why.
@@ -1156,7 +1156,7 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
         unreadable.read_again_here();
         assert!(unreadable.external().is_none());
         let (_, disabled, description) =
-            find(&buttons(&unreadable, runtime.target), "Open in another app");
+            find(&buttons(&unreadable, runtime.target), "Open in default app");
         assert!(disabled);
         assert_eq!(
             description.as_deref(),
@@ -1167,7 +1167,7 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
         // Once a read finds it again, it opens in another app again.
         std::fs::rename(&aside, &stored.path).unwrap();
         unreadable.read_again_here();
-        let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Open in another app");
+        let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Open in default app");
         assert!(!disabled);
     });
     // A draft's image with no stored copy has only the draft's path, which
@@ -1180,7 +1180,7 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
     );
     assert!(fileless.external().is_none());
     let (_, disabled, description) =
-        find(&buttons(&fileless, runtime.target), "Open in another app");
+        find(&buttons(&fileless, runtime.target), "Open in default app");
     assert!(disabled);
     assert_eq!(
         description.as_deref(),

@@ -17,7 +17,7 @@ use crate::{
     hidden_text::shown_line,
     settings_widgets::{Setting, field},
     ui_controls::{
-        Icon,
+        CommonAction, Icon,
         multi_select::{
             Changed, Chosen, MultiOption, MultiSelectAction, MultiSelectState, multi_select,
         },
@@ -499,7 +499,11 @@ impl Draft {
                 field(
                     "Devices",
                     "",
-                    button("Try again", super::Action::ReadDevices, true),
+                    button(
+                        CommonAction::TryAgain.label(),
+                        super::Action::ReadDevices,
+                        true,
+                    ),
                 )
                 .error(Some(failure)),
             ),

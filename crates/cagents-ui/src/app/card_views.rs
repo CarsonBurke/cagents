@@ -876,9 +876,9 @@ impl Cagents {
                                     .is_none_or(crate::capability::BrowserUnavailable::is_recoverable)
                                 {
                                     controls.push(
-                                        crate::ui_controls::button::secondary("Retry")
+                                        crate::ui_controls::button::secondary(CommonAction::TryAgain.label())
                                             .id(card_control_id(id, "browser.recheck"))
-                                            .name("Retry the integrated browser")
+                                            .name("Try again to open the integrated browser")
                                             .on_press_maybe(
                                                 (!self.terminal_close_in_progress(id))
                                                     .then_some(Message::RetryCard(id)),
@@ -909,7 +909,7 @@ impl Cagents {
                                 // message above it, and its description.
                                 crate::ui_controls::button::secondary(retry_label)
                                     .id(card_control_id(id, "retry"))
-                                    .name(format!("{retry_label} {}", labels.type_label))
+                                    .name(format!("{retry_label}: {}", labels.type_label))
                                     .disabled_reason(
                                         self.terminal_retry_refusal(id)
                                             .unwrap_or(terminal_failure::RETRY_UNAVAILABLE),
@@ -926,7 +926,7 @@ impl Cagents {
                                     crate::ui_controls::button::primary(retry_label)
                                 })
                                     .id(card_control_id(id, "retry"))
-                                    .name(format!("{retry_label} {}", labels.type_label))
+                                    .name(format!("{retry_label}: {}", labels.type_label))
                                     // Retry does nothing once Close owns the pane.
                                     .on_press_maybe(
                                         (!self.terminal_close_in_progress(id)).then_some(

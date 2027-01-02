@@ -1293,7 +1293,7 @@ fn terminal_launch(
         return Err(match terminal.cached_agent_process() {
             Some(process) => unidentified(process.provider),
             None => "No agent is running in this terminal now, so it has no conversation to read. \
-                Retry while its agent is in the foreground."
+                Try again while its agent is in the foreground."
                 .into(),
         });
     };

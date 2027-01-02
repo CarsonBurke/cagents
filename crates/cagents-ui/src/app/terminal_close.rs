@@ -4,6 +4,7 @@ use super::device_keys::PaneEndpoint;
 use super::held_press::CloseWait;
 use super::terminal_release::Shown;
 use super::*;
+use crate::terminal::running::{Running, listed};
 use crate::{
     control::ControlClient, terminal::ipc::TerminalCloseResult, upgrade::UnreadableProcess,
 };
@@ -39,6 +40,10 @@ pub(super) struct State {
     pub(super) uncertain_proofs: HashMap<CardId, HostSessionProof>,
     /// Chats whose close their shared views hold up, which is made again.
     pub(super) held_chats: HashMap<CardId, chat_close::HeldClose>,
+    /// What runs in the terminals that the open question closes together.
+    running: Vec<Running>,
+    /// Which read that is from.
+    running_read: u64,
 }
 
 #[cfg(test)]
@@ -89,6 +94,8 @@ pub(super) struct CloseIntent {
     /// Lingering processes still occupying an exited root's session whose
     /// membership Cagents couldn't prove (so it won't stop them).
     lingering: Vec<crate::terminal::ipc::LostProcess>,
+    /// The programs that run in the terminal, by name, where that is known.
+    running: Vec<String>,
     /// The terminal's root already exited with unconfirmed lingering processes;
     /// "Close anyway" explicitly retires it without signalling them.
     abandon_exited: bool,
@@ -137,8 +144,17 @@ impl CloseIntent {
     }
 
     /// What the dialog's body says beneath its title.
-    fn body(&self) -> &str {
-        self.detail.as_deref().unwrap_or(if self.pending {
+    fn body(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(detail) = &self.detail {
+            return detail.into();
+        }
+        if !self.pending
+            && !self.unconfirmed
+            && let Some(stops) = stops_running(&self.running, self.belongs_to_chat)
+        {
+            return stops.into();
+        }
+        (if self.pending {
             "Closing…"
         } else if self.unconfirmed && self.leaves_running {
             UNCONFIRMED_SHARED_CLOSE
@@ -151,6 +167,7 @@ impl CloseIntent {
         } else {
             "Closing stops what is still running in this terminal."
         })
+        .into()
     }
 
     /// The question about a terminal the daemon couldn't be reached about
@@ -181,6 +198,172 @@ impl CloseIntent {
     }
 }
 
+/// What closing a terminal that runs `programs` stops. `None` when none could
+/// be named.
+fn stops_running(programs: &[String], belongs_to_chat: bool) -> Option<String> {
+    let listed = listed(programs)?;
+    let (are, them) = match programs {
+        [_] => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let chat = if belongs_to_chat {
+        ", and anything the chat it belongs to still runs"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{listed} {are} still running in this terminal. Closing stops {them}{chat}."
+    ))
+}
+
+/// How long the question may wait for the names it says.
+const NAMES_WITHIN: Duration = Duration::from_secs(3);
+
+/// What runs in each of `terminals`, by name. Those of which that can't be
+/// told are left out, as by a background service from before it could be
+/// asked: closing still asks.
+fn running_in(endpoint: PaneEndpoint, terminals: Vec<TerminalId>) -> Vec<Running> {
+    let deadline = Instant::now() + NAMES_WITHIN;
+    let Some(path) = endpoint
+        .ok()
+        .and_then(|endpoint| endpoint.existing_socket_path().ok())
+    else {
+        return Vec::new();
+    };
+    ControlClient::connect_before(&path, deadline)
+        .and_then(|mut client| client.terminals_running(terminals, deadline))
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "what runs in terminals could not be named");
+            Vec::new()
+        })
+}
+
+/// [`running_in`] one terminal.
+fn running_in_one(endpoint: PaneEndpoint, terminal: TerminalId) -> Vec<String> {
+    let running = running_in(endpoint, vec![terminal]).into_iter();
+    running
+        .filter(|one| one.terminal == terminal)
+        .flat_map(|one| one.programs)
+        .collect()
+}
+
+impl Cagents {
+    /// Reads what runs in the terminals among `cards`, for a question that
+    /// closes them together to name. It opens without waiting for that.
+    pub(super) fn read_terminals_running(
+        &mut self,
+        cards: impl IntoIterator<Item = CardId>,
+    ) -> Task<Message> {
+        self.terminal_close_state.running.clear();
+        self.terminal_close_state.running_read += 1;
+        let read = self.terminal_close_state.running_read;
+        let mut devices: Vec<(crate::device::DeviceKey, Vec<TerminalId>)> = Vec::new();
+        for card in cards {
+            let Some(terminal) = self.card_terminal(card) else {
+                continue;
+            };
+            let device = self.card_device(card);
+            match devices.iter_mut().find(|(one, _)| *one == device) {
+                Some((_, terminals)) => terminals.push(terminal),
+                None => devices.push((device, vec![terminal])),
+            }
+        }
+        Task::batch(devices.into_iter().map(|(device, terminals)| {
+            let endpoint = crate::device::registry().resolve(device);
+            cosmic::task::future(async move {
+                let running = tokio::task::spawn_blocking(move || running_in(endpoint, terminals));
+                Message::TerminalsRunning {
+                    read,
+                    running: running.await.unwrap_or_default(),
+                }
+            })
+        }))
+    }
+
+    /// Takes the answer to [`Self::read_terminals_running`], unless another
+    /// question has asked since.
+    pub(super) fn terminals_running(&mut self, read: u64, running: Vec<Running>) {
+        if read == self.terminal_close_state.running_read {
+            self.terminal_close_state.running.extend(running);
+        }
+    }
+
+    /// What a question that closes `cards` says of what runs in their
+    /// terminals. It says something from the start, so that the names, which
+    /// come later, don't move its buttons. `working` are those already said to
+    /// have an agent at work.
+    pub(super) fn terminals_running_row(
+        &self,
+        cards: impl IntoIterator<Item = CardId>,
+        working: &[CardId],
+    ) -> Option<Element<'_, Message>> {
+        let (mut terminals, mut others) = (Vec::new(), false);
+        for card in cards {
+            match self.card_terminal(card) {
+                Some(terminal) if !working.contains(&card) => terminals.push(terminal),
+                Some(_) => others = true,
+                // An agent's console counts as a terminal too.
+                None => {
+                    others |= (self.card_state(card))
+                        .is_some_and(|card| matches!(card.kind, CardKind::Terminal(_)));
+                }
+            }
+        }
+        let read = &self.terminal_close_state.running;
+        let (said, running) = running_note(&terminals, others, read)?;
+        Some(if running {
+            notice_warning(said)
+        } else {
+            notice_body(said)
+        })
+    }
+
+    /// The terminal `card` shows, unless an agent runs in it, which the
+    /// question names itself.
+    fn card_terminal(&self, card: CardId) -> Option<TerminalId> {
+        let (terminal, kind) = project_ui::card_session(self.card_state(card)?)?;
+        (kind == crate::worktree_deletion::SessionKind::Terminal).then_some(terminal)
+    }
+}
+
+/// What closing `terminals` stops, by what was `read` of them, and whether
+/// that is anything. `None` of no terminals. `others` close with them, of which
+/// this says nothing.
+fn running_note(
+    terminals: &[TerminalId],
+    others: bool,
+    read: &[Running],
+) -> Option<(String, bool)> {
+    let read: Vec<&Running> = (terminals.iter())
+        .filter_map(|terminal| read.iter().find(|one| one.terminal == *terminal))
+        .collect();
+    let them = match (terminals.len(), others) {
+        (0, _) => return None,
+        (1, false) => "the terminal",
+        (1, true) => "the other terminal",
+        (_, false) => "the terminals",
+        (_, true) => "the other terminals",
+    };
+    let busy = read.iter().filter(|one| !one.programs.is_empty()).count();
+    let programs: Vec<&String> = read.iter().flat_map(|one| &one.programs).collect();
+    Some(match listed(&programs) {
+        Some(listed) => {
+            let are = if programs.len() == 1 { "is" } else { "are" };
+            let one = if busy == 1 && terminals.len() > 1 {
+                "one of "
+            } else {
+                ""
+            };
+            (
+                format!("{listed} {are} still running in {one}{them}."),
+                true,
+            )
+        }
+        None if read.len() == terminals.len() => (format!("Nothing is running in {them}."), false),
+        None => (format!("Anything running in {them} stops."), false),
+    })
+}
+
 /// A hidden pane's close answer, delivered once no other dialog is open.
 #[derive(Debug)]
 pub(super) struct HeldCloseAnswer {
@@ -195,7 +378,8 @@ pub(super) struct HeldCloseAnswer {
 pub enum CloseOutcome {
     Closed,
     ClosedWithBasis(super::shared_views::TerminalRemovalReceipt),
-    Active,
+    /// Something runs in it: these programs, where they could be named.
+    Active(Vec<String>),
     Stale,
     /// The owner correlated a refusal before any cleanup could take effect.
     SourceChanged,
@@ -219,7 +403,8 @@ pub enum CompletedCloseOutcome {
     Closed,
     ClosedWithBasis(super::shared_views::TerminalRemovalReceipt),
     NotHostedWithBasis(super::shared_views::TerminalRemovalReceipt),
-    Active(HostSessionProof),
+    /// As [`CloseOutcome::Active`].
+    Active(HostSessionProof, Vec<String>),
     Kept {
         proof: HostSessionProof,
         kept: KeptPane,
@@ -1136,7 +1321,15 @@ impl Cagents {
         cosmic::task::future(async move {
             let source = session.clone();
             let result = tokio::task::spawn_blocking(move || {
-                release_ended_terminal(endpoint, source, &authority, allow_active, &[])
+                let terminal = source.id;
+                let result =
+                    release_ended_terminal(endpoint, source, &authority, allow_active, &[])?;
+                Ok(match result {
+                    CompletedCloseOutcome::Active(proof, _) => {
+                        CompletedCloseOutcome::Active(proof, running_in_one(endpoint, terminal))
+                    }
+                    result => result,
+                })
             })
             .await
             .map_err(|error| error.to_string())
@@ -1301,6 +1494,7 @@ impl Cagents {
                 unreadable: Vec::new(),
                 leave: Vec::new(),
                 lingering: Vec::new(),
+                running: Vec::new(),
                 abandon_exited: false,
                 allow_active: false,
                 // Cagents lost contact with its daemon, so it may still be
@@ -1411,9 +1605,13 @@ impl Cagents {
                     self.next_queued_card_close(),
                 ])
             }
-            Ok(CompletedCloseOutcome::Active(proof)) => {
+            Ok(CompletedCloseOutcome::Active(proof, running)) => {
                 self.bring_back_closing_pane(card);
-                self.ask_completed_terminal_close(card, session, proof, None)
+                let asked = self.ask_completed_terminal_close(card, session, proof, None);
+                if let Some(intent) = &mut self.terminal_close_state.intent {
+                    intent.running = running;
+                }
+                asked
             }
             Ok(CompletedCloseOutcome::Kept { proof, kept }) if !kept.unreadable.is_empty() => {
                 self.bring_back_closing_pane(card);
@@ -1434,8 +1632,8 @@ impl Cagents {
             {
                 self.bring_back_closing_pane(card);
                 let message = match self.notice_pane_name(card) {
-                    Some(pane) => format!("{pane}: {}", kept.reason),
-                    None => kept.reason,
+                    Some(pane) => format!("{pane}: {}", kept.shown()),
+                    None => kept.shown(),
                 };
                 self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));
                 self.next_queued_card_close()
@@ -1463,7 +1661,7 @@ impl Cagents {
         kept: Option<KeptPane>,
     ) -> Task<Message> {
         let (detail, unreadable) = kept
-            .map(|kept| (Some(kept.reason), kept.unreadable))
+            .map(|kept| (Some(kept.shown()), kept.unreadable))
             .unwrap_or_default();
         self.terminal_close_state.intent = Some(CloseIntent {
             card,
@@ -1482,6 +1680,7 @@ impl Cagents {
             unreadable,
             leave: Vec::new(),
             lingering: Vec::new(),
+            running: Vec::new(),
             abandon_exited: false,
             allow_active: false,
             unconfirmed: false,
@@ -1517,6 +1716,7 @@ impl Cagents {
             unreadable: Vec::new(),
             leave: Vec::new(),
             lingering: processes,
+            running: Vec::new(),
             abandon_exited: true,
             allow_active: false,
             unconfirmed: false,
@@ -2131,13 +2331,19 @@ impl Cagents {
             let proof = intent.proof.clone();
             let generation = intent.generation;
             let outcome = tokio::task::spawn_blocking(move || {
-                revalidate_and_close(
+                let outcome = revalidate_and_close(
                     endpoint,
                     &intent,
                     allow_active,
                     &authority,
                     last_worker.as_ref(),
-                )
+                );
+                match outcome {
+                    CloseOutcome::Active(_) => {
+                        CloseOutcome::Active(running_in_one(endpoint, intent.terminal))
+                    }
+                    outcome => outcome,
+                }
             })
             .await
             .unwrap_or_else(|error| {
@@ -2342,7 +2548,7 @@ impl Cagents {
                 self.terminal_close_state.closed_cards.insert(card);
                 self.request_card_removal(card)
             }
-            CloseOutcome::Active if identity_matches => {
+            CloseOutcome::Active(running) if identity_matches => {
                 // The owner positively declined to close: a later explicit Close
                 // may issue a fresh, independently fenced request.
                 self.terminal_close_state.attempts.remove(&terminal);
@@ -2354,6 +2560,7 @@ impl Cagents {
                 intent.abandon_exited = false;
                 intent.lingering.clear();
                 intent.active = true;
+                intent.running = running;
                 self.core.set_keyboard_nav(false);
                 self.open_terminal_close_question()
             }
@@ -2399,13 +2606,13 @@ impl Cagents {
                     CloseOutcome::Closed
                     | CloseOutcome::ClosedWithBasis(_)
                     | CloseOutcome::NotHostedWithBasis(_)
-                    | CloseOutcome::Active
+                    | CloseOutcome::Active(_)
                     | CloseOutcome::Stale
                     | CloseOutcome::SourceChanged
                     | CloseOutcome::NotHosted
                     // What was asked about isn't what the pane holds now.
                     | CloseOutcome::Unreachable(_) => TERMINAL_CHANGED.into(),
-                    CloseOutcome::Kept(kept) => kept.reason,
+                    CloseOutcome::Kept(kept) => kept.shown(),
                     CloseOutcome::Unconfirmed { reason, processes } => {
                         format_unconfirmed_exited_detail(&reason, &processes)
                     }
@@ -2560,15 +2767,27 @@ fn leave_running_title(processes: &[UnreadableProcess]) -> String {
     }
 }
 
+/// What to call `process`. Its whole command line may hold a secret, and in
+/// that line a folder with a space looks like the end of the program's name.
+fn lost_process_name(process: &crate::terminal::ipc::LostProcess) -> Option<String> {
+    let started = process.command.split_whitespace().next().unwrap_or("");
+    let file = started.rsplit('/').next().unwrap_or(started);
+    let known = process.name.as_str();
+    let same = !file.is_empty() && (file.starts_with(known) || known.starts_with(file));
+    // What Node.js calls itself since version 24.
+    if same || (known == "MainThread" && crate::terminal::running::interpreter(file)) {
+        let command = std::slice::from_ref(&process.command);
+        return crate::terminal::running::name(command, None, known);
+    }
+    (!known.is_empty()).then(|| known.to_owned())
+}
+
 fn leave_lingering_title(processes: &[crate::terminal::ipc::LostProcess]) -> String {
     match processes {
         [] => "Close pane and leave lingering processes running?".into(),
         [process] => {
-            let label = if process.name.is_empty() {
-                format!("PID {}", process.process.pid)
-            } else {
-                process.name.clone()
-            };
+            let label = lost_process_name(process)
+                .unwrap_or_else(|| format!("PID {}", process.process.pid));
             format!("Close pane and leave {label} running?")
         }
         _ => format!(
@@ -2596,19 +2815,11 @@ fn format_unconfirmed_exited_detail(
         .to_owned(),
     ];
     for process in processes.iter().take(LISTED_PROCESSES) {
-        let name = if process.name.is_empty() {
-            "process"
-        } else {
-            process.name.as_str()
-        };
-        if process.command.is_empty() || process.command == name {
-            lines.push(format!("- {name} (PID {})", process.process.pid));
-        } else {
-            lines.push(format!(
-                "- {name} (PID {}): {}",
-                process.process.pid, process.command
-            ));
-        }
+        lines.push(format!(
+            "- {} (PID {})",
+            lost_process_name(process).as_deref().unwrap_or("process"),
+            process.process.pid
+        ));
     }
     if processes.len() > LISTED_PROCESSES {
         lines.push(format!("- and {} more", processes.len() - LISTED_PROCESSES));
@@ -2702,7 +2913,7 @@ fn source_close_outcome(
 ) -> CloseOutcome {
     match result {
         Ok(TerminalCloseResult::Closed) => CloseOutcome::Closed,
-        Ok(TerminalCloseResult::Active) => CloseOutcome::Active,
+        Ok(TerminalCloseResult::Active) => CloseOutcome::Active(Vec::new()),
         Ok(TerminalCloseResult::Unconfirmed { reason, processes }) => {
             CloseOutcome::Unconfirmed { reason, processes }
         }
@@ -2925,7 +3136,7 @@ fn revalidate_and_close(
 /// any working agent's does before it ends the agent.
 fn kept_or_active(kept: KeptPane, allow_active: bool) -> CloseOutcome {
     if !allow_active && crate::close_proof::kept_for_held_agent(&kept) {
-        CloseOutcome::Active
+        CloseOutcome::Active(Vec::new())
     } else {
         CloseOutcome::Kept(kept)
     }
@@ -2973,7 +3184,7 @@ fn release_ended_terminal_with(
             ) {
                 Ok(basis) => CompletedCloseOutcome::NotHostedWithBasis(basis),
                 Err(kept) if !allow_active && crate::close_proof::kept_for_held_agent(&kept) => {
-                    CompletedCloseOutcome::Active(client.proof().clone())
+                    CompletedCloseOutcome::Active(client.proof().clone(), Vec::new())
                 }
                 Err(kept) => CompletedCloseOutcome::Kept {
                     proof: client.proof().clone(),
@@ -3006,7 +3217,10 @@ fn release_ended_terminal_with(
         TerminalCloseResult::Closed => Ok(CompletedCloseOutcome::ClosedWithBasis(
             authority.receipt(basis),
         )),
-        TerminalCloseResult::Active => Ok(CompletedCloseOutcome::Active(client.proof().clone())),
+        TerminalCloseResult::Active => Ok(CompletedCloseOutcome::Active(
+            client.proof().clone(),
+            Vec::new(),
+        )),
         TerminalCloseResult::Unconfirmed { reason, processes } => {
             Ok(CompletedCloseOutcome::Unconfirmed {
                 proof: client.proof().clone(),
@@ -3076,7 +3290,7 @@ pub(super) fn release_owed_terminal(
             // the foreground's tests stand in with it for a plain close.
             Ok(CompletedCloseOutcome::Closed) => ReleaseOutcome::Released(None),
             Ok(CompletedCloseOutcome::SourceChanged) => ReleaseOutcome::SourceChanged,
-            Ok(CompletedCloseOutcome::Active(_)) => ReleaseOutcome::still_active(),
+            Ok(CompletedCloseOutcome::Active(..)) => ReleaseOutcome::still_active(),
             Ok(CompletedCloseOutcome::Kept { kept, .. }) => {
                 kept_release_outcome(kept, !release.leave.is_empty())
             }
@@ -3127,6 +3341,7 @@ pub(super) fn release_owed_terminal(
         unreadable: Vec::new(),
         leave: release.leave.clone(),
         lingering: Vec::new(),
+        running: Vec::new(),
         abandon_exited: release.abandon,
         allow_active: release.allow_active,
         unconfirmed: false,
@@ -3170,7 +3385,7 @@ pub(super) fn release_owed_terminal(
         }
         CloseOutcome::Closed | CloseOutcome::NotHosted => ReleaseOutcome::Released(None),
         CloseOutcome::SourceChanged => ReleaseOutcome::SourceChanged,
-        CloseOutcome::Active => ReleaseOutcome::still_active(),
+        CloseOutcome::Active(_) => ReleaseOutcome::still_active(),
         CloseOutcome::Stale => ReleaseOutcome::failed("the daemon hosts it differently".into()),
         // One beside processes the person chose to leave running only ever
         // proves its terminal gone too.
@@ -3292,7 +3507,7 @@ fn kept_release_outcome(
     if probe_only && kept.unreadable.is_empty() && still_runs {
         ReleaseOutcome::still_active()
     } else {
-        ReleaseOutcome::failed(kept.reason)
+        ReleaseOutcome::failed(kept.shown())
     }
 }
 
@@ -3367,7 +3582,7 @@ fn close_result_without_status(
         return None;
     }
     match source_close_outcome(result) {
-        CloseOutcome::Active | CloseOutcome::Stale => None,
+        CloseOutcome::Active(_) | CloseOutcome::Stale => None,
         outcome => Some(outcome),
     }
 }
@@ -3526,7 +3741,7 @@ pub(super) fn close_hosted_terminal(
                     .map_err(|error| error.to_string())
                     .map(|outcome| match outcome {
                         TerminalCloseResult::Closed => CloseOutcome::Closed,
-                        TerminalCloseResult::Active => CloseOutcome::Active,
+                        TerminalCloseResult::Active => CloseOutcome::Active(Vec::new()),
                         TerminalCloseResult::Unconfirmed { reason, processes } => {
                             CloseOutcome::Unconfirmed { reason, processes }
                         }
@@ -3542,7 +3757,7 @@ pub(super) fn close_hosted_terminal(
                 .map_err(|error| error.to_string())?
             {
                 TerminalCloseResult::Closed => CloseOutcome::Closed,
-                TerminalCloseResult::Active => CloseOutcome::Active,
+                TerminalCloseResult::Active => CloseOutcome::Active(Vec::new()),
                 TerminalCloseResult::Unconfirmed { reason, processes } => {
                     CloseOutcome::Unconfirmed { reason, processes }
                 }

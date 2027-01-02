@@ -2118,7 +2118,13 @@ fn asynchronous_terminal_close_blocks_moves_until_its_actual_cancel() {
     assert!(!app.pane_transfer_pending(pane.id));
     let intent = app.terminal_close_state.intent.as_ref().unwrap();
     let (terminal, proof, generation) = (intent.terminal, intent.proof.clone(), intent.generation);
-    drop(app.terminal_close_finished(pane.id, terminal, proof, generation, CloseOutcome::Active));
+    drop(app.terminal_close_finished(
+        pane.id,
+        terminal,
+        proof,
+        generation,
+        CloseOutcome::Active(Vec::new()),
+    ));
     assert!(app.modal_is_open());
     assert!(app.pane_move_destinations(pane.id).is_empty());
     drop(app.cancel_terminal_close());

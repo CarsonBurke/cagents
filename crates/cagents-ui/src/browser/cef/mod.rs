@@ -387,6 +387,9 @@ struct Card {
     /// When the person last typed or pasted into the document it shows, which
     /// would lose that if it hibernated.
     typed: Option<Instant>,
+    /// Whether the document it shows may hold something the person did: they
+    /// clicked, touched or pressed a key in it, or it answered a form.
+    used: bool,
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
@@ -480,6 +483,7 @@ impl Card {
             self.pdf_fetch_lost(PAGE_MOVED);
             self.requests.clear();
             self.typed = None;
+            self.used = false;
             self.field_focused = false;
             for event in [
                 BrowserEvent::InputMethod(None),
@@ -493,6 +497,7 @@ impl Card {
             self.history.arrived(&mut self.restore);
             // Whether the person typed in it there isn't known.
             self.typed = Some(Instant::now());
+            self.used = true;
         }
         self.events.semantic(BrowserEvent::Elsewhere(elsewhere));
         self.settle_waiting();
@@ -780,6 +785,7 @@ impl Client {
             hibernation_deferred: false,
             field_focused: false,
             typed: None,
+            used: false,
             pdf_fetch: None,
             pane: None,
             opener: None,
@@ -955,6 +961,7 @@ impl Client {
         card.closed_by_page = false;
         card.field_focused = false;
         card.typed = None;
+        card.used = false;
         // Requests from a browser the card had before can't be answered.
         card.requests.clear();
         card.surface = Some(surface);
@@ -1402,6 +1409,11 @@ impl Client {
                     past_cache,
                 })
             }
+            Command::OpenAnew { kept } => {
+                if !self.open_anew(index) {
+                    let _ = kept.send(());
+                }
+            }
             Command::Follow {
                 url,
                 history,
@@ -1441,18 +1453,22 @@ impl Client {
                 accept,
                 text,
                 silence,
-            } => self.send(index, |pane| Request::AnswerDialog {
-                pane,
-                id,
-                accept,
-                text,
-                silence,
-            }),
+            } => {
+                self.cards[index].used |= accept;
+                self.send(index, |pane| Request::AnswerDialog {
+                    pane,
+                    id,
+                    accept,
+                    text,
+                    silence,
+                });
+            }
             Command::Hibernate => self.hibernate(index),
             Command::Restore => self.restore(index),
             Command::Import(request) => self.import(index, request),
             Command::CancelImport => self.watch_import(),
             Command::ImportOffered => {
+                self.offer = None;
                 if let Some(host) = &mut self.host {
                     host.send(Request::ImportOffered);
                 }
@@ -1696,8 +1712,11 @@ impl Client {
             },
             None => (None, Vec::new()),
         };
-        if card.field_focused && text.is_some() {
-            card.typed = Some(Instant::now());
+        if text.is_some() {
+            card.used = true;
+            if card.field_focused {
+                card.typed = Some(Instant::now());
+            }
         }
         host.send_with(Request::Paste { pane, id, text }, fds);
     }
@@ -1714,6 +1733,7 @@ impl Client {
         let Some(request) = input::request(pane, event) else {
             return;
         };
+        card.used |= input::uses_page(&request);
         if card.field_focused && input::edits_field(&request) {
             card.typed = Some(Instant::now());
         }
@@ -1864,6 +1884,32 @@ impl Client {
         } else {
             self.close_to_reopen(index);
         }
+    }
+
+    /// Opens card `index`'s page again at the address it shows, if that loses
+    /// nothing. Returns whether it loads anew, now or when it is next shown.
+    ///
+    /// A reload would send a form again if the page is what one answered.
+    fn open_anew(&mut self, index: usize) -> bool {
+        let card = &self.cards[index];
+        if card.pane.is_none() {
+            return true;
+        }
+        if card.used
+            || card.typed.is_some()
+            || card.elsewhere
+            || card.opener.is_some()
+            || self.is_busy(index)
+        {
+            return false;
+        }
+        if card.wants_browser() {
+            self.close_browser_inner(index, false, false, DOWNLOAD_CLOSED);
+            self.open(index);
+        } else {
+            self.close_to_reopen(index);
+        }
+        true
     }
 
     /// Hibernates the pages typed in longest ago, of those that stay open for
@@ -2480,6 +2526,7 @@ impl Client {
             Event::Document {
                 arrival,
                 unverified,
+                posted,
                 ..
             } => {
                 let arrival = match arrival {
@@ -2489,6 +2536,9 @@ impl Client {
                     wire::Arrival::Other => DocumentArrival::Other,
                 };
                 card.typed = None;
+                // What a form was answered with is what they did in the page
+                // before, and a page gone back to has its fields filled again.
+                card.used = posted || arrival == DocumentArrival::History;
                 card.with_history(|history, restore| history.document_started(restore));
                 card.events.semantic(BrowserEvent::DocumentStarted {
                     arrival,
@@ -3203,7 +3253,10 @@ mod tests {
     use cosmic::iced::keyboard::key::{Code, Physical};
 
     use super::*;
-    use crate::browser::{BrowserInput, BrowserKeyLocation, BrowserModifiers, ButtonState};
+    use crate::browser::{
+        BrowserInput, BrowserKeyLocation, BrowserModifiers, BrowserMouseButton, ButtonState,
+        DevicePoint, ImeInput,
+    };
 
     #[test]
     fn only_the_web_pdf_an_agent_s_pane_shows_is_shown_for_it() {
@@ -3472,6 +3525,7 @@ mod tests {
             hibernation_deferred: false,
             field_focused: false,
             typed: None,
+            used: false,
             pane: Some(pane),
             opener: None,
             parted: None,
@@ -3564,6 +3618,7 @@ mod tests {
                 pane: Self::PANE,
                 arrival: wire::Arrival::Other,
                 unverified: false,
+                posted: false,
             }
         }
 
@@ -4466,6 +4521,7 @@ mod tests {
                 pane,
                 arrival: wire::Arrival::Other,
                 unverified: false,
+                posted: false,
             },
             Vec::new(),
         );
@@ -4511,6 +4567,65 @@ mod tests {
         client.command(0, key("j"));
         hide_and_hibernate(&mut client, 0);
         assert_eq!(client.cards[0].pane, None);
+    }
+
+    #[test]
+    fn a_page_opens_anew_only_if_nobody_used_it() {
+        let press = Command::Input(BrowserInput::MouseButton {
+            state: ButtonState::Pressed,
+            button: BrowserMouseButton::Left,
+            point: DevicePoint { x: 1.0, y: 1.0 },
+        });
+        // What opening a window's menu, settings or another pane sends the page.
+        let left = Command::Input(BrowserInput::Ime(ImeInput::Closed));
+        let answer = |accept| Command::AnswerDialog {
+            id: 1,
+            accept,
+            text: accept.then(|| "what they typed".to_owned()),
+            silence: false,
+        };
+        for (input, expected) in [
+            (key("a"), true),
+            (key("Enter"), true),
+            (press, true),
+            (answer(true), true),
+            (answer(false), false),
+            (key("Control"), false),
+            (left, false),
+        ] {
+            let (mut client, _peer, _teardown) = page_with_field();
+            client.command(0, input);
+            let (kept, left) = crossbeam_channel::unbounded();
+            client.command(0, Command::OpenAnew { kept });
+            assert_eq!(left.iter().count(), usize::from(expected));
+            assert_eq!(client.cards[0].pane.is_some(), expected);
+
+            // What answers a form they sent is theirs too, as is a page they
+            // went back to, whose fields are filled again. Any other document
+            // has nothing of theirs in it.
+            for (arrival, posted, theirs) in [
+                (wire::Arrival::Other, true, true),
+                (wire::Arrival::History, false, true),
+                (wire::Arrival::Other, false, false),
+            ]
+            .into_iter()
+            .filter(|_| expected)
+            {
+                client.host_event(
+                    Event::Document {
+                        pane: PaneId(1),
+                        arrival,
+                        unverified: false,
+                        posted,
+                    },
+                    Vec::new(),
+                );
+                let (kept, left) = crossbeam_channel::unbounded();
+                client.command(0, Command::OpenAnew { kept });
+                assert_eq!(left.iter().count(), usize::from(theirs));
+                assert_eq!(client.cards[0].pane.is_some(), theirs);
+            }
+        }
     }
 
     #[test]

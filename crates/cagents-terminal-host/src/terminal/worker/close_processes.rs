@@ -17,6 +17,7 @@ use crate::{
         hosted_work::{HostedWork, Spared, note_left},
     },
     pinned_process::PinnedProcess,
+    terminal::running,
 };
 
 #[cfg(target_os = "linux")]
@@ -1185,6 +1186,146 @@ impl ObservedFamily {
     pub(super) fn only_agent_tree(&self, agent: libc::pid_t) -> bool {
         only_agent_tree(self.members.iter(), agent)
     }
+
+    pub(super) fn members(&self) -> &[CloseProcess] {
+        &self.members
+    }
+}
+
+/// What a root that exited left running, as far as it was pinned before that,
+/// after the root.
+pub(super) fn left_by(root: &RootIdentity, pinned: &[PinnedMember]) -> Vec<CloseProcess> {
+    let exited = CloseProcess {
+        state: b'X',
+        threads: 1,
+        ..root.process
+    };
+    let left = pinned.iter().filter_map(|member| {
+        read_process(member.pid)
+            .ok()
+            .filter(|one| one.start == member.start)
+    });
+    std::iter::once(exited).chain(left).collect()
+}
+
+/// What a terminal runs: its `family`, the root first, and which group is in
+/// front of it. The person types in the root where it is a shell.
+#[derive(Debug)]
+pub(super) struct Running {
+    pub family: Vec<CloseProcess>,
+    pub typed_in: bool,
+    pub foreground: Option<libc::pid_t>,
+}
+
+impl Running {
+    /// The name of each program that isn't there for another of them, the one
+    /// in front of the terminal first. A shell the person types in is none.
+    pub(super) fn programs(&self) -> Vec<String> {
+        let Some((root, rest)) = self.family.split_first() else {
+            return Vec::new();
+        };
+        let live: Vec<&CloseProcess> = rest.iter().filter(|one| process_is_live(one)).collect();
+        if process_is_live(root) {
+            match program_name(root) {
+                Some(name) if self.typed_in && running::shell(&name) => {}
+                name => {
+                    let name = started_by(root, name, &live);
+                    return vec![name.unwrap_or_else(|| running::UNNAMED.into())];
+                }
+            }
+        }
+        let started = |process: &&CloseProcess| !live.iter().any(|one| one.pid == process.parent);
+        // A pipeline is one group, named by what leads it.
+        let mut groups: Vec<&CloseProcess> = Vec::new();
+        for process in live.iter().copied().filter(started) {
+            match groups.iter_mut().find(|one| one.group == process.group) {
+                Some(one) if process.pid == process.group => *one = process,
+                Some(_) => {}
+                None => groups.push(process),
+            }
+        }
+        groups.sort_by_key(|one| (Some(one.group) != self.foreground, one.start, one.pid));
+        groups
+            .into_iter()
+            .map(|one| {
+                started_by(one, program_name(one), &live).unwrap_or_else(|| running::UNNAMED.into())
+            })
+            .collect()
+    }
+}
+
+/// `process` by its `name`, or by what it runs when it is a shell that says
+/// nothing of that.
+fn started_by(
+    process: &CloseProcess,
+    name: Option<String>,
+    live: &[&CloseProcess],
+) -> Option<String> {
+    let (mut process, mut named) = (process, name);
+    // No deeper than the family, whose parents were not all read at once.
+    for _ in live {
+        if !named.as_deref().is_none_or(running::shell) {
+            break;
+        }
+        let children = live.iter().filter(|one| one.parent == process.pid);
+        let Some(child) = children.min_by_key(|one| (one.start, one.pid)) else {
+            break;
+        };
+        (process, named) = (child, program_name(child).or(named));
+    }
+    named
+}
+
+fn program_name(process: &CloseProcess) -> Option<String> {
+    let (arguments, executable, known_as) = read_program(process);
+    running::name(&arguments, executable.as_deref(), &known_as)
+}
+
+/// What `process` was started as, the name of the file it runs, and what the
+/// kernel calls it. Each is empty where it can't be read.
+#[cfg(target_os = "linux")]
+fn read_program(process: &CloseProcess) -> (Vec<String>, Option<String>, String) {
+    let directory = Path::new("/proc").join(process.pid.to_string());
+    (
+        split_arguments(&fs::read(directory.join("cmdline")).unwrap_or_default()),
+        fs::read_link(directory.join("exe"))
+            .ok()
+            .as_deref()
+            .and_then(displayed_file_name),
+        crate::process::stat::read_lossy(directory.join("comm")).unwrap_or_default(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn read_program(process: &CloseProcess) -> (Vec<String>, Option<String>, String) {
+    let pin = u32::try_from(process.pid)
+        .ok()
+        .and_then(|pid| PinnedProcess::open_live_started(pid, process.start).ok());
+    let pin = pin.as_ref();
+    (
+        split_arguments(
+            &pin.and_then(|pin| pin.command_line().ok())
+                .unwrap_or_default(),
+        ),
+        pin.and_then(|pin| pin.executable().ok())
+            .as_deref()
+            .and_then(displayed_file_name),
+        crate::process::table::record(process.pid)
+            .ok()
+            .filter(|record| record.start == Some(process.start))
+            .and_then(|record| record.name())
+            .unwrap_or_default(),
+    )
+}
+
+fn split_arguments(line: &[u8]) -> Vec<String> {
+    line.split(|byte| *byte == 0)
+        .map(|argument| String::from_utf8_lossy(argument).into_owned())
+        .collect()
+}
+
+fn displayed_file_name(path: &Path) -> Option<String> {
+    Some(path.file_name()?.to_string_lossy().into_owned())
 }
 
 /// Whether a census row represents live work. A Linux zombie thread-group

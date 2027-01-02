@@ -235,7 +235,7 @@ live process is absent:
 The Claude transcripts read back through the app's resume reader with the
 messages `plan.json` counts, which the Rust tests check for every intact one.
 Nothing hosts the seeded cards, so the first pane a window shows opens in its
-disconnected state: a terminal as "Terminal unavailable" with Retry and Close,
+disconnected state: a terminal as "Terminal unavailable" with Try again and Close,
 and a chat with its saved conversation and Reconnect (see the launch
 environment above).
 `check-codex` below verifies the rollouts a real `codex` reads.

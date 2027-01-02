@@ -3488,7 +3488,7 @@ impl Cagents {
         }
         if self.reopen_failed(card) {
             return Some(Cow::Borrowed(
-                "This chat couldn't be reopened. Retry or close it first.",
+                "This chat couldn't be reopened. Try again or close it first.",
             ));
         }
         let Some(state) = self

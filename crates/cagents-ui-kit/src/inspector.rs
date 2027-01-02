@@ -4,6 +4,7 @@
 //! already in memory. It deliberately performs no repository, terminal, or
 //! browser I/O while constructing the view.
 
+use crate::ui_controls::CommonAction;
 use std::{borrow::Cow, path::PathBuf};
 
 use cosmic::{
@@ -664,7 +665,7 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
                 Run::code(program),
                 Run::words(" wasn't found on PATH. Install it, or set its full path in "),
                 Run::code("settings.toml"),
-                Run::words(", then choose Retry."),
+                Run::words(", then choose Try again."),
             ];
             lines.push(StatusLine {
                 tone: StatusTone::Warning,
@@ -673,8 +674,8 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
                 detail,
                 output: None,
                 action: restart_action(card, lsp).map(|message| StatusAction {
-                    label: "Retry",
-                    name: format!("Retry starting {name}"),
+                    label: CommonAction::TryAgain.label(),
+                    name: format!("Try again to start {name}"),
                     message,
                 }),
             });
@@ -691,8 +692,8 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
                 detail,
                 output: None,
                 action: restart_action(card, lsp).map(|message| StatusAction {
-                    label: "Retry",
-                    name: "Retry starting the language server".into(),
+                    label: CommonAction::TryAgain.label(),
+                    name: "Try again to start the language server".into(),
                     message,
                 }),
             });

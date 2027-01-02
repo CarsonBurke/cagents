@@ -1885,7 +1885,8 @@ fn prepare_managed_directory(
 }
 
 #[cfg(feature = "host")]
-const REMOVAL_TOO_LATE: &str = "The worktree removal took too long to start. Retry to remove it.";
+const REMOVAL_TOO_LATE: &str =
+    "The worktree removal took too long to start. Try again to remove it.";
 
 #[cfg(feature = "host")]
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);

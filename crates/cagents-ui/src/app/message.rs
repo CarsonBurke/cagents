@@ -437,6 +437,11 @@ pub enum Message {
     CancelChatClose,
     /// Ticks or clears "Don't ask again" in the open question of this kind.
     DontAskAgain(settings::Confirmation, bool),
+    /// What runs in the terminals a question closes together.
+    TerminalsRunning {
+        read: u64,
+        running: Vec<crate::terminal::running::Running>,
+    },
     TerminalCloseFinished {
         card: CardId,
         terminal: TerminalId,

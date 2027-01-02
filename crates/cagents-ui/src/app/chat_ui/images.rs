@@ -56,7 +56,7 @@ impl Fit {
     }
 }
 
-/// Where Open in another app sends an image.
+/// Where opening an image in another app sends it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) enum External {
     /// A web address, or a file on this computer, for the system's opener.
@@ -70,6 +70,17 @@ pub(in crate::app) enum External {
         reference: chat::ImageReference,
         remote: bool,
     },
+}
+
+impl External {
+    /// What opening it is called.
+    fn action(&self) -> CommonAction {
+        CommonAction::open_file(match self {
+            Self::Url(_) => false,
+            Self::Device(_) => true,
+            Self::Stored { remote, .. } => *remote,
+        })
+    }
 }
 
 impl Cagents {
@@ -2063,7 +2074,7 @@ impl Gallery {
         ])
     }
 
-    /// Where Open in another app sends the shown image, if anywhere.
+    /// Where opening it in another app sends the shown image, if anywhere.
     pub(super) fn external(&self) -> Option<External> {
         self.entry_external(&self.entries[self.selected])
     }
@@ -2258,21 +2269,21 @@ impl Gallery {
         } else {
             iced::widget::Space::new().into()
         };
-        let open_externally: Element<'_, Message> =
-            crate::ui_controls::icon_button(Icon::PopOut, "Open in another app")
-                .on_press_maybe(
-                    self.external()
-                        .map(|_| action(Action::ImageExternal(target))),
-                )
-                .disabled_reason(
-                    entry
-                        .unreadable
-                        .as_ref()
-                        .map_or(std::borrow::Cow::Borrowed(NO_EXTERNAL_FILE), |unreadable| {
-                            unreadable.reason().into()
-                        }),
-                )
-                .into();
+        let external = self.external();
+        let open_externally: Element<'_, Message> = external
+            .as_ref()
+            .map_or_else(|| CommonAction::open_file(self.remote), External::action)
+            .icon_button()
+            .on_press_maybe(external.map(|_| action(Action::ImageExternal(target))))
+            .disabled_reason(
+                entry
+                    .unreadable
+                    .as_ref()
+                    .map_or(std::borrow::Cow::Borrowed(NO_EXTERNAL_FILE), |unreadable| {
+                        unreadable.reason().into()
+                    }),
+            )
+            .into();
         let close = crate::ui_controls::icon_button(
             Icon::Close,
             crate::interaction::RichTip::new("Close image").shortcut("Escape"),
@@ -2338,7 +2349,7 @@ impl Gallery {
                     clipboard::menu(
                         image,
                         entry.file_path().is_some(),
-                        self.entry_external(entry).is_some(),
+                        self.entry_external(entry).as_ref().map(External::action),
                     ),
                 )
             }
@@ -2398,7 +2409,7 @@ fn primary_chord(key: &str) -> String {
     format!("{}+{key}", crate::settings::ModifierNames::CURRENT.primary)
 }
 
-/// Why Open in another app can't be pressed: the picture came inline, with
+/// Why the shown image can't be opened in another app: the picture came inline, with
 /// no file or stored copy, or from a path the viewer can't hand on.
 const NO_EXTERNAL_FILE: &str = "This image has no file another app can open";
 
@@ -2867,11 +2878,14 @@ impl Runtime {
                     // Its stored copy was read; only drawing it here failed,
                     // so another app may still show it.
                     (
-                        "Open in another app",
+                        CommonAction::open_file(crate::device::is_remote()).label(),
                         Action::OpenImageExternally(self.target, row),
                     )
                 } else if cached.image_passing {
-                    ("Try again", Action::LoadImage(self.target, row))
+                    (
+                        CommonAction::TryAgain.label(),
+                        Action::LoadImage(self.target, row),
+                    )
                 } else {
                     return caption.into();
                 };
@@ -2925,7 +2939,7 @@ impl Runtime {
             self.row_target(item),
             crate::interaction::context_menu_lazy(
                 crate::interaction::tooltip(button, label),
-                move || clipboard::menu(image, path, false),
+                move || clipboard::menu(image, path, None),
             ),
         )
     }

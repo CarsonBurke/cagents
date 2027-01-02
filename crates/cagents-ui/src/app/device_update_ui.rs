@@ -733,7 +733,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         row = row.push(
             crate::ui_controls::button::primary(offered)
                 .instead("Check again", unsettled)
-                .instead("Try again", failed)
+                .instead(CommonAction::TryAgain.label(), failed)
                 .instead(busy, running)
                 .name(if unsettled {
                     format!("Check how the update of {device} ended")

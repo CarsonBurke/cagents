@@ -1945,6 +1945,10 @@ impl Cagents {
             Message::Slots(action) => self.handle_slots(action),
             Message::ConfirmTerminalClose => self.confirm_terminal_close(),
             Message::CancelTerminalClose => self.cancel_terminal_close(),
+            Message::TerminalsRunning { read, running } => {
+                self.terminals_running(read, running);
+                Task::none()
+            }
             Message::ConfirmChatClose => self.confirm_chat_close(),
             Message::CancelChatClose => self.cancel_chat_close(),
             Message::DontAskAgain(confirmation, ticked) => {

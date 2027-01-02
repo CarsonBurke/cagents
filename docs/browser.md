@@ -157,7 +157,7 @@ Chromium's subprocesses.
   sends `Request::Ping` two seconds after a request, and once no answer comes its
   panes say so and it lets go. A message loop that hasn't noticed a window
   leaving after twenty seconds hangs for the others too, so the host tells every
-  window that it stopped responding and ends, and **Retry** starts another. Time
+  window that it stopped responding and ends, and **Try again** starts another. Time
   the computer slept doesn't count, and time the host was itself stopped counts
   as one second at most (`patience.rs`).
   The first window's compositor decides how frames are drawn, and a window on another compositor has its
@@ -418,8 +418,8 @@ Chromium's subprocesses.
   download finishes, the UI checks that the file is the one it named, at the
   size reported, and moves it into the Downloads folder. A strip under the
   page lists the pane's downloads, newest first, keeping the last eight that
-  ended and any whose file couldn't be moved there. A running download offers Cancel; a saved one offers Open and Show
-  in folder; a failed one offers Try again, which downloads its address
+  ended and any whose file couldn't be moved there. A running download offers
+  Cancel; a saved one offers Open and Show in file manager; a failed one offers Try again, which downloads its address
   again in the same pane.
   - A page's first download goes ahead, and so does one after the person
     presses a key or button in the pane, or one at the very address they
