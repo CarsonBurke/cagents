@@ -380,10 +380,10 @@ pub struct Renamed {
 
 mod conversation_titles;
 pub use conversation_titles::{
-    ChatNames, NEW_CHAT, UNNAMED_CONVERSATION, channel_title, channel_title_from_prompt,
-    channel_title_from_prompt_with_images, image_placeholder_prompt, is_unnamed_chat,
-    names_nothing, names_task, request_title, request_title_with_images, tidy_channel_title,
-    tidy_short_form, title_from_next_request,
+    ChatNames, NEW_CHAT, UNLABELLED_AGENTS, UNNAMED_CONVERSATION, channel_title,
+    channel_title_from_prompt, channel_title_from_prompt_with_images, image_placeholder_prompt,
+    is_unnamed_chat, names_nothing, names_task, request_title, request_title_with_images,
+    tidy_channel_title, tidy_short_form, title_from_next_request,
 };
 
 /// The identity of a registry that has never been created.

@@ -13,10 +13,6 @@ struct Worn<'a> {
     titled: Option<&'a crate::model::ProjectChannel>,
 }
 
-/// What a managed pane is titled before the daemon says what to call its
-/// agent, and its bot's.
-pub(super) const UNLABELLED_AGENTS: [&str; 2] = ["Agent", "Automation"];
-
 impl Cagents {
     /// A card kind's names and mark, with the Automations pane named for the
     /// commands it shows while it shows them.
@@ -294,7 +290,7 @@ impl Cagents {
     /// conversation's title changed, for those [`Self::agent_takes_titles`]
     /// tells of.
     pub(super) fn sync_agent_chat_titles(&mut self) {
-        use crate::workspace_model::is_unnamed_chat;
+        use crate::workspace_model::{UNLABELLED_AGENTS, is_unnamed_chat};
         let mut changed = Vec::new();
         for agent in &self.workspace_model.agents {
             if agent.runs_for_bot() {
