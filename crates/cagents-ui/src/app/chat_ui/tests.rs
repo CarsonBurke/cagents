@@ -25874,7 +25874,14 @@ fn a_claude_chat_forks_at_the_persons_own_messages() {
     let listed = runtime.forks_at_messages().collect::<Vec<_>>();
     let names: Vec<_> = listed.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["Make it blue", "First"], "one row for each message");
-    let chosen = runtime.row_target(listed[0].1);
+    let [parted, chosen] = [0, 1].map(|row: usize| runtime.row_target(listed[row].1));
+
+    // Edited, this message would lose its second part.
+    drop(app.handle_chat_ui(Action::BranchPicker(target, true)));
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, parted)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.branch_picker && !runtime.starting_edited());
+    assert!(runtime.composer_note().is_some(), "the chat says so");
 
     drop(app.handle_chat_ui(Action::BranchPicker(target, true)));
     let runtime = chat_runtime(&app, card);
