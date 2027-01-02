@@ -31559,11 +31559,14 @@ fn an_ended_terminal_switched_to_chat_continues_its_conversation_in_its_place() 
     };
     assert_eq!(app.terminal_close_state.completed_release, Some(card));
     let _ = app.update(answered(
-        crate::app::terminal_close::CompletedCloseOutcome::Active(crate::model::HostSessionProof {
-            host_session_id: "host".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        }),
+        crate::app::terminal_close::CompletedCloseOutcome::Active(
+            crate::model::HostSessionProof {
+                host_session_id: "host".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            },
+            vec!["npm run dev".into()],
+        ),
     ));
     assert!(app.terminal_close_dialog_visible());
     let _ = app.update(Message::CancelTerminalClose);
