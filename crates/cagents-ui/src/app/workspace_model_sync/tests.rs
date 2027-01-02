@@ -6179,6 +6179,27 @@ fn a_run_in_view_stays_without_being_focused() {
     }
 }
 
+/// A run's pane restored with the window is in view before the window hears
+/// from the registry, so it is asked about then, as one that comes into view
+/// later is.
+#[test]
+fn a_run_restored_in_view_is_asked_about_once_the_registry_is_known() {
+    let (mut app, model, pane, _) = mounted_automation_chat();
+    app.workspace_model.identity = NO_REGISTRY;
+    assert_eq!(app.look_at_automation_pane(pane.id).units(), 0);
+    assert_eq!(app.look_at_automation_panes_in_view().units(), 0);
+
+    app.workspace_model.identity = model.identity;
+    assert_ne!(app.look_at_automation_panes_in_view().units(), 0);
+    // Held for its reader, it isn't asked about again.
+    drop(app.update(Message::AutomationPaneSeen {
+        card: pane.id,
+        registry: model.identity,
+        kept: true,
+    }));
+    assert_eq!(app.look_at_automation_panes_in_view().units(), 0);
+}
+
 /// Run history goes to the pane a run has, which leaves it with its automation.
 /// Only one without a pane is opened for the person.
 #[test]

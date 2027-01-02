@@ -1641,6 +1641,7 @@ impl Cagents {
             // writable, rather than permanently poisoning the scope.
             self.clear_transient_seed_failures();
         }
+        let new_registry = model.identity != self.workspace_model.identity;
         self.install_workspace_model_snapshot(model);
         let device_pick = self.check_device_project_pick_registry();
         // A terminal this window already keeps for itself was closed before
@@ -1676,11 +1677,17 @@ impl Cagents {
                 }
             }
         }
+        let runs = if new_registry {
+            self.look_at_automation_panes_in_view()
+        } else {
+            Task::none()
+        };
         Task::batch([
             closed,
             reconciled,
             device_pick,
             self.read_all_waiting_work(),
+            runs,
         ])
     }
 
