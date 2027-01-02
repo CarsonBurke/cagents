@@ -1099,7 +1099,10 @@ impl Read {
         }
         let source = match &self.catalog {
             Some(catalog) => catalog.text(logical.identity),
-            None => logical.block.clone(),
+            None => logical
+                .block
+                .as_ref()
+                .map(selectable_prose::BlockSource::get),
         }?;
         let end = logical.start.checked_add(prose.plain.len())?;
         (end == source.len() && source.get(logical.start..end) == Some(prose.plain.as_ref()))
@@ -1558,7 +1561,9 @@ impl Operation for Read {
                 let block = if catalogued.is_some() {
                     None
                 } else {
-                    logical.and_then(|logical| logical.block.clone())
+                    logical
+                        .and_then(|logical| logical.block.as_ref())
+                        .map(selectable_prose::BlockSource::get)
                 };
                 let (plain, copies) =
                     catalogued.unwrap_or_else(|| (prose.plain.clone(), prose.inlines.clone()));

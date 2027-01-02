@@ -173,6 +173,9 @@ pub(super) struct State {
     device_read: Option<crate::device_service::Operation>,
     /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
+    /// `durable.cards.revision()` when `sync_installs` last scanned cards for
+    /// open provider-install terminals.
+    installs_cards_revision: Option<u64>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -384,6 +387,7 @@ impl State {
     #[cfg(test)]
     pub(in crate::app) fn forget_installs_for_test(&mut self) {
         self.installs.clear();
+        self.installs_cards_revision = None;
     }
 
     /// `provider`'s own account as it is while its home doesn't exist.
@@ -556,6 +560,7 @@ impl State {
             #[cfg(test)]
             device_read: None,
             installs: Vec::new(),
+            installs_cards_revision: None,
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
@@ -689,11 +694,6 @@ impl State {
         }
     }
 
-    /// Whether the registry changed since this was last asked.
-    pub(super) fn take_registry_changed(&mut self) -> bool {
-        std::mem::take(&mut self.registry_changed)
-    }
-
     pub(super) fn display_address<'a>(&self, address: &'a str) -> std::borrow::Cow<'a, str> {
         self.address_display.address(address)
     }
@@ -742,6 +742,31 @@ impl State {
             }
         } else {
             name
+        }
+    }
+
+    /// What the question of removing an account calls it and those its chats
+    /// can go to: its name alone, or its agent's where it has none. The
+    /// CLI's own account is told from another of that name by its folder.
+    fn plain_name(&self, account: &AccountState) -> String {
+        let system = account.account.is_system();
+        if system
+            && self.registry.label(&account.account).is_none()
+            && account.email(&self.registry).is_none()
+        {
+            return format!("{} account", account.account.provider.label());
+        }
+        let name = self.name(account, false);
+        let shared = system
+            && self
+                .of(account.account.provider)
+                .any(|other| other.id != account.id && self.name(other, false) == name);
+        match account.account.resolved_home().filter(|_| shared) {
+            Some(home) => format!(
+                "{name} ({})",
+                self.display_home_path(&home.to_string_lossy())
+            ),
+            None => name,
         }
     }
 
@@ -1152,13 +1177,16 @@ impl State {
         accounts
     }
 
-    /// The accounts that can take a copy of `account`'s saved chats.
-    fn copy_targets(&self, account: &AccountState) -> Vec<&AccountState> {
-        self.by(
-            self.of(account.account.provider)
-                .filter(|other| other.id != account.id && !other.account.is_brokered()),
-            Self::referred_name,
-        )
+    /// Whether another account can take over the chats of `account`.
+    fn has_other_account(&self, account: &AccountState) -> bool {
+        let now = now_ms();
+        self.of(account.account.provider).any(|other| {
+            other.id != account.id
+                && !other.account.is_brokered()
+                && other.usage().present
+                && self.login_conflict(other).is_none()
+                && !self.signed_out(other, now)
+        })
     }
 
     /// Whether new work of `provider` goes to whichever account has room.
@@ -2797,19 +2825,11 @@ pub enum Action {
     Remove(AccountId),
     RemoveConfirm(AccountId),
     RemoveCancel,
-    /// How many saved chats the account being removed has.
-    RemovalPlanned {
-        id: AccountId,
-        result: Result<account::remote::RemovalPlan, RequestError>,
-    },
-    /// Chooses the account that gets a copy of the removed one's saved
-    /// chats; `None` leaves them with it.
-    RemoveCopyTo(Option<AccountId>),
+    /// Goes to a pane that keeps the account from being removed.
+    RemovalPane(CardId),
     /// A managed account was signed out and archived, or why it wasn't.
-    /// `copied_to` names the account its chats were copied to.
     Archived {
         id: AccountId,
-        copied_to: Option<String>,
         result: Result<account::remote::Archived, RequestError>,
     },
     ArchiveDuplicate(AccountId),
@@ -2917,7 +2937,7 @@ impl Action {
                 | Self::RenameCommit
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
-                | Self::RemoveCopyTo(_)
+                | Self::RemovalPane(_)
                 | Self::ArchiveDuplicate(_)
                 | Self::ShowArchived(_)
                 | Self::Unarchive(_)
@@ -4446,6 +4466,24 @@ impl Accounts {
         self.revision
     }
 
+    /// Whether the registry changed since this was last asked. Every update
+    /// asks, so unlike other changes to the state this one keeps the revision
+    /// and the choices, which don't depend on it.
+    pub(super) fn take_registry_changed(&mut self) -> bool {
+        std::mem::take(&mut self.state.registry_changed)
+    }
+
+    /// Records the card revision `sync_installs` last scanned without bumping
+    /// the account revision or clearing derived choices. Returns `true` if the
+    /// revision changed and a scan is needed.
+    pub(super) fn note_installs_cards_revision(&mut self, revision: u64) -> bool {
+        if self.state.installs_cards_revision == Some(revision) {
+            return false;
+        }
+        self.state.installs_cards_revision = Some(revision);
+        true
+    }
+
     fn choices(&self, display: AccountUsageDisplay) -> &Choices {
         let slot = match display {
             AccountUsageDisplay::Left => 0,
@@ -4473,6 +4511,21 @@ impl Choices {
                 .map(|provider| (provider, ProviderChoices::of(state, provider, display)))
                 .collect(),
         )
+    }
+
+    /// The usage its account menu states of one account, without its plan. The
+    /// shorter limit is named only where it is what stops work.
+    fn left(&self, provider: Provider, id: &AccountId) -> Option<String> {
+        let choices = self.0.get(&provider)?;
+        let account = choices.accounts.iter().find(|account| account.id == *id)?;
+        let shorter = account.shorter.as_ref().filter(|shorter| shorter.warns);
+        let left: Vec<_> = account
+            .left
+            .as_deref()
+            .into_iter()
+            .chain(shorter.map(|shorter| shorter.text.as_str()))
+            .collect();
+        (!left.is_empty()).then(|| left.join(" · "))
     }
 }
 
@@ -4508,7 +4561,10 @@ pub(super) struct ResetCountdown {
 struct Choice {
     id: AccountId,
     label: String,
+    /// Its plan, and then what is `left`.
     detail: String,
+    /// Its usage in words, where that is known, with its age if that is old.
+    left: Option<String>,
     /// The shorter limit on the same models as the leading window, shown
     /// beside `detail` without a ring of its own.
     shorter: Option<ShorterSummary>,
@@ -4626,25 +4682,27 @@ impl ProviderChoices {
                 }
                 _ => [None; 2],
             };
-            match (snapshot, window.zip(usage.as_ref())) {
+            let left = match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
-                    detail.push("No usage available".into())
+                    Some("No usage available".into())
                 }
-                _ if out.is_some() => detail.extend(out),
+                _ if out.is_some() => out,
                 // Rows of different accounts may lead with different
                 // windows, so each names its own.
-                (_, Some((window, figure))) => detail.push(format!(
+                (_, Some((window, figure))) => Some(format!(
                     "{}: {}",
                     account::summary_label(window),
                     figure.text
                 )),
-                _ if refilled => detail.push("Refilled".into()),
+                _ if refilled => Some("Refilled".into()),
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
-                    detail.push("Signed out".into())
+                    Some("Signed out".into())
                 }
-                _ => detail.extend(off_plan.map(|snapshot| snapshot.off_plan_label().to_owned())),
-            }
-            detail.extend(age);
+                _ => off_plan.map(|snapshot| snapshot.off_plan_label().to_owned()),
+            };
+            let left: Vec<_> = left.into_iter().chain(age).collect();
+            let left = (!left.is_empty()).then(|| left.join(" · "));
+            detail.extend(left.clone());
             let third_party_gauge = (provider == Provider::Antigravity
                 && snapshot.is_some_and(|snapshot| {
                     snapshot.windows.iter().any(account::is_special_allowance)
@@ -4663,6 +4721,7 @@ impl ProviderChoices {
                 id: account.id.clone(),
                 label: state.display_name(account),
                 detail: detail.join(" · "),
+                left,
                 shorter,
                 resets_in,
                 usage_fraction,

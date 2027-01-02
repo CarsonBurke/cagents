@@ -29,9 +29,10 @@ pub(super) fn execute(
             Ok(CommandOutput {
                 command: "browser.open",
                 human: format!(
-                    "Opened browser pane {} at {}, right of your pane. Close it with `cagents browser close {}`.",
+                    "Opened browser pane {} at {}, right of your pane. Close it with `{} browser close {}`.",
                     pane.browser,
                     pane.url,
+                    super::format::program(),
                     short(pane.browser)
                 ),
                 data: json!({ "browser": pane }),
@@ -164,7 +165,10 @@ fn find(panes: &[BrowserPane], id: &str) -> Result<BrowserId, AppError> {
         )),
         (None, _) => Err(AppError::new(
             "not_found",
-            format!("No browser pane of yours goes by {id:?}. `cagents browser list` lists them"),
+            format!(
+                "No browser pane of yours goes by {id:?}. `{} browser list` lists them",
+                super::format::program()
+            ),
         )),
     }
 }
@@ -174,11 +178,13 @@ fn find(panes: &[BrowserPane], id: &str) -> Result<BrowserId, AppError> {
 fn list_lines(panes: &[BrowserPane], agent: bool) -> String {
     if panes.is_empty() {
         return if agent {
-            "No browser panes. Open one with `cagents browser open URL`."
+            format!(
+                "No browser panes. Open one with `{} browser open URL`.",
+                super::format::program()
+            )
         } else {
-            "No agent browser panes are open."
-        }
-        .into();
+            "No agent browser panes are open.".into()
+        };
     }
     panes
         .iter()

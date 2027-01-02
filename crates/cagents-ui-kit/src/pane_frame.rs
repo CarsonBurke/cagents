@@ -21,7 +21,7 @@ use cosmic::{
 /// How a pane beside others is drawn, in whole logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tiling {
-    /// Between panes, and between a pane and the window's edges.
+    /// Between panes, and between a pane and the window's bare edges.
     pub gap: u16,
     pub radius: u16,
     pub outline: u16,

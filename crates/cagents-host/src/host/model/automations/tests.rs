@@ -2283,6 +2283,56 @@ fn save_latest_automation_transcript_updates_latest_firing_and_handles_pruned_or
     );
 }
 
+/// A permission request is one of many that its bot is asked about in the same
+/// chat, and the line that heads it is the daemon's own.
+#[test]
+fn a_bots_chat_that_opens_with_a_permission_request_goes_by_its_bot() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.name = "Permission reviewer".into();
+    let asker = "c50f9174-0000-4000-8000-000000000000".parse().unwrap();
+    let asker = crate::agent_execution::mailbox::Party {
+        session: Some(asker),
+        ..crate::agent_execution::mailbox::Party::user()
+    };
+    definition.prompt = crate::agent_execution::mailbox::permission_frame(
+        &asker,
+        "cargo test",
+        "Fix the login bug",
+    );
+    let heading = definition.prompt.lines().next().unwrap().to_owned();
+    let (_, _, agent) = completed_run(&mut registry, definition);
+    assert_eq!(
+        registry.agent_labels().unwrap(),
+        [(agent.id, "Permission reviewer".to_owned())]
+    );
+    let session = agent.session.as_ref().unwrap().id();
+    // So its provider needs no title for it.
+    assert!(registry.has_given_name(session).unwrap());
+    for conversation in [None, Some(heading.as_str())] {
+        let saved = registry.saved_names(session).unwrap();
+        assert_eq!(
+            saved.name(conversation).as_deref(),
+            Some("Permission reviewer")
+        );
+    }
+    // Nor is it a name where nothing says whose the chat is.
+    let unsaved = crate::host::model::chat_names::SavedNames::default();
+    assert_eq!(unsaved.name(Some(&heading)), None);
+}
+
+/// So is one told only who it is, in words every run opens with.
+#[test]
+fn a_bot_told_only_who_it_is_names_its_chat() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.name = "Release notes".into();
+    definition.prompt = "You are the release reviewer. Read docs/release.md first.".into();
+    let (_, _, agent) = completed_run(&mut registry, definition);
+    assert_eq!(
+        registry.agent_labels().unwrap(),
+        [(agent.id, "Release notes".to_owned())]
+    );
+}
+
 #[test]
 fn a_fresh_automation_replaces_its_previous_pane_every_run() {
     use crate::{
@@ -5696,6 +5746,8 @@ mod standing_tests;
 mod steward;
 #[path = "stopped_tests.rs"]
 mod stopped_tests;
+#[path = "told_tests.rs"]
+mod told;
 
 use history_tests::{history_claim_manual, history_occurrence, history_precheck_definition};
 

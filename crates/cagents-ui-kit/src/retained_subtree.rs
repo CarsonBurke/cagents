@@ -27,7 +27,7 @@ use std::rc::Rc;
 
 use cosmic::iced::advanced::widget::{Operation, Tree, operation, tree};
 use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
-use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
+use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector};
 use cosmic::{Element, Renderer, Theme};
 
 #[cfg(test)]
@@ -35,6 +35,9 @@ thread_local! {
     /// How many times a retained subtree was actually laid out, rather than
     /// reusing its cached `layout::Node`.
     pub(crate) static LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a retained subtree actually walked its child widget tree
+    /// for `drag_destinations`, rather than reusing its cached DnD rectangles.
+    pub(crate) static DND_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Retains the widget produced by `build` for as long as `dependency` compares
@@ -142,6 +145,16 @@ pub(crate) fn release_parked_node(tree: &mut Tree) {
     }
     let holder = tree.state.downcast_mut::<Holder>();
     (holder.release)(holder.inner.as_mut());
+}
+
+/// The retained subtree's cached layout node if `tree` is a laid-out
+/// `RetainedSubtree`, or `None` for any other widget.
+pub fn cached_layout_node(tree: &Tree) -> Option<&layout::Node> {
+    if tree.tag != tree::Tag::of::<Holder>() {
+        return None;
+    }
+    let holder = tree.state.downcast_ref::<Holder>();
+    (holder.layout_node)(holder.inner.as_ref())
 }
 
 /// The retained subtree's own layout, which the parent's leaf layout node
@@ -339,7 +352,6 @@ where
 struct Holder {
     inner: Box<dyn Any>,
     release: fn(&mut dyn Any),
-    #[cfg(test)]
     layout_node: fn(&dyn Any) -> Option<&layout::Node>,
 }
 
@@ -353,7 +365,6 @@ impl Holder {
                     .expect("retained subtree state type");
                 state.release_parked();
             },
-            #[cfg(test)]
             layout_node: |any| {
                 let state = any
                     .downcast_ref::<State<D, Message>>()
@@ -397,6 +408,21 @@ struct State<D, Message> {
 struct Kept {
     limits: layout::Limits,
     node: layout::Node,
+    /// Cached drag-and-drop destination rectangles at `origin` for a specific
+    /// `virtual_offset`. Cleared automatically on rebuild/relayout and whenever
+    /// an operation, captured/wheel/DnD event, or ongoing scroll animation may
+    /// have shifted or altered inner drop targets.
+    dnd: RefCell<Option<CachedDnd>>,
+    /// True while a descendant (such as a `Scrollable` smooth-wheel or
+    /// middle-click auto-scroll animation) is requesting `RedrawRequested`
+    /// frames to advance internal offsets without invalidating layout.
+    dnd_animating: bool,
+}
+
+struct CachedDnd {
+    rectangles: Vec<cosmic::iced::clipboard::dnd::DndDestinationRectangle>,
+    origin: Point,
+    virtual_offset: Vector,
 }
 
 impl Kept {
@@ -626,6 +652,8 @@ where
                 state.layout.insert(Kept {
                     limits: *limits,
                     node,
+                    dnd: RefCell::new(None),
+                    dnd_animating: false,
                 })
             }
         };
@@ -668,6 +696,7 @@ where
         let (_, invalidated) = operation::track_layout_invalidation(|| {
             widget.operate(child, placed, renderer, operation);
         });
+        kept.dnd.borrow_mut().take();
         *stale |= invalidated;
     }
 
@@ -706,11 +735,39 @@ where
                 .1
                 .as_widget_mut(),
         };
-        *stale |= shell.track_layout_invalidation(|shell| {
+        let was_captured = shell.is_event_captured();
+        let saved_redraw = shell.redraw_request();
+        Shell::replace_redraw_request(shell, cosmic::iced::window::RedrawRequest::Wait);
+        let invalidated = shell.track_layout_invalidation(|shell| {
             widget.update(
                 child, event, placed, cursor, renderer, clipboard, shell, viewport,
             );
         });
+        let child_redraw = shell.redraw_request();
+        shell.request_redraw_at(saved_redraw);
+        let child_requested_redraw = child_redraw != cosmic::iced::window::RedrawRequest::Wait;
+        let captured_here = !was_captured && shell.is_event_captured();
+        let is_wheel_or_dnd = matches!(
+            event,
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) | Event::Dnd(_)
+        );
+        let is_redraw = matches!(
+            event,
+            Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+        );
+        if invalidated
+            || captured_here
+            || is_wheel_or_dnd
+            || (is_redraw && (kept.dnd_animating || child_requested_redraw))
+        {
+            kept.dnd.borrow_mut().take();
+        }
+        if is_redraw {
+            kept.dnd_animating = child_requested_redraw;
+        } else if is_wheel_or_dnd || captured_here {
+            kept.dnd_animating |= child_requested_redraw;
+        }
+        *stale |= invalidated;
     }
 
     fn mouse_interaction(
@@ -828,23 +885,57 @@ where
         let Some(kept) = &state.layout else {
             return;
         };
-        let widget: &dyn Widget<Message, Theme, Renderer> = match &self.source {
-            Source::Live(element) => element.as_widget(),
-            Source::Retained { .. }
-            | Source::RetainedPure { .. }
-            | Source::RetainedWithLayout { .. } => state
-                .retained
-                .as_ref()
-                .expect("retained subtree element built")
-                .1
-                .as_widget(),
-        };
-        widget.drag_destinations(
-            &tree.children[0],
-            kept.place(layout),
-            renderer,
-            destinations,
-        );
+        if let Source::Live(element) = &self.source {
+            element.as_widget().drag_destinations(
+                &tree.children[0],
+                kept.place(layout),
+                renderer,
+                destinations,
+            );
+            return;
+        }
+        let origin = layout.position();
+        let virtual_offset = layout.virtual_offset();
+        if let Some(cached) = kept.dnd.borrow().as_ref()
+            && cached.virtual_offset == virtual_offset
+        {
+            if cached.rectangles.is_empty() {
+                return;
+            }
+            if cached.origin == origin {
+                let mut rects = cached.rectangles.clone();
+                destinations.append(&mut rects);
+            } else {
+                let dx = f64::from(origin.x) - f64::from(cached.origin.x);
+                let dy = f64::from(origin.y) - f64::from(cached.origin.y);
+                let mut translated = Vec::with_capacity(cached.rectangles.len());
+                for rect in &cached.rectangles {
+                    let mut moved = rect.clone();
+                    moved.rectangle.x += dx;
+                    moved.rectangle.y += dy;
+                    translated.push(moved);
+                }
+                destinations.append(&mut translated);
+            }
+            return;
+        }
+        let widget = state
+            .retained
+            .as_ref()
+            .expect("retained subtree element built")
+            .1
+            .as_widget();
+        #[cfg(test)]
+        DND_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let mut inner = cosmic::iced::advanced::clipboard::DndDestinationRectangles::new();
+        widget.drag_destinations(&tree.children[0], kept.place(layout), renderer, &mut inner);
+        let mut rects = inner.into_rectangles();
+        *kept.dnd.borrow_mut() = Some(CachedDnd {
+            rectangles: rects.clone(),
+            origin,
+            virtual_offset,
+        });
+        destinations.append(&mut rects);
     }
 
     fn overlay<'a>(
@@ -981,7 +1072,7 @@ mod tests {
     use cosmic::iced::advanced::{clipboard, widget::operation};
     use cosmic::iced::time::Instant;
     use cosmic::iced::widget::Id;
-    use cosmic::iced::{Point, window};
+    use cosmic::iced::window;
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::{Arc, Weak};
@@ -1939,5 +2030,381 @@ mod tests {
         tree.diff(changed.as_widget_mut());
         assert_eq!(comparisons.get(), 2);
         assert_eq!(BUILDS.with(Cell::get), 2);
+    }
+
+    #[test]
+    fn drag_destinations_skips_unchanged_empty_subtrees_and_translates_cached_targets() {
+        use cosmic::iced::clipboard::dnd::{DndAction, DndDestinationRectangle};
+
+        struct DropLeaf {
+            id: u128,
+            walks: Rc<Cell<usize>>,
+        }
+
+        impl Widget<(), Theme, Renderer> for DropLeaf {
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Fixed(100.0), Length::Fixed(40.0))
+            }
+
+            fn layout(
+                &mut self,
+                _: &mut Tree,
+                _: &Renderer,
+                limits: &layout::Limits,
+            ) -> layout::Node {
+                layout::Node::new(limits.resolve(100.0, 40.0, Size::ZERO))
+            }
+
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut Renderer,
+                _: &Theme,
+                _: &renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Rectangle,
+            ) {
+            }
+
+            fn drag_destinations(
+                &self,
+                _: &Tree,
+                layout: Layout<'_>,
+                _: &Renderer,
+                destinations: &mut clipboard::DndDestinationRectangles,
+            ) {
+                self.walks.set(self.walks.get() + 1);
+                let bounds = layout.bounds();
+                destinations.push(DndDestinationRectangle {
+                    id: self.id,
+                    rectangle: cosmic::iced::clipboard::dnd::Rectangle {
+                        x: f64::from(bounds.x),
+                        y: f64::from(bounds.y),
+                        width: f64::from(bounds.width),
+                        height: f64::from(bounds.height),
+                    },
+                    mime_types: vec![std::borrow::Cow::Borrowed("text/plain")],
+                    actions: DndAction::Copy,
+                    preferred: DndAction::Copy,
+                });
+            }
+        }
+
+        let renderer = renderer();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 100.0));
+
+        // 1. Empty subtree walks once and fast-skips all subsequent frames.
+        let mut empty: Element<'_, ()> = view(1u64, || {
+            cosmic::iced::widget::Space::new()
+                .width(100.0)
+                .height(40.0)
+                .into()
+        });
+        let mut empty_tree = Tree::new(&empty);
+        let empty_node = empty
+            .as_widget_mut()
+            .layout(&mut empty_tree, &renderer, &limits);
+        let walks_before = DND_WALKS.with(Cell::get);
+        for offset in [Point::ORIGIN, Point::new(12.0, 34.0), Point::new(50.0, 8.0)] {
+            let moved = empty_node.clone().move_to(offset);
+            let mut out = clipboard::DndDestinationRectangles::new();
+            empty.as_widget().drag_destinations(
+                &empty_tree,
+                Layout::new(&moved),
+                &renderer,
+                &mut out,
+            );
+            assert!(out.as_ref().is_empty());
+        }
+        assert_eq!(
+            DND_WALKS.with(Cell::get) - walks_before,
+            1,
+            "empty retained subtree must walk children only once"
+        );
+
+        // 2. Non-empty subtree caches relative rects, translates on move, and
+        // re-walks on virtual_offset change, scroll event, or rebuild.
+        let leaf_walks = Rc::new(Cell::new(0usize));
+        let make_drop = |id: u128| {
+            let walks = Rc::clone(&leaf_walks);
+            view(id, move || Element::new(DropLeaf { id, walks }))
+        };
+        let mut drop_el = make_drop(77);
+        let mut drop_tree = Tree::new(&drop_el);
+        let drop_node = drop_el
+            .as_widget_mut()
+            .layout(&mut drop_tree, &renderer, &limits);
+
+        let collect = |el: &Element<'_, ()>, tree: &Tree, at: Point, pan: Vector| {
+            let moved = drop_node.clone().move_to(at);
+            let mut out = clipboard::DndDestinationRectangles::new();
+            el.as_widget().drag_destinations(
+                tree,
+                Layout::new(&moved).with_virtual_offset(pan),
+                &renderer,
+                &mut out,
+            );
+            out.into_rectangles()
+        };
+
+        let first = collect(&drop_el, &drop_tree, Point::new(10.0, 20.0), Vector::ZERO);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, 77);
+        assert_eq!(first[0].rectangle.x, 10.0);
+        assert_eq!(first[0].rectangle.y, 20.0);
+        assert_eq!(leaf_walks.get(), 1);
+
+        // Moving origin translates cached rectangles without re-walking.
+        let moved = collect(&drop_el, &drop_tree, Point::new(45.0, 90.0), Vector::ZERO);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].rectangle.x, 45.0);
+        assert_eq!(moved[0].rectangle.y, 90.0);
+        assert_eq!(leaf_walks.get(), 1);
+
+        // Uncaptured RedrawRequested keeps the DnD cache hot.
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        drop_el.as_widget_mut().update(
+            &mut drop_tree,
+            &Event::Window(window::Event::RedrawRequested(Instant::now())),
+            Layout::new(&drop_node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(Size::new(200.0, 100.0)),
+        );
+        let after_redraw = collect(&drop_el, &drop_tree, Point::new(45.0, 90.0), Vector::ZERO);
+        assert_eq!(after_redraw[0].rectangle.x, 45.0);
+        assert_eq!(leaf_walks.get(), 1);
+
+        // Wheel scroll invalidates cached DnD rectangles so scrolled targets refresh.
+        let mut shell = Shell::new(&mut messages);
+        drop_el.as_widget_mut().update(
+            &mut drop_tree,
+            &Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            }),
+            Layout::new(&drop_node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(Size::new(200.0, 100.0)),
+        );
+        let _ = collect(&drop_el, &drop_tree, Point::new(45.0, 90.0), Vector::ZERO);
+        assert_eq!(leaf_walks.get(), 2);
+
+        // Changing virtual_offset re-walks.
+        let _ = collect(
+            &drop_el,
+            &drop_tree,
+            Point::new(45.0, 90.0),
+            Vector::new(15.0, 0.0),
+        );
+        assert_eq!(leaf_walks.get(), 3);
+
+        // Rebuilding the subtree invalidates the cache and emits the new id.
+        drop_el = make_drop(88);
+        drop_tree.diff(drop_el.as_widget_mut());
+        let _ = drop_el
+            .as_widget_mut()
+            .layout(&mut drop_tree, &renderer, &limits);
+        let rebuilt = collect(&drop_el, &drop_tree, Point::new(5.0, 6.0), Vector::ZERO);
+        assert_eq!(rebuilt[0].id, 88);
+        assert_eq!(rebuilt[0].rectangle.x, 5.0);
+        assert_eq!(rebuilt[0].rectangle.y, 6.0);
+        assert_eq!(leaf_walks.get(), 4);
+    }
+
+    #[test]
+    fn drag_destinations_invalidates_through_smooth_scroll_animation_then_recaches() {
+        use cosmic::iced::clipboard::dnd::{DndAction, DndDestinationRectangle};
+
+        #[derive(Default)]
+        struct SmoothScrollState {
+            offset_y: f64,
+            remaining_frames: usize,
+        }
+
+        struct SmoothScrollDrop {
+            walks: Rc<Cell<usize>>,
+        }
+
+        impl Widget<(), Theme, Renderer> for SmoothScrollDrop {
+            fn tag(&self) -> tree::Tag {
+                tree::Tag::of::<SmoothScrollState>()
+            }
+
+            fn state(&self) -> tree::State {
+                tree::State::new(SmoothScrollState::default())
+            }
+
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Fixed(100.0), Length::Fixed(40.0))
+            }
+
+            fn layout(
+                &mut self,
+                _: &mut Tree,
+                _: &Renderer,
+                limits: &layout::Limits,
+            ) -> layout::Node {
+                layout::Node::new(limits.resolve(100.0, 40.0, Size::ZERO))
+            }
+
+            fn update(
+                &mut self,
+                tree: &mut Tree,
+                event: &Event,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Renderer,
+                _: &mut dyn Clipboard,
+                shell: &mut Shell<'_, ()>,
+                _: &Rectangle,
+            ) {
+                let state = tree.state.downcast_mut::<SmoothScrollState>();
+                match event {
+                    Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
+                        state.remaining_frames = 2;
+                        state.offset_y += 10.0;
+                        shell.request_redraw();
+                    }
+                    Event::Window(window::Event::RedrawRequested(_))
+                        if state.remaining_frames > 0 =>
+                    {
+                        state.remaining_frames -= 1;
+                        state.offset_y += 10.0;
+                        if state.remaining_frames > 0 {
+                            shell.request_redraw();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut Renderer,
+                _: &Theme,
+                _: &renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Rectangle,
+            ) {
+            }
+
+            fn drag_destinations(
+                &self,
+                tree: &Tree,
+                layout: Layout<'_>,
+                _: &Renderer,
+                destinations: &mut clipboard::DndDestinationRectangles,
+            ) {
+                self.walks.set(self.walks.get() + 1);
+                let state = tree.state.downcast_ref::<SmoothScrollState>();
+                let bounds = layout.bounds();
+                destinations.push(DndDestinationRectangle {
+                    id: 99,
+                    rectangle: cosmic::iced::clipboard::dnd::Rectangle {
+                        x: f64::from(bounds.x),
+                        y: f64::from(bounds.y) - state.offset_y,
+                        width: f64::from(bounds.width),
+                        height: f64::from(bounds.height),
+                    },
+                    mime_types: vec![std::borrow::Cow::Borrowed("text/plain")],
+                    actions: DndAction::Copy,
+                    preferred: DndAction::Copy,
+                });
+            }
+        }
+
+        let renderer = renderer();
+        let viewport = Rectangle::with_size(Size::new(200.0, 100.0));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        let walks = Rc::new(Cell::new(0usize));
+        let mut el = view(1u64, {
+            let walks = Rc::clone(&walks);
+            move || Element::new(SmoothScrollDrop { walks })
+        });
+        let mut tree = Tree::new(&el);
+        let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+        let collect_y = |el: &Element<'_, ()>, tree: &Tree| {
+            let mut out = clipboard::DndDestinationRectangles::new();
+            el.as_widget()
+                .drag_destinations(tree, Layout::new(&node), &renderer, &mut out);
+            out.into_rectangles()[0].rectangle.y
+        };
+        let dispatch = |el: &mut Element<'_, ()>, tree: &mut Tree, event: Event| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            el.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            shell.redraw_request()
+        };
+
+        // Initial collect caches y = 0.0.
+        assert_eq!(collect_y(&el, &tree), 0.0);
+        assert_eq!(walks.get(), 1);
+
+        // WheelScrolled starts animation (offset_y = 10.0) and requests redraw.
+        let req = dispatch(
+            &mut el,
+            &mut tree,
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            }),
+        );
+        assert_eq!(req, window::RedrawRequest::NextFrame);
+        assert_eq!(collect_y(&el, &tree), -10.0);
+        assert_eq!(walks.get(), 2);
+
+        // Animation frame 1 advances to offset_y = 20.0 and requests another redraw.
+        let req = dispatch(
+            &mut el,
+            &mut tree,
+            Event::Window(window::Event::RedrawRequested(Instant::now())),
+        );
+        assert_eq!(req, window::RedrawRequest::NextFrame);
+        assert_eq!(collect_y(&el, &tree), -20.0);
+        assert_eq!(walks.get(), 3);
+
+        // Final animation frame advances to offset_y = 30.0 and stops requesting redraw.
+        let req = dispatch(
+            &mut el,
+            &mut tree,
+            Event::Window(window::Event::RedrawRequested(Instant::now())),
+        );
+        assert_eq!(req, window::RedrawRequest::Wait);
+        assert_eq!(collect_y(&el, &tree), -30.0);
+        assert_eq!(walks.get(), 4);
+
+        // Subsequent idle RedrawRequested frames reuse the cached DnD rectangles.
+        for _ in 0..3 {
+            let req = dispatch(
+                &mut el,
+                &mut tree,
+                Event::Window(window::Event::RedrawRequested(Instant::now())),
+            );
+            assert_eq!(req, window::RedrawRequest::Wait);
+            assert_eq!(collect_y(&el, &tree), -30.0);
+        }
+        assert_eq!(
+            walks.get(),
+            4,
+            "idle RedrawRequested after animation finishes must reuse cached DnD rects"
+        );
     }
 }

@@ -83,7 +83,7 @@ pub const FIELDS_HELP: &str =
 #[command(
     name = "cagents",
     version = crate::version(),
-    about = "Manage cagents agents, chats, commands, automations, projects, channels, terminals, messaging, Linear and accounts",
+    about = "Manage cagents agents, chats, commands, bots, projects, channels, terminals, messaging, Linear and accounts",
     mut_subcommands = quiet_global_options
 )]
 pub struct Cli {
@@ -400,8 +400,13 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: CandidateCommand,
     },
-    /// Manage persistent bots and recurring automations, their triggers, and history.
-    #[command(visible_alias = "bot", alias = "automations", alias = "bots")]
+    /// Manage bots: what starts each, what it runs, and its history.
+    #[command(
+        name = "bot",
+        alias = "bots",
+        alias = "automation",
+        alias = "automations"
+    )]
     Automation {
         #[command(subcommand)]
         command: AutomationCommand,
@@ -1134,7 +1139,7 @@ pub enum PaneCommand {
         /// four characters of that (`channel list` shows them).
         #[arg(long, conflicts_with = "all")]
         channel: Option<Handle<ChannelId>>,
-        /// Include panes in internal automation channels as well.
+        /// Include panes in the channels bots keep for themselves as well.
         #[arg(long)]
         all: bool,
         #[arg(long, value_name = "N", help = LIMIT_HELP)]

@@ -79,7 +79,7 @@ pub(super) struct GlobalPaneEnv {
     modal_open: bool,
     pub(super) slots_shown: bool,
     pub(super) has_multiple_panes: bool,
-    inspector_toggle: pane_inspector::ToggleReach,
+    inspector_toggle_shortcut: Option<String>,
     review_input: ReviewBarrierProp,
     any_terminal_in_review: bool,
     terminal_review_revision: u64,
@@ -168,7 +168,6 @@ pub(super) struct TerminalPaneProps {
     content: TerminalContentProps,
     footer: Option<TerminalFooterProps>,
     closed_inspector: Option<pane_inspector::ClosedInspectorProps>,
-    trailing_gap_bits: u32,
     chrome: CardChromeProps,
     slot_corner: Option<slots::SlotCornerProps>,
 }
@@ -475,7 +474,7 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
             surface,
             inspector,
             props.slot_corner.as_ref(),
-            &env.inspector_toggle,
+            env.inspector_toggle_shortcut.as_deref(),
             env.modal_open,
         ),
         None => match &props.slot_corner {
@@ -488,9 +487,9 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
                     None,
                     fade,
                     env.modal_open,
-                    Padding::ZERO.top(pane_inspector::TOGGLE_INSET).right(
-                        f32::from_bits(props.trailing_gap_bits) + pane_inspector::CARD_PADDING,
-                    ),
+                    Padding::ZERO
+                        .top(pane_inspector::TOGGLE_INSET)
+                        .right(pane_inspector::CORNER_INSET),
                     pane_inspector::CORNER_TRIGGER_BAND,
                     false,
                     false,
@@ -517,21 +516,31 @@ impl Cagents {
         })
     }
 
-    /// The room around the strip of panes. Panes side by side lie on the
-    /// window's own chrome, a gap from its edges as from each other; each
-    /// slot of the strip ends in its gap. The strip keeps its scrollbars and
-    /// trailing controls out of the window's resize border, as the rightmost
-    /// surface.
+    /// The room around the strip of panes. Panes side by side are a gap from
+    /// each other and from the window's bare edges. The title bar, the sidebar
+    /// and the status bar leave room around what they hold, the same on either
+    /// side of it, so panes meet them without adding to it. Each slot of the
+    /// strip ends in its gap, and a gap narrower than the window's resize
+    /// border leaves the last pane's own resize handle outside that border. A
+    /// pane alone reaches the window's edge, its scrollbar against it: the
+    /// border leaves a scroller its press. Only above the window's own rounded
+    /// corner, with no status bar to hold it, does the pane end short.
     pub(super) fn strip_padding(&self, tiling: Option<Tiling>) -> Padding {
         let inset = self.trailing_edge_inset();
-        tiling.map_or(Padding::ZERO.right(inset), |tiling| {
+        let alone = || {
+            let rounded = !self.settings.show_status_bar && !self.window_corners_sharp();
+            Padding::ZERO.bottom(if rounded { inset } else { 0.0 })
+        };
+        tiling.map_or_else(alone, |tiling| {
             let gap = tiling.gap();
             Padding {
-                // The header leaves some room beneath its own controls.
-                top: (gap - TAB_CLEARANCE).max(0.0),
                 right: (inset - gap).max(0.0),
-                bottom: gap,
-                left: gap,
+                bottom: if self.settings.show_status_bar {
+                    0.0
+                } else {
+                    gap
+                },
+                ..Padding::ZERO
             }
         })
     }
@@ -546,6 +555,24 @@ impl Cagents {
         }
         let padding = self.strip_padding(self.pane_tiling());
         width + padding.left + padding.right - self.trailing_edge_inset()
+    }
+
+    /// What a browser pane leaves free at its trailing edge: the window's
+    /// resize border, which would take the presses a page means for its own
+    /// scrollbar. The pane's inspector, where it is docked, lies there
+    /// instead.
+    pub(super) fn browser_trailing_inset(&self, card: CardId) -> f32 {
+        if self.pane_tiling().is_some() {
+            // Its slot's gap and the strip's padding keep it clear.
+            return 0.0;
+        }
+        let docked = match self.pane_inspector_layout(card) {
+            Some(crate::design::InspectorLayout::Docked) => {
+                self.pane_inspector_width(card) * self.pane_inspector_progress(card)
+            }
+            _ => 0.0,
+        };
+        (self.trailing_edge_inset() - docked).max(0.0)
     }
 
     /// The pane's own corners, for a page whose surface lies above them.
@@ -588,7 +615,7 @@ impl Cagents {
             modal_open: self.modal_is_open(),
             slots_shown: self.slots_shown(),
             has_multiple_panes,
-            inspector_toggle: pane_inspector::ToggleReach::of(&self.settings),
+            inspector_toggle_shortcut: self.pane_inspector_toggle_shortcut(),
             review_input: ReviewBarrierProp(self.terminal_ui.review_input.clone()),
             any_terminal_in_review: self.terminal_ui.review_card.is_some(),
             terminal_review_revision: self.terminal_ui.review_revision,
@@ -792,14 +819,12 @@ impl Cagents {
             default_splitter_width,
         );
         let slot_corner = env.slots_shown.then(|| self.slot_corner_props(id));
-        let trailing_gap_bits = self.card_trailing_gap(id).to_bits();
 
         TerminalPaneProps {
             env: Rc::clone(env),
             content,
             footer,
             closed_inspector,
-            trailing_gap_bits,
             chrome: chrome_props,
             slot_corner,
         }

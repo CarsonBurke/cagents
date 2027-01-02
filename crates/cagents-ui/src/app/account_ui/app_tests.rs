@@ -1749,6 +1749,32 @@ fn a_frame_looks_up_a_running_sign_in_without_scanning_the_cards() {
     );
 }
 
+/// Every update asks whether the accounts changed. One that changes none
+/// leaves them as they were, so nothing derived from them is worked out again.
+#[test]
+fn an_update_that_changes_no_account_works_out_nothing_about_them_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    linked_logins(&mut app, directory.path(), &["work@example.com"]);
+    end_bare_update(&mut app);
+
+    let (revision, scans, homes) = (
+        app.account_ui.revision(),
+        sign_in_scans(),
+        home_resolutions(),
+    );
+    for _ in 0..3 {
+        end_bare_update(&mut app);
+    }
+    assert_eq!(app.account_ui.revision(), revision);
+    assert_eq!(sign_in_scans(), scans, "an update passes over no card");
+    assert_eq!(
+        home_resolutions(),
+        homes,
+        "an update resolves no account's home"
+    );
+}
+
 /// The index follows its terminal: opening the sign-in, its process
 /// ending, a relaunch, and the terminal's close each show from the end of
 /// the update that made them. A failed runtime stops the sign-in at once.
@@ -4658,6 +4684,53 @@ fn an_open_account_choice_is_forecast() {
     assert_eq!(row.outlook(), None);
 }
 
+/// A bot's account menu says what each account has left as a chat's does, as
+/// usage is stated now.
+#[test]
+fn a_bots_accounts_say_what_they_have_left() {
+    let mut app = context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 911);
+    let unread = app.account_ui.add_managed_fixture(Provider::Claude, 912);
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let left = |app: &Cagents, id: &AccountId| {
+        let accounts = app.automation_account_choices();
+        let account = accounts.into_iter().find(|account| account.id == *id);
+        account.unwrap().left
+    };
+    let recipe = recipe_on(&app, &id);
+    let accounts = app.chat_accounts(Provider::Claude, &recipe).unwrap();
+    let row = accounts.choices.iter().find(|row| row.id == &id).unwrap();
+    assert!(row.detail.ends_with("5-hour: 60% left"), "{}", row.detail);
+    assert_eq!(left(&app, &id).as_deref(), Some("5-hour: 60% left"));
+    assert_eq!(left(&app, &unread), None);
+
+    // A week with room says little of an account whose 5 hours are used up.
+    let usage = app.account_ui.account_mut(&id).unwrap().usage_for_test();
+    let snapshot = usage.snapshot.as_mut().unwrap();
+    let resets_at = snapshot.windows[0].resets_at.unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.1,
+        resets_at: Some(resets_at + 5 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    assert_eq!(left(&app, &id).as_deref(), Some("Weekly: 90% left"));
+    let usage = app.account_ui.account_mut(&id).unwrap().usage_for_test();
+    usage.snapshot.as_mut().unwrap().windows[0].used = 1.0;
+    let said = left(&app, &id).unwrap();
+    assert!(
+        said.starts_with("Weekly: 90% left · 5-hour: out until "),
+        "{said}"
+    );
+
+    app.settings.account_usage_display = crate::settings::AccountUsageDisplay::Used;
+    let said = left(&app, &id).unwrap();
+    assert!(said.starts_with("Weekly: 10% used"), "{said}");
+}
+
 fn claude_report(used: f64) -> LiveReport {
     LiveReport::Claude(
         account::claude::parse_rate_limit_event(&serde_json::json!({
@@ -5861,30 +5934,6 @@ fn a_removed_account_hands_the_keyboard_to_add_account() {
         result: Ok(Box::new((remaining, None))),
     })));
     assert_eq!(keyboard.focused(), Some(table::add_id()));
-}
-
-#[test]
-fn removing_an_account_counts_the_cards_open_on_it() {
-    let mut app = context_inspector_test_app(false);
-    let managed = app.account_ui.add_managed_fixture(Provider::Claude, 5);
-    let home = app
-        .account_ui
-        .account(&managed)
-        .and_then(|state| state.account.resolved_home())
-        .expect("a managed account has a home");
-    let launch = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "/bin/sh".into(),
-        arguments: Vec::new(),
-        working_directory: PathBuf::from("/"),
-        environment: BTreeMap::from([(
-            account::home_variable(Provider::Claude).unwrap().to_owned(),
-            home.display().to_string(),
-        )]),
-    };
-    let _ = app.insert_terminal_card(fresh_terminal_session(launch), None);
-    let _ = app.update(Message::AccountUi(Action::Remove(managed.clone())));
-    assert_eq!(app.account_ui.table.confirm_in_use, 1);
 }
 
 #[test]
@@ -9362,58 +9411,22 @@ async fn selected_daemon_removal_refusal_keeps_managed_history_and_linked_forget
     );
 }
 
-/// Removing an account cagents made asks what becomes of its saved chats,
-/// then archives it, copying them to the account that was chosen.
+/// Removing an account cagents made archives it at once, and copies none of
+/// its chats: each goes on with another account at its next message.
 #[tokio::test]
-async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
-    use crate::account::remote::{Archived, Operation, RemovalPlan};
+async fn a_managed_account_is_archived_without_copying_its_chats() {
+    use crate::account::remote::{Archived, Operation};
     let mut app = context_inspector_test_app(false);
     let source = app.account_ui.add_managed_fixture(Provider::Claude, 71);
     let target = app.account_ui.add_managed_fixture(Provider::Claude, 72);
-    let other = app.account_ui.add_managed_fixture(Provider::Codex, 73);
-    let offered: Vec<AccountId> = {
-        let state = &app.account_ui;
-        state
-            .copy_targets(state.account(&source).unwrap())
-            .into_iter()
-            .map(|account| account.id.clone())
-            .collect()
-    };
-    assert!(offered.contains(&target));
-    assert!(!offered.contains(&source) && !offered.contains(&other));
 
     drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
-    assert_eq!(
-        app.account_ui.table.confirm_chats,
-        table::SavedChats::Counting
-    );
-    // A count that arrives for another account's question isn't this one's.
-    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
-        id: target.clone(),
-        result: Ok(RemovalPlan { conversations: 3 }),
-    })));
-    assert_eq!(
-        app.account_ui.table.confirm_chats,
-        table::SavedChats::Counting
-    );
-    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
-        id: source.clone(),
-        result: Ok(RemovalPlan { conversations: 12 }),
-    })));
-    assert_eq!(
-        app.account_ui.table.confirm_chats,
-        table::SavedChats::Counted(12)
-    );
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
-        target.clone(),
-    )))));
-
-    let (id, move_to) = (source.clone(), Some(target.clone()));
+    let id = source.clone();
     let task = app.archive_account_via(source.clone(), move |operation| {
-        assert_eq!(operation, Operation::Archive { id, move_to });
+        assert_eq!(operation, Operation::Archive { id, move_to: None });
         Ok(Archived {
             revision: 9,
-            moved: 12,
+            moved: 0,
             left_out: Vec::new(),
             left_out_more: 0,
         })
@@ -9426,16 +9439,11 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
     assert!(
         messages
             .iter()
-            .any(|message| message.contains("Its 12 saved chats are now also on")),
+            .any(|message| message.ends_with("is signed out and in Archived.")),
         "{messages:?}"
     );
 
-    // The choice made for one account doesn't carry over to the next, and
-    // finishing an interrupted sign-out copies nothing.
-    app.account_ui.table.confirm_copy_to = Some(source.clone());
-    let id = target.clone();
-    let task = app.archive_account_via(target.clone(), move |operation| {
-        assert_eq!(operation, Operation::Archive { id, move_to: None });
+    let task = app.archive_account_via(target.clone(), |_| {
         Err(RequestError::Failed(
             "An open pane still uses this account.".into(),
         ))
@@ -9443,75 +9451,9 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
     drop(app.update(lifecycle_message(task).await));
     assert!(app.account_ui.removing.is_empty());
     assert!(app.account_ui.account(&target).is_some());
-}
-
-#[tokio::test]
-async fn account_removal_reports_left_out_files_timeout_and_plan_failure_reason() {
-    use crate::account::remote::{Archived, LeftOutFile, LeftOutReason};
-
-    let mut app = context_inspector_test_app(false);
-    let source = app.account_ui.add_managed_fixture(Provider::Claude, 81);
-    let target = app.account_ui.add_managed_fixture(Provider::Claude, 82);
-
-    // A failed saved-chat count preserves the reason rather than dropping it.
-    drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
-    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
-        id: source.clone(),
-        result: Err(RequestError::Failed(
-            "An account history entry is a symbolic link".into(),
-        )),
-    })));
-    assert_eq!(
-        app.account_ui.table.confirm_chats,
-        table::SavedChats::Unavailable("An account history entry is a symbolic link".into())
-    );
-
-    // Sidecar files left out of the copy are reported in a warning notice.
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
-        target.clone(),
-    )))));
-    let task = app.archive_account_via(source.clone(), |_| {
-        Ok(Archived {
-            revision: 11,
-            moved: 2,
-            left_out: vec![
-                LeftOutFile {
-                    name: "tool-results/output.txt".into(),
-                    reason: LeftOutReason::Unreadable,
-                },
-                LeftOutFile {
-                    name: "subagents/agent-link.jsonl".into(),
-                    reason: LeftOutReason::Link,
-                },
-            ],
-            left_out_more: 0,
-        })
-    });
-    drop(app.update(lifecycle_message(task).await));
-    let entries = app.notices.recent().collect::<Vec<_>>();
-    assert!(
-        entries.iter().any(|entry| {
-            entry.notice.severity == NoticeSeverity::Warning
-                && entry.notice.message.contains("Left out of the copy:")
-                && entry
-                    .notice
-                    .message
-                    .contains("tool-results/output.txt (couldn't be read)")
-                && entry
-                    .notice
-                    .message
-                    .contains("subagents/agent-link.jsonl (symbolic link)")
-        }),
-        "{:?}",
-        notice_messages(&app)
-    );
 
     // A reply timeout says the removal is still running in the background,
     // not "Couldn't finish removing".
-    drop(app.update(Message::AccountUi(Action::Remove(target.clone()))));
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
-        source.clone(),
-    )))));
     let task = app.archive_account_via(target.clone(), |_| {
         Err(RequestError::TimedOut(
             "the daemon did not answer within 1800 s".into(),
@@ -9529,11 +9471,6 @@ async fn account_removal_reports_left_out_files_timeout_and_plan_failure_reason(
             .notice
             .message
             .contains("still running in the background"),
-        "{}",
-        latest.notice.message
-    );
-    assert!(
-        !latest.notice.message.contains("Couldn't finish removing"),
         "{}",
         latest.notice.message
     );

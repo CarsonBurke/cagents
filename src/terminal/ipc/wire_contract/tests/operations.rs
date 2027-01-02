@@ -113,6 +113,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         WorkspaceSequence,
         WorktreeCreation,
         crate::chat::draft_commands::Request,
+        crate::device_service::daemon_settings::Request,
         crate::device_service::editor::Request,
         crate::device_service::file_replace::Request,
         crate::device_service::file_upload::TerminalFilePart,

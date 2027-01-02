@@ -2502,6 +2502,13 @@ impl Operation for crate::device_service::worktree_cleanup::Request {
     type Reply = crate::device_service::worktree_cleanup::Reply;
 }
 
+/// Reads and changes the other settings the daemon goes by: see
+/// [`crate::device_service::daemon_settings`].
+impl Operation for crate::device_service::daemon_settings::Request {
+    const CAPABILITY: Capability = Capability::DaemonSettings;
+    type Reply = crate::device_service::daemon_settings::Reply;
+}
+
 /// How long a [`PhoneWatching`] report that the phone is watching holds
 /// without being renewed. The bridge renews it while the phone keeps talking,
 /// which the app does at least every 10 seconds while it shows the computer,
@@ -8258,6 +8265,70 @@ mod tests {
                 supported: false,
                 enabled: false,
                 after_hours: 24,
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
+    fn daemon_settings_frames_match_the_recording() {
+        use crate::device_service::daemon_settings::{Change, Reply, Request, Settings};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/settings.daemon.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // The recording is of this protocol.
+        let version = 332;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            Request::Read,
+            Request::Change(Change::NotifyMergedWorktrees(true)),
+            Request::Change(Change::ManagedWorktreeDirectory("../trees".into())),
+            Request::Change(Change::WorkStaleAfterDays(30)),
+            Request::Change(Change::CreditCagentsInCommits(true)),
+            Request::Change(Change::SendProblemsBack(false)),
+            Request::Change(Change::ResumeSessionsAfterReboot(true)),
+        ];
+        let settings = Settings {
+            notify_merged_worktrees: false,
+            managed_worktree_directory: ".worktrees/".into(),
+            work_stale_after_days: 7,
+            credit_cagents_in_commits: true,
+            send_problems_back: true,
+            resume_sessions_after_reboot: false,
+            outdated_git: None,
+        };
+        let replies = [
+            Reply::Settings(settings.clone()),
+            Reply::Settings(Settings {
+                outdated_git: Some("2.43".into()),
+                ..settings
             }),
             Reply::Unusable,
         ];

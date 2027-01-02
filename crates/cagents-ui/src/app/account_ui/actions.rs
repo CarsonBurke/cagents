@@ -102,6 +102,7 @@ impl Cagents {
         &self,
         archived: bool,
     ) -> Vec<crate::automation_ui::AccountChoice> {
+        let usage = self.account_ui.choices(self.settings.account_usage_display);
         let mut choices: Vec<_> = self
             .account_ui
             .accounts
@@ -120,6 +121,7 @@ impl Cagents {
                 id: state.id.clone(),
                 new_chats: !self.account_ui.registry.automatic(state.account.provider)
                     && self.account_ui.registry.is_default(&state.account),
+                left: usage.left(state.account.provider, &state.id),
             })
             .collect();
         // Each provider's stay together, in the order the providers came.
@@ -155,6 +157,7 @@ impl Cagents {
                 provider: Provider::Omp,
                 id: omp.id(),
                 new_chats: false,
+                left: None,
             });
         }
         choices
@@ -203,8 +206,7 @@ impl Cagents {
 
     /// Whether the Accounts pane is open and on screen.
     pub(in crate::app) fn accounts_pane_on_screen(&self) -> bool {
-        self.utility_card(&CardKind::Accounts)
-            .is_some_and(|card| self.workspace.visibility(card) == Some(VisibilityClass::Visible))
+        self.utility_pane_visible(&CardKind::Accounts)
     }
 
     /// The Accounts pane came into view in the focused window, by a change
@@ -2228,8 +2230,10 @@ impl Cagents {
                         .iter()
                         .map(|state| state.account.clone())
                         .collect();
+                    let drafts = self.chat_draft_accounts();
                     let was_ready = self.account_ui.registry_ready;
                     self.account_ui.set_registry(*registry);
+                    let moved = self.leave_removed_accounts(drafts);
                     for id in std::mem::take(&mut self.account_ui.login_changes_unconfirmed) {
                         self.report_login_change(&id);
                     }
@@ -2256,7 +2260,7 @@ impl Cagents {
                     } else {
                         Task::none()
                     };
-                    return Task::batch([probe, save]);
+                    return Task::batch([probe, save, moved]);
                 }
                 // Unconfirmable: report against the registry as last read.
                 for id in std::mem::take(&mut self.account_ui.login_changes_unconfirmed) {
@@ -2781,15 +2785,13 @@ impl Cagents {
                     .account(&id)
                     .is_some_and(|state| state.account.registry_key().is_some())
                 {
-                    self.account_ui.table.confirm_in_use = self.cards_on_account(&id);
                     self.account_ui.table.menu = Some(id.clone());
                     self.account_ui.table.confirm_remove = Some(id.clone());
                     let removable = self
                         .account_ui
                         .account(&id)
                         .is_some_and(|state| state.account.can_forget());
-                    // One that is archived first has its chats counted.
-                    let focus = iced::widget::operation::focus(
+                    return iced::widget::operation::focus(
                         dialog_ui::Question::ForgetHome.initial_focus_if(
                             removable,
                             table::forget_cancel_id(&id),
@@ -2797,7 +2799,6 @@ impl Cagents {
                         ),
                     )
                     .map(cosmic::Action::App);
-                    return Task::batch([focus, self.count_saved_chats(id)]);
                 }
                 Task::none()
             }
@@ -2807,22 +2808,9 @@ impl Cagents {
                     .map(cosmic::Action::App),
                 None => Task::none(),
             },
-            Action::RemovalPlanned { id, result } => {
-                let table = &mut self.account_ui.table;
-                if table.confirm_remove.as_ref() == Some(&id) {
-                    table.confirm_chats = match result {
-                        Ok(plan) => table::SavedChats::Counted(plan.conversations),
-                        Err(error) => {
-                            tracing::warn!(%error, "couldn't count an account's saved chats");
-                            table::SavedChats::Unavailable(error.to_string())
-                        }
-                    };
-                }
-                Task::none()
-            }
-            Action::RemoveCopyTo(target) => {
-                self.account_ui.table.confirm_copy_to = target;
-                Task::none()
+            Action::RemovalPane(card) => {
+                self.account_ui.table.close_popups();
+                cosmic::task::message(Message::FocusCard(card))
             }
             Action::RemoveConfirm(id) => {
                 if self
@@ -2835,40 +2823,17 @@ impl Cagents {
                     self.remove_account(id)
                 }
             }
-            Action::Archived {
-                id,
-                copied_to,
-                result,
-            } => {
+            Action::Archived { id, result } => {
                 self.account_ui.removing.remove(&id);
                 let name = self.account_ui.account(&id).map_or_else(
                     || "The account".to_owned(),
                     |state| self.account_ui.display_name(state),
                 );
                 let notice = match result {
-                    Ok(archived) => {
-                        let copied = match (archived.moved, copied_to) {
-                            (0, _) | (_, None) => String::new(),
-                            (count, Some(target)) => format!(
-                                " {} now also on {target}.",
-                                if count == 1 {
-                                    "Its saved chat is".to_owned()
-                                } else {
-                                    format!("Its {count} saved chats are")
-                                }
-                            ),
-                        };
-                        match archived.left_out_summary() {
-                            Some(left_out) => TransientNotice::warning(
-                                Raised::Asked,
-                                format!("{name} is signed out and in Archived.{copied} {left_out}"),
-                            ),
-                            None => TransientNotice::success(
-                                Raised::Asked,
-                                format!("{name} is signed out and in Archived.{copied}"),
-                            ),
-                        }
-                    }
+                    Ok(_) => TransientNotice::success(
+                        Raised::Asked,
+                        format!("{name} is signed out and in Archived."),
+                    ),
                     Err(RequestError::Refused(refusal)) => TransientNotice::warning(
                         Raised::Asked,
                         format!(
@@ -2876,18 +2841,13 @@ impl Cagents {
                             refusal.cause()
                         ),
                     ),
-                    // A very long chat copy can outlast the window's reply
-                    // timeout while the daemon keeps running and finishes it.
+                    // Signing out can outlast the window's reply timeout while
+                    // the daemon keeps running and finishes it.
                     Err(RequestError::TimedOut(error)) => TransientNotice::warning(
                         Raised::Asked,
-                        match copied_to {
-                            Some(target) => format!(
-                                "Removing {name} and copying its chats to {target} is taking longer than expected and is still running in the background. Check Accounts again in a moment."
-                            ),
-                            None => format!(
-                                "Removing {name} is taking longer than expected and is still running in the background. Check Accounts again in a moment."
-                            ),
-                        },
+                        format!(
+                            "Removing {name} is taking longer than expected and is still running in the background. Check Accounts again in a moment."
+                        ),
                     )
                     .with_details(error),
                     // It may be archived with its sign-out unfinished, which
@@ -5227,34 +5187,9 @@ impl Cagents {
         })
     }
 
-    /// Asks the daemon how many saved chats the account being removed has,
-    /// where they are the person's to place.
-    fn count_saved_chats(&mut self, id: AccountId) -> Task<Message> {
-        let table = &mut self.account_ui.table;
-        table.confirm_chats = table::SavedChats::default();
-        table.confirm_copy_to = None;
-        if !self
-            .account_ui
-            .account(&id)
-            .is_some_and(|state| state.account.can_archive())
-        {
-            return Task::none();
-        }
-        cosmic::task::future(async move {
-            let counted = id.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                remote_lifecycle(account::remote::Operation::RemovalPlan { id: counted })
-            })
-            .await
-            .map_err(|error| RequestError::Failed(error.to_string()))
-            .and_then(|result| result);
-            Message::AccountUi(Action::RemovalPlanned { id, result })
-        })
-    }
-
-    /// Signs a managed account out and archives it, after copying its saved
-    /// chats where the question says to. Also finishes a sign-out that was
-    /// interrupted, whose chats are copied already.
+    /// Signs a managed account out and archives it. Its saved chats stay
+    /// with it, and each goes on with another account at its next message.
+    /// Also finishes a sign-out that was interrupted.
     fn archive_account(&mut self, id: AccountId) -> Task<Message> {
         self.archive_account_via(id, remote_lifecycle)
     }
@@ -5268,35 +5203,24 @@ impl Cagents {
         + Send
         + 'static,
     ) -> Task<Message> {
-        let table = &mut self.account_ui.table;
-        let asked = table.confirm_remove.as_ref() == Some(&id);
-        let move_to = table.confirm_copy_to.take().filter(|_| asked);
-        table.close_popups();
+        self.account_ui.table.close_popups();
         let state = &mut self.account_ui;
         if state.account(&id).is_none() || !state.removing.insert(id.clone()) {
             return Task::none();
         }
         state.table.neighbour = table::neighbour(state, &id);
-        let copied_to = move_to
-            .as_ref()
-            .and_then(|target| state.account(target))
-            .map(|target| state.referred_name(target));
         cosmic::task::future(async move {
             let archived = id.clone();
             let result = tokio::task::spawn_blocking(move || {
                 request(account::remote::Operation::Archive {
                     id: archived,
-                    move_to,
+                    move_to: None,
                 })
             })
             .await
             .map_err(|error| RequestError::Failed(error.to_string()))
             .and_then(|result| result);
-            Message::AccountUi(Action::Archived {
-                id,
-                copied_to,
-                result,
-            })
+            Message::AccountUi(Action::Archived { id, result })
         })
     }
 
@@ -5709,6 +5633,53 @@ impl Cagents {
         }
     }
 
+    /// The account of `provider` that a conversation on `model` in
+    /// `directory` goes on with once its own was removed: the one new work
+    /// there starts on, or while that is out, one that has usage left. `None`
+    /// where no account could take it.
+    pub(in crate::app) fn account_for_work_in(
+        &self,
+        provider: Provider,
+        directory: &Path,
+        model: Option<&str>,
+    ) -> Option<Account> {
+        let state = &self.account_ui;
+        let now = now_ms();
+        let usable = |account: &AccountState| {
+            state.listed(account)
+                && account.usage().present
+                && state.login_conflict(account).is_none()
+                && !state.signed_out(account, now)
+        };
+        let first = self.default_account_for_directory(provider, directory);
+        let own = state
+            .account(&first.id())
+            .filter(|own| usable(own))
+            .map(|own| own.account.clone());
+        // A project's own account keeps its work, whatever is left of it.
+        if own.is_some() && !state.routing_blocked(&first, now)
+            || !self.project_leaves_account(provider, directory)
+        {
+            return own;
+        }
+        state
+            .available_alternate(&first, None, model, now)
+            .or(own)
+            .or_else(|| {
+                state
+                    .alternates_offering(&first, None, model, now)
+                    .find(|other| {
+                        usable(other)
+                            && !other
+                                .usage()
+                                .snapshot
+                                .as_ref()
+                                .is_some_and(account::routing::only_when_chosen)
+                    })
+                    .map(|other| other.account.clone())
+            })
+    }
+
     /// The account that work saved for later in the project at `repository`
     /// has where nobody chose one for it: the project's own or the reader's
     /// default, even while that is out, or the one cagents would choose now.
@@ -5881,10 +5852,10 @@ impl Cagents {
         })
     }
 
-    /// How many open conversations and terminals run on account `id`.
-    pub(super) fn cards_on_account(&self, id: &AccountId) -> usize {
+    /// The open conversations and terminals that run on account `id`.
+    pub(in crate::app) fn cards_on_account(&self, id: &AccountId) -> Vec<CardId> {
         let Some(state) = self.account_ui.account(id) else {
-            return 0;
+            return Vec::new();
         };
         let provider = state.account.provider;
         self.durable
@@ -5893,18 +5864,28 @@ impl Cagents {
             .filter(|card| card.existence.is_open())
             .filter_map(|card| match &card.kind {
                 CardKind::Chat(session) if session.launch.provider == provider => {
-                    Some(&session.launch.recipe)
+                    Some((card.id, &session.launch.recipe))
                 }
-                CardKind::Terminal(session) => Some(&session.launch),
+                CardKind::Terminal(session) => Some((card.id, &session.launch)),
                 _ => None,
             })
-            .filter(|recipe| {
+            .filter(|(_, recipe)| {
                 names_home(provider, recipe)
                     && self
                         .running_account(provider, recipe)
                         .is_some_and(|account| &account.id == id)
             })
-            .count()
+            .map(|(card, _)| card)
+            .collect()
+    }
+
+    /// The panes that keep account `id` from being removed: a terminal, a
+    /// chat that is working, or one that can't go on with another account.
+    pub(in crate::app) fn cards_in_the_way(&self, id: &AccountId) -> Vec<CardId> {
+        self.cards_on_account(id)
+            .into_iter()
+            .filter(|card| !self.chat_goes_on_elsewhere(*card))
+            .collect()
     }
 
     /// Whether a composer lists the accounts its conversation could run on.

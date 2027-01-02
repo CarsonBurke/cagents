@@ -2,16 +2,16 @@
 //! device's settings, so its daemon is asked for them and to change them, and
 //! this computer's own answers are neither shown nor written.
 
-use super::*;
+use super::{
+    device_asking::{Asking, Question, Shown},
+    *,
+};
 use cagents::device_service::{
     Unanswered,
     project_trust::{Answers, Reply, Request, ask_device},
 };
 use cagents_project_trust as project_trust;
 use cagents_ui_settings::{DeviceAnswers, Trust};
-
-/// How long a request may take, with the connection it's made on.
-const WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -22,184 +22,32 @@ pub enum Action {
     Retry,
 }
 
-pub(super) struct State {
-    device: String,
-    shown: Shown,
-    /// Counts requests, so an answer to an abandoned one is told apart.
-    number: u64,
-    pending: Option<(Request, CancellationToken)>,
-    failed: Option<Failed>,
-}
+pub(super) type State = Asking<Request>;
 
-/// The last change, if the device didn't confirm it.
-struct Failed {
-    request: Request,
-    message: String,
-    /// It was on screen, so leaving the page is done with it.
-    seen: bool,
-}
+impl Question for Request {
+    type Reply = Reply;
+    type Known = Answers;
 
-enum Shown {
-    /// Nobody looks at them. They're read anew when someone does.
-    Closed,
-    /// The device is out of reach. They're read once it's back.
-    Lost,
-    Reading,
-    /// What the device last confirmed.
-    Known(Answers),
-    Unreached,
-    Outdated(String),
-    Refused(String),
-    Unusable,
-}
+    const READ: Self = Self::Read;
+    const ABOUT: &'static str = "trusted projects";
 
-impl State {
-    pub(super) fn new(device: String) -> Self {
-        Self {
-            device,
-            shown: Shown::Closed,
-            number: 0,
-            pending: None,
-            failed: None,
+    fn ask(self, cancel: &CancellationToken) -> Result<Reply, Unanswered> {
+        ask_device(self, cancel)
+    }
+
+    fn known(reply: Reply) -> Option<Answers> {
+        match reply {
+            Reply::Answers(answers) => Some(answers),
+            Reply::Unusable => None,
         }
     }
 
-    /// What the person calls the device.
-    pub(super) fn device(&self) -> &str {
-        &self.device
+    fn answered(number: u64, result: Result<Reply, Unanswered>) -> Message {
+        Message::DeviceProjectTrust(Action::Answered { number, result })
     }
 
-    fn ask(&mut self, request: Request) -> Task<Message> {
-        self.abandon();
-        self.number += 1;
-        let number = self.number;
-        let cancel = CancellationToken::new();
-        self.pending = Some((request.clone(), cancel.clone()));
-        cosmic::task::future(async move {
-            let asking = {
-                let cancel = cancel.clone();
-                tokio::task::spawn_blocking(move || ask_device(request, &cancel))
-            };
-            let result = match tokio::time::timeout(WAIT, asking).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(error)) => Err(Unanswered::Unreached(error.to_string())),
-                Err(elapsed) => {
-                    cancel.cancel();
-                    Err(Unanswered::Unreached(elapsed.to_string()))
-                }
-            };
-            Message::DeviceProjectTrust(Action::Answered { number, result })
-        })
-    }
-
-    fn read(&mut self) -> Task<Message> {
-        self.shown = Shown::Reading;
-        self.ask(Request::Read)
-    }
-
-    /// Asks the device for a change. The switches keep what it last confirmed
-    /// until it answers, and take no other change meanwhile.
-    fn change(&mut self, request: Request) -> Task<Message> {
-        if self.pending.is_some() || !matches!(self.shown, Shown::Known(_)) {
-            return Task::none();
-        }
-        self.failed = None;
-        self.ask(request)
-    }
-
-    fn answered(&mut self, number: u64, result: Result<Reply, Unanswered>) -> Task<Message> {
-        if number != self.number {
-            return Task::none();
-        }
-        let Some((request, _)) = self.pending.take() else {
-            return Task::none();
-        };
-        let change = request != Request::Read;
-        if let Err(error) = &result {
-            tracing::warn!(%error, ?request, "The device didn't answer about trusted projects");
-        }
-        self.shown = match result {
-            Ok(Reply::Answers(answers)) => Shown::Known(answers),
-            Ok(Reply::Unusable) => Shown::Unusable,
-            Err(Unanswered::Outdated(outdated)) => Shown::Outdated(outdated),
-            Err(Unanswered::Unreached(_)) if change => {
-                self.unconfirmed(request);
-                // The last answers stay, without a change to make, until the
-                // device says what it has now.
-                return self.ask(Request::Read);
-            }
-            Err(Unanswered::Refused(_)) if change => {
-                self.fail(request, format!("Couldn’t save this on {}.", self.device));
-                return Task::none();
-            }
-            Err(Unanswered::Unreached(_)) => Shown::Unreached,
-            Err(Unanswered::Refused(refusal)) => Shown::Refused(refusal),
-        };
-        Task::none()
-    }
-
-    fn fail(&mut self, request: Request, message: String) {
-        self.failed = Some(Failed {
-            request,
-            message,
-            seen: false,
-        });
-    }
-
-    /// The device may have made the change and not got to say so.
-    fn unconfirmed(&mut self, request: Request) {
-        let message = format!(
-            "{} didn’t confirm this change. It may or may not have been saved.",
-            self.device
-        );
-        self.fail(request, message);
-    }
-
-    fn abandon(&mut self) {
-        if let Some((_, cancel)) = self.pending.take() {
-            cancel.cancel();
-        }
-    }
-
-    fn changing(&self) -> bool {
-        matches!(&self.pending, Some((request, _)) if *request != Request::Read)
-    }
-
-    /// Reads the answers when they come into view, and drops them when they
-    /// can no longer be vouched for.
-    fn settle(&mut self, visible: bool, out_of_reach: bool) -> Task<Message> {
-        if out_of_reach {
-            if self.changing()
-                && let Some((request, cancel)) = self.pending.take()
-            {
-                cancel.cancel();
-                self.unconfirmed(request);
-            }
-            self.abandon();
-            self.shown = Shown::Lost;
-        } else if !visible {
-            // Leaving the page doesn't take a change back.
-            if !self.changing() {
-                self.abandon();
-                self.shown = Shown::Closed;
-                self.failed.take_if(|failed| failed.seen);
-            }
-        } else {
-            match (&self.shown, &mut self.failed) {
-                (Shown::Closed | Shown::Lost, _) => return self.read(),
-                (Shown::Known(_), Some(failed)) => failed.seen = true,
-                _ => {}
-            }
-        }
-        Task::none()
-    }
-
-    /// The window connected anew, maybe to a newer daemon.
-    pub(super) fn reconnected(&mut self) {
-        if !self.changing() {
-            self.abandon();
-            self.shown = Shown::Closed;
-        }
+    fn refused(device: &str, _refusal: String) -> String {
+        format!("Couldn’t save this on {device}.")
     }
 }
 
@@ -223,10 +71,7 @@ impl Cagents {
                 );
                 Task::batch([task, keyboard.map(cosmic::Action::App)])
             }
-            Action::Retry => match state.shown {
-                Shown::Unreached | Shown::Unusable => state.read(),
-                _ => Task::none(),
-            },
+            Action::Retry => state.retry(),
         }
     }
 
@@ -330,7 +175,7 @@ impl Cagents {
             }
         };
         Trust::Device {
-            device: &state.device,
+            device: state.device(),
             answers,
         }
     }

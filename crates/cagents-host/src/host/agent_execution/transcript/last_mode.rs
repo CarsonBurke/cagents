@@ -1,5 +1,6 @@
-//! The permission mode a conversation had last, as its provider's own record
-//! of it says, for a chat from before cagents kept that itself.
+//! The permission mode and the model a conversation had last, as its
+//! provider's own record of it says: for a chat from before cagents kept its
+//! mode itself, and for one that is only read.
 
 use super::{json_lines::Lines, saved_path};
 use crate::{
@@ -34,15 +35,30 @@ pub(in crate::host::agent_execution) fn last_mode(launch: &Launch) -> Option<Str
         | Provider::OpenCode
         | Provider::Vibe => return None,
     };
-    let path = saved_path(launch).ok()?;
-    // A pipe in its place would never answer.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let mut end = End::of(file, LOOKS_BACK)?;
-    read(&mut end, launch.session_id.as_deref()?)
+    read(&mut End::of_record(launch)?, launch.session_id.as_deref()?)
+}
+
+/// A model as a record names it, and the reasoning effort it was set to where
+/// the conversation keeps that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::host) struct LastModel {
+    pub(in crate::host) id: String,
+    pub(in crate::host) reasoning: Option<String>,
+}
+
+/// The model the conversation of `launch` had last. `None` where its record
+/// doesn't say, or can't be read, and where the next process doesn't go by it:
+/// what answered last in Claude Code isn't what it is started with again.
+pub(in crate::host) fn last_model(launch: &Launch) -> Option<LastModel> {
+    match launch.provider {
+        Provider::Codex => codex_model(&mut End::of_record(launch)?, launch.session_id.as_deref()?),
+        Provider::Claude
+        | Provider::Omp
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::OpenCode
+        | Provider::Vibe => None,
+    }
 }
 
 /// The end of a record, last line first.
@@ -53,6 +69,17 @@ struct End {
 }
 
 impl End {
+    fn of_record(launch: &Launch) -> Option<Self> {
+        let path = saved_path(launch).ok()?;
+        // A pipe in its place would never answer.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        Self::of(file, LOOKS_BACK)
+    }
+
     /// The last `bytes` of `file`.
     fn of(file: File, bytes: u64) -> Option<Self> {
         let metadata = file.metadata().ok()?;
@@ -141,6 +168,29 @@ fn codex(end: &mut End, id: &str) -> Option<String> {
             }
             _ => {}
         }
+    }
+}
+
+/// The thread's own settings name the model, and so does a turn since.
+fn codex_model(end: &mut End, id: &str) -> Option<LastModel> {
+    loop {
+        let line = end.previous()?;
+        if !line.contains("\"turn_context\"") && !line.contains("\"thread_settings_applied\"") {
+            continue;
+        }
+        let line: Value = serde_json::from_str(line).ok()?;
+        let payload = &line["payload"];
+        let (settings, effort) = match (line["type"].as_str()?, payload["type"].as_str()) {
+            ("turn_context", _) => (payload, "effort"),
+            ("event_msg", Some("thread_settings_applied")) if payload["thread_id"] == id => {
+                (&payload["thread_settings"], "reasoning_effort")
+            }
+            _ => continue,
+        };
+        return Some(LastModel {
+            id: settings["model"].as_str()?.to_owned(),
+            reasoning: settings[effort].as_str().map(str::to_owned),
+        });
     }
 }
 

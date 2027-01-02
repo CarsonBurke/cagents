@@ -525,13 +525,15 @@ impl Cagents {
                 self.observe_hosted_lineage_result(query, result)
             }
             Message::WorkspaceModelObserved(update) => {
-                let (task, model_projection) = self.apply_workspace_model_updates(vec![*update]);
+                let (task, model_projection) =
+                    self.apply_workspace_model_updates_for_update(vec![*update]);
                 projection = model_projection;
                 task
             }
             Message::WorkspaceModelArrived(arrival) => {
                 let updates = arrival.drain(&self.workspace_model_rx);
-                let (task, model_projection) = self.apply_workspace_model_updates(updates);
+                let (task, model_projection) =
+                    self.apply_workspace_model_updates_for_update(updates);
                 projection = model_projection;
                 task
             }
@@ -1074,7 +1076,7 @@ impl Cagents {
                 crate::pull_request_review::Action::begin_line_comment(fence, anchor),
             ),
             Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
-            Message::Travel(travel) => self.travel(travel),
+            Message::Travel(travel) => self.travel_by_mouse(travel),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {
                 self.dispatch(Message::ZoomFont {
                     card,
@@ -1938,7 +1940,7 @@ impl Cagents {
                 self.give_up_unsent_changes(LeavingBy::Update);
                 keyboard.chain(self.update_update_ui(update))
             }
-            // A tab whose chat still has something going is only put away.
+            // A tab whose chat goes on without the person is only put away.
             Message::CloseCard(id) => self
                 .put_away(id)
                 .unwrap_or_else(|| self.end_chat_asking(id)),
@@ -1981,6 +1983,7 @@ impl Cagents {
                 outcome,
             } => self.terminal_released(card, terminal, outcome),
             Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
+            Message::CloseChatAgain(card, tries) => self.close_chat_again(card, tries),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
                 if self.dialogs.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();
@@ -3211,15 +3214,13 @@ impl Cagents {
                 Some(card) => self.toggle_pane_inspector(card),
                 None => Task::none(),
             },
-            Message::ToggleInspectorsFrom(_)
-                | Message::TogglePaneInspector(_)
+            Message::TogglePaneInspector(_)
                 | Message::ClosePaneInspector(_)
                 | Message::LeavePaneInspector(_)
                 if self.modal_is_open() =>
             {
                 Task::none()
             }
-            Message::ToggleInspectorsFrom(card) => self.toggle_inspectors_from(card),
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::LeavePaneInspector(card) => self.leave_pane_inspector(card),
@@ -3291,6 +3292,7 @@ impl Cagents {
             Message::ProjectPage(action) => self.update_project_page(action),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::DeviceWorktreeCleanup(action) => self.update_device_worktree_cleanup(action),
+            Message::DeviceDaemonSettings(action) => self.update_device_daemon_settings(action),
             Message::SettingsDraftChanged { field, value } => {
                 if SettingsField::SHORTCUTS.contains(&field) {
                     self.palette.stop_listening();
@@ -4426,6 +4428,7 @@ impl Cagents {
             self.settle_opened_file(),
             self.settle_diff_keyboard(),
         ]);
+        self.note_place();
         let preview = self.settle_workspace_switcher_preview();
         self.settle_resume_preview();
         // Showing a cold chat can classify a current rejection synchronously,
@@ -4453,6 +4456,8 @@ impl Cagents {
             "device_worktree_cleanup",
             self.sync_device_worktree_cleanup()
         );
+        let device_daemon_settings =
+            projection_stage!("device_daemon_settings", self.sync_device_daemon_settings());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -4485,6 +4490,7 @@ impl Cagents {
             device_trust,
             takeover_reveal,
             device_worktree_cleanup,
+            device_daemon_settings,
         ])
     }
 }

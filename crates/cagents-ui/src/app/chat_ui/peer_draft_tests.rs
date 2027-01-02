@@ -2232,6 +2232,56 @@ fn a_working_chat_closed_again_stops_waiting_for_a_stranded_removal() {
     assert!(app.card_state(stranded).unwrap().existence.is_open());
 }
 
+/// A close its views held up joins the others' queue when it goes on, so the
+/// way past a removal nothing will finish is open to it too.
+#[test]
+fn a_held_up_close_can_pass_a_stranded_removal() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let stranded = app.workspace.focused().unwrap();
+    let chat = super::tests::live_chat_for_provider(&mut app, Provider::Claude, Some("working"));
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&chat) else {
+        panic!("expected a chat runtime");
+    };
+    let handle = runtime.handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+
+    app.workspace.request_close(stranded).unwrap();
+    drop(app.close_chat_again_later(chat, false));
+    assert!(!app.close_control_enabled(chat));
+    drop(app.update(Message::CloseChatAgain(chat, 1)));
+    assert!(app.terminal_close_state.held_chats.is_empty());
+    assert!(app.close_control_enabled(chat));
+
+    drop(app.update(Message::EndCard(chat)));
+    assert!(app.chat_close_asked(chat));
+    assert!(app.card_state(stranded).unwrap().existence.is_open());
+}
+
+/// Keep open is the last word, whatever close was held before it.
+#[test]
+fn keeping_a_chat_open_ends_a_close_held_before() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let chat = super::tests::live_chat_for_provider(&mut app, Provider::Claude, Some("working"));
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&chat) else {
+        panic!("expected a chat runtime");
+    };
+    let handle = runtime.handle().unwrap();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+
+    drop(app.close_chat_again_later(chat, true));
+    drop(app.continue_chat_close(chat));
+    assert!(app.chat_close_asked(chat));
+    drop(app.cancel_chat_close());
+    drop(app.update(Message::CloseChatAgain(chat, 1)));
+    assert!(!app.chat_close_asked(chat));
+    assert!(app.card_state(chat).unwrap().existence.is_open());
+    assert!(app.terminal_close_state.held_chats.is_empty());
+}
+
 /// Gives `peer` a store of its own holding the draft it shows, as each
 /// window's own sessions database does.
 fn with_own_store(peer: &mut Peer) -> Arc<crate::persistence::StateStore> {

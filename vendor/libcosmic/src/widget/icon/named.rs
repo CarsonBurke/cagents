@@ -91,7 +91,10 @@ impl Named {
             if self.prefer_svg {
                 lookup = lookup.force_svg();
             }
-            lookup.find()
+            // XPM is the one format a theme may hold that nothing here draws.
+            lookup
+                .find()
+                .filter(|path| path.extension() != Some(OsStr::new("xpm")))
         };
 
         let theme = crate::icon_theme::DEFAULT.lock().unwrap();
@@ -103,8 +106,9 @@ impl Named {
 
         let mut result = themes.iter().find_map(|t| locate(t, name));
 
-        // On failure, attempt to locate fallback icon.
-        if result.is_none() {
+        // On failure, attempt to locate fallback icon. An embedded icon is the
+        // one asked for, where a fallback is another.
+        if result.is_none() && !super::bundle::has(name) {
             if matches!(fallback, Some(IconFallback::Default)) {
                 for new_name in name.rmatch_indices('-').map(|(pos, _)| &name[..pos]) {
                     result = themes.iter().find_map(|t| locate(t, new_name));
@@ -132,24 +136,37 @@ impl Named {
         None
     }
 
+    /// The icon, or a stand-in where there is none by its name: an icon that
+    /// drew nothing would leave a hole in a row, or a button with no face.
     #[inline]
     pub fn handle(self) -> Handle {
+        self.found().unwrap_or_else(super::bundle::stand_in)
+    }
+
+    /// The icon, if an icon theme or these widgets have one by its name.
+    #[must_use]
+    pub fn found(self) -> Option<Handle> {
         let name = self.name.clone();
-        Handle {
-            symbolic: self.symbolic,
-            data: if let Some(path) = self.path() {
-                if path.extension().is_some_and(|ext| ext == OsStr::new("svg")) {
-                    super::Data::Svg(iced_core::svg::Handle::from_path(path))
-                } else {
-                    super::Data::Image(iced_core::image::Handle::from_path(path))
-                }
-            } else {
-                super::bundle::get(&name).unwrap_or_else(|| {
-                    let bytes: &'static [u8] = &[];
-                    super::Data::Svg(iced_core::svg::Handle::from_memory(bytes))
+        let symbolic = self.symbolic;
+        // An embedded icon is the COSMIC theme's own, so that theme needn't be
+        // installed, or read, for it.
+        let cosmic = self.extra_paths.is_empty()
+            && *crate::icon_theme::DEFAULT.lock().unwrap() == crate::icon_theme::COSMIC;
+        let embedded = || super::bundle::get(&name);
+        let data = cosmic
+            .then(embedded)
+            .flatten()
+            .or_else(|| {
+                self.path().map(|path| {
+                    if path.extension().is_some_and(|ext| ext == OsStr::new("svg")) {
+                        super::Data::Svg(iced_core::svg::Handle::from_path(path))
+                    } else {
+                        super::Data::Image(iced_core::image::Handle::from_path(path))
+                    }
                 })
-            },
-        }
+            })
+            .or_else(embedded)?;
+        Some(Handle { symbolic, data })
     }
 
     #[inline]

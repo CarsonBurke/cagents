@@ -1465,6 +1465,23 @@ pub(super) fn restore_automation_history(
     install_saved_history(host, client, session, Some((registry, &source))).map(Some)
 }
 
+/// The settings the conversation of `session` goes on with, as far as what is
+/// saved of it tells, since its agent isn't there to ask. A window shows them
+/// under the message box until the next message brings that back.
+fn saved_settings(host: &SharedHost, session: &Session) -> Vec<chat::Event> {
+    let settings = super::super::agent_execution::continuation::goes_on_with(host, session);
+    let mode = settings
+        .mode
+        .map(|mode| chat::Event::PermissionMode(Some(mode)));
+    let model = settings.model.map(|model| chat::Event::Models {
+        models: Vec::new(),
+        selected: Some(model.id),
+        reasoning: model.reasoning,
+        acp_reasoning_observed: None,
+    });
+    mode.into_iter().chain(model).collect()
+}
+
 fn install_saved_history(
     host: &SharedHost,
     client: ClientId,
@@ -1488,6 +1505,15 @@ fn install_saved_history(
         load_saved_page(&session)
     }
     .map_err(setup_error)?;
+    if automation.is_none() {
+        // Before the end, so that whoever sees that has them too.
+        let events = &mut initial.events;
+        let end = events
+            .iter()
+            .position(|event| matches!(event, chat::Event::Exited { .. }))
+            .unwrap_or(events.len());
+        events.splice(end..end, saved_settings(host, &session));
+    }
     spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     let environment = spec.environment.clone();

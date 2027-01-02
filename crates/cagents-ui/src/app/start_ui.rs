@@ -499,7 +499,6 @@ impl Cagents {
         .direction(iced::widget::scrollable::Direction::Vertical(
             design::scrollbar(),
         ))
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill);
         // It stands apart from the list, which goes with the first agent that

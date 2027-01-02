@@ -48,7 +48,9 @@ mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
 mod decision_inbox;
+mod device_asking;
 mod device_copy;
+mod device_daemon_settings;
 mod device_github;
 mod device_health;
 mod device_keys;
@@ -72,6 +74,7 @@ mod ingress;
 mod inspector_place;
 mod inspector_toolbar;
 mod phone_ui;
+mod place_trail;
 use crate::editor_assistance::{
     self, OpenDocument, RoutedEvent, RuntimeEventOutcome, RuntimeEventPolicy,
 };
@@ -434,8 +437,6 @@ pub struct BrowserFactoryBinding {
 }
 
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
-/// The room the title bar leaves beneath its tabs.
-const TAB_CLEARANCE: f32 = (design::HEADER_HEIGHT - design::PRIMARY_CONTROL_SIZE) / 2.0;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
@@ -652,9 +653,9 @@ pub struct Cagents {
     bot_chat_sought: Option<uuid::Uuid>,
     bot_places: bot_place::State,
     project_page: project_page::State,
-    /// The [`account_ui::Accounts`] revision the Automations pane last took
-    /// its account names from.
-    automation_accounts: u64,
+    /// The [`account_ui::Accounts`] revision, and how usage is stated, that the
+    /// Automations pane last took its accounts from.
+    automation_accounts: Option<(u64, settings::AccountUsageDisplay)>,
     /// The model lists the bot and command forms were last given.
     form_models: u64,
     automation_reads_ahead: automation_ui::ReadsAhead,
@@ -756,6 +757,7 @@ pub struct Cagents {
     keyboard_layout: Option<iced::core::keyboard::Layout>,
     tab_history: crate::tab_history::TabHistory<CardId>,
     workspace_history: crate::tab_history::TabHistory<WorkspaceDestination>,
+    place_trail: place_trail::PlaceTrail,
     workspace_cycle_modifiers: keyboard::Modifiers,
     keyboard_modifiers: keyboard::Modifiers,
     /// A utility pane the user asked for while its only pane was mid-close;
@@ -1750,6 +1752,8 @@ impl Application for Cagents {
             .map(|device| device_project_trust::State::new(device.name.clone()));
         settings_ui.device_worktree_cleanup = crate::device::selected()
             .map(|device| device_worktree_cleanup::State::new(device.name.clone()));
+        settings_ui.device_daemon_settings = crate::device::selected()
+            .map(|device| device_daemon_settings::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -1886,7 +1890,7 @@ impl Application for Cagents {
             bot_chat_sought: None,
             bot_places: bot_place::State::default(),
             project_page: project_page::State::default(),
-            automation_accounts: 0,
+            automation_accounts: None,
             form_models: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
             commands: command_ui::Commands::default(),
@@ -1982,6 +1986,7 @@ impl Application for Cagents {
             keyboard_layout: None,
             tab_history: crate::tab_history::TabHistory::default(),
             workspace_history,
+            place_trail: Default::default(),
             workspace_cycle_modifiers: keyboard::Modifiers::empty(),
             keyboard_modifiers: keyboard::Modifiers::empty(),
             reopen_utility: None,
@@ -2071,7 +2076,7 @@ impl Application for Cagents {
             sidebar::effective_width(app.projects_sidebar_mode(), app.settings.sidebar_width);
         let _ = app
             .workspace
-            .resize_viewport((app.content_width() - sidebar_width).max(0.0));
+            .resize_viewport((app.window_geometry.width - sidebar_width).max(0.0));
         // The disposable window exercises normal construction and rendering.
         // Login-shell discovery, providers and workspace attachments start
         // only in the real workspace.
@@ -2507,7 +2512,6 @@ impl Application for Cagents {
         let workspace: Element<'_, Message> = widget::container(workspace)
             .class(cosmic::theme::Container::custom(move |theme| {
                 widget::container::Style {
-                    // A pane alone reaches the window's edge, past the inset.
                     background: strip_shown.then(|| {
                         iced::Background::Color(if tiling.is_some() {
                             design::chrome(theme)

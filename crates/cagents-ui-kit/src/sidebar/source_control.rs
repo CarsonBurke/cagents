@@ -37,6 +37,7 @@ impl SourceControlModel {
 
     pub fn set_file_search(&mut self, search: FileSearch) {
         self.file_search = search;
+        self.files_tree_cache.clear();
     }
 
     pub fn file_search_results(
@@ -155,6 +156,7 @@ impl SourceControlModel {
             upstream_replaced: 0,
             upstream_others: None,
             files: Vec::new(),
+            files_tree_cache: source_control_model::FilesTreeCache::default(),
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
             change_count_label: None,
@@ -280,6 +282,7 @@ impl SourceControlModel {
             upstream_replaced: snapshot.upstream_replaced,
             upstream_others: snapshot.upstream_others.clone(),
             files,
+            files_tree_cache: source_control_model::FilesTreeCache::default(),
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,
             change_count_label,

@@ -113,6 +113,16 @@ changes nothing, so a pointer that comes back where it left keeps its cursor.
 The tests in `drag_resize.rs` drive the border with winit's own events. Remove
 this backport when the pinned dependency passes border motion through.
 
+The resize border leaves a scrollbar its scroller. Widgets report the new
+`mouse::Interaction::Scroller` while the pointer is over the scroller of a
+scrollbar or drags it. A mouse press then reaches the application even where
+the border lies over the scroller, and the ordinary cursor shows there rather
+than the border's. So a scrollbar can lie against the window's edge, and the
+rest of that edge still resizes the window. A corner resizes even over a
+scroller that ends there, as nothing else does what it does. A touch has no
+pointer over anything before it lands, so one on the border always resizes.
+`a_scroller_under_the_border_keeps_its_press` tests it.
+
 Accessibility nodes can stay in the tree while hidden, as a wrapper's clipped
 content does: an offscreen workspace pane, or the lines a folded message cuts.
 A native Focus request now reaches the widget focus operation only when its
@@ -506,3 +516,16 @@ before the previous window lets go and applies saved placement afterwards),
 `maximize_when_shown` records the requested state so it is applied once the
 window becomes visible with its first frame. Remove this when the pinned
 dependency preserves maximize requests across unmapped X11 windows.
+
+## Skip unchanged DnD destination registrations
+
+`build_user_interface` previously called `clipboard.register_dnd_destination` on
+every rebuild that had any drag-and-drop destination, even when the rectangles
+were identical to the previous frame, and never updated
+`prev_dnd_destination_rectangles_count`. Each window now keeps a
+`dnd_cache::DndRectanglesCache` of its last registered destination rectangles
+(skipping collection while the clipboard is unconnected and invalidating on
+clipboard reconnect or explicit `RegisterDndDestination`), calling
+`clipboard.register_dnd_destination` only when the destination list changes.
+Covered by `dnd_registration` in `crates/iced-contracts`. Remove this when the
+pinned dependency diffs DnD destination registrations itself.

@@ -430,7 +430,7 @@ pub(super) const CONTROL_ID: &str = "workspace-view.control";
 
 /// The control that opens a pane in a new slot, beside the tab strip and on
 /// an empty workspace alike.
-const ADD_SLOT: &str = "Add slot";
+pub(super) const ADD_SLOT: &str = "Add slot";
 
 pub(super) const ADD_CONTROL_ID: &str = "workspace-view.add";
 
@@ -1624,7 +1624,7 @@ impl Cagents {
 
     /// The slot `card` is in, and whether it is the marked one, while the
     /// window shows its workspace.
-    fn slots_tab_slot(&self, card: CardId) -> Option<(usize, bool)> {
+    pub(super) fn slots_tab_slot(&self, card: CardId) -> Option<(usize, bool)> {
         if !self.slots_ui.installed {
             return None;
         }

@@ -6,6 +6,9 @@ pub enum Interaction {
     None,
     Hidden,
     Idle,
+    /// Over the scroller of a scrollbar, or dragging it. It shows the
+    /// ordinary cursor, and a window's resize border leaves it the press.
+    Scroller,
     ContextMenu,
     Help,
     Pointer,

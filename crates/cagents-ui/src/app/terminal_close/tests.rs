@@ -3967,6 +3967,35 @@ fn active_terminal_close_copy_branches_for_standalone_shell_vs_chat_terminal() {
         agent.body(),
         "Closing stops what this terminal, or the chat it belongs to, is still running."
     );
+
+    // Ending an agent held up until the person answers, whose work another
+    // chat may wait for, says both.
+    let lines = |app: &Cagents| {
+        crate::app::chat_ui::tests::texts(
+            app.terminal_close_dialog().unwrap(),
+            iced::Size::new(900.0, 980.0),
+        )
+        .join("\n")
+    };
+    const WAITS: &str = "Its agent is waiting for your answer.";
+    let asked = lines(&app);
+    assert!(!asked.contains(WAITS) && !asked.contains(crate::app::chat_close::HANDED_OUT));
+    app.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Approval,
+        ),
+    );
+    let mut child =
+        crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
+    child.id = crate::model::AgentId::from_uuid(card.as_uuid());
+    child.origin = crate::agent_execution::Origin::Child {
+        parent: crate::agent_execution::Lineage(TerminalId::new()),
+    };
+    app.workspace_model.agents.push(child);
+    let asked = lines(&app);
+    assert!(asked.contains(WAITS) && asked.contains(crate::app::chat_close::HANDED_OUT));
 }
 
 #[test]

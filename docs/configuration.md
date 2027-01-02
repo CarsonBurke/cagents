@@ -255,12 +255,11 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
 | `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
 | `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it, except beside a pane whose open inspector shows the same worktree |
-| `inspector_toggle_every_pane` | boolean | `true` | The inspector button in a pane's corner opens or closes every pane's inspector. `false`: that pane's only, with one for every pane in the window's header |
 | `inspector_show_work` | boolean | `true` | Lists the pull requests and worktrees a chat worked on in its inspector |
 | `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
 | `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
-| `pane_gap` | integer | `8` | `0` through `32` logical pixels between panes that share the workspace, and around them (Settings → Appearance → **Space between panes**). A pane alone fills the workspace, with no gap, rounded corners or outline |
+| `pane_gap` | integer | `8` | `0` through `32` logical pixels between panes that share the workspace, and between them and the window's bare edges. The title bar, the sidebar and the status bar keep their own space (Settings → Appearance → **Space between panes**). A pane alone fills the workspace, with no gap, rounded corners or outline |
 | `pane_corner_radius` | integer | `10` | `0` through `24` logical pixels. How round the corners of panes that share the workspace are |
 | `pane_outline_width` | integer | `1` | `0` through `4` logical pixels. The outline of panes that share the workspace; `0` draws none |
 | `pane_highlight_active` | boolean | `true` | Draws the active pane's outline brighter than the others' |

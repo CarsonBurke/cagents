@@ -1597,7 +1597,7 @@ impl Cagents {
     /// Has channel `id` open on its conversation rather than on a finished
     /// sign-in left in front of it, which is an errand and not where the
     /// reader was. One still running is what they come back to.
-    fn set_aside_sign_in(&mut self, id: ChannelId) {
+    pub(super) fn set_aside_sign_in(&mut self, id: ChannelId) {
         let Some(index) = self
             .durable
             .channels
@@ -4436,6 +4436,17 @@ impl Cagents {
             .filter(|channel| channel.internal)
             .map(|channel| channel.id)
             .collect()
+    }
+
+    /// Whether the currently active channel is marked internal in the shared
+    /// workspace model.
+    pub(super) fn active_channel_is_internal(&self) -> bool {
+        self.durable.active_channel.is_some_and(|active| {
+            self.workspace_model
+                .channels
+                .iter()
+                .any(|channel| channel.id == active && channel.internal)
+        })
     }
 
     /// Whether the window still shows a channel the model now marks

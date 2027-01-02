@@ -116,7 +116,6 @@ pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;
 pub mod model_catalog;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod moment;
 /// What a new agent starts with, wherever it starts.
 pub mod new_agents;

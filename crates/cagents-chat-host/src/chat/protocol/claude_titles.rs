@@ -79,6 +79,13 @@ impl ClaudeTitles {
         })
     }
 
+    /// Whether the transcript, as last read, names the conversation.
+    pub(super) fn titled(&self) -> bool {
+        self.transcript
+            .as_ref()
+            .is_some_and(|transcript| transcript.names.title().is_some())
+    }
+
     pub(super) fn reset(&mut self) {
         self.check_at = None;
         self.previous = None;

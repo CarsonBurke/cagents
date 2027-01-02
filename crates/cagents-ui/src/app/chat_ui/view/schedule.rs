@@ -1137,13 +1137,7 @@ impl Runtime {
                     .into(),
             ));
         }
-        widget::container(crate::interaction::keyed_list_rows_with_spacing(
-            children,
-            space::XXS,
-        ))
-        .padding(design::list::scroll_padding(space::XS))
-        .width(Length::Fill)
-        .into()
+        crate::interaction::keyed_list_rows_with_spacing(children, space::XXS)
     }
 }
 
