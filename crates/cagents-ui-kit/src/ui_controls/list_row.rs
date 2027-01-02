@@ -64,6 +64,25 @@ pub fn list_row<'a, Message: Clone + 'a>(
     }
 }
 
+/// The button of a one-line row that draws `content` of its own, standing
+/// where a [`list_row`]'s does: for a line in the marks of its surface, such as
+/// a [`file_line`](super::file_line). Set its name, and its class where the
+/// row can be selected.
+pub fn row_button<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> widget::button::Button<'a, Message> {
+    widget::button::custom(
+        widget::container(content.into())
+            .class(design::transparent())
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .class(crate::sidebar::sidebar_button_style(false))
+    .padding([0.0, list::INSET])
+    .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+    .width(Length::Fill)
+}
+
 /// The label a [`list_row`] draws: body text on one line in its line box.
 pub fn row_label<'a, Message: 'a>(label: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     super::fade_text(label).width(Length::Fill).into()

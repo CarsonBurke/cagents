@@ -134,6 +134,15 @@ pub(super) struct Store {
     db: Connection,
     /// Whether deleted text may still have to be overwritten in the file.
     unwiped: bool,
+    /// Whether FTS5 delete tombstones still need a full optimize pass before
+    /// the batch finishes or the store closes.
+    fts_unmerged: bool,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.wipe_rest();
+    }
 }
 
 impl Store {
@@ -226,13 +235,16 @@ impl Store {
                     .execute([transcript])?
                     > 0;
                 if deleted {
-                    // Merge FTS5 delete tombstones inside the same transaction
-                    // so a crash before `wipe_rest` never leaves deleted
-                    // trigrams unmerged on disk.
+                    // Merge a bounded slice of FTS5 tombstones inside the
+                    // transaction instead of rebuilding the whole index per
+                    // rewritten transcript, and mark `application_id = 1` so
+                    // even a crash before `wipe_rest` completes full erasure
+                    // on next open.
                     tx.execute(
-                        "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+                        "INSERT INTO messages_fts(messages_fts, rank) VALUES('merge', 200)",
                         [],
                     )?;
+                    tx.execute_batch("PRAGMA application_id=1;")?;
                 }
                 deleted
             } else {
@@ -253,7 +265,8 @@ impl Store {
         let replaced = write()?;
         tx.commit()?;
         self.unwiped |= replaced;
-        self.wipe_rest()
+        self.fts_unmerged |= replaced;
+        Ok(())
     }
 
     /// Forgets what was said in the transcripts at `paths`.
@@ -283,13 +296,19 @@ impl Store {
                 .execute([bytes(path)])?;
         }
         if deleted_messages {
+            // `forget` runs once per sweep, so optimize the full FTS5 index
+            // directly in the transaction and clear any pending crash marker.
             tx.execute(
                 "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
                 [],
             )?;
+            tx.execute_batch("PRAGMA application_id=0;")?;
         }
         tx.commit()?;
         self.unwiped = true;
+        if deleted_messages {
+            self.fts_unmerged = false;
+        }
         self.wipe_rest()
     }
 
@@ -314,12 +333,33 @@ impl Store {
     /// is next tidied. While a search reads the file, that is left for the
     /// next call.
     pub(super) fn wipe_rest(&mut self) -> Result<(), Trouble> {
+        if self.fts_unmerged {
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+                [],
+            )?;
+            tx.execute_batch("PRAGMA application_id=0;")?;
+            tx.commit()?;
+            self.fts_unmerged = false;
+            self.unwiped = true;
+        }
         if self.unwiped {
             self.unwiped = self
                 .db
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
         }
         Ok(())
+    }
+
+    /// Closes the SQLite handle without running [`Self::wipe_rest`], leaving
+    /// the on-disk database and WAL in the state an abrupt crash would leave.
+    #[cfg(test)]
+    pub(super) fn simulate_crash(mut self) {
+        self.fts_unmerged = false;
+        self.unwiped = false;
     }
 }
 
@@ -334,7 +374,7 @@ fn open(path: &Path) -> Result<Option<Store>, Trouble> {
     // conversations to be rid of them.
     db.execute_batch(
         "PRAGMA page_size=16384; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-         PRAGMA secure_delete=ON;",
+         PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;",
     )?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match version(&tx)? {
@@ -357,8 +397,14 @@ fn open(path: &Path) -> Result<Option<Store>, Trouble> {
         SCHEMA => {}
         _ => return Ok(None),
     }
+    let fts_unmerged: bool =
+        tx.query_row("PRAGMA application_id", [], |row| row.get::<_, i32>(0))? != 0;
     tx.commit()?;
-    Ok(Some(Store { db, unwiped: true }))
+    Ok(Some(Store {
+        db,
+        unwiped: true,
+        fts_unmerged,
+    }))
 }
 
 /// Removes the file at `path`, and what SQLite keeps beside it.
@@ -388,6 +434,7 @@ fn open_to_read(path: &Path) -> Result<Option<Connection>, Trouble> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.busy_timeout(BUSY)?;
+    db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;")?;
     Ok((version(&db)? == SCHEMA).then_some(db))
 }
 
@@ -594,21 +641,30 @@ fn search_inner(
         look_through(path, &terms, (first, last), deadline)?
     };
 
+    if found.is_empty() {
+        return Ok((Vec::new(), whole));
+    }
+
     let mut conversations: HashMap<(String, String), (Match, i64)> = HashMap::new();
-    let mut statement = db.prepare(
-        "SELECT id, provider, conversation, modified FROM transcripts
-             WHERE conversation IS NOT NULL",
-    )?;
-    let mut rows = statement.query([])?;
-    while let Some(row) = rows.next()? {
-        let Some(found) = found.get(&row.get::<_, i64>(0)?) else {
-            continue;
-        };
-        let conversation = (row.get(1)?, row.get(2)?);
-        // An account's copy of a conversation is the same one.
-        let (merged, modified) = conversations.entry(conversation).or_default();
-        merged.merge(found);
-        *modified = (*modified).max(row.get(3)?);
+    let transcript_ids: Vec<i64> = found.keys().copied().collect();
+    for chunk in transcript_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT id, provider, conversation, modified FROM transcripts
+             WHERE conversation IS NOT NULL AND id IN ({placeholders})"
+        );
+        let mut statement = db.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(row) = rows.next()? {
+            let Some(found) = found.get(&row.get::<_, i64>(0)?) else {
+                continue;
+            };
+            let conversation = (row.get(1)?, row.get(2)?);
+            // An account's copy of a conversation is the same one.
+            let (merged, modified) = conversations.entry(conversation).or_default();
+            merged.merge(found);
+            *modified = (*modified).max(row.get(3)?);
+        }
     }
     let mut ranked: Vec<_> = conversations.into_iter().collect();
     let all = terms.words.len() as u32;
@@ -621,16 +677,55 @@ fn search_inner(
             conversation.clone(),
         ))
     });
-    let mut heard = Vec::with_capacity(ranked.len().min(MAX_HEARD));
-    for ((provider, conversation), (found, _)) in ranked.into_iter().take(MAX_HEARD) {
-        let Some(provider) = Provider::ALL
-            .into_iter()
-            .find(|known| known.executable() == provider)
-        else {
-            continue;
-        };
+    let resolved: Vec<_> = ranked
+        .into_iter()
+        .take(MAX_HEARD)
+        .filter_map(|((provider, conversation), (found, _))| {
+            let provider = Provider::ALL
+                .into_iter()
+                .find(|known| known.executable() == provider)?;
+            Some((provider, conversation, found))
+        })
+        .collect();
+
+    // Batch-load the message rows needed for the top MAX_TOLD conversations
+    // instead of issuing up to MAX_TOLD * MAX_PASSAGES point queries.
+    let mut needed_ids = Vec::new();
+    if Instant::now() < deadline {
+        let mut seen_ids = std::collections::HashSet::new();
+        for (_, _, found) in resolved.iter().take(MAX_TOLD) {
+            if let Some(best) = found.best.iter().filter(|best| best.0).max() {
+                if seen_ids.insert(best.2) {
+                    needed_ids.push(best.2);
+                }
+            } else {
+                for best in &found.best {
+                    if best.1 > 0 && seen_ids.insert(best.2) {
+                        needed_ids.push(best.2);
+                    }
+                }
+            }
+        }
+    }
+    let mut loaded_messages: HashMap<i64, (bool, String)> =
+        HashMap::with_capacity(needed_ids.len());
+    for chunk in needed_ids.chunks(500) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!("SELECT id, by_reader, text FROM messages WHERE id IN ({placeholders})");
+        let mut statement = db.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(chunk.iter()))?;
+        while let Some(row) = rows.next()? {
+            loaded_messages.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+        }
+    }
+
+    let mut heard = Vec::with_capacity(resolved.len());
+    for (provider, conversation, found) in resolved {
         let passages = if heard.len() < MAX_TOLD && Instant::now() < deadline {
-            passages(&db, &terms, &found)?
+            passages_from(&loaded_messages, &terms, &found)
         } else {
             Vec::new()
         };
@@ -648,20 +743,22 @@ fn search_inner(
 
 /// What the best messages of a conversation say of the query as typed, or
 /// else of its words, without repeating one that another's line has.
-fn passages(db: &Connection, terms: &Terms<'_>, found: &Match) -> rusqlite::Result<Vec<Passage>> {
-    let mut message = db.prepare_cached("SELECT by_reader, text FROM messages WHERE id = ?1")?;
-    let mut line = |id: i64, index: Option<usize>| -> rusqlite::Result<Option<Passage>> {
+fn passages_from(
+    messages: &HashMap<i64, (bool, String)>,
+    terms: &Terms<'_>,
+    found: &Match,
+) -> Vec<Passage> {
+    let line = |id: i64, index: Option<usize>| -> Option<Passage> {
         // It may have been forgotten since it was found.
-        let said: Option<(bool, String)> = message
-            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        Ok(said.and_then(|(by_reader, text)| {
-            let text = terms.passage(&text, index)?;
-            Some(Passage { by_reader, text })
-        }))
+        let (by_reader, text) = messages.get(&id)?;
+        let text = terms.passage(text, index)?;
+        Some(Passage {
+            by_reader: *by_reader,
+            text,
+        })
     };
     if let Some(best) = found.best.iter().filter(|best| best.0).max() {
-        return Ok(line(best.2, None)?.into_iter().collect());
+        return line(best.2, None).into_iter().collect();
     }
     let mut passages: Vec<Passage> = Vec::new();
     for (index, best) in found.best.iter().enumerate() {
@@ -670,10 +767,10 @@ fn passages(db: &Connection, terms: &Terms<'_>, found: &Match) -> rusqlite::Resu
         }
         let told = |passage: &Passage| terms.words[index].is_match(&passage.text);
         if best.1 > 0 && !passages.iter().any(told) {
-            passages.extend(line(best.2, Some(index))?);
+            passages.extend(line(best.2, Some(index)));
         }
     }
-    Ok(passages)
+    passages
 }
 
 /// What each transcript has of a query, and whether all there is to look

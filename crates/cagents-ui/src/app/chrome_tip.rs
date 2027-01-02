@@ -284,7 +284,7 @@ impl Cagents {
     /// dialog or the switcher may be open over the window, which hides the
     /// pages. A hosted tip may still be withheld: see
     /// [`Self::chrome_tip_withheld`].
-    fn chrome_tip_hosts(&self, source: TipSource) -> bool {
+    pub(super) fn chrome_tip_hosts(&self, source: TipSource) -> bool {
         if !super::chrome_popup::surfaces() || self.chrome_tip.in_window || self.window_layer_open()
         {
             return false;

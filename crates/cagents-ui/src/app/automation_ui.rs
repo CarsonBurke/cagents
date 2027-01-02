@@ -265,6 +265,37 @@ fn automations_tick(reason: &'static str) -> Subscription<Message> {
     .map(Message::AutomationUi)
 }
 
+/// Counts how many non-main directories share each display name.
+fn count_non_main_directory_names<'a>(
+    directories: &[(&'a Path, &'a str)],
+    main: &Path,
+) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::with_capacity(directories.len().saturating_sub(1));
+    for &(directory, name) in directories {
+        if directory != main {
+            *counts.entry(name).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Formats a directory choice label, disambiguating duplicate non-main names
+/// with their display path.
+fn automation_directory_label(
+    directory: &Path,
+    name: &str,
+    main: &Path,
+    name_counts: &HashMap<&str, usize>,
+) -> String {
+    if directory == main {
+        "Main checkout".to_owned()
+    } else if name_counts.get(name).copied().unwrap_or(0) > 1 {
+        format!("{name} ({})", display_path(directory))
+    } else {
+        name.to_owned()
+    }
+}
+
 /// The directories of `project` an automation can run in, each with what the
 /// sidebar calls it.
 fn automation_directories(
@@ -827,11 +858,7 @@ impl Cagents {
 
     /// Whether the Automations pane is in view, whichever of its tabs it shows.
     fn automations_pane_visible(&self) -> bool {
-        self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Automations
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        })
+        self.utility_pane_visible(&CardKind::Automations)
     }
 
     /// The projects a new automation can run in. Automations run on the
@@ -873,17 +900,20 @@ impl Cagents {
             .set_syntax_theme(self.settings.syntax_theme());
     }
 
-    /// Names the accounts in an open pane as they are now, at the end of an
-    /// update that may have changed them: nothing else reads the pane again
-    /// when one is found or says who it is signed in as.
+    /// Names the accounts in an open pane, and what each has left, as they are
+    /// now, at the end of an update that may have changed them: nothing else
+    /// reads the pane again when one is found or says who it is signed in as.
     pub(super) fn sync_automation_accounts(&mut self) {
-        let revision = self.account_ui.revision();
-        if self.automation_accounts != revision
+        let shown = Some((
+            self.account_ui.revision(),
+            self.settings.account_usage_display,
+        ));
+        if self.automation_accounts != shown
             // The bot inspector names a bot's account too.
             && (self.utility_card(&CardKind::Automations).is_some()
                 || self.focused_bot_id().is_some())
         {
-            self.automation_accounts = revision;
+            self.automation_accounts = shown;
             self.refresh_automation_labels();
         }
     }
@@ -900,6 +930,9 @@ impl Cagents {
             let models = self.automation_models();
             self.automation_ui.set_models(models.clone());
             self.commands.pane.set_models(models);
+        }
+        if unread.is_empty() {
+            return Task::none();
         }
         let reads: Vec<_> = unread
             .into_iter()
@@ -939,20 +972,10 @@ impl Cagents {
             // An automation usually runs in the project itself.
             directories.sort_by_key(|(directory, _)| *directory != main);
             // The main checkout goes by what it is, so its name is free.
-            let names: Vec<_> = directories
-                .iter()
-                .filter(|(directory, _)| *directory != main)
-                .map(|(_, name)| *name)
-                .collect();
+            let name_counts = count_non_main_directory_names(&directories, main);
             targets.extend(directories.iter().map(|(directory, name)| TargetChoice {
                 project: project.name.clone(),
-                label: if *directory == main {
-                    "Main checkout".to_owned()
-                } else if names.iter().filter(|other| *other == name).count() > 1 {
-                    format!("{name} ({})", display_path(directory))
-                } else {
-                    (*name).to_owned()
-                },
+                label: automation_directory_label(directory, name, main, &name_counts),
                 main: *directory == main && !project.lacks_main_checkout(),
                 target: crate::agent_execution::Target {
                     repository: project.repository.clone(),

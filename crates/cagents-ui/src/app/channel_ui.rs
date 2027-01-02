@@ -4438,6 +4438,17 @@ impl Cagents {
             .collect()
     }
 
+    /// Whether the currently active channel is marked internal in the shared
+    /// workspace model.
+    pub(super) fn active_channel_is_internal(&self) -> bool {
+        self.durable.active_channel.is_some_and(|active| {
+            self.workspace_model
+                .channels
+                .iter()
+                .any(|channel| channel.id == active && channel.internal)
+        })
+    }
+
     /// Whether the window still shows a channel the model now marks
     /// internal, in a sidebar row or as the channel it is in, as a window
     /// restored from before the mark does until its first snapshot is

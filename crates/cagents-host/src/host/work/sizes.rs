@@ -4,7 +4,7 @@
 //! change never varies, so each branch is measured once until it moves.
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -80,21 +80,23 @@ pub(super) fn unmeasured(
     projects: &[ProjectView<'_>],
     sizes: &Sizes,
 ) -> Vec<Unmeasured> {
+    let views_by_repo: HashMap<&Path, &ProjectView<'_>> = projects
+        .iter()
+        .map(|project| (project.repository, project))
+        .collect();
+    let board_projects_by_repo: HashMap<&Path, &crate::work::Project> = board
+        .projects
+        .iter()
+        .map(|project| (project.repository.as_path(), project))
+        .collect();
     let mut unmeasured = board
         .items
         .iter()
         .filter(|item| item.size().is_none())
         .filter_map(|item| {
-            let own = &projects
-                .iter()
-                .find(|project| project.repository == item.project)?
-                .local?
-                .own;
+            let own = &views_by_repo.get(item.project.as_path())?.local?.own;
             let span = &own.of(&item.head.as_ref()?.oid)?.span;
-            let project = board
-                .projects
-                .iter()
-                .find(|project| project.repository == item.project)?;
+            let project = board_projects_by_repo.get(item.project.as_path())?;
             let stands = sizes.get(span).is_some_and(|measured| measured.stands());
             (!stands && item.is_candidate(project)).then(|| {
                 (
@@ -164,12 +166,18 @@ impl Handle {
 impl Shared {
     /// Drops the sizes of commits no branch ends at any more.
     fn forget_sizes(&mut self) {
+        if self.sizes.is_empty() {
+            return;
+        }
         let spans = self
             .projects
             .values()
             .filter_map(|tracked| tracked.local.as_ref())
             .flat_map(|local| local.own.spans())
             .collect::<HashSet<_>>();
+        if self.sizes.keys().all(|span| spans.contains(span)) {
+            return;
+        }
         Arc::make_mut(&mut self.sizes).retain(|span, _| spans.contains(span));
     }
 }

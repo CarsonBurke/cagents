@@ -368,15 +368,15 @@ fn pane_reorder_at_the_retry_limit_settles_or_survives_disconnect() {
         app.shared_views
             .initialize(scope.clone(), view.panes.clone());
 
-        let requests = intercept_publishes(&mut app);
+        let published = intercept_publishes(&mut app);
         drop(app.reorder_pane(second_id, Some(first)));
         assert_eq!(
             app.workspace.order().collect::<Vec<_>>(),
             [second_id, first]
         );
         rename_channel(&mut app, channel, "Release work");
-        let reorder = requests.try_recv_request().unwrap();
-        let rename = requests.try_recv_request().unwrap();
+        let reorder = published.try_recv_request().unwrap();
+        let rename = published.try_recv_request().unwrap();
         let ModelEdit::ChangeView { operation, .. } = reorder.edit else {
             panic!("moving a pane must publish a view edit")
         };
@@ -396,7 +396,7 @@ fn pane_reorder_at_the_retry_limit_settles_or_survives_disconnect() {
             matches!(&rename.edit, ModelEdit::RetitleChannel { id, title }
             if *id == channel && title == "Release work")
         );
-        assert!(requests.try_recv().is_err());
+        assert!(published.try_recv().is_err());
 
         let mut mirror = Mirror::for_model(&model);
         let identity = model.identity;
@@ -536,22 +536,50 @@ fn pane_reorder_at_the_retry_limit_settles_or_survives_disconnect() {
             );
         }
         drop(app.apply_workspace_model_update(settled));
-        let order = if exhausts {
-            [first, second_id]
-        } else {
-            [second_id, first]
-        };
-        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
-        assert!(app.shared_views.pending.is_empty());
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            [second_id, first],
+            "a move refused once is asked for again, unsaid"
+        );
         if exhausts {
+            assert_eq!(app.status, None);
+            let again = published.try_recv().unwrap();
+            let ModelEdit::ChangeView {
+                operation: retry,
+                change,
+                ..
+            } = again
+            else {
+                panic!("the move is asked for again, not {again:?}");
+            };
+            assert_ne!(retry, operation, "the daemon remembers the first answer");
+            assert_eq!(
+                change,
+                Change::Move {
+                    id: second_id,
+                    before: Some(first)
+                }
+            );
+            drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation: retry,
+                error: "Changed view".into(),
+            }));
+            let moved = app.notice_pane_name(second_id).unwrap();
             assert_eq!(
                 app.status,
                 Some(TransientNotice::warning(
                     Raised::Background,
-                    super::super::shared_views::PANE_CHANGE_NOT_SAVED
+                    format!("{moved} couldn't be moved to its new place. Try it again.")
                 ))
             );
+            assert_eq!(
+                app.workspace.order().collect::<Vec<_>>(),
+                [first, second_id]
+            );
         }
+        assert!(app.shared_views.pending.is_empty());
+        assert!(published.try_recv().is_err());
         drop(app.apply_workspace_model_update(updates.try_recv().unwrap()));
         assert_eq!(
             app.workspace_model.channel(channel).unwrap().title,
@@ -4807,6 +4835,28 @@ fn unloaded_chat_label_fixture() -> (
     app.chrome_ui.agent_labels.clear();
     pane.kind = CardKind::Chat(session);
     (app, agent, pane, destination)
+}
+
+/// An earlier daemon calls an agent asked by a message by the line cagents
+/// heads that with. It is no name, but the agent still has its row.
+#[test]
+fn an_agent_an_earlier_daemon_gives_no_name_has_a_row() {
+    let (mut app, agent, pane, destination) = unloaded_chat_label_fixture();
+    app.workspace = Workspace::default();
+    let _published = intercept_publishes(&mut app);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents.clear();
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+
+    model.sequence += 1;
+    model.agents.push(agent.clone());
+    let heading = "[cagents permission request from session c50f9174]".to_owned();
+    drop(app.apply_workspace_model_update(ModelUpdate::AgentLabels(vec![(agent.id, heading)])));
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    let mut channels = app.durable.channels.iter();
+    let row = channels.find(|channel| channel.id == destination).unwrap();
+    assert_eq!(row.cards, [pane.id]);
+    assert_eq!(app.card_state(pane.id).unwrap().title, "Agent");
 }
 
 /// Nothing publishes a pane for an agent started from a shell. Every window
@@ -13398,4 +13448,80 @@ fn a_projects_name_follows_the_registry() {
     ))));
     assert_eq!(shown(&app), "Notes");
     assert!(app.project_ui.given_names.contains(&repository));
+}
+
+#[test]
+fn reconciling_observed_edge_via_update_refreshes_sidebar_and_chrome_once() {
+    use super::super::projection_oracle::assert_projected;
+    use super::super::terminal_output_tests::{chrome_syncs, sidebar_refreshes};
+
+    let (mut app, baseline, repository) = window_with_registry();
+    let created = shared(ChannelId::new(), &repository, "New channel", 1);
+
+    let before_sidebar = sidebar_refreshes();
+    let before_chrome = chrome_syncs();
+    drop(
+        app.update(Message::WorkspaceModelObserved(Box::new(changed_edge(
+            baseline.identity,
+            baseline.sequence + 1,
+            ModelEdit::CreateChannel {
+                id: created.id,
+                repository: repository.clone(),
+                title: created.title.clone(),
+                title_source: Default::default(),
+                checkout: None,
+            },
+            EditEffects {
+                channels: vec![created.clone()],
+                ..Default::default()
+            },
+            vec![],
+        )))),
+    );
+    assert!(channel_ids(&app).contains(&created.id));
+    assert_eq!(
+        sidebar_refreshes() - before_sidebar,
+        1,
+        "update() must refresh sidebar channels once, not twice"
+    );
+    assert_eq!(
+        chrome_syncs() - before_chrome,
+        1,
+        "update() must sync chrome once, not twice"
+    );
+    assert_projected(&mut app);
+
+    // Retitling a channel via `absorb_channel_title` also refreshes sidebar and
+    // chrome only once.
+    let before_sidebar = sidebar_refreshes();
+    let before_chrome = chrome_syncs();
+    drop(
+        app.update(Message::WorkspaceModelObserved(Box::new(changed_edge(
+            baseline.identity,
+            baseline.sequence + 2,
+            ModelEdit::RetitleChannel {
+                id: created.id,
+                title: "Renamed channel".into(),
+            },
+            EditEffects {
+                channels: vec![ModelChannel {
+                    title: "Renamed channel".into(),
+                    ..created
+                }],
+                ..Default::default()
+            },
+            vec![],
+        )))),
+    );
+    assert_eq!(
+        sidebar_refreshes() - before_sidebar,
+        1,
+        "RetitleChannel via update() must refresh sidebar channels once"
+    );
+    assert_eq!(
+        chrome_syncs() - before_chrome,
+        1,
+        "RetitleChannel via update() must sync chrome once"
+    );
+    assert_projected(&mut app);
 }

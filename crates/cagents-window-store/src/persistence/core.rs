@@ -338,7 +338,7 @@ pub struct WorkspaceManifest {
 /// Older windows can still read the waiting-message row. They see an
 /// already-submitted steer as a read-only next-step preview, which their
 /// recovery path does not send again. Current windows recover its exact state.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 struct StoredWaitingQueue {
     #[serde(flatten)]
     queue: SavedQueue,
@@ -359,7 +359,7 @@ impl StoredWaitingQueue {
 }
 
 /// Closing a chat uses the same compatible encoding for its archived queue.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 struct StoredKeptChatDraft {
     #[serde(flatten)]
     draft: KeptChatDraft,
@@ -382,7 +382,7 @@ impl StoredKeptChatDraft {
 /// The messages not confirmed of a closed chat, saved beside its kept draft
 /// as well. A build from before they existed drops them from the draft it
 /// saves again, but leaves this alone.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct StoredKeptUnconfirmed {
     messages: Vec<crate::model::UnconfirmedMessage>,
     closed_at_unix_ms: i64,
@@ -898,6 +898,65 @@ struct StoreInner {
     connection: Connection,
     closed: bool,
     offered_cards: OfferedCards,
+    settled_metadata: HashMap<WorkspaceId, SettledWorkspaceMetadata>,
+}
+
+/// Per-field snapshot of the workspace metadata last committed by this
+/// connection, guarded by SQLite's `PRAGMA data_version`, the connection's
+/// `total_changes()`, and the workspace's stored generation.
+///
+/// Unchanged metadata fields skip `BTreeMap` cloning, JSON serialization, and
+/// `SELECT value FROM metadata WHERE key = ?1` on subsequent saves. Any
+/// external write (`data_version`), direct SQL write on this connection
+/// (`total_changes`), generation advance, or transaction rollback cleanly
+/// invalidates the cached snapshot.
+struct SettledWorkspaceMetadata {
+    data_version: i64,
+    total_changes: u64,
+    workspace_generation: u64,
+    active_worktree: Option<PathBuf>,
+    worktree_focus: HashMap<PathBuf, CardId>,
+    project_order: Vec<ProjectId>,
+    channels: Vec<ProjectChannel>,
+    active_channel: Option<ChannelId>,
+    card_scopes: HashMap<CardId, PathBuf>,
+    workspace_history: Vec<WorkspaceDestination>,
+    bot_pages: BTreeSet<uuid::Uuid>,
+    bot_runs: BTreeSet<CardId>,
+    agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
+    unrestored: BTreeSet<CardId>,
+    chat_drafts: HashMap<CardId, String>,
+    chat_draft_attachments: HashMap<CardId, Vec<crate::chat::Attachment>>,
+    chat_draft_deliveries: HashMap<CardId, crate::model::ChatDraftDelivery>,
+    chat_drafts_sending: HashMap<CardId, crate::model::SentAfter>,
+    chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
+    chat_next_choices: HashMap<CardId, crate::model::ChatNextChoices>,
+    chat_waiting_messages: HashMap<CardId, StoredWaitingQueue>,
+    chat_update_held: HashMap<CardId, Vec<crate::model::UpdateHeldPrompt>>,
+    chat_reader_held: HashMap<CardId, held_queue::ReaderHeld>,
+    chat_unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
+    recovered_chat_prompts: Vec<crate::model::RecoveredChatPrompts>,
+    kept_chat_unconfirmed: HashMap<CardId, StoredKeptUnconfirmed>,
+    kept_chat_drafts: HashMap<CardId, StoredKeptChatDraft>,
+    unsent_text: crate::model::UnsentText,
+    stopping_chats: Vec<crate::model::StoppingChat>,
+    device_layouts: BTreeMap<crate::device::DeviceId, crate::model::DeviceLayout>,
+    pending_chat_close_acknowledgements: crate::model::PendingChatCloseAcknowledgements,
+    closed_card_devices: BTreeMap<CardId, crate::device::DeviceId>,
+    pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
+    pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
+    releasing_terminals: Vec<crate::model::ReleasingTerminal>,
+    deferred_pane_removals: HashMap<CardId, crate::model::DeferredPaneRemoval>,
+    repository_navigation: HashMap<CardId, crate::model::RepositoryNavigation>,
+    workspace_model_identity: Option<uuid::Uuid>,
+    pending_chat_admissions: HashMap<CardId, crate::chat::Session>,
+    local_only_cards: HashSet<CardId>,
+    history_chat_readers: HashMap<CardId, crate::model::SavedHistoryChat>,
+    pending_terminal_creations: HashSet<CardId>,
+}
+
+fn sqlite_data_version(connection: &Connection) -> Result<i64> {
+    Ok(connection.pragma_query_value(None, "data_version", |row| row.get(0))?)
 }
 
 /// What this connection has learned about the cards a window offers in every
@@ -1288,6 +1347,7 @@ impl StateStore {
         Ok(Self {
             inner: Mutex::new(StoreInner {
                 offered_cards: OfferedCards::default(),
+                settled_metadata: HashMap::new(),
                 connection,
                 closed: false,
             }),
@@ -1340,14 +1400,16 @@ impl StateStore {
         let StoreInner {
             connection,
             offered_cards,
+            settled_metadata,
             ..
         } = &mut *inner;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let commit = save_workspace_transaction(
+        let (commit, next_metadata) = save_workspace_transaction_cached(
             &transaction,
             state,
             base,
             offered_cards,
+            settled_metadata.get(&state.id),
             true,
             false,
             handoffs,
@@ -1356,6 +1418,17 @@ impl StateStore {
         // surface here, attributed to no card. It cannot arise in practice:
         // the terminal and its transcript metadata move together.
         transaction.commit()?;
+        // Only commit cached metadata AFTER SQLite commits so a rolled-back
+        // transaction can never poison the cache.
+        let total_changes = connection.total_changes();
+        if let Some(mut next_metadata) = next_metadata {
+            next_metadata.workspace_generation = commit.generation;
+            next_metadata.total_changes = total_changes;
+            settled_metadata.insert(state.id, next_metadata);
+        } else if let Some(cached) = settled_metadata.get_mut(&state.id) {
+            cached.workspace_generation = commit.generation;
+            cached.total_changes = total_changes;
+        }
         Ok(commit)
     }
 
@@ -1661,6 +1734,7 @@ impl StateStore {
         let StoreInner {
             connection,
             offered_cards,
+            settled_metadata,
             ..
         } = &mut *inner;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1815,7 +1889,7 @@ impl StateStore {
         // holds for it, as in an ordinary snapshot: one refused pane must not
         // leave the rest of the window, and every pane's first message,
         // unsaved.
-        let mut commit = save_workspace_transaction(
+        let (mut commit, next_metadata) = save_workspace_transaction_cached(
             &transaction,
             &prepared,
             SnapshotBase {
@@ -1823,6 +1897,7 @@ impl StateStore {
                 cards: &generations,
             },
             offered_cards,
+            settled_metadata.get(&prepared.id),
             true,
             transaction.total_changes() != changes_before,
             handoffs,
@@ -1834,6 +1909,15 @@ impl StateStore {
             return Err(commit.refused.swap_remove(index));
         }
         transaction.commit()?;
+        let total_changes = connection.total_changes();
+        if let Some(mut next_metadata) = next_metadata {
+            next_metadata.workspace_generation = commit.generation;
+            next_metadata.total_changes = total_changes;
+            settled_metadata.insert(prepared.id, next_metadata);
+        } else if let Some(cached) = settled_metadata.get_mut(&prepared.id) {
+            cached.workspace_generation = commit.generation;
+            cached.total_changes = total_changes;
+        }
         Ok(commit)
     }
 
@@ -2322,6 +2406,7 @@ impl StateStore {
             .collect::<BTreeMap<_, _>>();
         card_generations.insert(copy.copy.id, card_generation);
         transaction.commit()?;
+        inner.settled_metadata.remove(&copy.workspace);
         Ok(WorkspaceCommit {
             generation: next,
             card_generations,
@@ -2610,6 +2695,7 @@ impl StateStore {
     pub fn load_workspace_manifest(&self, id: WorkspaceId) -> Result<Option<WorkspaceManifest>> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
+        inner.settled_metadata.remove(&id);
         let transaction = inner.connection.transaction()?;
         let manifest = load_workspace_manifest_connection(&transaction, id)?;
         transaction.commit()?;
@@ -2735,6 +2821,7 @@ impl StateStore {
     ) -> Result<Option<RestoredWorkspace>> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
+        inner.settled_metadata.remove(&id);
         let transaction = inner.connection.transaction()?;
         let Some(mut manifest) = load_workspace_manifest_connection(&transaction, id)? else {
             return Ok(None);

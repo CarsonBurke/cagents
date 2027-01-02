@@ -225,7 +225,10 @@ pub(super) fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppEr
         (Some(item), None) => Ok(item),
         (None, _) => Err(AppError::new(
             "work",
-            format!("No card on the board is named {name}. `cagents work` lists them."),
+            format!(
+                "No card on the board is named {name}. `{} work` lists them.",
+                super::super::format::program()
+            ),
         )),
         (Some(_), Some(_)) => Err(AppError::new(
             "work",
@@ -252,7 +255,10 @@ fn one(records: Vec<ItemRecord>, id: &str) -> Result<(ItemRef, Comment), AppErro
         (Some(comment), None) => Ok(comment),
         (None, _) => Err(AppError::new(
             "work",
-            format!("No comment that waits has the ID {id}. `cagents work comments` lists them."),
+            format!(
+                "No comment that waits has the ID {id}. `{} work comments` lists them.",
+                super::super::format::program()
+            ),
         )),
         _ => Err(AppError::new(
             "work",

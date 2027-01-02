@@ -48,7 +48,9 @@ cagents account info codex/system --refresh --json
 ```
 
 `account list` gives one row per active account, and `--archived` adds the
-archived ones, each marked as such. A row has the account's plan, what is left
+archived ones, each marked as such. A provider that isn't installed and has no
+account is named below the rows instead, and in `not_installed` with `--json`,
+which keeps its row. A row has the account's plan, what is left
 of the window that limits it most, and when that window resets. As in the app,
 that is a window of the whole account; one model's own allowance is shown only
 where the account has no other, since the account still runs every other model

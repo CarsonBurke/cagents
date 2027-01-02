@@ -336,7 +336,7 @@ and `Ctrl`-click.
 | Previous / next channel or worktree | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` | `Option+Shift+Tab` / `Option+Tab`, or `Cmd+Option+PageUp` / `Cmd+Option+PageDown` |
 | Show or hide Projects | `Ctrl+Shift+B` | `Cmd+Shift+B` |
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
-| Show or hide every pane's inspector (also the button at each pane's top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
+| Show or hide every pane's inspector (also the button at the window's top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
 | Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
 | Next / previous agent to look at: waiting for you, failed, out of usage, unknown outcome, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
@@ -511,11 +511,10 @@ determine which models and permissions are available.
 
 ## Inspector and source control
 
-Each pane's inspector stacks collapsible sections. The button at a pane's top right
-shows or hides every pane's, in other channels and in panes you open later too;
-**Alt+I** does so in one pane. To give the button to its own pane alone, turn off
-**Settings → Inspector → Show or hide it in every pane at once**: one for all of
-them is then at the window's top right. Each header counts what its section holds, so
+Each pane's inspector stacks collapsible sections. The button at a pane's top right,
+or **Alt+I**, shows or hides that pane's. The one at the window's top right, or
+**Alt+Shift+I**, shows or hides every pane's, in other channels and in panes you
+open later too; you can still change one pane afterwards. Each header counts what its section holds, so
 a collapsed one still reads at a glance, and every header keeps its chevron.
 Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
@@ -1810,8 +1809,7 @@ the next run doesn't start, and the automation pauses and says why.
 
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
-answer it, and later scheduled runs are skipped until then. Changing the agent
-sets it back to that agent's default.
+answer it, and later scheduled runs are skipped until then.
 
 Left empty, the **Name** is made from how the instructions begin. For **Run a
 command first**, see [When runs start, wait or are
@@ -1824,14 +1822,19 @@ removed in the meantime, the form says so, and saving once more adds it as a new
 one. An automation you open from a chat while another is being saved or changed
 opens once that is done.
 
-**Account** is where you choose the agent, by its icon, and which of its accounts runs
-use. With **Auto**, a run uses the account set for its project, if there is one. Next
-comes the account you chose for new chats under **Settings → Accounts**, until it is out
-of usage or signed out. Otherwise cagents picks each run's account by the usage each has
-left. When runs [keep one chat](#keep-one-chat-across-runs), that chat
-keeps the account it is on. Choose an account to keep every run on it. A line
-under the account says so where runs may still move, as they can for automations
-saved by an older cagents; choose the account again there to keep every run on it.
+**Agent** is which agent runs it, and **Account** which of that agent's accounts runs
+use, with what each has left. An agent with one account shows no **Account**, unless the
+automation was kept to it. Another agent starts on **Auto**, and keeps the model, effort
+and permissions that go by the same names there. While the form is open, going back to
+an agent brings back what you had chosen for it.
+
+With **Auto**, a run uses the account set for its project, if there is one. Next comes
+the account you chose for new chats under **Settings → Accounts**, until it is out of
+usage or signed out. Otherwise cagents picks each run's account by the usage each has
+left. When runs [keep one chat](#keep-one-chat-across-runs), that chat keeps the account
+it is on. Choose an account to keep every run on it. A line under the account says so
+where runs may still move, as they can for automations saved by an older cagents; choose
+the account again there to keep every run on it.
 
 A new automation starts with **Save and turn on**, or stays off with **Save**.
 Saving a change to one that is on leaves it on, and one that is off stays off
@@ -1880,7 +1883,7 @@ still running.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.
+`cagents bot list` and `show`. Once that is seen to, turn it on again to carry on.
 
 ### Where an automation's runs appear
 
@@ -2108,41 +2111,45 @@ a run is under way or was interrupted, end or settle it first.
 The same operations are available without a window:
 
 ```sh
-cagents automation create --definition automation.json
-cagents automation show AUTOMATION_ID
-cagents automation enable AUTOMATION_ID --revision REVISION --confirm
-cagents automation run-now AUTOMATION_ID --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
-cagents automation enable AUTOMATION_ID --revision REVISION --command-revision COMMAND_REVISION --confirm
-cagents automation history
-cagents automation history AUTOMATION_ID --limit 50
-cagents automation audit AUTOMATION_ID --limit 50
-cagents automation run FIRING_ID
+cagents bot create --definition automation.json
+cagents bot show BOT
+cagents bot enable BOT --revision REVISION --confirm
+cagents bot run-now BOT --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
+cagents bot enable BOT --revision REVISION --command-revision COMMAND_REVISION --confirm
+cagents bot history
+cagents bot history BOT --limit 50
+cagents bot audit BOT --limit 50
+cagents bot run FIRING_ID
 ```
+
+`BOT` is the bot's name, in any case, or its ID or the first four or more
+characters of it. Where several bots fit, the command does nothing and lists
+them. `cagents automation` still works as `cagents bot` does.
 
 For an automation that runs a saved command, `enable` and `run-now` also take the
 command's revision that `show` gave, so that what you agree to is what you read.
 
-**Show changes** in an automation's details, or `automation audit`, lists each
+**Show changes** in an automation's details, or `bot audit`, lists each
 change, pause and recovery, with when and why it happened; `audit` also says
 whether it was you or cagents.
 
 When an automation is paused because of its folder, `show` says so, and with
 `--json` in `paused_because`. If the folder now at its path is the right one,
-`cagents automation edit AUTOMATION_ID --revision REVISION`, without
+`cagents bot edit BOT --revision REVISION`, without
 `--definition`, saves the automation as it is with that folder;
-`cagents automation enable` then turns it on.
+`cagents bot enable` then turns it on.
 
 Read both revisions from `show`. Use the same request UUID when you retry a run
 whose answer was lost; a new one means a new run. `run-now` returns once the run
 is accepted, without waiting for it to end, so a run that fails later still exits
 0. It exits 4 only if the run could not start, or a retry finds it already failed,
-cancelled or interrupted. `cagents automation run FIRING_ID`, with the ID it prints
+cancelled or interrupted. `cagents bot run FIRING_ID`, with the ID it prints
 first, shows how the run ended. For an automation that answers permission prompts,
 `run-now` has it answer what is waiting, and says so when nothing is.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
-To make another like it, `cagents automation duplicate AUTOMATION_ID` adds a
+To make another like it, `cagents bot duplicate BOT` adds a
 paused copy.
 
 #### Change what starts a bot
@@ -2179,9 +2186,9 @@ output, a permission request or an item in the steward queue waits for that run 
 #### Share automations as a file
 
 ```sh
-cagents automation export --output bots.json
-cagents automation export AUTOMATION_ID AUTOMATION_ID --output bots.json
-cagents automation import bots.json
+cagents bot export --output bots.json
+cagents bot export BOT BOT --output bots.json
+cagents bot import bots.json
 ```
 
 Without an ID, `export` writes all of them, up to 100 in a file. The file is JSON
@@ -2212,10 +2219,10 @@ but it can't import or duplicate any.
 An agent can't create or change an automation. It can ask you to:
 
 ```sh
-cagents automation propose --definition automation.json --wait
+cagents bot propose --definition automation.json --wait
 ```
 
-`cagents automation propose --help` shows what a definition looks like. Unless
+`cagents bot propose --help` shows what a definition looks like. Unless
 it says otherwise, the automation works in the folder the agent asked from.
 
 The request appears in the chat that asked, above its message box, or above the
@@ -2230,10 +2237,10 @@ which then runs whenever one of its triggers starts it; **Decline** adds nothing
 You can also answer from a terminal:
 
 ```sh
-cagents automation proposals
-cagents automation proposals REQUEST_ID
-cagents automation approve REQUEST_ID --revision REVISION
-cagents automation decline REQUEST_ID --revision REVISION
+cagents bot proposals
+cagents bot proposals REQUEST_ID
+cagents bot approve REQUEST_ID --revision REVISION
+cagents bot decline REQUEST_ID --revision REVISION
 ```
 
 The first lists the unanswered requests of every open project. With an ID it
@@ -2319,16 +2326,16 @@ couldn't decide this: …" when its runs failed or its answer couldn't be given,
 decided nothing, such as failed ones, are under **Runs**; **Run history** has
 them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
 answer prompts it left for you or that waited before you turned it on. In a terminal,
-use `cagents automation run-now`. A waiting prompt says whether an automation will
+use `cagents bot run-now`. A waiting prompt says whether an automation will
 decide it or has left it for you, and offers **Turn off for this chat**, which also
 holds when you resume it; when no prompt is waiting, use
-`cagents automation session SESSION_ID off` (or `on`). Only you can change these
+`cagents bot session SESSION_ID off` (or `on`). Only you can change these
 settings.
 
 ```sh
-cagents automation session SESSION_ID off
-cagents automation decisions --session SESSION_ID
-cagents automation decisions --automation AUTOMATION_ID --limit 50
+cagents bot session SESSION_ID off
+cagents bot decisions --session SESSION_ID
+cagents bot decisions --bot BOT --limit 50
 ```
 
 Their chats quote the prompts they answer, so `cagents ls` leaves them out and
@@ -2530,7 +2537,8 @@ helpers, whether it ran in a chat, in a terminal or outside cagents.
   account.
 
 **Share** adds up different agents and models by weighing each response's
-tokens by their API prices. **Reported cost** is what an agent said its work
+tokens by their API prices, and is **unknown** for a model without a known
+price or a reported cost. **Reported cost** is what an agent said its work
 cost, which it may say on a subscription too. **At API prices** is an estimate,
 which a subscription isn't charged. Beside a reported cost it covers only the
 other turns, and is headed **Rest at API prices**. See

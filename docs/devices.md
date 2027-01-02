@@ -114,15 +114,17 @@ arrive, and only then says whether the disk filled up meanwhile.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
-What the device's own daemon reads is set in cagents on the device, or in its
-[`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
-new worktrees go, when work is stale, crediting
-cagents, sending problems back, reopening chats and agents, and the notice
-about a merged worktree that still has your files.
-**Settings → Projects → Trust** and **Settings → Projects → Work → Delete finished worktrees** are the exceptions: they show and change which
-projects the device's chats [trust](user-guide.md#trust-a-project-in-chats) and whether that Linux computer [deletes finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves) and how long it waits. If
-the device can't be reached, or runs a cagents too old to be asked, it says so,
-and **Chosen on DEVICE**.
+What the device's own daemon goes by is the device's, and this window shows and
+changes it there, each setting saying **Saved on DEVICE**: where new worktrees
+go, when work is stale, crediting cagents, sending problems back, reopening
+chats and agents, and the notice about a merged worktree that still has your
+files. So are which projects the device's chats [trust](user-guide.md#trust-a-project-in-chats)
+and whether that Linux computer [deletes finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves) and how long it waits.
+This computer's own are changed in a window that works with this computer, and
+a reset here leaves both alone. If
+the device can't be reached, the setting says so. Where it runs a cagents too
+old to be asked, the setting says **Chosen on DEVICE**, and is changed in cagents
+there or in its [`settings.toml`](configuration.md).
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, the accounts new chats use, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's

@@ -8470,7 +8470,8 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
             // and renders at the list's own width plus the inner inset.
             assert_eq!(
                 node.size().width,
-                design::MODEL_POPUP_WIDTH + 2.0 * space::XXS
+                crate::ui_controls::popover_parts_width(design::MODEL_POPUP_WIDTH, PICKER_INSET)
+                    - 2.0 * design::BORDER_WIDTH
             );
             let choices = operated(
                 &mut menu,
@@ -10762,7 +10763,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             .expect("copy saved draft control");
         let toggle = all
             .iter()
-            .find(|node| node.node().label() == Some("Inspectors"))
+            .find(|node| node.node().label() == Some("Toggle inspector"))
             .and_then(|node| node.node().bounds())
             .expect("floating toggle remains accessible");
         assert!(copy.width() > 0.0 && toggle.width() > 0.0);

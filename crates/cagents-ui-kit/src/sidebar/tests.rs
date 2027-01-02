@@ -26960,6 +26960,41 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
     }
 }
 
+/// The folder cagents makes for a bot is called by its ID, which tells no one
+/// whose it is.
+#[test]
+fn a_pane_in_a_bots_own_folder_names_the_bot() {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let id = uuid::Uuid::from_u128(0x7065_726d);
+    let [chat, plain] = [211, 212].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let folder = cagents::automations::bot_workspace_dir(Path::new("/data"), id);
+    let durable = pane_workspace(&[(chat, folder.as_path()), (plain, Path::new("/srv/notes"))]);
+    let mut state = expanded_worktree_state();
+    refresh_attention(&mut state, &mut model, &durable);
+    let places = |model: &SidebarModel| {
+        let rows = model.other_folders.iter();
+        rows.map(|row| row.place(None).map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(places(&model)[0], Some(id.to_string()));
+
+    // The list of bots may come later, and a bot may get another name.
+    for name in ["Reviewer", "Permission reviewer"] {
+        model.set_bots(vec![SidebarBot {
+            id,
+            name: name.into(),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            places(&model),
+            [Some(name.to_owned()), Some("notes".into())]
+        );
+    }
+    // A chat that goes by its bot doesn't say it twice.
+    model.set_panes(&state, &[None], |_| Some("Permission reviewer".into()));
+    assert_eq!(places(&model), [None, Some("notes".into())]);
+}
+
 #[test]
 fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);

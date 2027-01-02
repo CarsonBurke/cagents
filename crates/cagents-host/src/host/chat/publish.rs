@@ -1158,6 +1158,12 @@ fn start_publishing_inner(
     {
         adapter.take_over(&left);
     }
+    if process_launch.provider == Provider::Claude
+        && !saved_history_only
+        && has_given_name(host, [session.id, requested_source.id])
+    {
+        adapter.already_named();
+    }
     let begins_codex_thread = process_launch.provider == Provider::Codex
         && process_launch.session_id.is_none()
         && source.is_none()
@@ -2643,6 +2649,21 @@ pub(super) fn mode_started_by_agent(
             | crate::agent_execution::Origin::Automation { .. }
     )
     .then_some(agent.spec.permission_mode)
+}
+
+/// Whether the chat with any of `sessions` needs no title from its provider.
+/// One that can't be told is taken for named: a title costs a request.
+fn has_given_name(host: &SharedHost, sessions: [TerminalId; 2]) -> bool {
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return true;
+    };
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    sessions.into_iter().any(|session| {
+        registry.has_given_name(session).unwrap_or_else(|error| {
+            tracing::warn!(%error, chat = %session, "cannot tell whether a chat is named");
+            true
+        })
+    })
 }
 
 /// [`chosen_mode_for_resume`], or what a project that is off leaves of it in a

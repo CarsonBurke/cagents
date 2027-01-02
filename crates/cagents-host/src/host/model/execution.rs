@@ -4864,6 +4864,7 @@ impl Registry {
     /// Presentation identities come from each agent's first accepted task,
     /// even when its provider has never been attached by a window, or from the
     /// saved conversation it went on with or the saved command that started it.
+    /// A bot's agent whose task names nothing goes by its bot.
     /// Later runs and provider titles do not rename the original delegated
     /// task.
     #[cfg(test)]
@@ -4909,12 +4910,16 @@ impl Registry {
             let request = run.zip(request).and_then(|(run, request)| {
                 readable("agent_runs", &run, decode::<Submit>(&request))
             });
+            let name = agent.name.as_deref().unwrap_or_default();
+            let task = request.as_ref().map(Submit::subject);
+            let bot = match agent.origin {
+                Origin::Automation { id } => super::chat_names::bot_named(&self.db, id, name, task)
+                    .map_err(|error| error.to_string())?,
+                _ => None,
+            };
             labels.push((
                 agent.id,
-                crate::agent_execution::agent_label(
-                    agent.name.as_deref().unwrap_or_default(),
-                    request.as_ref().map(Submit::subject),
-                ),
+                bot.unwrap_or_else(|| crate::agent_execution::agent_label(name, task)),
             ));
         }
         Ok(labels)

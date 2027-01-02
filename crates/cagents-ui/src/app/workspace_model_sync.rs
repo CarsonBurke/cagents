@@ -343,6 +343,10 @@ pub(super) fn model_channel() -> (ModelPublisher, async_channel::Receiver<ModelR
     (publisher, requests)
 }
 
+/// Why a pane change that [`may_resend`] no longer allows is refused.
+const PANE_CHANGE_WAITED_TOO_LONG: &str =
+    "The pane change waited too long for the background service to be resent";
+
 /// Whether `edit`, first sent at `first`, may still be sent `now`. A clock
 /// that moved backwards past the first send proves nothing, so it may not.
 fn may_resend(edit: &ModelEdit, first: std::time::SystemTime, now: std::time::SystemTime) -> bool {
@@ -680,6 +684,14 @@ pub(super) struct ObservedRun {
     /// A notification activation that agent labels made worth retrying,
     /// once the window is reconciled.
     activation: bool,
+    /// Whether the enclosing `update()` will run `Projection::Full` right
+    /// after this run returns, so `reconcile_workspace_model_in` can skip its
+    /// own `sync_chrome()`.
+    defer_chrome: bool,
+    /// Whether no further updates remain in this run before `Projection::Full`,
+    /// so `reconcile_workspace_model_in` can also skip its own
+    /// `refresh_sidebar_channels()` unless leaving an internal channel.
+    defer_sidebar: bool,
 }
 
 /// Whether `update` may leave the reconciliation it ends with to the end of
@@ -1594,7 +1606,7 @@ fn publish_with_mirror(
                 ) {
                     "The pane move timed out while waiting for cagents. Check where the pane is before trying again."
                 } else {
-                    "The pane change waited too long for the background service to be resent"
+                    PANE_CHANGE_WAITED_TOO_LONG
                 };
                 let _ = updates.send_blocking(ModelUpdate::ViewRefused {
                     scope: scope.clone(),

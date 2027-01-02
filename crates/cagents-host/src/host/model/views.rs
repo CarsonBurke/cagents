@@ -1419,6 +1419,14 @@ impl Registry {
         store::chat_placement(db, session)
     }
 
+    pub(super) fn chat_placements_batch(
+        &self,
+        sessions: &[crate::model::TerminalId],
+    ) -> Result<std::collections::HashMap<crate::model::TerminalId, store::ChatPlacement>, String>
+    {
+        store::chat_placements_batch(&self.db, sessions)
+    }
+
     pub(in crate::host) fn guard_resumed_chat_move(
         db: &Connection,
         session: crate::model::TerminalId,

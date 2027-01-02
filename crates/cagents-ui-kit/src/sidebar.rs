@@ -511,6 +511,10 @@ impl SidebarModel {
     pub fn set_bots(&mut self, bots: Vec<SidebarBot>) {
         if *self.bots != bots {
             SharedRevisioned::set(&mut self.bots, bots);
+            // The list of bots may come after the panes in their folders.
+            if self.other_folders.iter().any(|row| row.bot().is_some()) {
+                PaneFolder::tell_apart(&mut self.other_folders, &self.bots);
+            }
         }
     }
 
@@ -901,7 +905,7 @@ impl SidebarModel {
         if projects.contains(&None) {
             let rows = &mut *self.other_folders;
             rebuild(rows, None);
-            PaneFolder::tell_apart(rows);
+            PaneFolder::tell_apart(rows, &self.bots);
         }
     }
 
@@ -1644,15 +1648,21 @@ impl PaneFolder {
     }
 
     /// Names each row's folder by as much of its path as tells it from the
-    /// other rows' folders.
-    fn tell_apart(rows: &mut [SidebarCard]) {
+    /// other rows' folders, and a folder cagents made for a bot by that bot:
+    /// its own name is only the bot's ID.
+    fn tell_apart(rows: &mut [SidebarCard], bots: &[SidebarBot]) {
         let paths: Vec<_> = rows
             .iter()
             .filter_map(|row| Some(row.folder.as_ref()?.path.clone()))
             .collect();
         let names = cagents::folder_names::told_apart(paths.iter().map(PathBuf::as_path));
         for folder in rows.iter_mut().filter_map(|row| row.folder.as_mut()) {
-            if let Some(name) = names.get(folder.path.as_path()) {
+            let bot = cagents::automations::folder_bot(&folder.path)
+                .and_then(|id| bots.iter().find(|bot| bot.id == id));
+            if let Some(name) = bot
+                .map(|bot| &bot.name)
+                .or_else(|| names.get(folder.path.as_path()))
+            {
                 folder.name.clone_from(name);
             }
         }
@@ -1732,12 +1742,21 @@ impl SidebarCard {
             .min()
     }
 
+    /// The bot whose own folder the pane runs in, outside every listed project.
+    fn bot(&self) -> Option<uuid::Uuid> {
+        cagents::automations::folder_bot(&self.folder.as_ref()?.path)
+    }
+
     /// Where the pane runs, as its row says after its title: its checkout in
-    /// `project`, or else its folder.
+    /// `project`, or else its folder. A chat that goes by its bot has said it.
     fn place<'a>(&'a self, project: Option<&'a SidebarProject>) -> Option<&'a str> {
         match project {
             Some(project) => self.checkout(project),
-            None => self.folder.as_ref().map(|folder| folder.name.as_str()),
+            None => self
+                .folder
+                .as_ref()
+                .map(|folder| folder.name.as_str())
+                .filter(|name| self.bot().is_none() || *name != self.title),
         }
     }
 
@@ -4353,10 +4372,8 @@ impl NavigationListState {
             let prepared = crate::search_match::PreparedQuery::new(&query);
             let whole = project.search_rank_prepared(&query, &prepared).is_some();
             return self
-                .drawn_worktrees_ranked(project, &query, &prepared, whole)
-                .into_iter()
-                .map(|(worktree, _)| worktree)
-                .collect();
+                .drawn_worktrees_ranked_sorted(project, &query, &prepared, whole)
+                .0;
         }
         self.drawn_unfiltered_worktrees(project)
     }
@@ -4390,33 +4407,60 @@ impl NavigationListState {
             .collect()
     }
 
-    fn drawn_worktrees_ranked<'a>(
+    fn drawn_unfiltered_worktrees_in_display_order<'a>(
+        &self,
+        project: &'a SidebarProject,
+    ) -> Vec<&'a SidebarWorktree> {
+        use crate::settings::SidebarWorktrees;
+        if self.filter != SidebarFilter::All
+            || !self.shows_checkouts(project.id)
+            || project.stand_in().is_some()
+            || !self.project_expanded(project.id)
+        {
+            return Vec::new();
+        }
+        if self.worktree_display(project.id) == SidebarWorktrees::Expanded
+            || self.worktree_group_expanded(project)
+        {
+            return chrome::all_worktrees_in_display_order(project, self.worktree_sort);
+        }
+        // Collapsed group draws at most `[primary, selected]`, which is already
+        // in display order because the primary checkout is pinned first.
+        let primary = project.primary_row();
+        let selected = self
+            .selected_worktree(project)
+            .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
+            .filter(|selected| primary != Some(*selected));
+        [primary, selected]
+            .into_iter()
+            .flatten()
+            .map(|row| &project.worktrees[row])
+            .collect()
+    }
+
+    fn drawn_worktrees_ranked_sorted<'a>(
         &self,
         project: &'a SidebarProject,
         query: &str,
         prepared: &crate::search_match::PreparedQuery<'_>,
         project_matches: bool,
-    ) -> Vec<(&'a SidebarWorktree, usize)> {
+    ) -> (Vec<&'a SidebarWorktree>, Vec<usize>) {
         if self.filter != SidebarFilter::All
             || !self.shows_checkouts(project.id)
             || project.stand_in().is_some()
         {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let selected = self.selected_worktree(project);
         // What a search finds shows even in a folded project.
-        project
-            .worktrees
-            .iter()
-            .filter_map(|worktree| {
-                let rank = worktree.search_rank_prepared(query, prepared);
-                if project_matches || selected == Some(worktree.id) || rank.is_some() {
-                    Some((worktree, rank.unwrap_or(usize::MAX)))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        chrome::rank_worktrees_in_display_order(
+            project,
+            self.worktree_sort,
+            query,
+            prepared,
+            selected,
+            project_matches,
+        )
     }
 
     /// The checkout row marked as the one in use, if any.

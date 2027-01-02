@@ -849,6 +849,70 @@ pub(in crate::host::model) fn chat_placement(
     Ok(ChatPlacement { panes, predecessor })
 }
 
+/// Batched version of [`chat_placement`] for many live sessions at once.
+/// Reads all direct pane placements in chunked `IN (...)` queries and falls
+/// back to [`predecessor_panes`] only for sessions that have no direct pane.
+pub(in crate::host::model) fn chat_placements_batch(
+    db: &Connection,
+    sessions: &[crate::model::TerminalId],
+) -> Result<HashMap<crate::model::TerminalId, ChatPlacement>, String> {
+    if sessions.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut unique = Vec::with_capacity(sessions.len());
+    let mut seen = HashSet::with_capacity(sessions.len());
+    for &session in sessions {
+        if seen.insert(session) {
+            unique.push(session);
+        }
+    }
+    let mut direct: HashMap<crate::model::TerminalId, BTreeSet<CardId>> =
+        HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let query = format!(
+            "SELECT resource, id FROM panes WHERE resource IN ({placeholders}) AND kind IN ('chat', 'terminal')"
+        );
+        let id_strings: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+        let mut statement = db.prepare(&query).map_err(sql)?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(id_strings.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(sql)?;
+        for row in rows {
+            let (resource, pane_id) = row.map_err(sql)?;
+            let session: crate::model::TerminalId = resource
+                .parse()
+                .map_err(|error| format!("Saved resource ID is unreadable: {error}"))?;
+            let card_id = saved_card_id(Ok(pane_id))?;
+            direct.entry(session).or_default().insert(card_id);
+        }
+    }
+    let mut placements = HashMap::with_capacity(unique.len());
+    for session in unique {
+        if let Some(panes) = direct.remove(&session) {
+            placements.insert(
+                session,
+                ChatPlacement {
+                    panes,
+                    predecessor: false,
+                },
+            );
+        } else {
+            let panes = predecessor_panes(db, session)?;
+            placements.insert(
+                session,
+                ChatPlacement {
+                    panes,
+                    predecessor: true,
+                },
+            );
+        }
+    }
+    Ok(placements)
+}
+
 fn saved_card_id(id: rusqlite::Result<String>) -> Result<CardId, String> {
     id.map_err(sql)?
         .parse::<CardId>()

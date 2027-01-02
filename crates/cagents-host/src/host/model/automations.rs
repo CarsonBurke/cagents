@@ -3332,11 +3332,16 @@ impl Registry {
     pub(in crate::host) fn project_automation_history(
         &self,
         repository: &std::path::Path,
-        id: Uuid,
+        id: Option<Uuid>,
         before: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, super::AuthorityError> {
         let repository = super::repository_key(repository)?;
+        // Every firing that ran in the project is one that naming its
+        // automation would read too.
+        let Some(id) = id else {
+            return Ok(self.history_page(None, Some(repository), before, limit)?);
+        };
         // One snapshot for the scope check and the page it authorizes.
         let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         let allowed: bool = tx
@@ -3358,7 +3363,7 @@ impl Registry {
         Ok(page)
     }
 
-    /// `repository` keeps one automation's firings whose execution revision
+    /// `repository` keeps the firings whose execution revision
     /// targeted that project, before the page boundary is chosen.
     fn history_page(
         &self,
@@ -3378,7 +3383,7 @@ impl Registry {
             } else {
                 "SELECT f.record,json_extract(r.definition,'$.name'),f.created_ms,f.id FROM automation_firings f JOIN automation_revisions r ON r.automation=f.automation AND r.revision=f.revision WHERE ?1 IS NULL
             AND (?2 IS NULL OR f.created_ms < ?2 OR (f.created_ms = ?2 AND f.id < ?3))
-            AND ?5 IS NULL
+            AND (?5 IS NULL OR json_extract(r.definition,'$.agent.target.repository')=?5)
             ORDER BY f.created_ms DESC,f.id DESC LIMIT ?4"
             })
             .map_err(|error| error.to_string())?;

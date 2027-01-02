@@ -95,6 +95,7 @@ impl Cagents {
         state.rows[at].index();
         // Without its unsent message there is nothing to go back to.
         state.rows[at].gone = state.rows[at].never_started();
+        state.invalidate_row_caches();
         state.discarded.push(Discarded {
             row: card,
             unsent,
@@ -113,6 +114,7 @@ impl Cagents {
             row.unsent = Some(discarded.unsent);
             row.gone = false;
             row.index();
+            state.invalidate_row_caches();
         }
         self.relist_around(discarded.row)
     }

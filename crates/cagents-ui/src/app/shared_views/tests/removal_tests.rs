@@ -2215,10 +2215,13 @@ fn a_refused_terminal_source_update_speaks_only_for_a_shown_pane() {
             }
             let held = view_holding(&app, &scope);
             registry_refuses(&mut app, operation, change, held);
-            let expected: &[&str] = if close {
-                &[]
+            let expected = if close {
+                Vec::new()
             } else {
-                &[PANE_CHANGED_ELSEWHERE]
+                vec![pane_changed_elsewhere(
+                    &app.notice_pane_name(original.id).unwrap(),
+                    false,
+                )]
             };
             assert_eq!(notices(&app), expected, "{name}, closed {close}");
         }
@@ -2432,7 +2435,7 @@ fn superseded_terminal_metadata_conflict_suppresses_warning_and_retries_presenta
     }
     registry_refuses(&mut app, operation, change, held);
 
-    // No spurious PANE_CHANGED_ELSEWHERE warning is shown, and the user's
+    // No spurious warning that it changed elsewhere is shown, and the user's
     // rename/resize is retried on top of the daemon's newer resume_hint.
     assert!(
         notices(&app).is_empty(),

@@ -2437,6 +2437,24 @@ fn the_window_controls_say_what_they_do() {
     assert_eq!(names(true), named(["Minimize", "Restore", "Close"]));
 }
 
+/// An icon found nowhere left an empty space where it stood.
+#[test]
+fn an_icon_found_nowhere_still_draws() {
+    use cosmic::widget::icon::{Data, from_name};
+
+    let named = || from_name("cagentsneverinstalled");
+    assert!(named().found().is_none());
+    let icon = named().handle();
+    assert!(icon.symbolic, "it takes the color of the text beside it");
+    assert!(matches!(
+        icon.data,
+        Data::Svg(svg) if matches!(
+            svg.data(),
+            iced::advanced::svg::Data::Bytes(bytes) if !bytes.is_empty()
+        )
+    ));
+}
+
 /// A computer without the COSMIC icons drew the window's close button empty.
 #[test]
 fn the_widgets_icons_need_no_icon_theme() {
@@ -2478,14 +2496,17 @@ fn the_widgets_icons_need_no_icon_theme() {
     found.remove("link-symbolic");
     assert!(found.contains("window-close-symbolic"), "{found:?}");
 
+    // `found`, because what stands in for a missing one would hide it here.
     let missing: Vec<_> = found
         .into_iter()
-        .filter(|name| match from_name(name.as_str()).handle().data {
-            Data::Svg(handle) => {
-                !matches!(handle.data(), svg::Data::Bytes(bytes) if !bytes.is_empty())
-            }
-            Data::Image(_) => true,
-        })
+        .filter(
+            |name| match from_name(name.as_str()).found().map(|icon| icon.data) {
+                Some(Data::Svg(handle)) => {
+                    !matches!(handle.data(), svg::Data::Bytes(bytes) if !bytes.is_empty())
+                }
+                Some(Data::Image(_)) | None => true,
+            },
+        )
         .collect();
     assert!(missing.is_empty(), "not embedded: {missing:?}");
 }
@@ -4482,5 +4503,82 @@ fn a_project_is_renamed_or_takes_its_folders_name_back() {
         app.sidebar_model.project(project).unwrap().name,
         "Field notes",
         "the registry's edge renames it"
+    );
+}
+
+#[test]
+fn retained_workspace_chrome_header_skips_unchanged_frames_and_invalidates_on_change() {
+    use iced::advanced::layout;
+    use iced::advanced::widget::Tree;
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().expect("focused pane");
+    let renderer = super::super::tests::headless_renderer();
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(1200.0, 600.0));
+
+    let before = WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get);
+    let mut element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+    let mut tree = Tree::new(element.as_widget());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        1
+    );
+
+    // Unchanged frames reuse the retained header subtree without rebuilding.
+    for _ in 0..5 {
+        element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+        tree.diff(element.as_widget_mut());
+        let _ = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+    }
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        1,
+        "unchanged workspace_chrome frames must reuse retained header"
+    );
+
+    drop(element);
+
+    // Hovering a tab invalidates and rebuilds the header once.
+    drop(app.update_chrome(Action::HoverTab(Some(card))));
+    element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        2,
+        "tab hover change must invalidate retained header"
+    );
+
+    drop(element);
+
+    // Opening and closing NewTab popup transitions cleanly to live and back to retained.
+    drop(app.update_chrome(Action::ToggleNewTab));
+    element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        2
+    );
+
+    drop(element);
+    drop(app.update_chrome(Action::Close));
+    element = app.workspace_chrome(widget::Space::new().height(Length::Fill).into());
+    tree.diff(element.as_widget_mut());
+    let _ = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    assert_eq!(
+        WORKSPACE_CHROME_HEADER_BUILDS.with(std::cell::Cell::get) - before,
+        3
     );
 }

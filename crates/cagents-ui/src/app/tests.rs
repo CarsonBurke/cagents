@@ -7561,13 +7561,28 @@ fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     use iced_accessibility::accesskit::Role;
 
-    fn rules(node: &layout::Node, origin: iced::Point, out: &mut Vec<iced::Rectangle>) {
+    fn rules(
+        node: &layout::Node,
+        tree: Option<&Tree>,
+        origin: iced::Point,
+        out: &mut Vec<iced::Rectangle>,
+    ) {
         let bounds = node.bounds() + iced::Vector::new(origin.x, origin.y);
+        if let Some(kept) = tree.and_then(cagents_ui_kit::retained_subtree::cached_layout_node) {
+            rules(
+                kept,
+                tree.and_then(|t| t.children.first()),
+                bounds.position(),
+                out,
+            );
+            return;
+        }
         if node.children().is_empty() && bounds.height == design::BORDER_WIDTH {
             out.push(bounds);
         }
-        for child in node.children() {
-            rules(child, bounds.position(), out);
+        for (index, child) in node.children().iter().enumerate() {
+            let child_tree = tree.and_then(|t| t.children.get(index));
+            rules(child, child_tree, bounds.position(), out);
         }
     }
 
@@ -7605,7 +7620,7 @@ fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out
             &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
         );
         let mut found = Vec::new();
-        rules(&node, iced::Point::ORIGIN, &mut found);
+        rules(&node, Some(&tree), iced::Point::ORIGIN, &mut found);
         // Every rule that runs toward the edge reaches it, rather than
         // stopping where the resize border begins: the header rule of the
         // rightmost surface and the status bar rule, at least.
@@ -20294,7 +20309,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         sign_ins: account_ui::SignIns::default(),
         automation_ui: crate::automation_ui::State::default(),
         bot_inspector: bot_inspector::State::default(),
-        automation_accounts: 0,
+        automation_accounts: None,
         form_models: 0,
         automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),

@@ -12169,6 +12169,177 @@ fn retained_live_reset_keeps_same_host_snapshot_contract_and_allows_continuity_d
     );
 }
 
+#[test]
+fn metadata_dirty_cache_skips_unchanged_fields_and_survives_rollbacks_and_external_edits() {
+    let directory = tempdir().unwrap();
+    let db_path = directory.path().join("dirty-cache.sqlite3");
+    let store = StateStore::open(&db_path, boot("dirty-boot")).unwrap();
+
+    let project_id = ProjectId::new();
+    let mut workspace = WorkspaceState {
+        id: WorkspaceId::new(),
+        active_worktree: Some(PathBuf::from("/work/a")),
+        project_order: vec![project_id],
+        ..WorkspaceState::default()
+    };
+    let empty_cards = BTreeMap::new();
+
+    // 1. Initial save populates the settled metadata cache after commit.
+    let commit1 = store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: 0,
+                cards: &empty_cards,
+            },
+        )
+        .unwrap();
+    assert!(commit1.wrote);
+    assert_eq!(commit1.generation, 1);
+    assert!(
+        store
+            .lock_inner()
+            .unwrap()
+            .settled_metadata
+            .contains_key(&workspace.id)
+    );
+
+    // 2. Identical save hits the per-field dirty cache with zero SQLite writes.
+    let changes_before = store.lock_inner().unwrap().connection.total_changes();
+    let commit2 = store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: commit1.generation,
+                cards: &empty_cards,
+            },
+        )
+        .unwrap();
+    assert!(!commit2.wrote);
+    assert_eq!(commit2.generation, commit1.generation);
+    assert_eq!(
+        store.lock_inner().unwrap().connection.total_changes(),
+        changes_before
+    );
+
+    // 3. Mutating one field writes only that field and advances generation.
+    workspace.active_worktree = Some(PathBuf::from("/work/b"));
+    let commit3 = store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: commit2.generation,
+                cards: &empty_cards,
+            },
+        )
+        .unwrap();
+    assert!(commit3.wrote);
+    assert_eq!(commit3.generation, 2);
+
+    // 4. A failed / rolled-back save must NEVER poison the metadata cache.
+    workspace.active_worktree = Some(PathBuf::from("/work/rolled-back"));
+    let err = store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: 0, // stale generation triggers error/rollback
+                cards: &empty_cards,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::StaleGeneration { .. }), "{err:?}");
+    let commit4 = store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: commit3.generation,
+                cards: &empty_cards,
+            },
+        )
+        .unwrap();
+    assert!(
+        commit4.wrote,
+        "rolled-back value must still be written on retry"
+    );
+    assert_eq!(
+        store
+            .load_workspace(workspace.id, None)
+            .unwrap()
+            .unwrap()
+            .active_worktree,
+        Some(PathBuf::from("/work/rolled-back"))
+    );
+
+    // Repopulate cache (load_workspace resets settled_metadata).
+    let commit4b = store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: commit4.generation,
+                cards: &empty_cards,
+            },
+        )
+        .unwrap();
+    assert!(!commit4b.wrote);
+
+    // 5. External connection edit increments PRAGMA data_version and invalidates
+    // the cache so the next save overwrites the diverged row.
+    let active_key = format!("workspace:{}:navigation:active_worktree", workspace.id);
+    {
+        let external = Connection::open(&db_path).unwrap();
+        external
+            .execute(
+                "UPDATE metadata SET value = ?1 WHERE key = ?2",
+                params!["\"/work/external\"", &active_key],
+            )
+            .unwrap();
+    }
+    let commit5 = store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: commit4b.generation,
+                cards: &empty_cards,
+            },
+        )
+        .unwrap();
+    assert!(
+        commit5.wrote,
+        "external metadata mutation must invalidate the dirty cache"
+    );
+    assert_eq!(
+        metadata(&store.lock_inner().unwrap().connection, &active_key).unwrap(),
+        Some("\"/work/rolled-back\"".to_owned())
+    );
+
+    // 6. Direct SQL mutation on the same connection increments total_changes()
+    // and invalidates the cache as well.
+    {
+        let inner = store.lock_inner().unwrap();
+        inner
+            .connection
+            .execute("DELETE FROM metadata WHERE key = ?1", [&active_key])
+            .unwrap();
+    }
+    let commit6 = store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: commit5.generation,
+                cards: &empty_cards,
+            },
+        )
+        .unwrap();
+    assert!(
+        commit6.wrote,
+        "same-connection direct SQL mutation must invalidate the dirty cache"
+    );
+    assert_eq!(
+        metadata(&store.lock_inner().unwrap().connection, &active_key).unwrap(),
+        Some("\"/work/rolled-back\"".to_owned())
+    );
+}
+
 fn read_open_migration_sessions(path: &Path) -> Result<Vec<(CardId, CardKind)>> {
     read_open_migration_sessions_with_budget(
         path,

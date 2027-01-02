@@ -488,8 +488,25 @@ impl Runtime {
                 self.defer_history_hold();
             }
         }
-        self.history
-            .refresh(self.session.launch.provider, &snapshot.items);
+        let same_ids = |old: &[Arc<chat::Item>], new: &[Arc<chat::Item>]| {
+            old.len() == new.len() && old.iter().zip(new).all(|(old, new)| old.id == new.id)
+        };
+        let same_parent = same_ids(&self.snapshot.items, &snapshot.items);
+        let user_items_unchanged = same_parent
+            && !self.presentation_evicted
+            && self
+                .snapshot
+                .items
+                .iter()
+                .zip(&snapshot.items)
+                .all(|(old, new)| {
+                    Arc::ptr_eq(old, new)
+                        || (old.role != chat::Role::User && new.role != chat::Role::User)
+                });
+        if !self.history.is_synced_for(self.session.launch.provider) || !user_items_unchanged {
+            self.history
+                .refresh(self.session.launch.provider, &snapshot.items);
+        }
         if self
             .selected_subagent
             .as_ref()
@@ -515,10 +532,6 @@ impl Runtime {
             .selected_subagent
             .as_ref()
             .and_then(|id| self.snapshot.subagents.iter().find(|agent| &agent.id == id));
-        let same_ids = |old: &[Arc<chat::Item>], new: &[Arc<chat::Item>]| {
-            old.len() == new.len() && old.iter().zip(new).all(|(old, new)| old.id == new.id)
-        };
-        let same_parent = same_ids(&self.snapshot.items, &snapshot.items);
         let same_child = same_ids(
             previous_selected.map_or(&[], |agent| agent.items.as_slice()),
             selected.map_or(&[], |agent| agent.items.as_slice()),
@@ -1040,7 +1053,7 @@ impl Runtime {
         let returned = (snapshot.returned_draft.as_deref())
             .and_then(|text| newly_returned(before, text))
             .filter(|text| crate::hidden_text::reveal(text).is_none());
-        if !self.composer.text().trim().is_empty() {
+        if !self.composer.is_blank() {
             return;
         }
         let texts = [returned, gone_back_to].into_iter().flatten();
