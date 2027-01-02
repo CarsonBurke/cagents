@@ -638,6 +638,20 @@ impl Turn {
     fn queue_goes_after_stop(&self) -> bool {
         self.goes_after_stop && self.queue_blocked_at.is_none()
     }
+
+    /// Whether `outcome` answers a message steered into the turn with an error.
+    fn failed_steer(&self, request: u64, outcome: &Result<&Value, &Value>) -> bool {
+        request != self.first_request && self.requests.contains(&request) && outcome.is_err()
+    }
+
+    /// Whether `outcome` refuses a message steered into the turn, which leaves
+    /// the work with the prompt before it. Work seen while a steer was the only
+    /// prompt open makes its result the turn's. It can be the end of the reply
+    /// before it, so only what the agent then says of the steer tells whether
+    /// it was read.
+    fn refused_steer(&self, request: u64, outcome: &Result<&Value, &Value>) -> bool {
+        self.failed_steer(request, outcome) && self.observed_steer != Some(request)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2535,11 +2549,8 @@ impl Acp {
             Self::confirm_turn_start(&mut self.activity, &mut step.events);
         }
         let cancelling = turn.phase == TurnPhase::Cancelling;
-        let failed_steer = request != turn.first_request && outcome.is_err();
-        // Work seen while a steer was the only prompt open makes its result
-        // the turn's. It can be the end of the reply before it, so only what
-        // the agent then says of the steer tells whether it was read.
-        let refused_steer = failed_steer && turn.observed_steer != Some(request);
+        let failed_steer = turn.failed_steer(request, &outcome);
+        let refused_steer = turn.refused_steer(request, &outcome);
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
         let (outcome_kind, notice) = self.turn_outcome(outcome, cancelling);
         let failure_kind = notice

@@ -5724,15 +5724,14 @@ fn run_ends(steps: &[&Step], run: crate::model::RunId) -> Vec<Kind> {
         .collect()
 }
 
-/// Starts a turn that answers a run, and gives the run, its prompt and the
-/// step that started it.
-fn run_turn(acp: &mut Acp) -> (crate::model::RunId, Value, Step) {
+/// Starts a turn that answers a run, and gives the run and its prompt.
+fn run_turn(acp: &mut Acp) -> (crate::model::RunId, Value) {
     let run = crate::model::RunId::new();
     let started = acp
         .command_for_run(run, send("the run's", PromptMode::Send))
         .unwrap();
     let request = only_write(&started).clone();
-    (run, request, started)
+    (run, request)
 }
 
 /// A turn that answers a run takes the reader's message, and what they queued
@@ -5743,8 +5742,11 @@ fn a_correlated_runs_turn_takes_the_readers_messages() {
     use crate::agent_execution::ProviderEvent;
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
-    let (run, asked, started) = run_turn(&mut acp);
-    assert_ne!(steering(&started), Some((false, false)));
+    let (run, asked) = run_turn(&mut acp);
+    let Event::Capabilities(offered) = acp.capabilities() else {
+        unreachable!();
+    };
+    assert!(offered.steer && offered.send_queued_now);
     let says = |text: &str, message: &str| {
         update(
             &session,
@@ -5795,13 +5797,15 @@ fn a_correlated_runs_turn_takes_the_readers_messages() {
 
 /// A message the agent refuses changes nothing of the run it was sent into:
 /// the run ends once, as the work that survives does, whichever reply comes
-/// first, and the message waits for the reader.
+/// first, and the message waits for the reader. Why it was refused is told in
+/// the chat, and is no part of what the run reports.
 #[test]
 fn a_refused_message_leaves_a_correlated_run_to_its_own_reply() {
+    use crate::agent_execution::ProviderEvent;
     for refused_first in [false, true] {
         let mut acp = adapter(&[], None);
         ready(&mut acp);
-        let (run, asked, _) = run_turn(&mut acp);
+        let (run, asked) = run_turn(&mut acp);
         let steered = steer(&mut acp, "status?");
         let mut replies = [
             reply(&asked, json!({"stopReason": "end_turn"})),
@@ -5811,6 +5815,17 @@ fn a_refused_message_leaves_a_correlated_run_to_its_own_reply() {
             replies.reverse();
         }
         let steps = replies.map(|frame| acp.receive(frame).unwrap());
+        let refused = &steps[usize::from(!refused_first)].events;
+        assert!(refused.iter().any(
+            |event| matches!(event, Event::Error { message, .. } if message == "Could not steer")
+        ));
+        assert!(!refused.iter().any(|event| matches!(
+            event,
+            Event::Execution {
+                event: ProviderEvent::Scope,
+                ..
+            }
+        )));
         assert_eq!(
             run_ends(&[&steps[0], &steps[1]], run),
             [Kind::Succeeded],
@@ -5827,7 +5842,7 @@ fn a_refused_message_leaves_a_correlated_run_to_its_own_reply() {
 fn a_stopped_correlated_run_gives_back_what_was_not_read() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
-    let (run, asked, _) = run_turn(&mut acp);
+    let (run, asked) = run_turn(&mut acp);
     let steered = steer(&mut acp, "mine");
     let stopping = acp.command(Command::Interrupt).unwrap();
     assert!(stopping.events.contains(&Event::Status {
@@ -5893,7 +5908,7 @@ fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
 fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
-    let (run, asked, _) = run_turn(&mut acp);
+    let (run, asked) = run_turn(&mut acp);
     let says = |text: &str| {
         update(
             &session,

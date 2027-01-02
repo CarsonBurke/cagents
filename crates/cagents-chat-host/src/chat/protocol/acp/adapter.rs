@@ -1021,10 +1021,11 @@ impl Adapter for Acp {
                 id: Some(id),
                 outcome,
             } => {
-                scoped = self
-                    .turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.requests.contains(&id));
+                // A message the agent refused is no part of the run it was
+                // sent into, and why it was refused is not why the run ends.
+                scoped = self.turn.as_ref().is_some_and(|turn| {
+                    turn.requests.contains(&id) && !turn.refused_steer(id, &outcome)
+                });
                 self.respond(id, outcome, &mut step);
             }
         }
