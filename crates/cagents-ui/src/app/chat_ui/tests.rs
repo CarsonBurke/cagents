@@ -8675,7 +8675,7 @@ fn disclosure_choices_survive_history_eviction_and_are_bounded() {
     assert!(opened.is_empty());
 }
 
-const FIXTURE_DIRECTORY: &str = "/workspace/chat-fixture";
+pub(super) const FIXTURE_DIRECTORY: &str = "/workspace/chat-fixture";
 /// Providers name conversations by UUID; resume refuses anything else.
 pub(super) const KNOWN_THREAD: &str = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
 const OTHER_THREAD: &str = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c";

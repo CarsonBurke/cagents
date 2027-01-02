@@ -138,7 +138,8 @@ struct Lost {
     /// does while it still brings the chat up, so these wait for that and
     /// start nothing themselves.
     coming_up: bool,
-    /// Its next attempt is put off because it isn't on screen.
+    /// It is asked for once it comes on screen: its next attempt is put off
+    /// because it wasn't there, or it was hidden with none to come.
     put_off_hidden: bool,
     /// Its last attempt could not reach the daemon at all: what it waits on
     /// is the outage, not anything of its own.
@@ -1031,18 +1032,21 @@ impl Cagents {
     }
 
     /// Asks at once for each conversation that has come on screen since its
-    /// next attempt was put off for not being there.
+    /// next attempt was put off for not being there, or since its attempts
+    /// ended, wherever it was then. One that stays on screen is asked for once.
     pub(in crate::app) fn reattach_shown_chats(&mut self, now: Instant) -> Task<Message> {
         let mut shown = false;
         for (card, lost) in &mut self.chat_ui.reattach.chats {
-            if lost.put_off_hidden
-                && self.workspace.visibility(*card) == Some(VisibilityClass::Visible)
+            if !lost.put_off_hidden && lost.step != Step::Settled {
+                continue;
+            }
+            if self.workspace.visibility(*card) != Some(VisibilityClass::Visible) {
+                lost.put_off_hidden = true;
+            } else if std::mem::take(&mut lost.put_off_hidden)
+                && let Some(due) = lost.asked_now(now)
             {
-                lost.put_off_hidden = false;
-                if let Some(due) = lost.asked_now(now) {
-                    lost.step = Step::Waiting(due);
-                    shown = true;
-                }
+                lost.step = Step::Waiting(due);
+                shown = true;
             }
         }
         if !shown {
@@ -1593,7 +1597,7 @@ const FAILED_NEXT: &str = "Each one says why in its pane.";
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
+        FIXTURE_DIRECTORY, answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
         live_chat_for_provider, settle, submit, visible_text, write,
     };
     use super::*;
@@ -2908,16 +2912,26 @@ pub(super) mod tests {
         refuse_as(&mut app, card, TAKING_OVER);
         settled(&app);
 
-        app.chat_ui
-            .reattach
-            .chats
-            .get_mut(&card)
-            .unwrap()
-            .put_off_hidden = true;
-        drop(app.reattach_shown_chats(Instant::now()));
-        joins(&app, "so does showing it");
-        refuse_as(&mut app, card, TAKING_OVER);
+        // It was on screen when the attempts ended, and staying there asks
+        // nothing. Every update ends by looking, as this does.
+        let look = |app: &mut Cagents| drop(app.reattach_shown_chats(Instant::now()));
+        let on_screen =
+            |app: &Cagents| app.workspace.visibility(card) == Some(VisibilityClass::Visible);
+        look(&mut app);
         settled(&app);
+        for _ in 0..2 {
+            drop(app.select_worktree("/workspace/elsewhere".into(), true));
+            assert!(!on_screen(&app));
+            look(&mut app);
+            assert!(attempt(&app, card).is_none(), "nobody looks at it");
+            drop(app.select_worktree(FIXTURE_DIRECTORY.into(), true));
+            assert!(on_screen(&app));
+            look(&mut app);
+            joins(&app, "showing it asks once more");
+            refuse_as(&mut app, card, TAKING_OVER);
+            look(&mut app);
+            settled(&app);
+        }
 
         drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
         joins(&app, "and the daemon answering");
