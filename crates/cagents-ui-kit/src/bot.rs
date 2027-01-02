@@ -83,9 +83,9 @@ pub fn switch<'a, Message: 'static>(
 /// hand or removed yet. Turning it on lets go of what blocks it.
 pub fn held_reason(blocked: bool, active: bool) -> Option<&'static str> {
     if blocked {
-        Some("Its last run needs your attention first")
+        Some("Turn it on first")
     } else if active {
-        Some("Wait for its current run to end, or cancel it on the run's page")
+        Some("Wait for its current run to end, or open the run to end it")
     } else {
         None
     }

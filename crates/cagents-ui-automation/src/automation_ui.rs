@@ -3540,11 +3540,11 @@ impl State {
         let automation = self.selected.as_ref().filter(|open| open.id == id)?;
         if automation.blocked.is_some() {
             Some(
-                "It’s stopped at a run. Until that is settled, only its name and when its chat starts over can be changed.",
+                "Turn it on first. Until then, only its name and when its chat starts over can be changed.",
             )
         } else if automation.active_firing.is_some() {
             Some(
-                "It has a run under way. Until that ends or is cancelled, only its name and when its chat starts over can be changed.",
+                "It has a run under way. Until that ends, only its name and when its chat starts over can be changed.",
             )
         } else {
             None

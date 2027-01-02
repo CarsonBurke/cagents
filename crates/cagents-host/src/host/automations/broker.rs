@@ -18,7 +18,7 @@ use super::{
     notification_event, notifications,
     precheck::worker::{
         LaunchError, Request, Status, Worker, is_retirement_staging_name, open_precheck_census,
-        reclaim_retirement_staging,
+        reclaim_retirement_staging, still_runs,
     },
     schedule::Compiled,
     service, sign_in_notices,
@@ -53,7 +53,8 @@ struct WakeState {
 const EXITED_AGAIN: &str = "Its agent crashed in the middle of two runs in a row.";
 
 /// How long a run waits for its first command once the command's owner is lost.
-/// No command may take longer than this, so after it the run is as good as one
+/// One that is allowed to take as long as any may can be over by then, if none of
+/// its processes is [seen](still_runs). The run is then as one
 /// that a restart of the computer ended: it isn't repeated, and holds nothing.
 const FIRST_COMMAND_MS: u64 = (crate::automations::MAX_PRECHECK_SECONDS as u64 + 60) * 1_000;
 
@@ -3249,14 +3250,14 @@ impl Handle {
         let agent = detail
             .agent
             .ok_or("The automation lost its agent identity")?;
-        // Turning the bot on left the person the chat of a run that was cut off.
-        // Its agent may still be at that work, and a run beside it would do the
-        // work a second time.
+        // The person has the chat of a run that was cut off once they opened it
+        // or turned the bot on. Its agent may still be at that work, and a run
+        // beside it would do the work a second time, also if the bot is only
+        // turned on later.
         if firing.state == FiringState::Interrupted && agent_execution::may_be_at_work(host, &agent)
         {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-            if registry.automation(firing.automation)?.enabled
-                && registry.automation_chat_detached(agent.id)?
+            if registry.automation_chat_detached(agent.id)?
                 && !registry.agent_is_interactive(agent.id)?
             {
                 return Ok(false);
@@ -3487,6 +3488,22 @@ impl Handle {
         }
     }
 
+    /// Lets go of `firing`, whose first command's owner was lost, once that
+    /// command is over as far as can be told.
+    fn give_up_first_command(&self, firing: &Firing, now: u64) -> Result<(), String> {
+        let over = firing
+            .finished_ms
+            .is_some_and(|lost| now.saturating_sub(lost) > FIRST_COMMAND_MS);
+        if over && !still_runs(firing.id) {
+            self.0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .give_up_automation_precheck(firing.id, now)?;
+        }
+        Ok(())
+    }
+
     fn observe_precheck(
         &self,
         host: &SharedHost,
@@ -3529,6 +3546,8 @@ impl Handle {
                                 format!("Cannot verify precheck cleanup: {error}"),
                                 now,
                             )?;
+                    } else {
+                        self.give_up_first_command(firing, now)?;
                     }
                     return Ok(false);
                 }
@@ -3578,16 +3597,7 @@ impl Handle {
                 }
             }
             Ok(Status::CleanupUnconfirmed) | Err(_) if firing.state == FiringState::Interrupted => {
-                let over = firing
-                    .finished_ms
-                    .is_some_and(|lost| now.saturating_sub(lost) > FIRST_COMMAND_MS);
-                if over {
-                    self.0
-                        .registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .give_up_automation_precheck(firing.id, now)?;
-                }
+                self.give_up_first_command(firing, now)?;
             }
             Ok(Status::CleanupUnconfirmed) => self
                 .0

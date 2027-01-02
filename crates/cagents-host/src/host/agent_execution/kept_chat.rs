@@ -204,14 +204,28 @@ pub(in crate::host) fn is_at_work(host: &SharedHost, agent: &Agent) -> bool {
         .is_some_and(|handle| !handle.is_idle())
 }
 
-/// As [`is_at_work`], or whether the chat of `agent` is only being opened, as
-/// after a restart, which doesn't tell yet.
+/// Whether `agent` or one of its subagents may have something under way. So may
+/// one that can't be told of now, as while its chat is opened after a restart,
+/// moves or can't be reached.
 pub(in crate::host) fn may_be_at_work(host: &SharedHost, agent: &Agent) -> bool {
-    let opens = hosted_chat(agent).is_some_and(|session| {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.chat_spawning.contains_key(&session.id)
+    let Some(session) = hosted_chat(agent).filter(|_| !agent.closed) else {
+        return false;
+    };
+    let rests = live_chat(host, session).is_some_and(|handle| {
+        handle.is_ready()
+            && handle.is_idle()
+            && handle.continuity_loss().is_none()
+            && handle.background_subagents().is_empty()
     });
-    opens || is_at_work(host, agent)
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let known = state.chat_availability(session.id) != super::super::chat::Availability::Retiring
+        && !state.chat_spawning.contains_key(&session.id);
+    let held = state.held_agent(session.id).is_some()
+        || state
+            .chats
+            .get(&session.id)
+            .is_some_and(|record| record.handle().lost_helper());
+    held || !(rests && known) && state.is_live(&session.id)
 }
 
 /// What in the chat of `agent` a run waits for that has to have its process

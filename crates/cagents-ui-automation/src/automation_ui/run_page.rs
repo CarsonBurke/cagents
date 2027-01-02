@@ -160,6 +160,11 @@ impl State {
             } else if stuck.is_some() || firing.awaits_subagents() {
                 // Its own note says what keeps it open.
                 stuck
+            } else if firing.state == FiringState::Interrupted && run.chat_detached {
+                // It stays so for as long as the agent waits for an answer.
+                Some(
+                    "Its agent may still be at work. End the chat to let the bot go on without it.",
+                )
             } else {
                 Some(
                     "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open.",

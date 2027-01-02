@@ -467,11 +467,9 @@ fn name_run(firing: &Firing) -> Option<Content> {
 /// `None` too once the person has dealt with the pause.
 fn pause_of(db: &Connection, firing: &Firing, kind: Kind) -> Option<String> {
     let what_to_do = match kind {
-        Kind::Interrupted => {
-            super::automations::interruption_pauses(db, firing)
-                .is_ok_and(|pauses| pauses)
-                .then_some("Open the run to see what it did.")?
-        }
+        Kind::Interrupted => super::automations::interruption_pauses(db, firing)
+            .is_ok_and(|pauses| pauses)
+            .then_some("Open the run to see what it did.")?,
         Kind::Failed => LifecycleCause::StartPaused.why_paused(Some(firing.stopped_by?))?,
         _ => return None,
     };

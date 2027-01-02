@@ -1148,6 +1148,19 @@ fn a_first_command_lost_sight_of_is_given_up_on() {
         let held = look(300 + FIRST_COMMAND_MS);
         assert_eq!(held.active_firing, Some(claim.firing.id));
         assert_eq!(held.enabled, turned_on);
+        // It can go on for longer with nobody left to end it.
+        #[cfg(target_os = "linux")]
+        {
+            let mut lost = std::process::Command::new("sleep")
+                .arg("600")
+                .env("CAGENTS_FIRST_COMMAND_OF", claim.firing.id.to_string())
+                .spawn()
+                .unwrap();
+            let held = look(301 + FIRST_COMMAND_MS);
+            lost.kill().unwrap();
+            lost.wait().unwrap();
+            assert_eq!(held.active_firing, Some(claim.firing.id));
+        }
         let free = look(301 + FIRST_COMMAND_MS);
         assert_eq!((free.active_firing, free.blocked), (None, None));
         assert_eq!(free.enabled, turned_on);
@@ -2634,7 +2647,8 @@ fn an_automation_stops_when_a_run_in_its_chat_is_interrupted() {
 }
 
 /// An agent can still be at the work of a run that was lost sight of. Turning
-/// the automation on leaves it at that, and no run starts beside it.
+/// the automation on leaves it at that, and no run starts beside it, also where
+/// the person opened the chat first or turns the automation off in between.
 #[test]
 fn an_automation_turned_on_waits_for_the_agent_of_its_lost_run() {
     use crate::{
@@ -2667,7 +2681,6 @@ fn an_automation_turned_on_waits_for_the_agent_of_its_lost_run() {
     let firing = fixture.firing(accepted.run.id);
     assert!(fixture.saved().blocked.is_some());
 
-    let on = fixture.turn_on();
     let now = service::now().unwrap();
     let release = || {
         fixture
@@ -2676,6 +2689,19 @@ fn an_automation_turned_on_waits_for_the_agent_of_its_lost_run() {
             .unwrap();
         fixture.saved()
     };
+    {
+        let mut registry = fixture.registry.lock().unwrap();
+        let agent = registry.agent(accepted.run.agent).unwrap();
+        registry
+            .open_automation_pane(agent.id, agent.session.as_ref().unwrap())
+            .unwrap();
+        assert!(registry.automation_chat_detached(agent.id).unwrap());
+    }
+    assert_eq!(release().active_firing, Some(firing.id));
+    let on = fixture.turn_on();
+    service::enabled(&fixture.host, on.id, on.revision, false, false, None).unwrap();
+    assert_eq!(release().active_firing, Some(firing.id));
+    let on = fixture.turn_on();
     let held = release();
     assert!(held.enabled && held.blocked.is_none(), "{held:?}");
     assert_eq!(held.active_firing, Some(firing.id));

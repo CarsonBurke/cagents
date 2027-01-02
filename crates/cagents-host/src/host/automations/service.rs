@@ -901,13 +901,11 @@ pub(super) fn enabled(
         // Resolving an explicit saved account fails if that account was removed;
         // enabling never silently substitutes a project's new default account.
         agent_execution::selected_account(&automation.definition.agent)?;
-        let next = next_after_definition(&automation.definition, now)?;
-        end_unopened(host, &registry, &automation)?;
-        next
+        next_after_definition(&automation.definition, now)?
     } else {
         None
     };
-    if automation.definition.has_permission_prompt() {
+    let turned = if automation.definition.has_permission_prompt() {
         let waiting = super::prompts::waiting_prompts(host);
         let waiting = if waiting.is_empty() {
             Vec::new()
@@ -946,38 +944,42 @@ pub(super) fn enabled(
             registry.require_shown_command(id, shown_command)?;
         }
         registry.set_automation_enabled(id, revision, next, confirmed, now)
+    }?;
+    if enabled && automation.blocked.is_some() {
+        end_unopened(host, &registry, &automation);
     }
+    Ok(turned)
 }
 
-/// Closes the agents `automation` is blocked over that never had a chat, so
-/// there is nothing to leave to the person. Refused while one may still start.
+/// Closes the agents `automation` was blocked over that never had a chat, so
+/// there was nothing to leave to the person. One that can't be closed keeps
+/// nothing from running.
 fn end_unopened(
     host: &SharedHost,
     registry: &agent_execution::SharedRegistry,
     automation: &Automation,
-) -> Result<(), String> {
-    if automation.blocked.is_none() {
-        return Ok(());
-    }
-    for held in automation.held() {
-        let agent = {
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(agent) = registry.automation_firing(held)?.agent else {
-                continue;
-            };
-            registry.agent(agent)?
+) {
+    let unopened = |held| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let firing = registry.automation_firing(held)?;
+        let Some(agent) = firing.agent.filter(|_| firing.release_pending) else {
+            return Ok(None);
         };
-        if !agent.closed && agent.session.is_none() {
-            agent_execution::close_owned(
-                host,
-                &agent.origin,
-                agent.id,
-                None,
-                crate::chat::StopCause::Cagents,
-            )?;
+        let agent = registry.agent(agent)?;
+        Ok((!agent.closed && agent.session.is_none()).then_some(agent))
+    };
+    for held in automation.held() {
+        let ended = unopened(held).and_then(|agent| {
+            let Some(agent) = agent else {
+                return Ok(());
+            };
+            let by = crate::chat::StopCause::Cagents;
+            agent_execution::close_owned(host, &agent.origin, agent.id, None, by).map(drop)
+        });
+        if let Err(error) = ended {
+            tracing::warn!(firing = %held, %error, "cannot end the agent of a run that was cut off before it had a chat");
         }
     }
-    Ok(())
 }
 
 /// Refuses to turn on work in a project's Git directory, where a built-in is

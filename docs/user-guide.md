@@ -1941,7 +1941,8 @@ prints something different, the bot ignores that output, even after a restart.
 directory. If it exits with zero, the prompt is sent; any other exit skips the
 run. If it runs out of time, the run fails. If cagents stops while the command runs,
 the run is recorded as interrupted and isn't sent again; where it can't tell whether
-the command has ended, the automation is paused, and can be turned on again at once. On
+the command has ended, the automation is paused. Turn it on to carry on; runs are skipped
+until the command is over. On
 macOS such a command can't run yet, so the run fails. At most four such
 commands run at once; a scheduled run that is due meanwhile waits up to 15 minutes.
 
@@ -2021,7 +2022,8 @@ uncertain outcome.
 A run that was cut off pauses its automation, unless that answers permission prompts
 or works through the steward queue. Turn it on to carry on: the chat of that run stays
 open and is yours, its prompt isn't sent again, and the next run starts a new chat. If
-the agent is still at work there, runs are skipped until it is done.
+the agent may still be at work there, runs are skipped until it is done, or until you end
+that chat or write in it.
 
 ### Keep one chat across runs
 

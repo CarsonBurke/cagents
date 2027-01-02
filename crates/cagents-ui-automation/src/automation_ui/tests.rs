@@ -2526,7 +2526,8 @@ fn a_run_that_holds_its_automation_says_why() {
     assert!(says(&detail, paused) && !says(&detail, closing));
     // The person's own chat now, it doesn't stop the automation.
     detail.chat_detached = true;
-    assert!(!says(&detail, paused) && says(&detail, closing));
+    let at_work = "Its agent may still be at work. End the chat to let the bot go on without it.";
+    assert!(!says(&detail, paused) && says(&detail, at_work));
 
     // What its subagents keep it from is said once, and only while they do.
     let at_work = crate::automations::SUBAGENTS_AT_WORK;
