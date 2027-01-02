@@ -7,6 +7,9 @@ use std::collections::VecDeque;
 /// are nearest to where a terminal is read.
 const MATCH_LIMIT: usize = 10_000;
 
+/// Rows formatted at a time.
+const ROWS_PER_BATCH: u64 = 512;
+
 /// Streaming matching shared by the live emulator and immutable completed rows.
 pub(super) struct Matcher {
     query: String,
@@ -309,7 +312,6 @@ pub(super) fn search(
         terminal::{Point, PointCoordinate},
     };
     use unicode_casefold::UnicodeCaseFold;
-    const ROWS_PER_BATCH: u64 = 512;
     if query.is_empty() {
         return Ok(Some((Vec::new(), false)));
     }
@@ -863,15 +865,24 @@ mod tests {
         let mut terminal = Terminal::new(TerminalOptions {
             cols: 8,
             rows: 2,
-            max_scrollback: 400,
+            max_scrollback: 1024 * 1024,
         })
         .unwrap();
-        terminal.vt_write(format!("{}needle", "x".repeat(8 * 300)).as_bytes());
+        // "nee" ends the first batch and "dle" begins the second.
+        let before = ROWS_PER_BATCH as usize * 8 - 3;
+        terminal.vt_write(format!("{}needle", "x".repeat(before)).as_bytes());
         let (matches, _) = search(&terminal, "needle", true, || false)
             .unwrap()
             .unwrap();
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].start_row, 300);
+        assert_eq!(
+            matches,
+            [SearchMatch {
+                start_row: ROWS_PER_BATCH - 1,
+                start_column: 5,
+                end_row: ROWS_PER_BATCH,
+                end_column: 3,
+            }]
+        );
         let mut terminal = Terminal::new(TerminalOptions {
             cols: 8,
             rows: 2,
@@ -954,11 +965,22 @@ mod tests {
             max_scrollback: 4 * 1024 * 1024,
         })
         .unwrap();
+        // The row the cursor is on, counted from the oldest.
+        let row = |terminal: &Terminal<'_>| {
+            let total = terminal.scrollbar().unwrap().total;
+            total - total.min(4) + u64::from(terminal.cursor_y().unwrap())
+        };
+        // Has the next line written begin `before` rows ahead of a batch.
+        let approach = |terminal: &mut Terminal<'_>, before: u64| {
+            while !(row(terminal) + before).is_multiple_of(ROWS_PER_BATCH) {
+                terminal.vt_write(b"filler\r\n");
+            }
+        };
         // Mix ASCII, box-drawing Unicode, wide chars, combining marks,
-        // case-fold expansions, blank rows, and wrapped lines across >600 rows
-        // (crossing multiple Ghostty pages and the 512-row batch boundary).
+        // case-fold expansions, blank rows, and wrapped lines across more rows
+        // than a batch has (and several Ghostty pages).
         terminal.vt_write(b"\x1b[?2027h");
-        for i in 0..140u32 {
+        for i in 0..420u32 {
             match i % 7 {
                 0 => terminal.vt_write(format!("plain-{i:03}\r\n").as_bytes()),
                 1 => terminal.vt_write(b"0123456789abcDEFwrapTarget\r\n"),
@@ -969,12 +991,39 @@ mod tests {
                 _ => terminal.vt_write("0123456789abﬃEnd\r\n".as_bytes()),
             }
         }
+        assert!(row(&terminal) > ROWS_PER_BATCH);
         // Span a wrapped ASCII-to-Unicode match right across a batch boundary.
+        approach(&mut terminal, 1);
         terminal.vt_write(b"zzzzzzzzzzzzzzz");
         terminal.vt_write("a日wrapAcross\r\n".as_bytes());
         // Wrapped ASCII match whose prefix starts at the very last column.
+        approach(&mut terminal, 1);
         terminal.vt_write(b"...............M");
         terminal.vt_write(b"ATCH_BOUNDARY\r\n");
+        // A batch that ends in blank rows, the first of which a wrapped line
+        // ran on into before it was erased, and one that begins with some.
+        approach(&mut terminal, 3);
+        let wrapped = row(&terminal);
+        terminal.vt_write(b"...............G");
+        terminal.vt_write(b"one\r\x1b[2K\r\n\r\nONE_IN_NEXT\r\n");
+        let is_wrapped = |row: u64| {
+            use ghostty_vt::terminal::{Point, PointCoordinate};
+            let point = Point::Screen(PointCoordinate {
+                x: 0,
+                y: row as u32,
+            });
+            terminal
+                .grid_ref(point)
+                .unwrap()
+                .row()
+                .unwrap()
+                .is_wrapped()
+                .unwrap()
+        };
+        assert!(is_wrapped(wrapped) && !is_wrapped(wrapped + 1));
+        approach(&mut terminal, 1);
+        terminal.vt_write(b"...............H");
+        terminal.vt_write(b"alf\r\x1b[2K\r\n\r\nalf_IN_NEXT\r\n");
 
         let queries = [
             "missing",
@@ -991,6 +1040,9 @@ mod tests {
             "a日wrap",
             "match_boundary",
             "MATCH_BOUNDARY",
+            "gone",
+            "one_in",
+            "half",
             "box ─ STEP",
             "👩‍💻_end",
         ];
