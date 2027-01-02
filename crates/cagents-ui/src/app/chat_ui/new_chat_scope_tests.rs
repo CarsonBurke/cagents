@@ -896,6 +896,7 @@ fn a_chat_being_placed_is_not_sent_or_moved_again() {
 fn received(project: Option<&str>) -> NewChat {
     NewChat {
         project: project.map(Into::into),
+        folder: project.map(Into::into),
         provider: Provider::Claude,
         model: Some((Some("haiku".into()), None)),
         permission_mode: Some("plan".into()),
@@ -931,6 +932,54 @@ fn a_received_chat_opens_in_the_project_of_the_same_name() {
         Some("plan")
     );
     assert!(runtime.scope_refusal().is_none());
+}
+
+/// The person names a project for one device's windows, and the other device
+/// goes on calling it by its folder.
+#[test]
+fn a_received_chat_finds_its_project_under_another_name() {
+    let rename = |app: &mut Cagents, id: ProjectId, name: &str| {
+        let mut projects = app.sidebar_model.projects.iter_mut();
+        let project = projects.find(|project| project.id == id).unwrap();
+        project.set_name(name.into());
+    };
+    let opens_in = |app: &mut Cagents, chat: &NewChat| {
+        assert!(app.open_received_chat(chat).is_some());
+        let runtime = received_draft(app);
+        let refusal = runtime.scope_refusal().is_some();
+        let folder = runtime.session.launch.recipe.working_directory.clone();
+        (folder, refusal)
+    };
+
+    // Named where it comes from.
+    let Fixture {
+        mut app, api, card, ..
+    } = new_chat();
+    rename(&mut app, api, "Field notes");
+    let sent = app.portable_chat(chat_runtime(&app, card));
+    assert_eq!(sent.project.as_deref(), Some("Field notes"));
+    assert_eq!(sent.folder.as_deref(), Some("acme-api"));
+    let Fixture { mut app, .. } = new_chat();
+    let chat = NewChat {
+        folder: Some("web-shop".into()),
+        ..received(Some("Storefront"))
+    };
+    assert_eq!(opens_in(&mut app, &chat), (PathBuf::from(SHOP), false));
+
+    // Named here.
+    let Fixture { mut app, shop, .. } = new_chat();
+    rename(&mut app, shop, "Storefront");
+    let chat = received(Some("web-shop"));
+    assert_eq!(opens_in(&mut app, &chat), (PathBuf::from(SHOP), false));
+
+    // A name the person gave says more than a folder's.
+    let Fixture { mut app, api, .. } = new_chat();
+    rename(&mut app, api, "web-shop checkout");
+    let chat = NewChat {
+        folder: Some("web-shop".into()),
+        ..received(Some("Web-shop checkout"))
+    };
+    assert_eq!(opens_in(&mut app, &chat), (PathBuf::from(API), false));
 }
 
 /// The permissions new chats start with here are no choice made for the chat,

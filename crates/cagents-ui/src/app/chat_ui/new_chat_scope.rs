@@ -904,11 +904,12 @@ impl Cagents {
                     && crate::agent_execution::permission::acts_unasked(launch.provider, mode)
                         == Some(false)
         };
+        let project = self
+            .project_holding(&launch.recipe.working_directory)
+            .filter(|_| !runtime.project_unchosen());
         NewChat {
-            project: self
-                .project_for_directory(&launch.recipe.working_directory)
-                .filter(|_| !runtime.project_unchosen())
-                .map(|(_, name, _)| name.to_owned()),
+            project: project.map(|project| project.name.clone()),
+            folder: project.map(folder_name),
             provider: launch.provider,
             model: draft_choice::get(&runtime.session),
             permission_mode: match recipe_permission_mode(&launch.recipe, launch.provider) {
@@ -1117,12 +1118,13 @@ impl Cagents {
     }
 
     /// Opens `chat` in its project here, or, when this device has none by
-    /// that name, asks which project it is for before it can be sent.
+    /// that name or in a folder of its name, asks which project it is for
+    /// before it can be sent.
     pub(super) fn open_received_chat(&mut self, chat: &NewChat) -> Option<(CardId, Task<Message>)> {
         let named = chat
             .project
             .as_deref()
-            .map(|name| (name, self.project_named(name)));
+            .map(|name| (name, self.project_named(name, chat.folder.as_deref())));
         let project = named.and_then(|(_, found)| found.ok());
         let unchosen = project.is_none();
         let project = project.or_else(|| {
@@ -1219,7 +1221,7 @@ impl Cagents {
                     "{name} can't be read on {here} right now. Choose a project for this chat."
                 ),
                 NoProject::Several => format!(
-                    "More than one project on {here} is called {name}. Choose one for this chat."
+                    "More than one project on {here} could be {name}. Choose one for this chat."
                 ),
             });
         }
@@ -1238,17 +1240,27 @@ impl Cagents {
     }
 
     /// The one project here called `name`. Devices list their own projects,
-    /// so a name is what the same project has in common between them.
-    fn project_named(&self, name: &str) -> Result<ProjectId, NoProject> {
-        let mut named = self
-            .sidebar_model
-            .projects
+    /// so a name is what the same project has in common between them. The
+    /// person can have named it on only one of them, so without one by that
+    /// name it is the one whose folder is called `folder`.
+    fn project_named(&self, name: &str, folder: Option<&str>) -> Result<ProjectId, NoProject> {
+        let projects = &self.sidebar_model.projects;
+        let mut found: Vec<&SidebarProject> = projects
             .iter()
-            .filter(|project| project.name.eq_ignore_ascii_case(name));
-        let found = named.next().ok_or(NoProject::Missing)?;
-        if named.next().is_some() {
-            return Err(NoProject::Several);
+            .filter(|project| project.name.eq_ignore_ascii_case(name))
+            .collect();
+        if found.is_empty() {
+            let folder = folder.unwrap_or(name);
+            found = projects
+                .iter()
+                .filter(|project| folder_name(project).eq_ignore_ascii_case(folder))
+                .collect();
         }
+        let found = match found.as_slice() {
+            [] => return Err(NoProject::Missing),
+            [found] => *found,
+            _ => return Err(NoProject::Several),
+        };
         if !self.project_takes_chats(found)
             || (crate::device::is_remote() && checkout_unread(found))
         {
@@ -1256,6 +1268,11 @@ impl Cagents {
         }
         Ok(found.id)
     }
+}
+
+/// What `project`'s folder is called, whatever the person named the project.
+fn folder_name(project: &SidebarProject) -> String {
+    crate::workspace_model::repository_display_name(&project.repository, project.primary.as_deref())
 }
 
 /// Whether a device has yet to say where `project` is checked out and its key

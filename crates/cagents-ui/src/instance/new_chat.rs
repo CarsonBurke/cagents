@@ -43,6 +43,11 @@ const CLAIMED_GRACE: Duration = Duration::from_secs(10);
 pub struct NewChat {
     /// The project it was for, by name: each device lists its own projects.
     pub project: Option<String>,
+    /// The name of that project's folder. The person names a project for one
+    /// device's windows alone, and its folder is often called the same on
+    /// every device.
+    #[serde(default)]
+    pub folder: Option<String>,
     pub provider: Provider,
     /// The model and effort chosen for it, when they were.
     pub model: Option<(Option<String>, Option<String>)>,
@@ -260,6 +265,7 @@ mod tests {
     fn chat() -> NewChat {
         NewChat {
             project: Some("acme-api".into()),
+            folder: Some("acme-api".into()),
             provider: Provider::Claude,
             model: Some((Some("haiku".into()), None)),
             permission_mode: Some("plan".into()),
