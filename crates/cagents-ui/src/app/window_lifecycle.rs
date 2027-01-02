@@ -628,6 +628,7 @@ impl Cagents {
     pub(super) fn resolve_card_notices(&mut self) {
         self.prune_terminal_save_notices();
         self.resolve_worktree_close_notices();
+        self.resolve_login_notices();
         self.resolve_waits();
         if !self.slots_full() {
             self.notices.resolve(NoticeKey::SlotLimit);

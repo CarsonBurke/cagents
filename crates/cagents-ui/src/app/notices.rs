@@ -112,6 +112,10 @@ pub(super) enum NoticeKey {
     /// This account is listed, but needs signing in again before it can be
     /// used. Opening its sign-in withdraws this.
     AccountSignIn(crate::account::AccountId),
+    /// This account is signed in to another login than it was added with.
+    /// Signing it in to its own again, accepting the new one, and removing
+    /// the account withdraw this, in whichever window that is done.
+    AccountLogin(crate::account::AccountId),
     /// Adding an existing account home from the accounts table.
     AccountLink,
     /// Removing or forgetting this account.
