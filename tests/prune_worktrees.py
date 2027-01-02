@@ -806,6 +806,68 @@ class PruneWorktreesTest(unittest.TestCase):
                     self.assertEqual(decided[str(path)], ("keep", "in-use"))
                     self.assertTrue(path.exists())
 
+    def test_no_worktree_goes_where_live_processes_cannot_be_seen(self) -> None:
+        mod = self.script()
+        here = str(os.getpid())
+        (self.tmp / "broken-proc").symlink_to(self.tmp / "missing-proc")
+        for name, entries in (("none", None), ("empty", ()), ("another's", ("1", "self", "\u00b2"))):
+            proc = self.tmp / name
+            if entries is not None:
+                proc.mkdir()
+                for entry in entries:
+                    (proc / entry).mkdir()
+            self.assertFalse(mod.process_use(proc).seen, name)
+        self.assertFalse(mod.process_use(self.tmp / "broken-proc").seen, "broken symlink")
+        (self.tmp / "empty" / here).mkdir()
+        self.assertEqual(mod.process_use(self.tmp / "empty"), mod.ProcessUse())
+
+        landed = self.merged_worktree("landed")
+        unlanded = self.add_worktree("unlanded", "-b", "feat/unlanded", "origin/main")
+        self.commit(unlanded, "unlanded.txt")
+        git(self.repo, "branch", "chore/landed", "feat/landed")
+        out = io.StringIO()
+        with patch.object(mod, "process_use", lambda: mod.ProcessUse(seen=False)), redirect_stdout(out):
+            plan = dict(
+                repo=self.repo, base_ref="origin/main", cwd=self.repo, keep_paths=set(), keep_branches=set(),
+                include_gone=False, min_age_seconds=0, include_fresh=True,
+            )
+            worktrees, branches = mod.plan_prune(**plan)
+            # Nor one planned while they could be.
+            planned, _ = mod.plan_prune(**plan, use=mod.ProcessUse())
+            [refused] = mod.apply_prune(self.repo, planned, [], base_ref="origin/main")
+            args = mod.build_parser().parse_args([])
+            mod.print_report(args, "origin/main", worktrees, branches, [], [])
+        self.assertEqual(
+            {Path(item.path): (item.action, item.reason) for item in worktrees[1:]},
+            {
+                landed: ("keep", f"merged into origin/main, but {mod.UNSEEN}"),
+                unlanded: ("keep", "unmerged"),
+            },
+        )
+        self.assertEqual(refused, f"kept worktree {landed}: {mod.UNSEEN}")
+        self.assertTrue(landed.exists())
+        decided = {item.branch: item.action for item in branches}
+        self.assertEqual((decided["feat/landed"], decided["chore/landed"]), ("keep", "delete"))
+        self.assertIn(f"Keep worktree: {landed} (feat/landed) [merged into", out.getvalue())
+        self.assertNotIn(str(unlanded), out.getvalue())
+
+        # End-to-end CLI with --apply when /proc is unseen exits 0, keeps landed worktree & its branch,
+        # and still deletes unattached landed branches.
+        out_file = self.tmp / "unseen.json"
+        with out_file.open("w+") as json_out, patch.object(
+            mod, "process_use", lambda: mod.ProcessUse(seen=False)
+        ), redirect_stdout(json_out):
+            code = mod.main(
+                ["--repository", str(self.repo), "--apply", "--json", "--min-age-seconds", "0", "--include-fresh"]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(out_file.read_text())
+        wt_map = {item["path"]: (item["action"], item["reason"]) for item in payload["worktrees"]}
+        self.assertEqual(wt_map[str(landed)], ("keep", f"merged into origin/main, but {mod.UNSEEN}"))
+        self.assertTrue(landed.exists())
+        br_map = {item["branch"]: item["action"] for item in payload["branches"]}
+        self.assertEqual((br_map["feat/landed"], br_map["chore/landed"]), ("keep", "delete"))
+
     def test_process_use_resolves_symlinks_maps_and_tolerates_proc_races(self) -> None:
         mod = self.script()
         via_link = self.tmp / "via-link"
@@ -865,7 +927,6 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertEqual(decided[str(wt_exe)], ("keep", "in-use"))
         self.assertEqual(decided[str(wt_fd)], ("keep", "in-use"))
         self.assertEqual(decided[str(wt_map)], ("keep", "in-use"))
-
     def test_include_gone_prunes_squash_merged_but_preserves_unpushed_commits(self) -> None:
         # Branch A: genuinely squash-merged into main, then remote branch deleted
         squashed_wt = self.add_worktree("squashed-pr", "-b", "feat/squashed", "origin/main")

@@ -17,8 +17,9 @@ A linked worktree is eligible for removal only when ALL of the following hold:
   inside the worktree, runs a program from it or names it among its arguments,
   as an editor started on it does, also by a relative path, through a link or as
   a file:// URL. A worktree that only a window of cagents shows, with no process
-  at work there, is not seen, and neither is anything on a Mac, which has no
-  /proc;
+  at work there, is not seen. Where the live processes can't be seen at all, as
+  on a Mac, which has no /proc, no worktree goes: those that would have are
+  listed, for you to remove with `git worktree remove PATH`;
 - nothing was committed, checked out or created at its root for
   --min-age-seconds (default: 3 hours), so freshly created worktrees are never
   raced;
@@ -294,6 +295,7 @@ def parse_worktrees(repo: Path) -> list[WorktreeRecord]:
 
 
 GONE = ("its folder is gone", "its .git file is gone")
+UNSEEN = "no /proc here tells whether a program is using it"
 
 
 def gone(record: WorktreeRecord) -> str | None:
@@ -722,6 +724,8 @@ class ProcessUse:
     paths: frozenset[Path] = frozenset()
     # Their arguments, each ended by a NUL.
     arguments: str = ""
+    # Whether they can be seen at all.
+    seen: bool = True
 
 
 # No path is longer, but a prompt given as an argument may be.
@@ -750,14 +754,15 @@ def process_use(proc_root: Path = Path("/proc"), self_pid: int | None = None) ->
     raw_paths: set[str] = set()
     arguments: list[str] = []
     try:
-        entries = [
-            entry
-            for entry in proc_root.iterdir()
-            if entry.name.isascii() and entry.name.isdigit() and int(entry.name) != own_pid
-        ]
+        entries = [entry for entry in proc_root.iterdir() if entry.name.isascii() and entry.name.isdigit()]
     except OSError:
-        return ProcessUse()
+        entries = []
+    if all(int(entry.name) != own_pid for entry in entries):
+        # Not even this one: there is no /proc, or it is not of these processes.
+        return ProcessUse(seen=False)
     for entry in entries:
+        if int(entry.name) == own_pid:
+            continue
         # Any of these may end, or be another user's.
         directory = "/"
         with suppress(OSError):
@@ -982,6 +987,13 @@ def plan_prune(
             if record.branch:
                 kept_branches_in_use.add(record.branch)
             continue
+        if not use.seen:
+            worktree_decisions.append(
+                WorktreeDecision(str(record.path), record.branch, "keep", f"{landed}, but {UNSEEN}", record.head)
+            )
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
         worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "remove", landed, record.head))
 
     base_branch_name = base_ref.removeprefix("origin/").removeprefix("refs/heads/")
@@ -1058,7 +1070,10 @@ def remove_worktree(
             if record.path == path:
                 raise RuntimeError(gone(record))
         return
-    if path_is_in_use(path, process_use()):
+    use = process_use()
+    if not use.seen:
+        raise RuntimeError(UNSEEN)
+    if path_is_in_use(path, use):
         raise RuntimeError("a live process is using this worktree")
     if item.head is not None and resolve_commit(path, "HEAD") != item.head:
         raise RuntimeError("HEAD moved after planning")
@@ -1352,8 +1367,9 @@ def print_report(
         print(f"{verb} stray shots directory: {path}")
 
     for item in worktrees:
-        # Nothing else ever names one that is gone, so it is listed each time.
-        if item.action == "keep" and (args.verbose or item.reason.startswith(GONE)):
+        # Nothing else ever names one that is gone, or that only a person can
+        # tell is unused, so those are listed each time.
+        if item.action == "keep" and (args.verbose or item.reason.startswith(GONE) or item.reason.endswith(UNSEEN)):
             label = f"{item.path} ({item.branch})" if item.branch else item.path
             print(f"Keep worktree: {label} [{item.reason}]")
     if args.verbose:
