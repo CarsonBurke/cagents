@@ -2841,156 +2841,78 @@ impl Cagents {
         )
     }
 
-    /// The narrow-window `···` popover menu carrying every folded title-bar
-    /// tool as a compact single-line row with its icon, clear label, and
-    /// shortcut or waiting count when relevant.
+    /// The narrow-window `···` popover menu: every folded title-bar tool, with
+    /// its shortcut or what waits in it.
     pub(super) fn titlebar_overflow_menu(&self) -> Element<'_, Message> {
-        let tip = |action, label: &str| {
-            crate::interaction::RichTip::new(label.to_owned())
-                .shortcut_maybe(self.shortcut_here(action))
-        };
-        let menu_row = |icon: Icon,
-                        label: &'static str,
-                        id: &'static str,
-                        trailing: Option<String>,
-                        disabled_reason: Option<String>,
-                        action: Option<Message>|
-         -> Element<'_, Message> {
-            let mut row = widget::row::with_children(vec![
-                widget::icon::icon(icon.handle())
-                    .size(design::ROW_ICON_SIZE)
-                    .into(),
-                design::body(label).width(Length::Fill).into(),
-            ])
-            .align_y(Alignment::Center)
-            .spacing(space::S);
-            if let Some(trailing) = trailing {
-                row = row.push(design::caption(trailing));
+        use crate::ui_controls::{popover_item, popover_item_noted, popover_item_unavailable};
+        use workspace_widget::GlobalShortcut;
+        let item = |icon: Icon, label, id, note: Option<String>, command| -> Element<'_, Message> {
+            let run = Message::ChromeUi(Action::RunOverflow(command));
+            match note {
+                Some(note) => popover_item_noted(icon.handle(), label, note, run),
+                None => popover_item(icon.handle(), label, "", run),
             }
-            let mut button = widget::button::custom(row)
-                .id(widget::Id::new(id))
-                .name(label)
-                .class(crate::sidebar::menu_row_style())
-                .padding([space::XS, space::S])
-                .width(Length::Fill);
-            if let Some(reason) = disabled_reason {
-                button = button.description(reason).focus_stop(true);
-            }
-            button.on_press_maybe(action).into()
+            .id(widget::Id::new(id))
+            .into()
         };
-        let mut items: Vec<Element<'_, Message>> = Vec::with_capacity(6);
+        let mut items: Vec<Element<'_, Message>> = Vec::with_capacity(5);
         if self.slots_enabled() {
             if self.slots_ui.installed {
                 let used = self.slots_ui.slots.cards().len();
                 let most = self.panes_side_by_side();
-                let count = Some(format!("{used}/{most}"));
-                if self.slots_full() {
-                    let reason = format!(
-                        "Slots full ({used} of {most}): raise Most panes side by side in Settings > Appearance"
-                    );
-                    items.push(crate::interaction::disabled_tooltip(
-                        menu_row(
-                            Icon::Plus,
-                            "Add workspace slot",
-                            "chrome.overflow.add-slot",
-                            count,
-                            Some(reason.clone()),
-                            None,
+                let (label, id) = ("Add workspace slot", "chrome.overflow.add-slot");
+                items.push(if self.slots_full() {
+                    popover_item_unavailable(
+                        Icon::Plus.handle(),
+                        label,
+                        format!(
+                            "Slots full ({used} of {most}): raise Most panes side by side in Settings > Appearance"
                         ),
-                        crate::interaction::RichTip::new("Add workspace slot").note(reason),
-                    ));
+                    )
+                    .id(widget::Id::new(id))
+                    .into()
                 } else {
-                    items.push(menu_row(
-                        Icon::Plus,
-                        "Add workspace slot",
-                        "chrome.overflow.add-slot",
-                        count,
-                        None,
-                        Some(Message::ChromeUi(Action::RunOverflow(
-                            OverflowCommand::AddSlot,
-                        ))),
-                    ));
-                }
+                    let used = Some(format!("{used}/{most}"));
+                    item(Icon::Plus, label, id, used, OverflowCommand::AddSlot)
+                });
             }
-            let workspace_label = if self.slots_ui.installed {
-                "Leave workspace"
-            } else {
-                "Enter workspace"
-            };
-            items.push(crate::interaction::tooltip(
-                menu_row(
-                    Icon::Grid,
-                    workspace_label,
-                    "chrome.overflow.workspace",
-                    self.shortcut_here(workspace_widget::GlobalShortcut::ToggleWorkspace),
-                    None,
-                    Some(Message::ChromeUi(Action::RunOverflow(
-                        OverflowCommand::ToggleWorkspace,
-                    ))),
-                ),
-                tip(
-                    workspace_widget::GlobalShortcut::ToggleWorkspace,
-                    workspace_label,
-                ),
+            items.push(item(
+                Icon::Grid,
+                if self.slots_ui.installed {
+                    "Leave workspace"
+                } else {
+                    "Enter workspace"
+                },
+                "chrome.overflow.workspace",
+                self.shortcut_here(GlobalShortcut::ToggleWorkspace),
+                OverflowCommand::ToggleWorkspace,
             ));
         }
         if let Some(open) = self.header_inspectors_state() {
-            let label = pane_inspector::all_inspectors_label(open);
-            items.push(crate::interaction::tooltip(
-                menu_row(
-                    Icon::SplitPanel,
-                    label,
-                    "chrome.overflow.inspectors",
-                    self.shortcut_here(workspace_widget::GlobalShortcut::ToggleAllInspectors),
-                    None,
-                    Some(Message::ChromeUi(Action::RunOverflow(
-                        OverflowCommand::ToggleInspectors,
-                    ))),
-                ),
-                tip(workspace_widget::GlobalShortcut::ToggleAllInspectors, label),
+            items.push(item(
+                Icon::SplitPanel,
+                pane_inspector::all_inspectors_label(open),
+                "chrome.overflow.inspectors",
+                self.shortcut_here(GlobalShortcut::ToggleAllInspectors),
+                OverflowCommand::ToggleInspectors,
             ));
         }
-        items.push(crate::interaction::tooltip(
-            menu_row(
-                Icon::Command,
-                "Saved commands",
-                "chrome.overflow.commands",
-                self.shortcut_here(workspace_widget::GlobalShortcut::RunSavedCommand),
-                None,
-                Some(Message::ChromeUi(Action::RunOverflow(
-                    OverflowCommand::Commands,
-                ))),
-            ),
-            tip(
-                workspace_widget::GlobalShortcut::RunSavedCommand,
-                "Saved commands",
-            ),
+        items.push(item(
+            Icon::Command,
+            "Saved commands",
+            "chrome.overflow.commands",
+            self.shortcut_here(GlobalShortcut::RunSavedCommand),
+            OverflowCommand::Commands,
         ));
-        let reviews = self.review_requests_waiting();
-        let candidates_tip = tip(
-            workspace_widget::GlobalShortcut::OpenCandidates,
+        items.push(item(
+            Icon::DraftPullRequest,
             "Candidates",
-        );
-        items.push(crate::interaction::tooltip(
-            menu_row(
-                Icon::DraftPullRequest,
-                "Candidates",
-                "chrome.overflow.candidates",
-                if reviews > 0 {
-                    Some(reviews.to_string())
-                } else {
-                    self.shortcut_here(workspace_widget::GlobalShortcut::OpenCandidates)
-                },
-                None,
-                Some(Message::ChromeUi(Action::RunOverflow(
-                    OverflowCommand::Candidates,
-                ))),
-            ),
-            match reviews {
-                0 => candidates_tip,
-                1 => candidates_tip.note("1 pull request needs your review"),
-                count => candidates_tip.note(format!("{count} pull requests need your review")),
+            "chrome.overflow.candidates",
+            match self.review_requests_waiting() {
+                0 => self.shortcut_here(GlobalShortcut::OpenCandidates),
+                waiting => Some(format!("{waiting} to review")),
             },
+            OverflowCommand::Candidates,
         ));
         widget::container(crate::ui_controls::pointer_moves_focus(
             widget::column::with_children(items).spacing(space::XXS),

@@ -47,7 +47,9 @@ use crate::{
         CheckStatus, FileListMode, WorktreePullRequestState, is_folded, pinning_row_style,
         sidebar_button_style, toggle_folded,
     },
-    ui_controls::{CheckState, Holds, Icon, among_rows, field, file_line, icon_button, leading},
+    ui_controls::{
+        CheckState, Holds, Icon, among_rows, field, file_line, icon_button, leading, row_button,
+    },
 };
 
 type ActionTask = iced::Task<Action>;
@@ -4662,13 +4664,10 @@ impl State {
             updated.then(|| "changed since you viewed it".to_owned()),
         ];
         let says: Vec<String> = says.into_iter().flatten().collect();
-        button::custom(row_content(content, mark))
+        row_button(row_content(content, mark))
             .class(sidebar_button_style(selected))
             .name(says.join(", "))
             .selected(selected)
-            .padding([0.0, list::INSET])
-            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-            .width(Length::Fill)
             .on_press_maybe((!modal_open).then(|| Action::SelectFile(row.path.clone())))
             .into()
     }
@@ -4690,19 +4689,17 @@ impl State {
             crate::file_icon::folder(!collapsed),
             crate::ui_controls::file_label(&*row.label).width(Length::Fill),
         )
+        // The list reveals the row by the bounds of what it marks.
         .height(Length::Fill);
         let mark = self.row_mark(row);
-        let folder = button::custom(row_content(content, mark))
+        let folder = row_button(row_content(content, mark))
             .class(pinning_row_style(false))
             .name(format!(
                 "{} folder {}",
                 if collapsed { "Expand" } else { "Collapse" },
                 row.innermost.display()
             ))
-            .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())))
-            .padding([0.0, list::INSET])
-            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-            .width(Length::Fill);
+            .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())));
         let viewed_mark = viewed_control(
             &row.innermost,
             state,

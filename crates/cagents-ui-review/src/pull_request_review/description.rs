@@ -382,26 +382,18 @@ impl State {
             let path = &file.entry.path;
             let name = path.display();
             let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
-            button::custom(
-                file_line(
-                    0,
-                    crate::file_icon::icon(path.as_path()),
-                    widget::row::with_capacity(2)
-                        .push(crate::ui_controls::file_label(name.to_string()).width(Length::Fill))
-                        .push_maybe(
-                            (!counts.is_empty())
-                                .then(|| crate::ui_controls::change_counts(&counts)),
-                        )
-                        .spacing(space::XS)
-                        .align_y(Alignment::Center),
-                )
-                .height(Length::Fill),
-            )
-            .class(sidebar_button_style(false))
+            row_button(file_line(
+                0,
+                crate::file_icon::icon(path.as_path()),
+                widget::row::with_capacity(2)
+                    .push(crate::ui_controls::file_label(name.to_string()).width(Length::Fill))
+                    .push_maybe(
+                        (!counts.is_empty()).then(|| crate::ui_controls::change_counts(&counts)),
+                    )
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center),
+            ))
             .name(format!("Review {name}"))
-            .padding([0.0, list::INSET])
-            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-            .width(Length::Fill)
             .on_press(Action::SelectFile(path.clone()))
             .into()
         });
