@@ -239,6 +239,94 @@ fn a_history_open_reply_keeps_sidebar_search_focused() {
     assert_eq!(frames.focused, Some(sidebar::search_focus_id()));
 }
 
+/// A run of `agent`, which is over, open on its page, and Open agent pressed
+/// there and answered.
+fn open_finished_run(app: &mut Cagents, agent: crate::agent_execution::Agent) {
+    drop(app.open_utility_card(CardKind::Automations));
+    let card = app.utility_card(&CardKind::Automations).unwrap();
+    let crate::agent_execution::Origin::Automation { id } = agent.origin else {
+        unreachable!("the fixture has an automation agent");
+    };
+    let mut detail = receipt();
+    detail.firing.automation = id;
+    detail.firing.agent = Some(agent.id);
+    detail.run.as_mut().unwrap().agent = agent.id;
+    detail.agent = Some(agent);
+    run_notice(&mut detail, 3, Kind::Succeeded);
+    let firing = detail.firing.id;
+    let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::Run(firing))
+    else {
+        panic!("the run is read");
+    };
+    let answer = Arc::new(Ok(Response::Detail(Box::new(detail))));
+    app.automation_ui.update(Action::Received {
+        sequence,
+        result: Arc::clone(&answer),
+    });
+    app.status = None;
+    let open_from = (card, app.workspace_view_generation);
+    let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::OpenSession)
+    else {
+        panic!("its agent can be opened");
+    };
+    drop(app.update(Message::AutomationReceived {
+        sequence,
+        result: answer,
+        receipt_source: None,
+        open_from: Some(open_from),
+    }));
+}
+
+/// Closing the pane of a run puts its chat away, not out of reach.
+#[test]
+fn a_run_opens_its_chat_again_after_its_pane_was_closed() {
+    use super::super::workspace_model_sync::tests::mounted_automation_chat;
+
+    let (mut app, model, pane, _) = mounted_automation_chat();
+    app.workspace.resize_viewport(1_500.0);
+    app.card_state_mut(pane.id).unwrap().existence =
+        super::super::project_ui::removed_existence("closed");
+    app.shared_views.closed.insert(pane.id);
+    let _ = app.workspace.remove_cards(&HashSet::from([pane.id]));
+
+    open_finished_run(&mut app, model.agents[0].clone());
+    assert!(app.status.is_none(), "{:?}", app.status);
+    assert!(app.card_state(pane.id).unwrap().existence.is_open());
+    assert!(!app.shared_views.closed.contains(&pane.id));
+}
+
+#[test]
+fn a_run_opens_the_conversation_of_an_agent_that_was_closed() {
+    use super::super::workspace_model_sync::tests::mounted_automation_chat;
+    use crate::agent_execution::HostedSession;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (_, model, ..) = mounted_automation_chat();
+    let mut agent = model.agents[0].clone();
+    agent.closed = true;
+    let mut session = crate::chat::fresh_session(
+        crate::agent::Provider::Claude,
+        crate::model::TerminalId::new(),
+        directory.path().to_path_buf(),
+        &crate::account::Account::system(crate::agent::Provider::Claude),
+    )
+    .unwrap();
+    session.launch.session_id = Some("closed-run".into());
+    agent.session = Some(HostedSession::Chat(session));
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1_500.0);
+    open_finished_run(&mut app, agent);
+    assert!(app.status.is_none(), "{:?}", app.status);
+    assert!(app.durable.cards.iter().any(|card| {
+        card.existence.is_open()
+            && matches!(
+                &card.kind,
+                CardKind::Chat(chat) if chat.launch.session_id.as_deref() == Some("closed-run")
+            )
+    }));
+}
+
 #[test]
 fn opening_receipt_only_acknowledges_evidence_it_covers() {
     for newer_kind in [Kind::Waiting, Kind::Succeeded] {

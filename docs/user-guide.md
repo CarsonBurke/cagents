@@ -2098,9 +2098,9 @@ Each automation keeps its last 500 finished entries, and every run that is still
 going or needs you. A removed automation's entries are deleted after 30 days; its
 chats stay.
 
-Opening the history starts nothing. **Open agent** on a run's page opens a run's chat while it is
-live, and a finished one can still be read in the history. Clicking the alert of a
-finished run opens that run. Removing an automation prevents future runs. If
+Opening the history starts nothing. **Open agent** on a run's page opens the run's chat,
+also after you closed it, as long as its conversation was saved. A run's terminal opens
+only while it is live. Clicking the alert of a finished run opens that run. Removing an automation prevents future runs. If
 a run is under way or was interrupted, end or settle it first.
 
 ### Automations from the command line

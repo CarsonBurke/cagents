@@ -2305,17 +2305,40 @@ fn run_history_opens_a_completed_chat_with_a_saved_conversation() {
         closed: false,
     });
     let firing = detail.firing.id;
-    let mut state = State {
-        run: Some(detail),
-        ..Default::default()
+    let opens = |detail: &RunDetail| {
+        let mut state = State {
+            run: Some(detail.clone()),
+            ..Default::default()
+        };
+        matches!(
+            state.update(Action::OpenSession),
+            Some(Effect::Request {
+                request: Request::ShowFiring { id },
+                ..
+            }) if id == firing
+        )
     };
-    assert!(matches!(
-        state.update(Action::OpenSession),
-        Some(Effect::Request {
-            request: Request::ShowFiring { id },
-            ..
-        }) if id == firing
-    ));
+    let says_closed = |detail: &RunDetail| {
+        let state = State {
+            run: Some(detail.clone()),
+            ..Default::default()
+        };
+        Outline::of(&state, 900.0, 700.0).says("The agent was closed.")
+    };
+    assert!(opens(&detail));
+    assert!(closed_run_chat(&detail).is_none());
+
+    // Its conversation outlives its agent, which nothing runs any more.
+    detail.agent.as_mut().unwrap().closed = true;
+    assert!(openable_run_agent(&detail).is_none());
+    assert!(closed_run_chat(&detail).is_some());
+    assert!(opens(&detail) && !says_closed(&detail));
+
+    let Some(HostedSession::Chat(session)) = &mut detail.agent.as_mut().unwrap().session else {
+        unreachable!("the run had a chat");
+    };
+    session.launch.session_id = None;
+    assert!(!opens(&detail) && says_closed(&detail));
 }
 
 #[test]
