@@ -503,8 +503,8 @@ fn an_agent_a_person_started_from_their_shell_earlier_uses_their_settings() {
     lead.end();
 }
 
-/// A copy is launched as its chat was, which for an agent of an earlier version
-/// doesn't name the sandbox that its process got here.
+/// A copy is launched as its chat was, which for one that an earlier version
+/// started doesn't name the sandbox that its next process gets here.
 #[test]
 fn a_chat_is_not_copied_out_of_its_sandbox() {
     if !alone("a_chat_is_not_copied_out_of_its_sandbox") {
@@ -517,7 +517,7 @@ fn a_chat_is_not_copied_out_of_its_sandbox() {
     let child = lead.child("child");
     lead.succeeded(child.run.id);
     assert!(copies(child.agent.id).is_ok());
-    let earlier = lead.earlier_agent(&lead.origin(), Some("auto"), "earlier");
+    let earlier = lead.earlier_conversation(&lead.origin(), Some("auto"), "earlier");
     let refused = copies(earlier).unwrap_err();
     assert!(refused.message.contains("sandbox"), "{refused:?}");
     assert!(!refused.retryable);
