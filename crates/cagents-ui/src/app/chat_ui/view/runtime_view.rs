@@ -4456,6 +4456,10 @@ impl Runtime {
         };
         let mut controls = SessionControls::default();
         if !self.closed_elsewhere {
+            let catalog = offers
+                .iter()
+                .find(|offer| offer.provider == self.session.launch.provider)
+                .and_then(|offer| offer.catalog);
             controls = self.session_controls(
                 transitioning,
                 accounts,
@@ -4465,6 +4469,7 @@ impl Runtime {
                 fit,
                 status_bar,
             );
+            self.name_saved_settings(&mut controls, transitioning, catalog, fit, status_bar);
             // The tightest footer sets the account with what the reader acts
             // on, whose glyphs keep their width while a project's name gives
             // way beside them.

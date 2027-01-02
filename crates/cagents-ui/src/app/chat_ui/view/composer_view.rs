@@ -20,9 +20,9 @@ fn transfer_row<'a>(
 
 /// Said of a setting that nothing has told of a chat, whose agent isn't there
 /// to ask.
-const UNHEARD: &str = "Shown after your next message";
+pub(super) const UNHEARD: &str = "Shown after your next message";
 /// Said of such a setting while the chat's agent is coming.
-const UNHEARD_YET: &str = "Shown once this chat is connected";
+pub(super) const UNHEARD_YET: &str = "Shown once this chat is connected";
 /// Said of the account of a chat that nobody tied to it.
 const MOVES_WHEN_OUT: &str =
     "If this account runs out, your next message moves to one with usage left.";
