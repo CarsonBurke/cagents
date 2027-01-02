@@ -4391,6 +4391,7 @@ impl ItemContent {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Item {
     /// Unix milliseconds when this item was first observed. Unlike `at`,
     /// this remains stable while text and tool output stream. Replayed items
@@ -4406,7 +4407,38 @@ pub struct Item {
     pub at: Option<u64>,
 }
 
+impl Serialize for Item {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+/// Every record and message that holds an item is read through here, so a
+/// chat whose helper or daemon is still v0.2.28 or older reads as one of now.
+impl<'de> Deserialize<'de> for Item {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut item = Self::deserialize(deserializer)?;
+        item.fold_narrated_thought();
+        Ok(item)
+    }
+}
+
 impl Item {
+    /// Up to v0.2.28, an Antigravity thought was given as what the agent said
+    /// between its steps. Its ID still says that it is a thought.
+    fn fold_narrated_thought(&mut self) {
+        if let ItemContent::Text {
+            thinking: thinking @ false,
+            phase: phase @ Phase::Commentary,
+            ..
+        } = &mut self.content
+            && self.id.starts_with("acp-thought:")
+        {
+            *thinking = true;
+            *phase = Phase::Final;
+        }
+    }
+
     /// Whether this stands for a message that this version can't read, which
     /// may be anyone's; see [`subject::UNREAD_ITEM`].
     pub fn is_unread(&self) -> bool {

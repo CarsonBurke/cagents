@@ -46,9 +46,6 @@ pub static PROFILE: Profile = Profile {
     backgrounds_commands: true,
     subagents: true,
     picks_names: false,
-    // Gemini through Antigravity sends no raw reasoning, only short
-    // first-person summaries of its progress between tool calls.
-    thoughts_narrate: true,
     // What 1.5.30 lists before the skills, and `/usage`, which 1.6.4 lists
     // after them. Its `/swarm`,
     // `/agy-customizations` and `/antigravity-guide` are skills.

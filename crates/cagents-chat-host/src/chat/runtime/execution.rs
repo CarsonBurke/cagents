@@ -410,7 +410,7 @@ mod tests {
                 false,
                 Phase::Commentary,
             ),
-            // An ACP agent's narration opens as a note, then streams on.
+            // One that says so as it opens goes on to stream.
             item("summary", "Discovered the build.", false, Phase::Commentary),
             text("summary", " Need to verify it next."),
             text("answer", "The warning is harmless."),

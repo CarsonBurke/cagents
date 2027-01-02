@@ -28,7 +28,6 @@ pub static PROFILE: Profile = Profile {
     backgrounds_commands: false,
     subagents: false,
     picks_names: false,
-    thoughts_narrate: false,
     commands: &[
         "help",
         "compact",

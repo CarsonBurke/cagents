@@ -574,6 +574,46 @@ fn transcript_part_ids_round_trip_and_reject_partial_claims() {
     }
 }
 
+/// A chat's helper or daemon may still be of the version that gave an
+/// Antigravity thought as what the agent said between its steps.
+#[test]
+fn a_thought_an_older_version_narrated_reads_as_a_thought() {
+    use super::{Item, ItemContent, Phase, Role, TranscriptPart};
+    let item = |id: &str, thinking, phase| Item {
+        started_at: Some(1),
+        id: id.into(),
+        role: Role::Assistant,
+        content: ItemContent::Text {
+            text: "Discovered a build.".into(),
+            thinking,
+            phase,
+        },
+        at: Some(2),
+    };
+    let long = TranscriptPart {
+        item: "acp-thought:step-3",
+        index: 1,
+        layout: "text",
+        fields: [(8, 16), (0, 0)],
+    }
+    .id();
+    for id in ["acp-thought:step-3", long.as_str()] {
+        let narrated = item(id, false, Phase::Commentary);
+        let thought = item(id, true, Phase::Final);
+        let wire = postcard::to_stdvec(&narrated).unwrap();
+        assert_eq!(postcard::from_bytes::<Item>(&wire).unwrap(), thought);
+        let record = serde_json::to_string(&narrated).unwrap();
+        assert_eq!(serde_json::from_str::<Item>(&record).unwrap(), thought);
+    }
+    for said in [
+        item("acp-message:step-3", false, Phase::Final),
+        item("msg-1:0", false, Phase::Commentary),
+    ] {
+        let wire = postcard::to_stdvec(&said).unwrap();
+        assert_eq!(postcard::from_bytes::<Item>(&wire).unwrap(), said);
+    }
+}
+
 #[test]
 fn request_kind_roundtrips_and_legacy_json_requires_explicit_approval() {
     let legacy = serde_json::json!({"id":"request","title":"Prompt","description":"","fields":[],"actions":[]});

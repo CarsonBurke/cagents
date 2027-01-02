@@ -29,7 +29,6 @@ pub static PROFILE: Profile = Profile {
     backgrounds_commands: false,
     subagents: false,
     picks_names: false,
-    thoughts_narrate: false,
     commands: &["init", "review", "compact"],
     skill_reach: crate::chat::SkillReach::Leading,
     tracks_timers: false,

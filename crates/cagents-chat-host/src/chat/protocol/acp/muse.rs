@@ -43,9 +43,6 @@ pub static PROFILE: Profile = Profile {
     subagents: true,
     // "quiet-heron", for one; see `agent::muse::Opening`.
     picks_names: true,
-    // Muse 1.5.5 emits `agent_thought_chunk` as reasoning summaries, kept
-    // folded as reasoning.
-    thoughts_narrate: false,
     // 1.5.5 also lists bundled skills (`plan`, `doctor`, `grill`, etc.) and
     // interactive commands (`/import`, `/migrate`, `/resume-claude`,
     // `/resume-codex`); skills load via `SkillReach::Leading`.

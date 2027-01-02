@@ -826,12 +826,7 @@ impl Acp {
                         self.response_message = message.map(str::to_owned);
                         self.generating = true;
                     }
-                    let voice = match kind {
-                        "agent_thought_chunk" if self.profile.thoughts_narrate => Voice::Narration,
-                        "agent_thought_chunk" => Voice::Reasoning,
-                        _ => Voice::Message,
-                    };
-                    self.chunk(role, voice, update, &mut events);
+                    self.chunk(role, kind == "agent_thought_chunk", update, &mut events);
                     if live
                         && events
                             .iter()
@@ -1061,7 +1056,7 @@ impl Acp {
     pub(super) fn chunk(
         &mut self,
         role: Role,
-        voice: Voice,
+        thinking: bool,
         update: &Value,
         events: &mut Vec<Event>,
     ) {
@@ -1142,7 +1137,7 @@ impl Acp {
         let message = update["messageId"].as_str().map(str::to_owned);
         let continues = self.segment.as_ref().is_some_and(|segment| {
             segment.role == role
-                && segment.voice == voice
+                && segment.thinking == thinking
                 && (message.is_none() || segment.message == message)
         });
         if continues
@@ -1156,10 +1151,10 @@ impl Acp {
             let base = message.as_ref().map(|message| {
                 format!(
                     "acp-{}:{message}",
-                    match (role, voice) {
+                    match (role, thinking) {
                         (Role::User, _) => "user",
-                        (_, Voice::Reasoning | Voice::Narration) => "thought",
-                        _ => "message",
+                        (_, true) => "thought",
+                        (_, false) => "message",
                     }
                 )
             });
@@ -1180,7 +1175,7 @@ impl Acp {
             };
             self.segment = Some(Segment {
                 role,
-                voice,
+                thinking,
                 message,
                 id,
             });
@@ -1195,13 +1190,11 @@ impl Acp {
         // that later chunks extend and Copy can read; a bare delta with no
         // such start is only a suffix the store won't offer to copy. The
         // reader's own message stays a delta stream for history replay.
-        // A delta carries no phase, so the opening item is also what says
-        // narration is narration, live and replayed alike.
         events.push(if continues || role == Role::User {
             Event::TextDelta {
                 id,
                 role,
-                thinking: voice == Voice::Reasoning,
+                thinking,
                 delta,
             }
         } else {
@@ -1210,11 +1203,8 @@ impl Acp {
                 role,
                 content: ItemContent::Text {
                     text: delta,
-                    thinking: voice == Voice::Reasoning,
-                    phase: match voice {
-                        Voice::Narration => chat::Phase::Commentary,
-                        Voice::Message | Voice::Reasoning => chat::Phase::Final,
-                    },
+                    thinking,
+                    phase: chat::Phase::Final,
                 },
                 started_at: None,
                 at: None,
