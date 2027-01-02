@@ -304,8 +304,8 @@ impl State {
             .map(|answer| {
                 widget::container(answer)
                     .width(Length::Fill)
-                    .max_width(room + 2.0 * space::M)
-                    .padding([space::S, space::M])
+                    .max_width(room + 2.0 * page_header::MARGIN)
+                    .padding([space::S, page_header::MARGIN])
             });
         let page = crate::interaction::overflow_fade_y(
             widget::scrollable(
@@ -382,37 +382,32 @@ impl State {
             let path = &file.entry.path;
             let name = path.display();
             let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
-            button::custom(
-                widget::row::with_capacity(3)
-                    .push(
-                        widget::container(crate::file_icon::icon(path.as_path()))
-                            .center_x(Length::Fixed(ROW_ICON_WIDTH)),
-                    )
+            row_button(file_line(
+                0,
+                crate::file_icon::icon(path.as_path()),
+                widget::row::with_capacity(2)
                     .push(crate::ui_controls::file_label(name.to_string()).width(Length::Fill))
                     .push_maybe(
                         (!counts.is_empty()).then(|| crate::ui_controls::change_counts(&counts)),
                     )
                     .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .height(Length::Fill),
-            )
-            .class(sidebar_button_style(false))
+                    .align_y(Alignment::Center),
+            ))
             .name(format!("Review {name}"))
-            .padding([0.0, space::XS])
-            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-            .width(Length::Fill)
             .on_press(Action::SelectFile(path.clone()))
             .into()
         });
         let rows = widget::column::with_children(rows)
             .push_maybe((more > 0).then(|| {
-                design::caption(format!("And {more} more"))
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                among_rows(
+                    design::caption(format!("And {more} more"))
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
             }))
             .max_width(design::READABLE_MEASURE + 2.0 * space::S);
         (!self.files.is_empty()).then(|| {
             widget::column::with_capacity(2)
-                .push(widget::container(design::heading("Files")).padding([0.0, space::S]))
+                .push(among_rows(design::heading("Files")))
                 .push(rows)
                 .spacing(space::XS)
                 .into()
@@ -844,6 +839,21 @@ mod tests {
         }
         let (page, _) = scrolled("Reads it once.", &[]);
         assert!(!page, "all of it shows");
+    }
+
+    #[test]
+    fn a_long_conversation_holds_its_place_as_it_is_scrolled() {
+        let mut state = opened();
+        state.describe_now("Reads it once.");
+        state.show_activity_now(crate::github::PullRequestActivity {
+            entries: super::super::tests::uneven_comments(),
+            ..super::super::activity::tests::nothing_said()
+        });
+        let scroll = state.description.as_ref().unwrap().scroll.clone();
+        super::super::tests::assert_comments_hold_their_place(
+            |width| state.description_page(width, Answering::default()),
+            &scroll,
+        );
     }
 
     #[test]

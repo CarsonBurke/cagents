@@ -39,6 +39,7 @@ impl Claude {
         if let Some(version) = data["claude_code_version"].as_str() {
             self.async_input = supports_async_input(version);
             self.side_questions = supports_side_questions(version);
+            self.naming.connected(version);
             self.spares_background = spares_background(version);
             self.moves_commands = waiting_command::moves_commands(version);
         }

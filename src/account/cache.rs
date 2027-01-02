@@ -32,8 +32,8 @@ use super::observations::reasoning_stamp;
 pub use super::observations::{Catalog, CatalogObservation, Entry};
 
 use super::{
-    Account, AccountId, Identity, capacity, codex, history, login_history, resets::may_act_for,
-    schedule::CLOCK_SLACK, workload,
+    Account, AccountId, Identity, SignInName, capacity, codex, history, login_history,
+    resets::may_act_for, schedule::CLOCK_SLACK, workload,
 };
 use crate::agent::Provider;
 
@@ -993,12 +993,14 @@ impl Cache {
     }
 
     /// Retains quota after a scheduled read failed. The independent session
-    /// can still advance plan and model information under the probe lock.
+    /// can still advance the plan, the sign-in's name and model
+    /// information under the probe lock.
     pub(crate) fn retain_antigravity_quota(
         &self,
         key: &str,
         observed_at: u64,
         plan: Option<String>,
+        name: Option<SignInName>,
         program: Option<&str>,
         catalog: Option<CatalogObservation>,
     ) -> bool {
@@ -1026,6 +1028,13 @@ impl Cache {
                     changed |= identity.plan.as_ref() != Some(&plan);
                     identity.plan = Some(plan);
                 }
+            }
+            if entry.snapshot.observed_at <= observed_at
+                && let Some(identity) = &mut entry.identity
+                && identity.sign_in_name != name
+            {
+                identity.sign_in_name.clone_from(&name);
+                changed = true;
             }
             // Display can retain this observation. A fresh report is needed
             // before offering its quota to another launch.
@@ -2022,6 +2031,7 @@ mod tests {
                 organization: None,
                 plan: Some("max".into()),
                 disputed_by: None,
+                sign_in_name: None,
             }),
             inventory_observed_at: Some(snapshot.observed_at),
             snapshot,

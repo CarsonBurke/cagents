@@ -252,6 +252,7 @@ impl Claude {
         reader.restore_settings = std::mem::take(&mut self.restore_settings);
         reader.saved_source = self.saved_source.take();
         reader.titles = self.titles.take();
+        reader.naming = std::mem::take(&mut self.naming);
         reader.selected = self.selected.take();
         reader.reasoning = self.reasoning.take();
         reader.plans = self.plans.take();

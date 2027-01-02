@@ -142,6 +142,11 @@ impl Fixture {
 
     /// Starts the offline provider with one exact fragment of its script replaced.
     fn with_provider(root: PathBuf, edit: Option<(&str, &str)>) -> Self {
+        Self::launched(root, edit, &[])
+    }
+
+    /// As [`Self::with_provider`], launched with `options` too.
+    fn launched(root: PathBuf, edit: Option<(&str, &str)>, options: &[&str]) -> Self {
         let provider = root.join("bin/claude");
         retained_actor_tests::install_provider(&provider);
         if let Some((anchor, replacement)) = edit {
@@ -168,13 +173,15 @@ impl Fixture {
         )
         .unwrap();
         host.services().set_notifications(Some(broker.handle()));
-        let source = chat::fresh_session(
+        let mut source = chat::fresh_session(
             Provider::Claude,
             TerminalId::new(),
             root.join("project"),
             &crate::account::Account::system(Provider::Claude),
         )
         .unwrap();
+        let arguments = &mut source.launch.recipe.arguments;
+        arguments.extend(options.iter().map(|option| (*option).to_owned()));
         let id = source.id;
         start_execution(
             &host,
@@ -1528,14 +1535,27 @@ enum Ended {
 /// `updates` updates started. Returns it with the descriptor its window saved
 /// before the first.
 fn ended_before_updates(root: PathBuf, how: Ended, updates: usize) -> (Fixture, Session) {
+    ended_with(root, how, updates, &[], |_| {})
+}
+
+/// As [`ended_before_updates`], launched with `options` too, and where its
+/// person had made `choices` in it.
+fn ended_with(
+    root: PathBuf,
+    how: Ended,
+    updates: usize,
+    options: &[&str],
+    choices: impl FnOnce(&Handle),
+) -> (Fixture, Session) {
     fs::write(root.join("persist-history"), b"").unwrap();
-    let mut fixture = Fixture::with_provider(
+    let mut fixture = Fixture::launched(
         root,
         Some((
             "        (root/'provider-done').write_text('done')",
             r#"        (root/'provider-done').write_text('done')
         if (root/'end-after-turn').exists(): sys.exit(0)"#,
         )),
+        options,
     );
     fixture
         .handle()
@@ -1551,6 +1571,7 @@ fn ended_before_updates(root: PathBuf, how: Ended, updates: usize) -> (Fixture, 
     );
     let saved = fixture.publicly_attached_identity(None, "the conversation was not confirmed");
     let handle = fixture.handle();
+    choices(&handle);
     match how {
         Ended::Killed => stop_fixture_process(&fixture.identity.record.root),
         Ended::ByItself => {
@@ -1669,6 +1690,17 @@ fn opens_from_its_helper(fixture: &Fixture, saved: &Session) -> Session {
 
 /// A message in the opened chat, `shown`, starts one agent on its conversation.
 fn continues_once(fixture: &Fixture, how: Ended, saved: &Session, shown: &Session) {
+    continues_as(fixture, how, saved, shown, |_| {});
+}
+
+/// As [`continues_once`], where the next agent is as `told` of the chat.
+fn continues_as(
+    fixture: &Fixture,
+    how: Ended,
+    saved: &Session,
+    shown: &Session,
+    told: impl FnOnce(&Handle),
+) {
     assert_eq!(
         launches(fixture).len(),
         1,
@@ -1716,8 +1748,196 @@ fn continues_once(fixture: &Fixture, how: Ended, saved: &Session, shown: &Sessio
         [saved.launch.session_id.clone().unwrap()],
         "{how:?}: one agent resumes the conversation"
     );
+    told(&successor);
     successor.close().unwrap();
     successor.finish_retained_close().unwrap();
+}
+
+/// The settings of a chat: its mode, its model and its effort.
+type Has<'a> = (&'a str, &'a str, Option<&'a str>);
+
+/// Whether the agent of `handle` has the settings `has`.
+fn is_in(handle: &Handle, (mode, model, effort): Has) -> bool {
+    handle.permission_mode().as_deref() == Some(mode)
+        && handle.snapshot(None).is_some_and(|shown| {
+            shown.selected_model.as_deref() == Some(model) && shown.reasoning.as_deref() == effort
+        })
+}
+
+/// A chat launched with `options`, whose agent ended `how` after its person had
+/// it go on with `chosen`, and that an update passed since.
+fn ended_in(root: PathBuf, how: Ended, options: &[&str], chosen: Has) -> (Fixture, Session) {
+    fs::write(
+        root.join("models.json"),
+        r#"[{"value":"default","displayName":"Default","supportsEffort":true,"supportedEffortLevels":["low","high"]},
+            {"value":"opus","displayName":"Opus","supportsEffort":true,"supportedEffortLevels":["low","high"]}]"#,
+    )
+    .unwrap();
+    ended_with(root, how, 1, options, |handle| {
+        let (mode, model, effort) = chosen;
+        handle.set_visible(true);
+        for choice in [
+            chat::Command::SetPermissionMode { mode: mode.into() },
+            chat::Command::SetModel {
+                model: model.into(),
+                reasoning: effort.map(str::to_owned),
+            },
+        ] {
+            handle.command(choice).unwrap();
+        }
+        wait(|| is_in(handle, chosen), "the choices were not taken");
+    })
+}
+
+/// What a window that only reads the chat `saved` is told of its settings.
+fn told(
+    fixture: &Fixture,
+    saved: &Session,
+) -> super::super::agent_execution::continuation::GoesOnWith {
+    let mut read = saved.clone();
+    read.id = TerminalId::new();
+    read.proof = None;
+    super::super::agent_execution::continuation::goes_on_with(&fixture.host, &read)
+}
+
+/// What a chat's agent ended with is what the next one starts with, so a window
+/// that only reads the chat meanwhile is told just that.
+fn opens_with_what_it_ended_with(how: Ended, options: &[&str], chosen: Has) {
+    let Some(root) = isolated() else { return };
+    let (fixture, saved) = ended_in(root, how, options, chosen);
+    let told = told(&fixture, &saved);
+    let model = told.model.expect("the model is told");
+    assert_eq!(
+        (
+            told.mode.as_deref(),
+            model.id.as_str(),
+            model.reasoning.as_deref()
+        ),
+        (Some(chosen.0), chosen.1, chosen.2),
+        "{how:?}"
+    );
+    continues_as(&fixture, how, &saved, &saved, |successor| {
+        successor.set_visible(true);
+        wait(
+            || is_in(successor, chosen),
+            "the next agent has others than were told",
+        );
+    });
+}
+
+#[test]
+fn a_chat_whose_agent_ended_by_itself_opens_with_the_settings_it_goes_on_with() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    opens_with_what_it_ended_with(Ended::ByItself, &[], ("plan", "opus", Some("low")));
+}
+
+/// A model's default effort, and the default model, are choices too. What the
+/// chat was launched with doesn't come back in their place.
+#[test]
+fn a_chat_paused_for_being_idle_opens_with_the_defaults_it_goes_on_with() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    opens_with_what_it_ended_with(
+        Ended::PausedForIdleness,
+        &["--model=opus", "--effort=high"],
+        ("plan", "default", None),
+    );
+}
+
+/// The next agent can start with what an earlier one left, where the last never
+/// got to go on with the conversation or left no proof. Then nothing is told
+/// rather than what the chat was launched with.
+#[test]
+fn a_chat_whose_last_agent_left_nothing_is_not_said_to_have_other_settings() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated() else { return };
+    let chosen = ("plan", "opus", Some("low"));
+    let options = ["--model=default", "--effort=high"];
+    let (fixture, saved) = ended_in(root, Ended::PausedForIdleness, &options, chosen);
+    let start = |source: &Session| {
+        let next = prepare_resume(&fixture, source);
+        let started = process(
+            &fixture.host,
+            11,
+            ClientRequest::ChatStart {
+                session: next.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        );
+        (next, started)
+    };
+    let handle_of = |id| {
+        let state = fixture.host.lock().unwrap();
+        state.chats.get(&id).map(|record| record.handle())
+    };
+
+    let refusal = fixture.root.join("home/.claude/refuse-start");
+    fs::write(&refusal, "").unwrap();
+    let (refused, _) = start(&saved);
+    wait(
+        || handle_of(refused.id).is_none_or(|handle| handle.is_completed()),
+        "the agent that can't start did not end",
+    );
+    fs::remove_file(refusal).unwrap();
+    let after_refusal = told(&fixture, &saved);
+
+    let (next, started) = start(&saved);
+    started.unwrap();
+    let handle = handle_of(next.id).unwrap();
+    handle.set_visible(true);
+    wait(
+        || handle.attachment_snapshot().ready && handle.snapshot(None).is_some(),
+        "the next agent did not start",
+    );
+    let has = handle.snapshot(None).unwrap();
+    let agrees = |told: super::super::agent_execution::continuation::GoesOnWith,
+                  has: &chat::Snapshot| {
+        let mode = told.mode.is_none() || told.mode == has.permission_mode;
+        let model = told.model.as_ref().is_none_or(|model| {
+            Some(&model.id) == has.selected_model.as_ref() && model.reasoning == has.reasoning
+        });
+        assert!(
+            mode && model,
+            "told {told:?} instead of {:?} {:?} {:?}",
+            has.permission_mode,
+            has.selected_model,
+            has.reasoning
+        );
+    };
+    agrees(after_refusal, &has);
+
+    let helper = handle.actor_identity().unwrap().record;
+    for process in [&helper.holder, &helper.root] {
+        stop_fixture_process(process);
+    }
+    wait(|| handle.lost_helper(), "the loss was not noticed");
+    let after_loss = told(&fixture, &saved);
+    drop(handle);
+    wait(
+        || !super::retained_actor::settle_lost_helpers(&fixture.host),
+        "the lost agent was not settled",
+    );
+    let (last, started) = start(&next);
+    started.unwrap();
+    let handle = handle_of(last.id).unwrap();
+    handle.set_visible(true);
+    wait(
+        || handle.attachment_snapshot().ready && handle.snapshot(None).is_some(),
+        "the last agent did not start",
+    );
+    agrees(after_loss, &handle.snapshot(None).unwrap());
+    handle.close().unwrap();
+    handle.finish_retained_close().unwrap();
 }
 
 #[test]

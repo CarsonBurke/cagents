@@ -537,17 +537,7 @@ fn links(reply: Reply) -> Vec<LinkStatus> {
 fn saved(name: &str) -> Result<cagents::device::Device, AppError> {
     cagents::device::saved(name)
         .map_err(|error| AppError::new("device", error))?
-        .ok_or_else(|| {
-            AppError::new(
-                "device",
-                format!(
-                    "No saved device is named {name}. Add it with “Connect to a device” in the app, or to {}.",
-                    cagents::device::configuration_path()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|_| "devices.json".into())
-                ),
-            )
-        })
+        .ok_or_else(|| AppError::new("device", cagents::device::not_saved(name)))
 }
 
 /// Runs `request` as the user on the device `name`, over its SSH bridge. An

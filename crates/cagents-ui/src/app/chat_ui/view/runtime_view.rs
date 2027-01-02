@@ -1028,8 +1028,7 @@ impl Runtime {
     /// normal transcript font size with its outcome icon in the 14px leading
     /// slot. While the chat runs again by itself, its `"runs again at …"`
     /// words stand inline as a quiet control opening the inspector's Scheduled
-    /// section. Hovering the row reveals Copy when the turn ended on an
-    /// assistant answer.
+    /// section.
     pub(in crate::app::chat_ui) fn settled_turn_row(
         &self,
         caption: String,
@@ -1041,65 +1040,13 @@ impl Runtime {
         } else {
             Icon::History
         };
-        let base = turn_state_row(
+        turn_state_row(
             TurnStateGlyph::Icon(icon),
             caption,
             Some(full),
             None,
             again.map(|words| self.closing_schedule_control(words)),
-        );
-        if let Some(item) = self.closing_answer().and_then(|answer_id| {
-            self.snapshot
-                .items
-                .iter()
-                .rev()
-                .find(|item| item.id == answer_id)
-        }) {
-            let mut controls = Vec::new();
-            let state = self.row_copy_state(item, None);
-            let copy_action = if item.logical_copy_body().is_some()
-                && !self
-                    .coordination_for(item)
-                    .is_some_and(|card| card.is_card())
-            {
-                Action::CopyMessage(
-                    self.target,
-                    self.row_target(item),
-                    self.message_copy_source(item),
-                )
-            } else if let Some(source) = self.excerpted_output_source(item) {
-                Action::CopyStep(self.target, self.row_target(item), CopyPart::Text, source)
-            } else {
-                Action::Copy(self.target, self.row_target(item), CopyPart::Text)
-            };
-            // The answer's own copy footer directly above already shows
-            // "Copied", so omit the duplicate "Copied" word here while keeping
-            // the check icon pinned and always surfacing refusal explanations
-            // in case the answer itself is scrolled out of view.
-            if matches!(state, super::super::text_copy::CopyState::Refused(_))
-                && let Some(said) = state.said()
-            {
-                controls.push(said);
-            }
-            controls.push(small_icon(
-                state.icon(),
-                state.label("Copy this message"),
-                copy_action,
-            ));
-            let telling = state.is_telling();
-            let trailing = widget::container(
-                widget::row::with_children(controls)
-                    .spacing(step::GAP_XS)
-                    .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
-            .align_x(Alignment::End)
-            .align_y(Alignment::Center);
-            return super::super::hover::over_pinned(base, trailing, telling);
-        }
-        base
+        )
     }
 
     /// Whether the queue docked on the composer says a message is on its way:
@@ -1693,40 +1640,6 @@ impl Runtime {
                 && snapshot.requests.is_empty()
                 && !snapshot.is_working());
         !snapshot.has_later && idle
-    }
-
-    /// The answer the transcript ends on, when it is the agent's own text
-    /// and is shown with its footer, so the closing caption can stand in
-    /// that footer instead of on a line of its own.
-    pub(in crate::app::chat_ui) fn closing_answer(&self) -> Option<&str> {
-        if self.selected_subagent.is_some() {
-            return None;
-        }
-        // The last row drawn, not the last item: an answer stopped before
-        // its first word draws nothing, and nor does empty reasoning.
-        let last = self
-            .snapshot
-            .items
-            .iter()
-            .rev()
-            .find(|item| turn::renders(&item.content))?;
-        // A notice about the last turn is drawn after it, and the close
-        // follows that notice on a line of its own.
-        let noticed = self
-            .turns
-            .iter()
-            .last()
-            .is_some_and(|turn| self.turn_notices(turn).next().is_some());
-        (!noticed
-            && last.role == chat::Role::Assistant
-            && matches!(
-                last.content,
-                ItemContent::Text {
-                    thinking: false,
-                    ..
-                }
-            ))
-        .then_some(last.id.as_str())
     }
 
     /// What closes a settled transcript whose last turn ended without its
@@ -2434,18 +2347,6 @@ impl Runtime {
         }
     }
 
-    /// The items of the transcript on show, the agent's own or those of the
-    /// subagent that is open, and whether that agent is still at work.
-    pub(super) fn shown_items(&self) -> (&[Arc<chat::Item>], bool) {
-        self.selected_subagent
-            .as_ref()
-            .and_then(|id| self.snapshot.subagents.iter().find(|agent| &agent.id == id))
-            .map_or_else(
-                || (self.snapshot.items.as_slice(), self.at_work()),
-                |agent| (agent.items.as_slice(), agent.is_live()),
-            )
-    }
-
     pub(super) fn child_item_revision(
         &self,
         agent: &chat::Subagent,
@@ -2496,8 +2397,6 @@ impl Runtime {
                 .is_some_and(|last| last.id == item.id)
                 .hash(&mut revision);
         }
-        Self::stops_at(&agent.items, index, turn::slot_of(item), agent.is_live())
-            .hash(&mut revision);
         if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
             let finished = reasoning_finished(&agent.items, agent.is_running(), index);
             (
@@ -2557,7 +2456,7 @@ impl Runtime {
             // Finished steps fold into one line, so they may fill nothing.
             let rhythm = Rhythm::of(item, turn::slot_of(item), false);
             if rhythm != Rhythm::Line {
-                covered += row_estimate(item, rhythm, 0.0, content_width);
+                covered += row_estimate(item, rhythm, content_width);
             }
         }
         false
@@ -2840,15 +2739,20 @@ impl Runtime {
                         // The reader's pictures open an exchange, as their
                         // message would; the subagent's are blocks of its work.
                         Some(if from_reader {
-                            Rhythm::Opening
+                            Rhythm::Message
                         } else {
                             Rhythm::Block
                         }),
-                        0.0,
                         move || {
+                            let gallery = self.gallery_view(&pictures, from_reader);
+                            let gallery = if from_reader {
+                                gallery
+                            } else {
+                                step::on_timeline_edge(gallery)
+                            };
                             scroll::item(
                                 &item.id,
-                                widget::container(self.gallery_view(&pictures, from_reader))
+                                widget::container(gallery)
                                     .id(self.find_anchor(&item.id))
                                     .width(Length::Fill),
                             )
@@ -2860,19 +2764,6 @@ impl Runtime {
                 // Drawn by delivery_view, as in the main transcript.
                 let delivery = item.role == chat::Role::User
                     && matches!(item.content, ItemContent::Delivery { .. });
-                let footer = if delivery {
-                    if self.delivery_carries_actions(item) {
-                        MESSAGE_ACTION_FOOTER
-                    } else {
-                        0.0
-                    }
-                } else if (item.role == chat::Role::User && !item.content.is_step())
-                    || matches!(item.content, ItemContent::Text { .. })
-                {
-                    MESSAGE_ACTION_FOOTER
-                } else {
-                    0.0
-                };
                 use std::hash::{Hash, Hasher};
                 let mut key = crate::fingerprint::hasher();
                 ("selected-child-item", &item.id).hash(&mut key);
@@ -2889,7 +2780,7 @@ impl Runtime {
                         Rhythm::Line
                     }
                 } else if item.role == chat::Role::User && !item.content.is_step() {
-                    Rhythm::Opening
+                    Rhythm::Message
                 } else if turn::is_carded_edit(item) {
                     Rhythm::Block
                 } else {
@@ -2897,22 +2788,15 @@ impl Runtime {
                         .coordination
                         .as_deref()
                         .is_some_and(|coordinated| coordinated.is_card());
-                    Self::prose_rhythm(
-                        &agent.items,
-                        index,
-                        turn::slot_of(item),
-                        card,
-                        agent.is_live(),
-                    )
+                    Rhythm::of(item, turn::slot_of(item), card)
                 };
-                let estimate = row_estimate(item, rhythm, footer, content_width);
+                let estimate = row_estimate(item, rhythm, content_width);
                 let row_index = transcript.lazy(
                     key.finish(),
                     revision,
                     estimate,
                     vec![scroll::item_id(&item.id), self.find_anchor(&item.id)],
                     Some(rhythm),
-                    footer,
                     move || {
                         scroll::item(
                             &item.id,
@@ -2959,7 +2843,7 @@ impl Runtime {
                                             markdown_settings,
                                         ),
                                         ItemContent::Image { .. } => {
-                                            self.image_preview(item, cached)
+                                            step::on_timeline_edge(self.image_preview(item, cached))
                                         }
                                         _ if turn::is_carded_edit(item) => {
                                             self.changes_cards_view(item, cached)
@@ -3445,7 +3329,7 @@ impl Runtime {
             let enabled = !transitioning
                 && self.commands.is_idle()
                 && !self.choosing_attachments()
-                && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty());
+                && (!self.composer.is_blank() || !self.attachments.is_empty());
             content.push(
                 crate::ui_controls::button::primary("Retry")
                     .on_press_maybe(enabled.then(|| action(Action::RetryRefusedView(target))))
@@ -3455,9 +3339,7 @@ impl Runtime {
             let enabled = !transitioning
                 && self.commands.is_idle()
                 && !self.choosing_attachments()
-                && (!self.is_draft()
-                    || !self.composer.text().trim().is_empty()
-                    || !self.attachments.is_empty());
+                && (!self.is_draft() || !self.composer.is_blank() || !self.attachments.is_empty());
             // The refusal's notice above says what to do; Retry follows it.
             content.push(
                 crate::ui_controls::button::primary("Retry")
@@ -3580,11 +3462,12 @@ impl Runtime {
             );
         }
         // The draft is copied out only where its text is shown or searched:
-        // `text()` allocates the whole draft, and this runs on every frame.
+        // `contains()` scans editor lines in place without allocating the whole
+        // draft on every frame.
         if let Some(provided) = self.provider_draft()
             && !provided.trim().is_empty()
             && self.placed_offer.as_deref() != Some(provided)
-            && !self.composer.text().contains(provided)
+            && !self.composer.contains(provided)
         {
             content.push(
                 widget::button::custom(design::body("Append provider's suggested draft"))
@@ -3630,25 +3513,53 @@ impl Runtime {
             let (_, viewport, _) = completion_extent(rows.len());
             // While its keys move the highlight, the composer keeps focus and
             // names the highlighted row to a screen reader.
-            let ids = completion_row_ids(target.card, &rows);
+            let ids = std::rc::Rc::new(completion_row_ids(target.card, &rows));
             suggestions = source.is_some().then(|| ids[highlighted].clone());
-            let rows = rows
-                .into_iter()
-                .zip(ids)
-                .enumerate()
-                .map(|(index, (row, id))| {
-                    let message = source
-                        .as_ref()
-                        .map(|source| action(Action::Complete(target, choice(source, &row), None)));
-                    completion_row(row, id, index == highlighted, show_skill_badge, message)
-                })
-                .collect::<Vec<_>>();
+            let keys: Vec<u64> = {
+                let mut seen = HashMap::<(completion::Kind, &str), usize>::new();
+                rows.iter()
+                    .map(|row| {
+                        use std::hash::{Hash, Hasher};
+                        let repeat = seen.entry((row.kind, &row.insertion)).or_default();
+                        let mut hash = crate::fingerprint::hasher();
+                        (row.kind, row.insertion.as_ref(), *repeat).hash(&mut hash);
+                        *repeat += 1;
+                        hash.finish()
+                    })
+                    .collect()
+            };
+            let keep = keys[highlighted];
+            let ids_for_controls = std::rc::Rc::clone(&ids);
+            let column = crate::ui_controls::culled_column(keys, move |index| {
+                let row = rows[index].clone();
+                let message = source.as_ref().map(|source| {
+                    action(Action::Complete(
+                        target,
+                        completion::Choice {
+                            source: Arc::clone(source),
+                            insertion: row.insertion.to_string(),
+                        },
+                        None,
+                    ))
+                });
+                completion_row(
+                    row,
+                    ids[index].clone(),
+                    index == highlighted,
+                    show_skill_badge,
+                    message,
+                )
+            })
+            .estimate(COMPLETION_ROW)
+            .keep_built([keep])
+            .controls(move |index| ids_for_controls[index].clone());
             Some(crate::interaction::overflow_fade_y(
                 crate::interaction::track_scroll_y(
                     widget::scrollable(crate::ui_controls::listbox::listbox(
-                        widget::column::with_children(rows).padding(design::with_vertical_rail(
-                            iced::Padding::new(COMPLETION_INSET),
-                        )),
+                        // The scrollbar's rail lies within the trailing
+                        // inset, so the rows are inset alike at both sides.
+                        widget::container(column)
+                            .padding([COMPLETION_INSET, crate::ui_controls::SCROLLING_FRAME]),
                         completion_listbox_id(target.card),
                         "Suggestions",
                     ))
@@ -3823,9 +3734,15 @@ impl Runtime {
         // A composer that can't send now keeps the binding too: Enter then
         // says why at the composer, rather than break the line of a draft
         // that is waiting, or do nothing.
+        // The Shift chord queues also where the agent takes the queue at
+        // once: the host knows what may still hold it.
         let key_submit = (
             modes.first().copied(),
-            modes.get(1).copied().filter(|_| !changes_plan),
+            modes
+                .get(1)
+                .copied()
+                .or_else(|| self.queue_goes_now().then_some(PromptMode::Queue))
+                .filter(|_| !changes_plan),
         );
         // The composer grows with the draft rather than holding a fixed pane:
         // a one-line message should not reserve six lines of the transcript,

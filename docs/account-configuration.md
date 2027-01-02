@@ -32,6 +32,12 @@ the message box.
 To sign in to an agent that **Add account** doesn't list, use its own command in a
 terminal.
 
+Cagents asks Muse whose account it is signed in with, and OpenCode which services
+it is signed in to. Muse's account is then named by its address, and OpenCode's by
+those services, such as **Anthropic, OpenAI +2**, with all of them in its tooltip.
+Without an answer, as with an API key for Muse or any sign-in for Mistral Vibe, the
+account is called **Own login** until you rename it in the Accounts pane.
+
 An account that needs it says **Signed out** in the same list, with **Sign in
 again** beside it.
 
@@ -48,7 +54,9 @@ cagents account info codex/system --refresh --json
 ```
 
 `account list` gives one row per active account, and `--archived` adds the
-archived ones, each marked as such. A row has the account's plan, what is left
+archived ones, each marked as such. A provider that isn't installed and has no
+account is named below the rows instead, and in `not_installed` with `--json`,
+which keeps its row. A row has the account's plan, what is left
 of the window that limits it most, and when that window resets. As in the app,
 that is a window of the whole account; one model's own allowance is shown only
 where the account has no other, since the account still runs every other model
@@ -864,10 +872,24 @@ each managed account too; see
 In the Accounts pane, **Add account** offers Antigravity, by a new sign-in or
 from a folder, as it does for Claude and Codex, and an account's menu offers
 **Forget account**. Both a new sign-in and an existing home require agy
-1.5.22 or later on the device that owns the home. Unnamed accounts are numbered
-in the order they were added. You can rename them to tell them apart.
-Antigravity reports no address, so cagents cannot tell when two homes use the
-same Google account.
+1.5.22 or later on the device that owns the home.
+
+An account is named by the Google address it is signed in with, like a Claude or
+Codex account, unless you rename it. Cagents asks for the address with `agy login
+--status`, which agy has had since 1.5.28. Agy renews the sign-in with Google to
+answer, so cagents asks only after a sign-in and while an account has no address,
+not with every account check. A signed-out account keeps its last address. Until an
+address is known, such as with an older agy, accounts are numbered in the order they
+were added.
+
+If you change the Google account of a home outside cagents, without cagents seeing
+it signed out in between, the earlier address stays. To correct it, choose **Sign in
+again** in cagents.
+
+Two homes signed in with the same address both stay usable. The system home then
+reads **Own login**, and several managed accounts are numbered, before the
+address. The address is only a name: it has no effect on which account a chat runs
+on, and cagents does not warn that the two share one allowance.
 
 Cagents passes the selected directory to `agy` as `--gemini_dir` for chats,
 sign-in terminals, account checks and usage. Google sign-in uses the same

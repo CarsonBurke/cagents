@@ -214,16 +214,40 @@ impl CheckoutWatches {
 /// files.
 fn plan(root: &Path, previous: Option<&git_watch::Project>) -> Result<git_watch::Project, String> {
     let cancel = CancellationToken::new();
-    let git = RepositoryService::system("git");
-    let common = git
-        .common_dir(root, &cancel)
-        .map_err(|error| error.to_string())?;
-    let record = git
-        .list_worktrees(&common, &cancel)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|record| record.path.canonicalize().is_ok_and(|path| path == root))
-        .ok_or_else(|| format!("{} is not a Git checkout.", root.display()))?;
+    let (common, record) = match crate::project_location::git_directories(root) {
+        Some(directories)
+            if directories.private.join("HEAD").is_file()
+                && directories.common.join("objects").is_dir() =>
+        {
+            (
+                directories.common,
+                crate::repository::WorktreeRecord {
+                    id: crate::repository::stable_worktree_id(root),
+                    path: root.to_path_buf(),
+                    created_at_unix_ms: None,
+                    head_oid: None,
+                    branch: None,
+                    detached: false,
+                    bare: false,
+                    lock: crate::repository::WorktreeLock::default(),
+                    prunable_reason: None,
+                },
+            )
+        }
+        _ => {
+            let git = RepositoryService::system("git");
+            let common = git
+                .common_dir(root, &cancel)
+                .map_err(|error| error.to_string())?;
+            let record = git
+                .list_worktrees(&common, &cancel)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .find(|record| record.path.canonicalize().is_ok_and(|path| path == root))
+                .ok_or_else(|| format!("{} is not a Git checkout.", root.display()))?;
+            (common, record)
+        }
+    };
     git_watch::Project::read_changed_with_interest(
         previous.map_or_else(ProjectId::new, |previous| previous.id),
         common,

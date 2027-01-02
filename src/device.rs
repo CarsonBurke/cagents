@@ -829,7 +829,7 @@ impl DeviceRegistry {
                 .devices
                 .into_iter()
                 .find(|saved| saved.device.name == name)
-                .ok_or_else(|| io::Error::other(format!("unknown device {name:?}")))?;
+                .ok_or_else(|| io::Error::other(not_saved(name)))?;
             // One connected before its IDs came to differ is refused too.
             saved.refuse_problem()?;
             if let Some((context, id)) = connected
@@ -1447,6 +1447,20 @@ fn silence(status: &StreamStatus, failure: &StreamFailure) -> Option<Silence> {
 pub fn selected() -> Option<&'static Device> {
     registry().primary().profile()
 }
+
+/// The computer whose projects, chats and Git this process works on, as a
+/// sentence names it.
+pub fn computer() -> &'static str {
+    selected().map_or("this computer", |device| device.name.as_str())
+}
+
+/// Where the person runs a command this process tells them to, as in "in a
+/// terminal on amd".
+pub fn a_terminal() -> std::borrow::Cow<'static, str> {
+    selected().map_or("a terminal".into(), |device| {
+        format!("a terminal on {}", device.name).into()
+    })
+}
 /// Identity policy for a daemon connection routed through one of this
 /// process's device bridges.
 #[doc(hidden)]
@@ -1943,6 +1957,38 @@ fn validate(device: &Device) -> io::Result<()> {
     }
     Ok(())
 }
+/// Refuses `name`, which no saved device has, with those that are saved and
+/// how to add one.
+pub fn not_saved(name: &str) -> String {
+    let saved = list().unwrap_or_default();
+    let configuration = configuration_path().map_or_else(
+        |_| "devices.json".to_owned(),
+        |path| path.display().to_string(),
+    );
+    not_saved_among(name, &saved, &configuration)
+}
+
+fn not_saved_among(name: &str, saved: &[Device], configuration: &str) -> String {
+    /// The most names it gives.
+    const NAMED: usize = 10;
+    let mut names: Vec<&str> = saved.iter().map(|device| device.name.as_str()).collect();
+    names.sort_unstable();
+    let more = names.len().saturating_sub(NAMED);
+    names.truncate(NAMED);
+    let mut listed = names.join(", ");
+    if more > 0 {
+        listed.push_str(&format!(" and {more} more"));
+    }
+    let saved = if listed.is_empty() {
+        String::new()
+    } else {
+        format!(" Saved: {listed}.")
+    };
+    format!(
+        "No saved device is named {name:?}.{saved} Add one with “Connect to a device” in the app, or to {configuration}."
+    )
+}
+
 pub fn select(name: Option<&str>) -> io::Result<()> {
     if name == Some("local") {
         LOCAL_CHOSEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1957,12 +2003,7 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
         .devices
         .into_iter()
         .find(|saved| saved.device.name == name)
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "unknown device {name:?}; configure {}",
-                configuration.display()
-            ))
-        })?;
+        .ok_or_else(|| io::Error::other(not_saved(name)))?;
     let mirrored = saved.device_id.is_some()
         && loaded.bindings.bindings.get(&saved.device.name).copied() == saved.device_id;
     let binding = identity::Binding::with_mirror_state(configuration, saved.device_id, mirrored);
@@ -3494,6 +3535,20 @@ fn copy_flushed<R: io::Read>(
 pub fn home() -> Option<&'static PathBuf> {
     primary_context().and_then(|context| context.home.get())
 }
+
+/// The home folder `~` names in this window: the device's, as it reported
+/// it, in a window working on another device, and otherwise this computer's.
+///
+/// `None` while it is unknown. A device window never falls back to this
+/// computer's home, which names a folder on another machine.
+pub fn home_folder() -> Option<&'static Path> {
+    if is_remote() {
+        home().map(PathBuf::as_path)
+    } else {
+        crate::chat::step_title::local_home()
+    }
+}
+
 pub fn shell() -> Option<&'static str> {
     primary_context()
         .and_then(|context| context.shell.get())

@@ -47,13 +47,15 @@ mod save;
 #[cfg(any(feature = "ui", test))]
 use save::ChatHandoffSource;
 #[cfg(test)]
+use save::save_workspace_transaction;
+#[cfg(test)]
 use save::{CARD_WRITES_BUILT, save_prior_terminal_output};
 use save::{
     CarriedMark, PayloadIdentity, WindowViewMark, adopt_chat_identity_transaction,
     backfill_peer_prior_terminal_output, backfill_prior_terminal_output, is_explicit_close,
     nullable_chat_content, replace_chat_identity_transaction,
     replace_terminal_identity_transaction, retract_chat_close_transaction, save_card,
-    save_workspace_transaction,
+    save_workspace_transaction_cached,
 };
 pub use save::{
     SNAPSHOT_ABSENCE_REASON, card_kind_may_return_as_chat, card_may_return_as_chat,

@@ -27,6 +27,15 @@ pub fn data_root(launch: &LaunchRecipe, home: &Path) -> PathBuf {
         .join("opencode")
 }
 
+/// The database an OpenCode started by `launch` keeps its conversations in.
+/// Before 1.2 it kept them in files of its own, which it moved there since.
+pub fn database(launch: &LaunchRecipe) -> Option<PathBuf> {
+    let root = Provider::OpenCode.session_root(launch)?;
+    let named = launch.environment.get("OPENCODE_DB");
+    let named = named.filter(|name| !name.is_empty());
+    Some(root.join(named.map_or("opencode.db", String::as_str)))
+}
+
 /// Where OpenCode keeps its configuration and skills:
 /// `$XDG_CONFIG_HOME/opencode`, falling back to `$HOME/.config/opencode`.
 pub fn config_root(launch: &LaunchRecipe, home: &Path) -> PathBuf {

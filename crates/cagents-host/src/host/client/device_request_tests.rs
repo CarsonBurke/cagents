@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod daemon_settings;
 mod device_files;
 mod project_trust;
 mod worktree_cleanup;

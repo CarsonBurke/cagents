@@ -30,6 +30,7 @@ thread_local! {
     static CAPTURED_SIDEBAR: std::cell::RefCell<Option<crate::sidebar::SidebarView>> =
         const { std::cell::RefCell::new(None) };
     static SIDEBAR_REFRESHES: Cell<usize> = const { Cell::new(0) };
+    static INCREMENTAL_SIDEBAR_REFRESHES: Cell<usize> = const { Cell::new(0) };
 }
 pub(super) fn record_projection() {
     if super::projection_oracle::verifying() {
@@ -116,9 +117,20 @@ pub(super) fn record_sidebar_refresh() {
     }
     SIDEBAR_REFRESHES.set(SIDEBAR_REFRESHES.get() + 1);
 }
+pub(super) fn record_incremental_sidebar_refresh() {
+    if super::projection_oracle::verifying() {
+        return;
+    }
+    INCREMENTAL_SIDEBAR_REFRESHES.set(INCREMENTAL_SIDEBAR_REFRESHES.get() + 1);
+}
 /// How many times this thread has rebuilt the sidebar's channel rows.
 pub(super) fn sidebar_refreshes() -> usize {
     SIDEBAR_REFRESHES.get()
+}
+/// How many times this thread took the incremental single-card sidebar status
+/// fast path.
+pub(super) fn incremental_sidebar_refreshes() -> usize {
+    INCREMENTAL_SIDEBAR_REFRESHES.get()
 }
 /// How many times this thread has handed the workspace to the writer.
 pub(super) fn persists() -> usize {

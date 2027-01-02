@@ -7,6 +7,7 @@
 use super::*;
 use crate::device_service::ReaderError;
 use crate::repository::{GitHubRead, RepositoryRequest};
+use crate::sidebar::GitHubRefusal;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -311,7 +312,9 @@ impl Cagents {
                     .find(|project| project.id == project_id)
                 {
                     row.revoke_github();
-                    row.github_refusal = Some("Update cagents to open pull requests from here.");
+                    row.github_refusal = Some(GitHubRefusal::Because(
+                        "Update cagents to open pull requests from here.",
+                    ));
                     row.github_status = reason;
                 }
                 self.show_device_github(project_id);
@@ -379,7 +382,7 @@ impl Cagents {
             .find(|project| project.id == project_id)
         {
             row.github_ready = availability.repository_key().is_some();
-            row.github_refusal = availability.refusal();
+            row.github_refusal = GitHubRefusal::of(&availability);
             if let GitHubAvailability::Ready {
                 pull_requests,
                 read,
@@ -461,10 +464,7 @@ impl Cagents {
             .get(&project_id)
             .and_then(GitHubAvailability::repository_key)
         else {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                self.github_missing(project_id),
-            ));
+            self.status = Some(self.github_missing_notice(project_id));
             return Task::none();
         };
         match Url::parse(&format!(
@@ -530,7 +530,7 @@ impl Cagents {
             return reason;
         }
         match self.repository_load.github_availability.get(&project_id) {
-            Some(availability) => availability.guidance(),
+            Some(availability) => github_sign_in::guidance(availability),
             None => "GitHub hasn't been read for this project yet. Try again in a moment.".into(),
         }
     }

@@ -832,15 +832,7 @@ pub(crate) fn copy_branch(item: &Item) -> Option<&String> {
 /// say that. The primary checkout's folder is the project's own name, so a
 /// detached one there is said to be detached.
 pub(crate) fn name(item: &Item) -> &str {
-    if let Some(branch) = &item.branch {
-        return branch;
-    }
-    item.worktree
-        .as_ref()
-        .filter(|worktree| !worktree.primary)
-        .and_then(|worktree| worktree.path.file_name())
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or("Detached HEAD")
+    item.git_name().unwrap_or("Detached HEAD")
 }
 
 /// Says that the work is being read, where there is nothing to show yet.

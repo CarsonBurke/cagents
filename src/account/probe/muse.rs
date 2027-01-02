@@ -3,7 +3,8 @@
 //!
 //! Muse saves every session it opens, an empty one included, and lists it
 //! among the reader's conversations, so the probe never starts `muse acp`.
-//! `muse usage --json` says whether a login works and takes no model turn;
+//! `muse usage --json` says whether a login works and takes no model turn, and
+//! Muse's own server says whose it is (see [`super::sign_in`]);
 //! the models are the ones Muse last fetched for its own pickers, from its
 //! model catalog cache.
 use std::{
@@ -17,9 +18,11 @@ use std::{
 
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncReadExt, time::Instant};
 
-use super::{Catalog, CatalogObservation, Group, Probed, UsageStatus, after_close, now_ms};
+use super::{
+    Catalog, CatalogObservation, Group, Probed, UsageStatus, after_close, now_ms, sign_in,
+};
 use crate::{account::Account, agent::Provider, chat::Model};
 
 /// The most of Muse's complaint the probe reads; it is one line.
@@ -32,20 +35,23 @@ const CATALOG_SCHEMA: u64 = 3;
 /// A catalog cache larger than this is not one.
 const CATALOG_LIMIT: u64 = 4 * 1024 * 1024;
 
-/// Probes the system Muse sign-in.
+/// Probes the system Muse sign-in, and asks whose it is.
 pub(super) async fn probe_muse(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-) -> Result<Probed, String> {
+    deadline: Instant,
+) -> Result<(Probed, sign_in::Reading), String> {
     let program = program.to_str().ok_or("Muse's path is not text")?;
     let path = search_path.and_then(OsStr::to_str).unwrap_or_default();
     let program = PathBuf::from(Provider::Muse.subcommand_program(program, Path::new("/"), path));
-    let mut command = super::command_with_path(account, &program, search_path);
-    command
-        .args(["usage", "--json"])
-        .env("MUSE_NO_AUTO_UPDATE", "1")
-        .stderr(Stdio::piped());
+    let muse = || {
+        let mut command = super::command_with_path(account, &program, search_path);
+        command.env("MUSE_NO_AUTO_UPDATE", "1");
+        command
+    };
+    let mut command = muse();
+    command.args(["usage", "--json"]).stderr(Stdio::piped());
     let mut group = Group::spawn(command).await?;
     let stdout = group.stdout()?;
     let stderr = group.child.stderr.take();
@@ -73,7 +79,13 @@ pub(super) async fn probe_muse(
     let (output, complaint) = result?;
     let observed_at = now_ms();
     let catalog = installed_catalog_at(observed_at).await;
-    usage(&output, &complaint, observed_at, catalog)
+    let probed = usage(&output, &complaint, observed_at, catalog)?;
+    let reading = if probed.snapshot.status == UsageStatus::NeedsLogin {
+        sign_in::Reading::Unknown
+    } else {
+        sign_in::muse(muse(), deadline).await
+    };
+    Ok((probed, reading))
 }
 
 /// The models Muse last fetched for its own pickers.

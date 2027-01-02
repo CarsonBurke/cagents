@@ -329,6 +329,7 @@ mod tests {
             provider: Provider::Codex,
             label: "Work Codex".into(),
             new_chats: false,
+            left: None,
         }];
         let review = CommandReview::new(&asked.name, &asked, None, &accounts, &Models::default());
         assert!(!review.revealed);
