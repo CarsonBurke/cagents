@@ -228,6 +228,24 @@ fn row<'a, Message: Clone + 'static>(
     field(name, "", lines.into()).label_in_control().stacked()
 }
 
+/// The most columns a line of a command cut short is set in.
+const INDENT: usize = 8;
+
+/// `line` as it stands in the start of a long command. Blanks in a row count as
+/// one: they fade into nothing at the edge, so what stands after many of them
+/// would be out of sight without a sign that the line goes on.
+fn line_start(line: &str) -> String {
+    let text = line.trim_start();
+    let indent = line[..line.len() - text.len()].replace('\t', "    ");
+    let mut start: String = indent.chars().take(INDENT).collect();
+    start.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    // An empty line is as tall as another.
+    if start.is_empty() {
+        start.push(' ');
+    }
+    start
+}
+
 /// `command`, or the start of a long one over what shows the rest. Each line of
 /// that start is one line here too, which ends at the edge.
 fn command_lines<'a, Message: Clone + 'static>(
@@ -257,9 +275,7 @@ fn command_lines<'a, Message: Clone + 'static>(
         super::bot_page::command_text(command)
     } else {
         let start = command.lines().take(COMMAND_LINES).map(|line| {
-            // An empty line is as tall as another.
-            let line = if line.is_empty() { " " } else { line };
-            crate::ui_controls::fade_text(line.to_owned())
+            crate::ui_controls::fade_text(line_start(line))
                 .font(cosmic::iced::Font::MONOSPACE)
                 .line_height(cosmic::iced::widget::text::LineHeight::default())
                 .width(Length::Fill)
