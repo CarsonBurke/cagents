@@ -2464,6 +2464,33 @@ impl Application for Cagents {
         // reader has: hiding the last one shows the empty workspace.
         let has_multiple_panes = self.workspace.shown().nth(1).is_some();
 
+        // The notice about the shown channel's removed worktree heads the
+        // panes it concerns, as does a request for scheduled work in the
+        // shown project whose conversation no pane holds.
+        let heads = [
+            self.missing_checkout_banner(),
+            self.automation_request_notice(),
+        ];
+        #[cfg(target_os = "linux")]
+        let downloads = self.browser_downloads_strip();
+        #[cfg(not(target_os = "linux"))]
+        let downloads: Option<Element<'_, Message>> = None;
+        let banners = [
+            self.operation_recovery_banner(),
+            self.daemon_health_banner(),
+            self.device_switch_banner(),
+            self.update_resume_banner(),
+            self.dictation_banner(),
+        ];
+        let meets = pane_retention::StripMeets {
+            above: heads.iter().any(Option::is_some),
+            below: downloads.is_some() || banners.iter().any(Option::is_some),
+        };
+        let [missing_checkout, automation_request] = heads.map(pane_retention::in_place);
+        let downloads = pane_retention::in_place(downloads);
+        let [recovery, health, device_switch, resume, dictation] =
+            banners.map(pane_retention::in_place);
+
         let mut strip_shown = false;
         let workspace: Element<'_, Message> = if self.slots_shown()
             && self.workspace.shown().next().is_none()
@@ -2506,9 +2533,8 @@ impl Application for Cagents {
         };
 
         let tiling = strip_shown.then(|| self.pane_tiling()).flatten();
-        let padding = self.strip_padding(tiling);
-        // With no status bar beneath it, the ground ends in the window's corner.
-        let window_corner = !self.settings.show_status_bar && !self.window_corners_sharp();
+        let padding = self.strip_padding(tiling, meets);
+        let window_corner = self.strip_ends_in_window_corner(meets);
         let workspace: Element<'_, Message> = widget::container(workspace)
             .class(cosmic::theme::Container::custom(move |theme| {
                 widget::container::Style {
@@ -2534,18 +2560,12 @@ impl Application for Cagents {
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
-        // The notice about the shown channel's removed worktree heads the
-        // panes it concerns, as does a request for scheduled work in the
-        // shown project whose conversation no pane holds. Always present, as
-        // the bars below are, so their coming and going does not shift the
-        // strip's widget state.
         let workspace = self.hand_on_from_missing_checkout(
             widget::column::with_children(vec![
-                self.missing_checkout_banner(),
-                self.automation_request_notice(),
+                missing_checkout,
+                automation_request,
                 workspace,
-                #[cfg(target_os = "linux")]
-                self.browser_downloads_strip(),
+                downloads,
             ])
             .width(Length::Fill)
             .height(Length::Fill),
@@ -2569,11 +2589,11 @@ impl Application for Cagents {
         let (switch, switch_advice) = self.device_switch_said();
         let surface: Element<'_, Message> = widget::column::with_children(vec![
             surface,
-            self.operation_recovery_banner(),
-            self.daemon_health_banner(),
-            self.device_switch_banner(),
-            self.update_resume_banner(),
-            self.dictation_banner(),
+            recovery,
+            health,
+            device_switch,
+            resume,
+            dictation,
             bar,
             crate::interaction::said(widget::Id::new("device.switch.said"), switch),
             // Chats that start and panes that save hold it for a moment each.

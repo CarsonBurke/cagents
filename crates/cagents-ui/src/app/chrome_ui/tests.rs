@@ -433,7 +433,7 @@ fn close_last_tab(app: &mut Cagents) {
     // panes side by side had.
     let window = app.untiled_strip_width() + app.trailing_edge_inset();
     app.workspace = Cagents::rebuild_workspace(&app.durable);
-    let padding = app.strip_padding(app.pane_tiling());
+    let padding = app.strip_padding(app.pane_tiling(), Default::default());
     app.workspace
         .resize_viewport(window - padding.left - padding.right);
     drop(app.sync_chrome());

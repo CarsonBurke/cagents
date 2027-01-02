@@ -1536,36 +1536,36 @@ impl Cagents {
     /// It cannot be hidden, as the status bar can, and it offers the way
     /// back to that chat and a way to stop. While the chat is in view, its
     /// own strip says this.
-    pub(in crate::app) fn dictation_banner(&self) -> Element<'_, Message> {
-        let Some(target) = self.dictation_out_of_sight() else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        };
+    pub(in crate::app) fn dictation_banner(&self) -> Option<Element<'_, Message>> {
+        let target = self.dictation_out_of_sight()?;
         let title = self
             .card_state(target.card)
             .map_or("a chat", |card| self.card_display_title(card));
         let blocked = self.modal_is_open();
-        widget::container(
-            widget::row::with_children(vec![
-                meter(self.chat_ui.dictation.client.level()),
-                crate::ui_controls::fade_text(format!("Microphone on: dictating into {title}"))
-                    .width(Length::Fill)
-                    .into(),
-                crate::ui_controls::button::quiet("Show chat")
-                    .on_press_maybe((!blocked).then_some(Message::Palette(
-                        crate::app::palette_ui::Action::FocusPane(target.card),
-                    )))
-                    .into(),
-                crate::ui_controls::button::secondary("Stop dictating")
-                    .on_press(action(Action::DictationStop(target)))
-                    .into(),
-            ])
-            .spacing(space::M)
-            .align_y(Alignment::Center),
+        Some(
+            widget::container(
+                widget::row::with_children(vec![
+                    meter(self.chat_ui.dictation.client.level()),
+                    crate::ui_controls::fade_text(format!("Microphone on: dictating into {title}"))
+                        .width(Length::Fill)
+                        .into(),
+                    crate::ui_controls::button::quiet("Show chat")
+                        .on_press_maybe((!blocked).then_some(Message::Palette(
+                            crate::app::palette_ui::Action::FocusPane(target.card),
+                        )))
+                        .into(),
+                    crate::ui_controls::button::secondary("Stop dictating")
+                        .on_press(action(Action::DictationStop(target)))
+                        .into(),
+                ])
+                .spacing(space::M)
+                .align_y(Alignment::Center),
+            )
+            .padding([space::S, space::M])
+            .width(Length::Fill)
+            .class(design::surface(Some(design::sunken), [0.0; 4], false))
+            .into(),
         )
-        .padding([space::S, space::M])
-        .width(Length::Fill)
-        .class(design::surface(Some(design::sunken), [0.0; 4], false))
-        .into()
     }
 
     fn dictation_discard_target(&mut self, target: DictationTarget) -> Task<Message> {

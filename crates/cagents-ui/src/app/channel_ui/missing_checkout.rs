@@ -381,13 +381,9 @@ impl Cagents {
     }
 
     /// Recovery controls for the selected channel's missing or refused checkout.
-    pub(in crate::app) fn missing_checkout_banner(&self) -> Element<'_, Message> {
-        let Some(id) = self.durable.active_channel else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        };
-        let Some(missing) = self.missing_checkout(id) else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        };
+    pub(in crate::app) fn missing_checkout_banner(&self) -> Option<Element<'_, Message>> {
+        let id = self.durable.active_channel?;
+        let missing = self.missing_checkout(id)?;
         let refused = missing.refused;
         let severity = NoticeSeverity::Warning;
         let enabled = !self.modal_is_open();
@@ -483,7 +479,7 @@ impl Cagents {
             .detail
             .filter(|_| details_open)
             .map(notice_surface_details);
-        notice_surface_with_footer(
+        Some(notice_surface_with_footer(
             severity,
             // A long path in the sentence breaks where it must rather than
             // running past the banner.
@@ -499,7 +495,7 @@ impl Cagents {
                     .into(),
             ),
             footer,
-        )
+        ))
     }
 }
 

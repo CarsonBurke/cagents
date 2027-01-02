@@ -2974,7 +2974,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
         let size = iced::Size::new(1200.0, 800.0);
         let missing = app.missing_checkout(channel).expect("missing");
         let mut nodes = super::super::tests::accessible_nodes(
-            &mut app.missing_checkout_banner(),
+            &mut app.missing_checkout_banner().expect("the notice shows"),
             &renderer,
             size,
         );

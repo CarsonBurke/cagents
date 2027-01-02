@@ -22661,8 +22661,8 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
     let (mut app, _) = four_terminals();
     for gap in [0, 8, 32] {
         app.settings.pane_gap = gap;
-        let tiled = app.strip_padding(app.pane_tiling());
-        let alone = app.strip_padding(None);
+        let tiled = app.strip_padding(app.pane_tiling(), Default::default());
+        let alone = app.strip_padding(None, Default::default());
         assert_eq!(
             (tiled.left, tiled.top, tiled.bottom),
             (0.0, 0.0, 0.0),
@@ -22679,11 +22679,13 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
             "gap {gap}"
         );
         app.settings.show_status_bar = false;
-        let bare = app.strip_padding(app.pane_tiling()).bottom;
+        let bare = app
+            .strip_padding(app.pane_tiling(), Default::default())
+            .bottom;
         assert_eq!(bare, f32::from(gap), "the window's bare edge");
         for sharp in [false, true] {
             app.core.window.sharp_corners = sharp;
-            let bottom = app.strip_padding(None).bottom;
+            let bottom = app.strip_padding(None, Default::default()).bottom;
             assert_eq!(
                 bottom > 0.0,
                 !app.window_corners_sharp() && app.trailing_edge_inset() > 0.0,
@@ -22691,6 +22693,92 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
             );
         }
         app.settings.show_status_bar = true;
+    }
+}
+
+/// A banner leaves no room of its own, unlike the bar it comes in front of,
+/// so panes side by side keep their gap from it.
+#[test]
+fn tiled_panes_keep_their_gap_from_a_banner() {
+    let (mut app, _) = four_terminals();
+    app.settings.pane_gap = 8;
+    for status_bar in [true, false] {
+        app.settings.show_status_bar = status_bar;
+        for (above, below) in [(false, false), (true, false), (false, true), (true, true)] {
+            let meets = pane_retention::StripMeets { above, below };
+            let case = format!("{meets:?}, status bar {status_bar}");
+            let tiled = app.strip_padding(app.pane_tiling(), meets);
+            assert_eq!(tiled.top, if above { 8.0 } else { 0.0 }, "{case}");
+            let bare = below || !status_bar;
+            assert_eq!(tiled.bottom, if bare { 8.0 } else { 0.0 }, "{case}");
+            let alone = app.strip_padding(None, meets);
+            assert_eq!(alone.top, 0.0, "a pane alone meets it, {case}");
+            if below {
+                assert_eq!(alone.bottom, 0.0, "the banner has the corner, {case}");
+            }
+        }
+    }
+}
+
+/// The window's own view leaves that gap while a banner shows, and takes it
+/// back once the banner goes.
+#[test]
+fn a_banner_below_the_panes_takes_a_gap_from_them() {
+    use crate::daemon_health::State;
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree, operation},
+    };
+    use iced::{Rectangle, Size, Vector};
+
+    struct Strip(widget::Id, Option<Rectangle>);
+    impl Operation for Strip {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: Rectangle,
+            _: Rectangle,
+            _: Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&self.0) {
+                self.1 = Some(bounds);
+            }
+        }
+    }
+    fn strip_height(app: &mut Cagents, gap: u16) -> f32 {
+        app.settings.pane_gap = gap;
+        let renderer = headless_renderer();
+        let mut strip = Strip(app.workspace_scroll_id.clone(), None);
+        let mut view = app.view();
+        let mut tree = Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(1_200.0, 800.0)),
+        );
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut strip);
+        strip.1.expect("the strip of panes is shown").height
+    }
+
+    let (mut app, _) = four_terminals();
+    let since = std::time::SystemTime::UNIX_EPOCH;
+    for (health, taken) in [
+        (State::Away { since }, 0.0),
+        (State::Unreachable { since }, 8.0),
+        (State::Away { since }, 0.0),
+    ] {
+        drop(app.update(Message::DaemonHealth(health)));
+        assert_eq!(app.daemon_health_banner().is_some(), taken > 0.0);
+        let [without, with] = [0, 8].map(|gap| strip_height(&mut app, gap));
+        assert!(
+            (without - with - taken).abs() < 0.1,
+            "{without} {with}, expected {taken} taken"
+        );
     }
 }
 

@@ -7,15 +7,12 @@ impl Cagents {
     }
 
     /// What the window's file changes still need before it can close.
-    pub(super) fn operation_recovery_banner(&self) -> Element<'_, Message> {
+    pub(super) fn operation_recovery_banner(&self) -> Option<Element<'_, Message>> {
         let notice = self
             .operation_recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .notice();
-        let Some(notice) = notice else {
-            return iced::widget::Space::new().height(Length::Shrink).into();
-        };
+            .notice()?;
         let (severity, message, detail, action) = match notice {
             Notice::Recovery {
                 message,
@@ -53,14 +50,14 @@ impl Cagents {
         };
         let mut lines = vec![notice_body(message)];
         lines.extend(detail.map(notice_surface_details));
-        notice_surface(
+        Some(notice_surface(
             severity,
             widget::column::with_children(lines)
                 .spacing(space::XXS)
                 .width(Length::Fill)
                 .into(),
             action,
-        )
+        ))
     }
 
     fn recovery_checkout_census(&self) -> Vec<PathBuf> {

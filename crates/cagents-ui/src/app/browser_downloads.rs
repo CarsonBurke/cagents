@@ -674,13 +674,12 @@ impl Cagents {
     }
 
     /// The window-owned downloads strip at the bottom of the workspace column.
-    /// Always occupies a permanent slot in the widget tree (shrinking to empty
-    /// space when there are no downloads) so showing or hiding it never resets
-    /// workspace scroll offsets or focus, and browser subsurfaces stay above it
-    /// (#8120).
-    pub(super) fn browser_downloads_strip(&self) -> Element<'_, Message> {
+    /// Its slot in the widget tree is permanent, empty when there are no
+    /// downloads, so showing or hiding it never resets workspace scroll offsets
+    /// or focus, and browser subsurfaces stay above it (#8120).
+    pub(super) fn browser_downloads_strip(&self) -> Option<Element<'_, Message>> {
         if self.browser_downloads.0.is_empty() {
-            return iced::widget::Space::new().height(Length::Shrink).into();
+            return None;
         }
         let can_retry_failed = self.has_live_person_browser();
         let rows: Vec<Element<'_, Message>> = self
@@ -732,7 +731,7 @@ impl Cagents {
                 .class(cosmic::theme::Container::Background)
                 .into(),
         );
-        widget::column::with_children(strip_rows).into()
+        Some(widget::column::with_children(strip_rows).into())
     }
 }
 
@@ -1597,7 +1596,9 @@ mod tests {
     }
 
     fn strip_buttons(app: &Cagents) -> Vec<(String, bool, Option<String>)> {
-        let mut element = app.browser_downloads_strip();
+        let mut element = app
+            .browser_downloads_strip()
+            .unwrap_or_else(|| iced::widget::Space::new().into());
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let nodes = super::super::tests::accessible_nodes(
             &mut element,
