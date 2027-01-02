@@ -99,7 +99,7 @@ pub enum LoginWatch {
 pub enum Completion {
     /// Discovery proved the provider absent. Its queued read can be cleared.
     ProviderUnavailable,
-    Applied(Effects),
+    Applied(Box<Effects>),
 }
 
 /// Side effects of one accepted reply, scoped to the account on its receipt.
@@ -494,7 +494,7 @@ impl ProbeOwner {
             Settlement::Failed => self.schedule.fail(now),
             Settlement::Abandoned => self.schedule.abandon(),
         }
-        Some(Completion::Applied(effects))
+        Some(Completion::Applied(Box::new(effects)))
     }
 
     fn apply_reading(

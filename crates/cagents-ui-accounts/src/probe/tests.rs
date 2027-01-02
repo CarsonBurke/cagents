@@ -360,7 +360,7 @@ fn applied(owner: &mut ProbeOwner, reply: Reply, now: Millis) -> Effects {
     else {
         panic!("expected the current reply to settle")
     };
-    effects
+    *effects
 }
 
 #[test]
