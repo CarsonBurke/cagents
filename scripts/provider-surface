@@ -4,15 +4,14 @@
 docs/provider-surface/ has, for each provider, the names of what it offered
 when somebody last went through them: its commands and options, what it
 advertises over ACP, and the names in the schema it generates. providers.toml
-beside them says with which version that was, and what cagents tells people the
-provider doesn't supply.
+beside them says with which version that was, and what cagents goes without.
 
 This compares those names with the installed version. It exits 1 when there is
 something new or gone, and prints what to check again. Once that is done,
 --record writes the names and the version down.
 
-Every provider runs in an empty temporary home without a network, so this takes
-no login, calls no model and changes nothing of yours.
+Every provider runs in an empty temporary home, with no network and everything
+else read-only. So this takes no login, calls no model and changes nothing.
 """
 import argparse
 import json
@@ -20,19 +19,19 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 RECORDS = ROOT / "docs" / "provider-surface"
 SECONDS = 60
-# A network with nothing on it but this computer, which some talk to themselves over.
-# What a provider leaves running ends with it.
-NO_NETWORK = ("unshare", "--map-root-user", "--net", "--pid", "--fork", "--kill-child", "--mount-proc", "sh", "-c",
-              'ip link set lo up && exec "$@"', "provider")
+# Where a provider finds its home, which is all it can write to for good.
+INSIDE = Path("/tmp/home")
+SANDBOX = ("bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--ro-bind", "/", "/",
+           "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--tmpfs", "/tmp")
 VERSION = re.compile(r"\d+\.\d+[\w.+-]*")
 # An option heads its line, or follows a short or longer name of itself.
 OPTION = re.compile(r"(?:^\s*|[,/|]\s*)(--[a-z][\w-]*)")
@@ -63,36 +62,49 @@ def program(name):
     return None
 
 
-def run(arguments, home, extra=None, written=None):
-    """What `arguments` prints in the empty `home`."""
-    environment = {"HOME": str(home), "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
-                   "TERM": "dumb", "NO_COLOR": "1", "COLUMNS": "200", **(extra or {})}
-    child = subprocess.Popen([*NO_NETWORK, *arguments], cwd=home, env=environment, text=True,
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, start_new_session=True)
-    try:
-        if written is None:
-            out, errors = child.communicate(timeout=SECONDS)
-            return out if out.strip() else errors
-        child.stdin.write(json.dumps(written) + "\n")
-        child.stdin.flush()
-        signal.signal(signal.SIGALRM, lambda *_: child.kill())
-        signal.alarm(SECONDS)
-        for line in child.stdout:
-            if line.startswith("{") and json.loads(line).get("id") == written["id"]:
-                return line
-        raise Unreadable(f"{' '.join(map(str, arguments))} didn't answer")
-    except subprocess.TimeoutExpired:
-        raise Unreadable(f"{' '.join(map(str, arguments))} didn't end") from None
-    finally:
-        signal.alarm(0)
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        child.wait()
-        for pipe in (child.stdin, child.stdout, child.stderr):
-            pipe.close()
+def sandboxed(home):
+    """What comes before a command to have it run with `home` and nothing else."""
+    return [*SANDBOX, "--bind", str(home), str(INSIDE), "--chdir", str(INSIDE), "--"]
+
+
+def run(arguments, home, extra, request=None):
+    """What `arguments` prints, or the line it answers `request` with."""
+    shown = " ".join(map(str, arguments))
+    environment = {"HOME": str(INSIDE), "PATH": os.environ["PATH"], "LANG": "C.UTF-8",
+                   "TERM": "dumb", "NO_COLOR": "1", "COLUMNS": "200", **extra}
+    with tempfile.TemporaryFile("w+") as errors:
+        child = subprocess.Popen([*sandboxed(home), *arguments], env=environment, text=True,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        # Nothing it started outlives it: they are in a namespace of their own.
+        limit = threading.Timer(SECONDS, child.kill)
+        limit.start()
+        with child:
+            try:
+                if request is None:
+                    child.stdin.close()
+                    out = child.stdout.read()
+                    if child.wait() == 0:
+                        errors.seek(0)
+                        # Some print their help as if it were an error.
+                        return out if out.strip() else errors.read()
+                else:
+                    child.stdin.write(json.dumps(request) + "\n")
+                    child.stdin.flush()
+                    for line in child.stdout:
+                        if line.startswith("{") and json.loads(line).get("id") == request["id"]:
+                            return line
+            except BrokenPipeError:
+                pass
+            finally:
+                ended = limit.is_alive()
+                limit.cancel()
+                child.kill()
+                # It closes once all that had it are gone, and with them their files.
+                child.stdout.read()
+        errors.seek(0)
+        said = errors.read().strip().splitlines()
+    raise Unreadable(f"{shown} {'failed' if ended else 'took too long'}"
+                     f"{': ' + said[-1].strip()[:200] if said else ''}")
 
 
 def help_names(name, text):
@@ -122,18 +134,19 @@ def paths(value, above=""):
         yield from paths(held, f"{above}{name}.")
 
 
-def acp_names(program, arguments, home, extra):
-    answer = json.loads(run([program, *arguments], home, extra, INITIALIZE))
+def acp_names(arguments, home, extra):
+    answer = json.loads(run(arguments, home, extra, INITIALIZE))
     offered = answer.get("result", {}).get("agentCapabilities")
     if offered is None:
         raise Unreadable("it refused to start its ACP server")
     return {f"acp {name}" for name in paths(offered)}
 
 
-def schema_names(program, arguments, home):
+def schema_names(arguments, home, extra):
     """The methods and types in the JSON schemas it writes to a folder."""
-    folder = home / "schema"
-    run([program, *(str(folder) if each == "DIR" else each for each in arguments)], home)
+    (home / "schema").mkdir()
+    run(["sh", "-c", '"$@" && echo written', "schema",
+         *(str(INSIDE / "schema") if each == "DIR" else each for each in arguments)], home, extra)
     names = set()
 
     def read(value):
@@ -152,34 +165,40 @@ def schema_names(program, arguments, home):
         for held in value:
             read(held)
 
-    for path in folder.rglob("*.json"):
+    for path in (home / "schema").rglob("*.json"):
         read(json.loads(path.read_text()))
     if not names:
         raise Unreadable("it wrote no schema")
     return names
 
 
-def surface(name, kind):
-    """The installed version of the provider `kind`, and the names of all it offers."""
-    installed = program(kind["program"])
-    if installed is None:
-        return None, set()
-    with tempfile.TemporaryDirectory(prefix="provider-surface-") as home:
+def surface(installed, kind):
+    """The version of the provider `kind` at `installed`, and the names of all it offers."""
+    extra = kind.get("environment", {})
+    # What it writes may be large, and /tmp is often memory.
+    with tempfile.TemporaryDirectory(prefix="provider-surface-", dir="/var/tmp") as home:
         home = Path(home)
-        version = VERSION.search(run([installed, "--version"], home))
+        version = VERSION.search(run([installed, "--version"], home, extra))
         if version is None:
             raise Unreadable("it names no version")
-        names = help_names(kind["program"], run([installed, "--help"], home))
+        names = help_names(kind["program"], run([installed, "--help"], home, extra))
+        if not names:
+            raise Unreadable("its help lists nothing")
         if "acp" in kind:
-            names |= acp_names(program(kind["acp"][0]), kind["acp"][1:], home,
-                               kind.get("environment"))
+            names |= acp_names([program(kind["acp"][0]), *kind["acp"][1:]], home, extra)
         if "schema" in kind:
-            names |= schema_names(installed, kind["schema"], home)
+            names |= schema_names([installed, *kind["schema"]], home, extra)
     return version[0], names
 
 
-def record(path, kind, name, version, names):
-    path.write_text("".join(f"{each}\n" for each in sorted(names)))
+def older(version, other):
+    def numbers(each):
+        return [int(number) for number in re.findall(r"\d+", each.split("-")[0])]
+    return numbers(version) < numbers(other)
+
+
+def record(name, version, names):
+    (RECORDS / f"{name}.txt").write_text("".join(f"{each}\n" for each in sorted(names)))
     listing = RECORDS / "providers.toml"
     text = listing.read_text()
     changed, count = re.subn(rf'(?m)(^\[{name}\]\n(?:(?!\[).*\n)*?checked = ")[^"]*"',
@@ -198,35 +217,46 @@ def main():
     providers = tomllib.loads((RECORDS / "providers.toml").read_text())
     if unknown := set(arguments.provider) - set(providers):
         parser.error(f"no provider {', '.join(sorted(unknown))}; there are {', '.join(providers)}")
+    try:
+        alone = subprocess.run([*sandboxed("/usr"), "true"], capture_output=True, text=True)
+    except FileNotFoundError:
+        raise SystemExit("this needs Linux with bubblewrap (bwrap), to run each provider apart") from None
+    if alone.returncode:
+        raise SystemExit(f"bubblewrap can't run anything here: {alone.stderr.strip()}")
     differs = False
     for name in arguments.provider or providers:
         kind = providers[name]
-        path = RECORDS / f"{name}.txt"
+        checked = kind["checked"]
+        installed = program(kind["program"])
+        if installed is None:
+            print(f"{name}: not installed")
+            continue
         try:
-            version, names = surface(name, kind)
+            version, names = surface(installed, kind)
         except (Unreadable, OSError, ValueError) as error:
             print(f"{name}: can't be checked: {error}")
             differs = True
             continue
-        if version is None:
-            print(f"{name}: not installed")
-            continue
         if arguments.record:
-            record(path, kind, name, version, names)
-            print(f"{name}: recorded {len(names)} names of {version}")
+            record(name, version, names)
+            print(f"{name}: recorded {len(names)} names of {version}, {installed}")
             continue
+        if checked and older(version, checked):
+            print(f"{name}: {version}, {installed}, is older than {checked}, which was gone through")
+            continue
+        path = RECORDS / f"{name}.txt"
         before = set(path.read_text().splitlines()) if path.exists() else set()
         new, gone = sorted(names - before), sorted(before - names)
-        print(f"{name}: {version}, last gone through with {kind['checked'] or 'none'}"
+        print(f"{name}: {version}, {installed}, last gone through with {checked or 'none'}"
               f"{'' if new or gone else ': the same names'}")
         for sign, listed in (("+", new), ("-", gone)):
             for each in listed:
                 print(f"  {sign} {each}")
         if new or gone:
             differs = True
-        if new or gone or version != kind["checked"]:
-            for missing in kind.get("missing", []):
-                print(f"  ? still missing: {missing['what']} ({missing['where']})")
+        if new or gone or version != checked:
+            for gap in kind.get("gaps", []):
+                print(f"  ? cagents goes without: {gap['what']} ({gap['where']})")
     return 1 if differs else 0
 
 

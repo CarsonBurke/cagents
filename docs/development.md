@@ -3261,9 +3261,9 @@ renderer, `iced_wgpu`, has unit tests of its own, so it is a member itself.
 
 "This provider doesn't supply that" is true of the version somebody looked at,
 and providers add things. [`docs/provider-surface/`](provider-surface) has, for
-each provider, the version somebody last went through, the names of what it
-offered then, and in `providers.toml` what cagents goes without because that
-version lacks it, with the place in the code that says so.
+each provider, the version somebody last went through and the names of what it
+offered then. `providers.toml` there also says what cagents goes without, and
+where in the code.
 
 ```console
 mise run check:providers                       # every provider installed here
@@ -3272,12 +3272,14 @@ mise run check:providers --record antigravity  # once you have gone through it
 ```
 
 It lists the commands, options, ACP capabilities and schema names that are new
-or gone, then what to check again. Each provider runs in an empty home without a
-network, so it takes no login, calls no model and doesn't touch your settings.
-When a name could fill a gap, use it or open an issue, then record the version.
-Write a new gap down in `providers.toml` in the change that first tells people
-about it. Names don't show everything: a file format or the fields of a reply can
-change without one.
+or gone, then what cagents goes without. Each provider runs in an empty home,
+with no network and the rest of the computer read-only. So it uses no login,
+calls no model and changes nothing. This needs Linux with `bwrap`.
+
+When something new could fill a gap, use it or open an issue, then record the
+version. Write a new gap down in the change that first tells people about it,
+and take one out in the change that fills it. Names don't show everything: a
+file format or the fields of a reply can change without one.
 
 ### Integration test binaries
 
