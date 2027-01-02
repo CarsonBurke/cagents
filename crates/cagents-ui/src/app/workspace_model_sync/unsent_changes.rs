@@ -334,6 +334,9 @@ impl Cagents {
     /// given up, as they were told.
     pub(in crate::app) fn keep_unsent_changes(&mut self, leaving: LeavingBy) -> Task<Message> {
         self.channel_ui.keep_deletions(leaving);
+        if leaving == LeavingBy::Close {
+            pull_request_review::issues::keep_unposted();
+        }
         for change in self.workspace_model_tx.unsent.held() {
             change
                 .given_up

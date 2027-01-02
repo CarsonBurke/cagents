@@ -1913,7 +1913,7 @@ impl Cagents {
                 let Some(window) = self.dialogs.transient_work_close.take() else {
                     return Task::none();
                 };
-                pull_request_review::issues::discard_unposted();
+                pull_request_review::issues::give_up_unposted();
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
             Message::DiscardUnsentChangesAndClose(generation) => {
