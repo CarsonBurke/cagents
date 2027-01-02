@@ -918,7 +918,7 @@ A page holds the last `--limit` messages (10 by default, at most 200): user mess
 These options show a part of the conversation instead of its last messages. They combine with each other and with `--tools`, `--full`, `--json` and `--fields`:
 
 - `--since WHEN` and `--until WHEN` keep what was said in between, both ends included. `WHEN` is how long ago (`30m`, `2h`, `3d`), a time (`14:00` is the last time the clock said so, `2026-12-30 14:00`, or one with an offset) or an entry ID. `--since` without a number of messages shows all of the stretch that fits in 24 KB, the newest of it when it doesn't.
-- `--from WHO` keeps what one party said: `person` (also by `cagents send` from their own shell), `agent`, or another session by its name or ID.
+- `--from WHO` keeps what one party said: `person` (also by `cagents send` from their own shell), `agent`, or another session by its name or ID. One on a linked computer is also named as `cagents ls --all` lists it, `DEVICE:ID`.
 - `--grep TEXT` shows where the messages contain the text, whatever its case. Each match is a line with its entry ID, its time and up to 200 bytes around the match, for the newest 20 matches or `-n` of them. `-C N` shows each match with N messages on each side instead, each under its entry ID, matches marked `>` and a `--` where messages are left out. With `--tools` it also searches commands and their output. `--regex` takes the text as a regular expression, in which `^` and `$` match at each line and `(?-i)` minds case. Notices, such as compaction summaries, are not searched: they repeat what was said elsewhere.
 - `--first N` shows the oldest N messages, or matches, instead of the newest.
 

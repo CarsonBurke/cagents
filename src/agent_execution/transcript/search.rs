@@ -16,7 +16,10 @@ use super::{
     Condenser, Content, Entry, MAX_LIMIT, MAX_PAGE_BYTES, MESSAGE_BYTES, Page, TOOL_OUTPUT_BYTES,
     TOOL_SUMMARY_BYTES, Text, clip_to, matches_cursor, merge, one_line, tool,
 };
-use crate::chat::{DeliveryKind, Item, ItemContent, Role};
+use crate::{
+    agent_execution::mailbox::markdown_literal,
+    chat::{DeliveryKind, Item, ItemContent, Role},
+};
 
 /// Matches shown unless the caller asks for more or fewer.
 pub const DEFAULT_MATCHES: u16 = 20;
@@ -649,21 +652,37 @@ fn is_from(item: &Item, from: &Sender, tools: bool) -> bool {
         } => match from {
             Sender::Person => *kind == DeliveryKind::Message && sender.is_empty() && name == "you",
             Sender::Agent => false,
+            Sender::Session(_) if *kind == DeliveryKind::Notice => false,
+            // Several messages delivered as one come from nobody by
+            // themselves. A bold line of their own text names nobody: a
+            // session's name has its ID beside it.
+            Sender::Session(session) if name.is_empty() && sender.is_empty() => {
+                let literal = markdown_literal(session);
+                batch_senders(body).any(|(name, id, elsewhere)| {
+                    (!id.is_empty() && name.eq_ignore_ascii_case(&literal))
+                        || names(id, elsewhere, session)
+                })
+            }
             Sender::Session(session) => {
-                *kind != DeliveryKind::Notice
-                    && (name.eq_ignore_ascii_case(session)
-                        || names(sender, session)
-                        || (sender.is_empty() && batch_senders(body).any(|id| names(id, session))))
+                let (id, elsewhere) = sender
+                    .split_once(" on ")
+                    .map_or((sender.as_str(), false), |(id, _)| (id, true));
+                name.eq_ignore_ascii_case(session) || names(id, elsewhere, session)
             }
         },
         _ => tools && *from == Sender::Agent,
     }
 }
 
-/// Whether `sender`, a session's short ID and perhaps the computer it is on,
-/// is the session that `handle` is the ID of, or the start of it.
-fn names(sender: &str, handle: &str) -> bool {
-    let id = sender.split(" on ").next().unwrap_or_default();
+/// Whether the session of short ID `id` is the one that `handle` is the ID
+/// of, or the start of it. One `elsewhere` runs on another computer, and is
+/// also named as a listing names it, `DEVICE:ID`. Which computer isn't
+/// compared: a message calls it by the link's label, which can differ.
+fn names(id: &str, elsewhere: bool, handle: &str) -> bool {
+    let handle = match handle.split_once(':') {
+        Some((_, there)) if elsewhere => there,
+        _ => handle,
+    };
     let handle = handle.to_ascii_lowercase();
     id.len() >= crate::model::MIN_ID_PREFIX
         && handle.len() >= crate::model::MIN_ID_PREFIX
@@ -671,14 +690,26 @@ fn names(sender: &str, handle: &str) -> bool {
 }
 
 /// The senders of several messages delivered as one, whose body has each
-/// under a line such as `**Title** (1a2b3c4d)` or `**agent 1a2b3c4d**`.
-fn batch_senders(body: &str) -> impl Iterator<Item = &str> {
+/// under a line such as `**Title** (1a2b3c4d)` or `**agent 1a2b3c4d**`: the
+/// title as [`markdown_literal`] writes it, the short ID, and whether it is on
+/// another computer, which ` on ` and that computer's name say.
+fn batch_senders(body: &str) -> impl Iterator<Item = (&str, &str, bool)> {
     body.lines()
         .filter_map(|line| line.strip_prefix("**")?.split_once("**"))
         .map(|(name, rest)| {
-            name.strip_prefix("agent ")
-                .or_else(|| rest.trim_start().strip_prefix('(')?.split(')').next())
-                .unwrap_or_default()
+            let noted = rest
+                .trim_start()
+                .strip_prefix('(')
+                .and_then(|noted| noted.split(')').next())
+                .unwrap_or_default();
+            if noted.is_empty() || noted.starts_with("on ") {
+                // Without a title its ID is its name.
+                let id = name.strip_prefix("agent ").unwrap_or_default();
+                return (name, id, !noted.is_empty());
+            }
+            noted
+                .split_once(" on ")
+                .map_or((name, noted, false), |(id, _)| (name, id, true))
         })
 }
 
@@ -907,12 +938,42 @@ mod tests {
             1,
             "",
             "",
-            "**agent 1a2b3c4d** (on desk)\n\nOne\n\n---\n\n**Titled** (5e6f7a8b) · Asks\n\nTwo",
+            "**agent 1a2b3c4d** (on desk)\n\nOne\n\n---\n\n\
+             **Fix \\(ui\\)\\: tabs** (5e6f7a8b) · Asks\n\n**Two**\n\n---\n\n\
+             **Reviewer** (9c0d1e2f on desk)\n\nThree",
         );
-        for (session, sent) in [("1a2b", true), ("5e6f", true), ("9999", false)] {
+        for (session, sent) in [
+            ("1a2b", true),
+            ("5e6f", true),
+            ("9c0d1e2f", true),
+            // By its name, as of a message that came by itself.
+            ("reviewer", true),
+            ("fix (ui): tabs", true),
+            ("Fix", false),
+            ("two", false),
+            ("9999", false),
+            // As a listing names one on another computer, and only one there.
+            ("desk:1a2b", true),
+            ("desk:9c0d", true),
+            ("desk:5e6f", false),
+        ] {
             let from = Sender::Session(session.into());
             assert_eq!(is_from(&batch, &from, false), sent, "{session}");
         }
+
+        let linked = message(1, "Reviewer", "9c0d1e2f on desk", "Done");
+        for (session, sent) in [
+            ("reviewer", true),
+            ("9c0d", true),
+            ("desk:9c0d1e2f-0000-4000-8000-000000000001", true),
+            ("desk:1a2b", false),
+        ] {
+            let from = Sender::Session(session.into());
+            assert_eq!(is_from(&linked, &from, false), sent, "{session}");
+        }
+        let here = message(1, "Reviewer", "9c0d1e2f", "Done");
+        let from = Sender::Session("desk:9c0d".into());
+        assert!(!is_from(&here, &from, false), "it runs on this computer");
     }
 
     /// The last thing the person asked is found without reading what is older.
