@@ -675,6 +675,26 @@ impl Defaults {
         Harness { provider, replaced }
     }
 
+    /// The harness a built-in bot is added on: Codex, which its default is
+    /// written for, where it is seen to work, or else what a new agent starts
+    /// on, of those that [can run one](crate::automations::builtin::runs_on).
+    /// With none to be found it stays Codex. `standing` is as in
+    /// [`Self::harness`].
+    pub fn builtin_harness(&self, standing: impl Fn(Provider) -> Standing) -> Provider {
+        if standing(Provider::Codex) == Standing::Proven {
+            return Provider::Codex;
+        }
+        self.harness(None, |provider| {
+            if crate::automations::builtin::runs_on(provider) {
+                standing(provider)
+            } else {
+                Standing::Unavailable(Unavailable::Unsupported)
+            }
+        })
+        .provider
+        .unwrap_or(Provider::Codex)
+    }
+
     /// The model and effort a new agent of `provider` starts with: the ones
     /// chosen while `catalog`, what the provider last listed, still offers
     /// the model, else the provider's default.
@@ -1172,6 +1192,48 @@ mod tests {
         ] {
             assert_eq!(start(provider, chosen, offered), None, "{chosen}");
         }
+    }
+
+    #[test]
+    fn a_built_in_bot_is_added_on_a_harness_the_person_has() {
+        let of = |last, computer: &Computer| {
+            defaults(StartWith::LastUsed, last)
+                .builtin_harness(|provider| computer.standing(provider))
+        };
+        let nothing_known = Computer::default();
+        assert_eq!(of(None, &nothing_known), Provider::Codex);
+        let only_claude = Computer {
+            installed: Provider::ALL
+                .into_iter()
+                .map(|provider| (provider, provider == Provider::Claude))
+                .collect(),
+            ..Computer::default()
+        };
+        assert_eq!(of(None, &only_claude), Provider::Claude);
+        let off = Computer {
+            turned_off: [Provider::Codex].into(),
+            proven: [Provider::Codex, Provider::Claude].into(),
+            ..Computer::default()
+        };
+        assert_eq!(of(None, &off), Provider::Claude);
+        // Codex works, whatever new chats start on.
+        let both = Computer {
+            turned_off: BTreeSet::new(),
+            ..off
+        };
+        assert_eq!(of(Some(Provider::Claude), &both), Provider::Codex);
+        // OpenCode always asks, and nobody would answer.
+        let only_open_code = Computer {
+            turned_off: Provider::ALL
+                .into_iter()
+                .filter(|provider| *provider != Provider::OpenCode)
+                .collect(),
+            ..Computer::default()
+        };
+        assert_eq!(
+            of(Some(Provider::OpenCode), &only_open_code),
+            Provider::Codex
+        );
     }
 
     #[test]

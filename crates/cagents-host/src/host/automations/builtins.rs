@@ -11,11 +11,15 @@
 //! sessions it was turned off for. The file stays where it is, so a downgrade
 //! finds the reviewer as it left it.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
+    agent::Provider,
     agent_execution::{HostedSession, Origin},
     automations::{
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
@@ -28,6 +32,7 @@ use crate::{
         state::{DeliberateClose, SharedHost},
     },
     model::{AgentId, TerminalId},
+    new_agents::Defaults,
     upgrade::handoff::CloseReason,
 };
 
@@ -39,11 +44,49 @@ const LEGACY_FILE: &str = "permission-review.sqlite3";
 /// Adds each built-in not added before, once a project is open, and brings
 /// unedited ones up to date. True once there is nothing left to add.
 pub(super) fn seed(host: &SharedHost) -> bool {
-    seed_from(host, legacy_path().as_deref())
+    let provider: &ProviderHere = if cfg!(test) {
+        // Not by what the computer that runs the tests has.
+        &|| Ok(Some(Provider::Codex))
+    } else {
+        &provider_here
+    };
+    seed_from(host, legacy_path().as_deref(), provider)
 }
 
-/// [`seed`], carrying over the Permission reviewer's file at `legacy`.
-fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
+/// Whether what is left to add only waits for the person's shell to answer,
+/// which wakes nobody.
+static ASKS_SHELL: AtomicBool = AtomicBool::new(false);
+
+/// Whether to look again soon, as the look just done found; see [`ASKS_SHELL`].
+pub(super) fn asks_shell() -> bool {
+    ASKS_SHELL.swap(false, Ordering::AcqRel)
+}
+
+/// Finds the provider a built-in is added on. `None` while it can't be said
+/// yet: what is added stays where it was added.
+type ProviderHere = dyn Fn() -> Result<Option<Provider>, String>;
+
+/// By what the person uses here, once their shell said where their programs are.
+fn provider_here() -> Result<Option<Provider>, String> {
+    use crate::account::probe;
+    if !probe::shell_asked() {
+        // It may take seconds, which a prompt waiting for an answer doesn't have.
+        static ASKING: std::sync::Once = std::sync::Once::new();
+        ASKING.call_once(|| drop(std::thread::spawn(probe::ask_shell)));
+        ASKS_SHELL.store(true, Ordering::Release);
+        return Ok(None);
+    }
+    let path = crate::instance::settings_path().ok_or("The settings have no place")?;
+    let settings = crate::settings::load(path).map_err(|error| error.to_string())?;
+    let computer = crate::device_service::computer(&settings);
+    let provider =
+        Defaults::elsewhere(&settings).builtin_harness(|provider| computer.standing(provider));
+    Ok(Some(provider))
+}
+
+/// [`seed`], carrying over the Permission reviewer's file at `legacy`. One that
+/// is added runs on what `provider` finds.
+fn seed_from(host: &SharedHost, legacy: Option<&Path>, provider: &ProviderHere) -> bool {
     let mut done = true;
     // Needs no open project: one that is on may answer at the first look.
     let ruled = agent_execution::registry(host).and_then(|registry| {
@@ -71,7 +114,7 @@ fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
         }
     }
     for key in builtin::KEYS {
-        match seed_one(host, key, legacy) {
+        match seed_one(host, key, legacy, provider) {
             Ok(added) => done &= added,
             Err(error) => {
                 done = false;
@@ -83,7 +126,12 @@ fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
 }
 
 /// True once the built-in `key` was added, now or before.
-fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<bool, String> {
+fn seed_one(
+    host: &SharedHost,
+    key: &str,
+    legacy_file: Option<&Path>,
+    provider: &ProviderHere,
+) -> Result<bool, String> {
     let registry = agent_execution::registry(host)?;
     let (added, existing, project, first_id_used) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -112,12 +160,21 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
         return Ok(false);
     };
     let target = service::project_target(project.repository);
-    let mut definition = builtin::default(key, target).ok_or("Unknown built-in automation")?;
     let kept = if key == PERMISSION_REVIEWER {
         legacy_file.map(read_legacy).unwrap_or_default()
     } else {
         Default::default()
     };
+    // One that was on goes on as it was, and that was on Codex.
+    let provider = if kept.legacy.enabled {
+        Provider::Codex
+    } else if let Some(provider) = provider()? {
+        provider
+    } else {
+        return Ok(false);
+    };
+    let mut definition =
+        builtin::default_for(key, target, provider).ok_or("Unknown built-in automation")?;
     if let Some(minutes) = kept.reuse_minutes {
         definition.reuse_minutes = Some(minutes);
     }

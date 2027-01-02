@@ -1837,24 +1837,26 @@ impl Draft {
         !self.answers_any_prompts() && !self.takes_items()
     }
 
-    /// A new automation from the built-in `key`'s current default, in the
-    /// first target offered.
+    /// A new automation from the built-in `key`'s current default on
+    /// `provider`, in the first target offered.
     fn from_builtin(
         targets: &[TargetChoice],
         accounts: &[AccountChoice],
         key: &str,
+        provider: Provider,
     ) -> Option<Self> {
         let mut draft = Self::new(targets, accounts, None);
         let target = targets.first()?.target.clone();
-        draft.fill(&builtin::default(key, target)?);
+        draft.fill(&builtin::default_for(key, target, provider)?);
         draft.baseline = Some(draft.values());
         Some(draft)
     }
 
     /// Shows the built-in's current default in place of the person's edits,
     /// keeping where it runs, its account, how it is shown and a reuse time
-    /// the person chose, as an upgrade would. Saving it is the restore.
-    fn restore_default(&mut self) -> bool {
+    /// the person chose, as an upgrade would. It runs on `runs_on`. Saving it is
+    /// the restore.
+    fn restore_default(&mut self, runs_on: Provider) -> bool {
         let Some(reference) = self.builtin.clone() else {
             return false;
         };
@@ -1868,7 +1870,8 @@ impl Draft {
         let Some(target) = target else {
             return false;
         };
-        let Some(mut default) = builtin::default(&reference.key, target.clone()) else {
+        let default = builtin::default_for(&reference.key, target.clone(), runs_on);
+        let Some(mut default) = default else {
             return false;
         };
         let reuse_minutes =
@@ -2569,6 +2572,8 @@ pub struct State {
     unlisted_accounts: BTreeSet<AccountId>,
     /// Providers turned off in the settings, which the editor does not offer.
     turned_off: BTreeSet<Provider>,
+    /// See [`State::set_builtin_provider`].
+    builtin_provider: Option<Provider>,
     /// The bots whose rows are under their projects; see
     /// [`State::set_listed_in_projects`].
     listed_in_projects: BTreeSet<Uuid>,
@@ -3382,6 +3387,11 @@ impl State {
     /// offers for an automation that does not already run on one.
     pub fn set_turned_off(&mut self, turned_off: BTreeSet<Provider>) {
         self.turned_off = turned_off;
+    }
+
+    /// The provider a built-in bot is added on, which the person has.
+    pub fn set_builtin_provider(&mut self, provider: Provider) {
+        self.builtin_provider = Some(provider);
     }
 
     /// The bots the sidebar lists under their projects, where it lists every
@@ -5987,7 +5997,8 @@ impl State {
             }
             Action::AddBuiltin(key) => {
                 self.notice = None;
-                match Draft::from_builtin(&self.targets, &self.accounts, key) {
+                let provider = self.builtin_provider.unwrap_or(Provider::Codex);
+                match Draft::from_builtin(&self.targets, &self.accounts, key, provider) {
                     Some(draft) => {
                         self.open_draft(draft);
                         self.run = None;
@@ -6009,7 +6020,7 @@ impl State {
             Action::RestoreDefault => {
                 if let Some(selected) = &self.selected {
                     let mut draft = self.draft_of(selected);
-                    if draft.restore_default() {
+                    if draft.restore_default(self.builtin_provider.unwrap_or(Provider::Codex)) {
                         self.notice = None;
                         self.draft = Some(draft);
                     }

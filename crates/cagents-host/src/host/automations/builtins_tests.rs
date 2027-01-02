@@ -1,5 +1,9 @@
 use super::*;
 
+fn codex() -> Result<Option<Provider>, String> {
+    Ok(Some(Provider::Codex))
+}
+
 /// The Permission reviewer's file as its last release wrote it.
 fn legacy_file(config: &str) -> Connection {
     legacy_tables(Connection::open_in_memory().unwrap(), config)
@@ -204,7 +208,7 @@ fn a_reviewer_that_was_on_is_added_on_once_and_its_file_kept_for_a_downgrade() {
         r#"{"enabled":true,"provider":"Codex","ttl_ms":1800000}"#,
     );
 
-    assert!(seed_from(&host, Some(&legacy)));
+    assert!(seed_from(&host, Some(&legacy), &codex));
     assert_eq!(
         seeded_reviewer(&host),
         Some((PERMISSION_REVIEWER_ID, true)),
@@ -224,7 +228,7 @@ fn a_reviewer_that_was_on_is_added_on_once_and_its_file_kept_for_a_downgrade() {
         .unwrap()
         .execute(r#"UPDATE config SET record = '{"enabled":false}'"#, [])
         .unwrap();
-    assert!(seed_from(&host, Some(&legacy)));
+    assert!(seed_from(&host, Some(&legacy), &codex));
     assert_eq!(seeded_reviewer(&host), Some((PERMISSION_REVIEWER_ID, true)));
     assert_eq!(reviewer_count(&host), 1);
 
@@ -237,7 +241,7 @@ fn a_reviewer_that_was_on_is_added_on_once_and_its_file_kept_for_a_downgrade() {
             .set_event_automation_enabled(automation.id, automation.revision, false, false, 1)
             .unwrap();
     }
-    assert!(seed_from(&host, Some(&legacy)));
+    assert!(seed_from(&host, Some(&legacy), &codex));
     assert_eq!(
         seeded_reviewer(&host),
         Some((PERMISSION_REVIEWER_ID, false))
@@ -257,12 +261,12 @@ fn a_reviewer_that_was_off_or_never_set_up_is_added_off() {
     // Never set up: no file at all.
     let (host, _, path) = fixture();
     let absent = path.with_file_name(LEGACY_FILE);
-    assert!(seed_from(&host, Some(&absent)));
+    assert!(seed_from(&host, Some(&absent), &codex));
     assert_eq!(
         seeded_reviewer(&host),
         Some((PERMISSION_REVIEWER_ID, false))
     );
-    assert!(seed_from(&host, Some(&absent)));
+    assert!(seed_from(&host, Some(&absent), &codex));
     assert_eq!(reviewer_count(&host), 1);
 }
 
@@ -283,7 +287,7 @@ fn the_reviewer_moves_to_an_open_project_when_its_own_closes() {
         &legacy,
         r#"{"enabled":true,"provider":"Codex","ttl_ms":1800000}"#,
     );
-    assert!(seed_from(&host, Some(&legacy)));
+    assert!(seed_from(&host, Some(&legacy), &codex));
     let registry = agent_execution::registry(&host).unwrap();
     let home = registry
         .lock()
@@ -366,7 +370,7 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
             .unwrap()
     };
     // Added with the earlier reviewer's own reuse time.
-    assert!(seed_from(&host, Some(&legacy)));
+    assert!(seed_from(&host, Some(&legacy), &codex));
     assert_eq!(reviewer().definition.reuse_minutes, Some(45));
 
     // One added before built-ins had a reuse time takes it when brought up
@@ -385,7 +389,7 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
         first.agent.account = automation.definition.agent.account.clone();
         service::edit(&host, automation.id, automation.revision, first).unwrap();
         assert_eq!(reviewer().definition.reuse_minutes, None);
-        assert!(seed_from(&host, file));
+        assert!(seed_from(&host, file, &codex));
         let upgraded = reviewer().definition;
         assert_eq!(
             upgraded.builtin.unwrap().version,
@@ -468,7 +472,7 @@ fn an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading() {
             )
             .unwrap();
     }
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     assert_eq!(reviewer(&host), before);
 
     database
@@ -477,7 +481,7 @@ fn an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading() {
             [FORMER_RULES_KEY, FORMER_TASK_RULES_KEY],
         )
         .unwrap();
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     let after = reviewer(&host);
     assert!(after.enabled);
     let mut expected = before.definition;
@@ -490,7 +494,7 @@ fn an_update_leaves_a_reviewer_with_changed_triggers_on_and_only_reading() {
         after.definition.agent.permission_mode.as_deref(),
         Some("never/read-only")
     );
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     assert_eq!(reviewer(&host), after);
 }
 
@@ -516,7 +520,7 @@ fn an_update_keeps_a_third_reviewer_with_an_added_trigger_on() {
             .add_trigger(When::External { label: None })
             .unwrap();
     });
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     let after = reviewer(&host);
     assert!(after.enabled);
     let target = before.definition.agent.target.clone();
@@ -528,7 +532,7 @@ fn an_update_keeps_a_third_reviewer_with_an_added_trigger_on() {
         after.definition.agent.permission_mode,
         before.definition.agent.permission_mode
     );
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     assert_eq!(reviewer(&host), after);
 }
 
@@ -560,7 +564,7 @@ fn an_update_leaves_a_reviewer_on_whose_added_trigger_was_removed() {
         definition.remove_trigger(added.unwrap()).unwrap();
     });
     assert_ne!(before.definition.bot, Default::default(), "its ID is taken");
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     let after = reviewer(&host);
     assert!(after.enabled);
     assert_eq!(after.definition.builtin.as_ref().unwrap().version, 5);
@@ -598,7 +602,7 @@ fn seeded_at_a_git_directory() -> (SharedHost, PathBuf, PathBuf) {
             })
             .unwrap();
     }
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     (host, key, checkout)
 }
 
@@ -653,7 +657,7 @@ fn an_edit_of_something_else_keeps_an_automation_at_a_git_directory() {
         .unwrap()
         .set_event_automation_enabled(added.id, first.revision, true, true, 1)
         .unwrap();
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     let upgraded = reviewer(&host);
     assert_eq!(
         upgraded.definition.builtin.as_ref().unwrap().version,
@@ -852,7 +856,7 @@ fn a_new_install_has_the_pr_merger_off_and_no_merged_worktree_check() {
         return;
     }
     let (host, _, _) = fixture();
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), None);
     let merger = built_in(&host, builtin::PR_MERGER).unwrap();
     assert!(!merger.enabled);
@@ -881,8 +885,40 @@ fn a_new_install_has_the_pr_merger_off_and_no_merged_worktree_check() {
 
     // One removed stays removed.
     service::remove(&host, merger.id, on.revision).unwrap();
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     assert_eq!(built_in(&host, builtin::PR_MERGER), None);
+}
+
+/// What one is added on follows what the person has. Once it is added it is
+/// theirs, whatever they install later.
+#[test]
+fn a_built_in_is_added_on_the_provider_the_person_has_and_stays_there() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    if isolated(
+        "host::automations::builtins::tests::a_built_in_is_added_on_the_provider_the_person_has_and_stays_there",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, _) = fixture();
+    let added = || {
+        builtin::KEYS
+            .iter()
+            .map(|key| built_in(&host, key).unwrap())
+    };
+    // Not before it is known what they have.
+    assert!(!seed_from(&host, None, &|| Ok(None)));
+    assert!(!seed_from(&host, None, &|| Err("unreadable".into())));
+    assert_eq!(built_in(&host, builtin::PR_MERGER), None);
+    assert!(seed_from(&host, None, &|| Ok(Some(Provider::Claude))));
+    let first: Vec<_> = added().collect();
+    for bot in &first {
+        assert_eq!(bot.definition.agent.provider, Provider::Claude);
+        assert!(!bot.enabled && builtin::untouched(&bot.definition));
+    }
+    assert!(seed_from(&host, None, &codex));
+    assert!(added().eq(first));
 }
 
 #[test]
@@ -897,7 +933,7 @@ fn an_unused_merged_worktree_check_is_removed_once() {
     }
     let (host, _, _) = fixture();
     let check = add_check(&host, |_| {});
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), None);
     let registry = agent_execution::registry(&host).unwrap();
     assert!(registry.lock().unwrap().automation(check.id).is_err());
@@ -906,7 +942,7 @@ fn an_unused_merged_worktree_check_is_removed_once() {
     let mut definition = check.definition;
     definition.settle_triggers(None);
     let again = service::create(&host, definition).unwrap();
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), Some(again));
 }
 
@@ -926,7 +962,7 @@ fn a_merged_worktree_check_someone_made_their_own_stays() {
         let before = built_in(&host, builtin::MERGED_WORKTREES).unwrap();
         // Also at a later start.
         for _ in 0..2 {
-            assert!(seed_from(&host, None));
+            assert!(seed_from(&host, None, &codex));
             let after = built_in(&host, builtin::MERGED_WORKTREES);
             assert_eq!(after.as_ref(), Some(&before));
         }
@@ -990,6 +1026,6 @@ fn a_merged_worktree_check_someone_made_their_own_stays() {
     // The person tried it without a merge, and turned it off again.
     let on = turned(&add_check(&host, |_| {}), true);
     turned(&on, false);
-    assert!(seed_from(&host, None));
+    assert!(seed_from(&host, None, &codex));
     assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), None);
 }

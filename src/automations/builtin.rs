@@ -70,6 +70,9 @@ pub fn untouched(definition: &Definition) -> bool {
 
 const REVIEWER_MODEL: &str = "gpt-6-luna";
 const REVIEWER_REASONING_EFFORT: &str = "low";
+/// What it runs on with Claude Code, which has no smaller model that reads the
+/// scripts it judges as well.
+const REVIEWER_CLAUDE_MODEL: &str = "sonnet";
 /// How long the Permission reviewer's conversation takes the next prompts
 /// after its last answer, from version 2: long enough to keep a burst of
 /// prompts in one conversation, short enough that old prompts don't sway
@@ -213,6 +216,48 @@ pub fn describes(key: &str, when: &When) -> bool {
     }
 }
 
+/// Whether a built-in can run on `provider`: nobody is there to answer a prompt
+/// of its own, so it has to work without any.
+pub fn runs_on(provider: Provider) -> bool {
+    provider.has_native_chat() && PortablePermission::Full.resolve(provider).is_ok()
+}
+
+/// As [`default_at`], for a person whose agents run on `provider`. A default is
+/// written for Codex. Elsewhere it does the same with the provider's own model,
+/// unless the work has one that suits it. `None` too for a provider it can't
+/// [run on](runs_on), or one that version was never added on.
+fn default_on(
+    key: &str,
+    version: u32,
+    target: agent_execution::Target,
+    provider: Provider,
+) -> Option<Definition> {
+    let mut definition = default_at(key, version, target)?;
+    if provider == Provider::Codex {
+        return Some(definition);
+    }
+    if !matches!((key, version), (PERMISSION_REVIEWER, 5..) | (PR_MERGER, _)) || !runs_on(provider)
+    {
+        return None;
+    }
+    let (model, effort) = match (key, provider) {
+        (PERMISSION_REVIEWER, Provider::Claude) => (
+            Some(REVIEWER_CLAUDE_MODEL.into()),
+            Some(REVIEWER_REASONING_EFFORT.into()),
+        ),
+        _ => (None, None),
+    };
+    let agent = &mut definition.agent;
+    agent.provider = provider;
+    agent.model = model;
+    agent.reasoning_effort = effort;
+    agent.permission_mode = PortablePermission::Full
+        .resolve(provider)
+        .ok()
+        .map(Into::into);
+    Some(definition)
+}
+
 /// Version `version` of `key`'s default, run in `target`. `None` for a key or
 /// version cagents doesn't know.
 pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> Option<Definition> {
@@ -335,6 +380,16 @@ pub fn default(key: &str, target: agent_execution::Target) -> Option<Definition>
     default_at(key, latest(key)?, target)
 }
 
+/// The latest default of `key`, run in `target` on `provider`, or on Codex if
+/// it can't run there.
+pub fn default_for(
+    key: &str,
+    target: agent_execution::Target,
+    provider: Provider,
+) -> Option<Definition> {
+    default_on(key, latest(key)?, target.clone(), provider).or_else(|| default(key, target))
+}
+
 /// Whether `definition` is still exactly the default it began as, apart from
 /// where it runs, the account it runs on, how it is shown and how long it
 /// reuses its agent, which every install chooses for itself.
@@ -348,7 +403,13 @@ pub fn unedited(definition: &Definition) -> bool {
 fn began_as(definition: &Definition) -> Option<Definition> {
     let reference = definition.builtin.as_ref()?;
     let target = definition.agent.target.clone();
-    default_at(&reference.key, reference.version, target)
+    default_on(
+        &reference.key,
+        reference.version,
+        target.clone(),
+        definition.agent.provider,
+    )
+    .or_else(|| default_at(&reference.key, reference.version, target))
 }
 
 fn same_triggers(default: &Definition, definition: &Definition) -> bool {
@@ -382,7 +443,10 @@ pub fn upgraded(definition: &Definition) -> Option<Definition> {
         return None;
     }
     let target = definition.agent.target.clone();
-    follow(definition, default_at(&reference.key, latest, target)?)
+    follow(
+        definition,
+        default_on(&reference.key, latest, target, definition.agent.provider)?,
+    )
 }
 
 /// `definition` as [`upgraded`] brings it to `upgraded`, a newer default.
@@ -426,7 +490,8 @@ pub fn brings_rules(definition: &Definition) -> bool {
         .as_ref()
         .is_some_and(|reference| reference.key == PERMISSION_REVIEWER);
     let current = || {
-        let newest = default(PERMISSION_REVIEWER, definition.agent.target.clone());
+        let target = definition.agent.target.clone();
+        let newest = default_for(PERMISSION_REVIEWER, target, definition.agent.provider);
         newest.is_some_and(|newest| {
             newest.builtin == definition.builtin && same_apart_from_triggers(&newest, definition)
         })
@@ -506,6 +571,47 @@ mod tests {
             assert!(unedited(&definition));
             assert_eq!(name(key), Some(definition.name.as_str()));
         }
+    }
+
+    /// Each provider a built-in can run on has a default of its own, which is
+    /// as unedited as the one for Codex.
+    #[test]
+    fn a_built_in_runs_on_each_provider_that_works_without_asking() {
+        let providers: Vec<_> = Provider::ALL
+            .into_iter()
+            .filter(|it| runs_on(*it))
+            .collect();
+        assert!(providers.contains(&Provider::Codex) && providers.contains(&Provider::Claude));
+        for key in KEYS {
+            for provider in providers.iter().copied() {
+                let definition = default_for(key, target(), provider).unwrap();
+                assert_eq!(definition.agent.provider, provider);
+                definition.validate().unwrap();
+                assert_eq!(definition.agent.check_permission_mode(), Ok(()));
+                assert!(unedited(&definition), "{key} on {provider:?}");
+                assert_eq!(upgraded(&definition), None);
+                assert_eq!(brings_rules(&definition), *key == PERMISSION_REVIEWER);
+                let mut edited = definition;
+                edited.prompt.push_str("\nBe brief.");
+                assert!(!unedited(&edited), "{key} on {provider:?}");
+            }
+        }
+        assert_eq!(
+            default_for(PR_MERGER, target(), Provider::OpenCode),
+            default(PR_MERGER, target())
+        );
+    }
+
+    /// One a person moved to Claude Code themselves, before a default was for
+    /// it, stays as they left it.
+    #[test]
+    fn an_earlier_reviewer_moved_to_another_provider_is_an_edited_one() {
+        let mut moved = default_at(PERMISSION_REVIEWER, 4, target()).unwrap();
+        let fifth = default_for(PERMISSION_REVIEWER, target(), Provider::Claude).unwrap();
+        moved.agent = fifth.agent.clone();
+        assert!(!unedited(&moved));
+        assert_eq!(upgraded(&moved), None);
+        assert!(!stays_on(&moved, &fifth));
     }
 
     /// It may merge only what the person marked for that, and a run is told

@@ -4778,6 +4778,22 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
     assert!(state.draft.as_ref().unwrap().accounts.is_empty());
 }
 
+/// Its form, and its default to restore, are for a provider the person has.
+#[test]
+fn a_built_in_is_added_on_the_provider_the_person_has() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.set_builtin_provider(Provider::Claude);
+    for key in builtin::KEYS {
+        state.update(Action::AddBuiltin(key));
+        let draft = state.draft.as_ref().unwrap();
+        let definition = draft.definition(&state.models, &[]).unwrap();
+        assert_eq!(definition.agent.provider, Provider::Claude);
+        assert!(builtin::unedited(&definition), "{definition:?}");
+        state.update(Action::CancelEdit);
+    }
+}
+
 #[test]
 fn restoring_a_built_in_keeps_the_archived_account_it_uses() {
     let (mut state, mut existing) = editing(None, None);

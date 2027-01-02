@@ -729,7 +729,12 @@ impl Handle {
             self.asked().clear();
             work.looked = true;
             work.forget_settled(&registry, now);
-            return Ok(Tick::Wait(Some(FORGET_EVERY)));
+            let wait = if super::builtins::asks_shell() {
+                ACTIVE_RECHECK
+            } else {
+                FORGET_EVERY
+            };
+            return Ok(Tick::Wait(Some(wait)));
         }
         let before = written.before_look();
         let (pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
