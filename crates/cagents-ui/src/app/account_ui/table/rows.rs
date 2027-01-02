@@ -320,7 +320,7 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
     {
         return Some(Problem {
             icon: Icon::UsageLimit,
-            text: if account::reports_usage_limits(account.account.provider) {
+            text: if account.shows_limits() {
                 out_of_usage(snapshot, None, false, now)
             } else {
                 "No usage available".to_owned()
@@ -1128,7 +1128,7 @@ pub(super) fn failure_caption(account: &AccountState, now: Millis, said: bool) -
             .map(|c| c.to_uppercase().chain(first).collect())
             .unwrap_or_default()
     }];
-    if reports_figures(account.account.provider)
+    if account.shows_limits()
         && let Some(snapshot) = figures(account)
     {
         parts.push(
@@ -1433,14 +1433,14 @@ fn unreported_words<'a>(
     let used = used_by_project(state, account, project);
     let state_words: Element<'a, Message> = match problem {
         Some(problem) => problem_cell(problem),
-        None => crate::interaction::tooltip(
-            design::caption("Usage not reported")
-                .wrapping(cosmic::iced::widget::text::Wrapping::None),
-            format!(
-                "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
-                provider.label()
-            ),
-        ),
+        None => {
+            let (text, why) = unreported_limits(account);
+            crate::interaction::tooltip(
+                design::caption(format!("Usage {text}"))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                why,
+            )
+        }
     };
     // A long name gives way to what follows it, the remedy above all.
     let name = crate::ui_controls::fade_text(name);

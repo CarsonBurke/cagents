@@ -221,7 +221,25 @@ fn providers_that_report_no_usage_share_one_compact_list() {
         "{texts:?}"
     );
     assert!(
-        texts.iter().any(|text| text == "Usage not reported"),
+        texts.iter().any(|text| text == "Usage not reported yet"),
+        "{texts:?}"
+    );
+
+    // Once it reports them, they stand under a heading as any other's do.
+    let usage = app.account_ui.account_mut(&muse).unwrap().usage_for_test();
+    usage.snapshot.as_mut().unwrap().windows = vec![UsageWindow {
+        key: "muse:weekly".into(),
+        kind: WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.25,
+        resets_at: None,
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let texts = rendered_texts(table(&app, 1_200.0), 1_200.0);
+    assert!(texts.iter().any(|text| text.contains("75%")), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.contains("not reported")),
         "{texts:?}"
     );
 }
@@ -276,7 +294,7 @@ fn a_provider_that_reports_no_usage_shows_its_rename_project_and_failed_check() 
         for shown in [
             "Muse · Personal",
             "Fixture",
-            "Usage not reported",
+            "Usage not reported yet",
             "Check failed: Muse did not answer within 30 seconds",
             "Try again",
         ] {

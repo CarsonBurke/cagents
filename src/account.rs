@@ -294,10 +294,22 @@ pub fn home_variable(provider: Provider) -> Option<&'static str> {
 /// Whether a provider reports its accounts' usage limits. One that does not
 /// has limits all the same; cagents just cannot show them.
 pub fn reports_usage_limits(provider: Provider) -> bool {
-    !matches!(
-        provider,
-        Provider::Muse | Provider::OpenCode | Provider::Vibe
-    )
+    !matches!(provider, Provider::OpenCode | Provider::Vibe)
+}
+
+/// Whether what a provider's accounts last reported, `snapshots`, says how
+/// much is left, or that nothing limits them. Muse leaves its limits out until
+/// a login is first used in a window, and for one without an allowance, so an
+/// answer of its without any is neither.
+pub fn shows_usage_limits<'a>(
+    provider: Provider,
+    snapshots: impl IntoIterator<Item = &'a UsageSnapshot>,
+) -> bool {
+    reports_usage_limits(provider)
+        && (provider != Provider::Muse
+            || snapshots
+                .into_iter()
+                .any(|snapshot| !snapshot.windows.is_empty()))
 }
 
 /// Whether every signed-in account of a provider that reports its limits
@@ -3272,7 +3284,13 @@ mod tests {
         assert_eq!(model_pool(&fable), None);
         assert_eq!(window_name(&fable), "Weekly · Fable");
         assert!(reports_usage_limits(Provider::Antigravity));
-        assert!(!reports_usage_limits(Provider::Muse));
+        assert!(!reports_usage_limits(Provider::OpenCode));
+        // Muse's answer without limits isn't one that it has none.
+        let mut answer = snapshot(Vec::new());
+        assert!(shows_usage_limits(Provider::Claude, None));
+        assert!(!shows_usage_limits(Provider::Muse, [&answer]));
+        answer.windows = vec![window("weekly", WindowKind::Weekly, 0.2, None)];
+        assert!(shows_usage_limits(Provider::Muse, [&answer]));
         assert!(limits_expected(Provider::Antigravity));
         assert!(!limits_expected(Provider::Claude));
     }

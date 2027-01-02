@@ -534,8 +534,11 @@ fn grouped_providers(state: &State) -> Vec<Provider> {
 /// Whether `provider`'s accounts show figures, rather than a line each
 /// saying it reports none: such providers are listed together, after the
 /// rest, rather than each under a heading with nothing to title.
-fn reports_figures(provider: Provider) -> bool {
-    account::reports_usage_limits(provider)
+fn reports_figures(state: &State, provider: Provider) -> bool {
+    let snapshots = state
+        .of(provider)
+        .filter_map(|account| account.usage().snapshot.as_ref());
+    account::shows_usage_limits(provider, snapshots)
 }
 
 /// The providers the pane has a heading for, and the layout their columns
@@ -556,7 +559,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     }
     let (grouped, unreported): (Vec<Provider>, Vec<Provider>) =
         providers.into_iter().partition(|provider| {
-            reports_figures(*provider)
+            reports_figures(state, *provider)
                 || state.installed.get(provider) == Some(&false)
                 || state.logins.iter().any(|login| login.provider == *provider)
         });

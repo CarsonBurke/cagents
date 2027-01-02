@@ -181,7 +181,13 @@ fn listed(accounts: &Accounts, now: u64) -> Option<api::Accounts> {
                 id: provider_id(provider).into(),
                 label: provider.label().into(),
                 automatic,
-                unreported: !account::reports_usage_limits(provider),
+                unreported: !account::shows_usage_limits(
+                    provider,
+                    present
+                        .iter()
+                        .filter_map(|account| accounts.entries.get(&account.id()))
+                        .map(|entry| &entry.snapshot),
+                ),
                 shells: account::home_variable(provider).is_some(),
                 accounts: usage,
             })

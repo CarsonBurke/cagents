@@ -369,7 +369,7 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
         }
     );
 
-    let unreported_provider = Account::system(Provider::Muse);
+    let unreported_provider = Account::system(Provider::OpenCode);
     assert_eq!(
         AccountView {
             registry: &registry,
@@ -382,11 +382,12 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
             ..Standing::default()
         }
     );
-    let muse_ok = BTreeMap::from([(unreported_provider.id(), signed_in("a@example.com", None))]);
+    let opencode_ok =
+        BTreeMap::from([(unreported_provider.id(), signed_in("a@example.com", None))]);
     assert_eq!(
         AccountView {
             registry: &registry,
-            entries: &muse_ok,
+            entries: &opencode_ok,
             now: NOW,
         }
         .standing(&unreported_provider),

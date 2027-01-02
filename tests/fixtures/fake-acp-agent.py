@@ -151,6 +151,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
                   for sign-in
   no-allowance    every prompt is refused as a login with no usage allowance,
                   and Muse's `usage --json` reports no allowance
+  no-usage-yet    Muse's `usage --json` says its server sent no usage, as
+                  before the first use in a new window
   hang-probe      a session opened by a probe (`--app-data-dir`) never answers
   slow-list       wait 12 seconds before answering session/list
   keyring-locked  Antigravity's sign-in is in a locked desktop keyring: every
@@ -2483,12 +2485,18 @@ def command_line(arguments):
     if marked("no-allowance"):
         report = {"allowance": None, "hint": None, "reason": "no_allowance", "schemaVersion": 1}
         text = "No subscription allowance."
+    elif marked("no-usage-yet"):
+        text = ("the server sent no usage data for this subscription; "
+                "this can happen before your first use in a new window")
+        report = {"allowance": None, "hint": text, "reason": "server_sent_no_usage", "schemaVersion": 1}
     else:
-        # The fields Muse 1.4.24's report names; their meaning is not
-        # published, so cagents reads only that an allowance is there.
-        resets = int((time.time() + 3 * 3600) * 1000)
-        report = {"allowance": {"usedPercent": 12.0, "resetsAtMs": resets,
-                                "asOfMs": int(time.time() * 1000)},
+        # The fields Muse 1.5.5's program and schema name.
+        now = int(time.time() * 1000)
+        report = {"allowance": {"tier": "plus",
+                                "window": {"usedPercent": 12.0, "resetsAtMs": now + 3 * 3_600_000,
+                                           "windowDurationMins": 300},
+                                "weekly": {"usedPercent": 64.0, "resetsAtMs": now + 4 * 86_400_000},
+                                "asOfMs": now, "source": "fixture"},
                   "hint": None, "reason": None, "schemaVersion": 1}
         text = "Subscription allowance: 12% used."
     print(json.dumps(report) if "--json" in arguments else text)

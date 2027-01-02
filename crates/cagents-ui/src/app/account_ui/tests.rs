@@ -2211,6 +2211,24 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
         .detail(),
         "Signed in to the same login as Work. Both share one usage limit. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
     );
+    // One whose limits it hasn't reported yet is not one without any.
+    let mut unknown = snapshot(Vec::new(), NOW);
+    unknown.detail = Some("It says so after the first use.".into());
+    muse.usage_for_test().snapshot = Some(unknown);
+    let summary = chip(&muse, "Muse", NOW, AccountUsageDisplay::Left);
+    assert_eq!(summary.text, "Limits not reported yet");
+    assert_eq!(
+        summary.tooltip.plain(),
+        "Muse is signed in. It says so after the first use."
+    );
+    // With figures it is out as any other account is.
+    let mut spent = snapshot(vec![window(1.0, Some(unix_seconds(NOW) + 3_600))], NOW);
+    spent.status = UsageStatus::Limited;
+    muse.usage_for_test().snapshot = Some(spent);
+    assert_ne!(
+        chip(&muse, "Muse", NOW, AccountUsageDisplay::Left).text,
+        "No usage available"
+    );
     muse.usage_for_test().snapshot = None;
     muse.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());
     assert_eq!(
