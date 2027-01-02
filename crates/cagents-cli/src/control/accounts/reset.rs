@@ -605,10 +605,11 @@ fn output(
                 .map(|window| cagents::account::display_window_label(window).into_owned())
                 .collect();
             lines.push(format!(
-                "The reset was used. {} doesn't show the refill of {} yet; the new numbers can take a few minutes. Don't spend another reset; in a few minutes, read them with `cagents account info {} --refresh`. Usage as last read:",
+                "The reset was used. {} doesn't show the refill of {} yet; the new numbers can take a few minutes. Don't spend another reset; in a few minutes, read them with `{} account info {} --refresh`. Usage as last read:",
                 super::provider_of(&request.account)
                     .map_or("The provider", |provider| provider.label()),
                 behind_human.join(" and "),
+                super::super::format::program(),
                 request.account
             ));
         }
@@ -631,7 +632,8 @@ fn output(
         );
     } else if outcome.status == ConsumeStatus::Reset {
         lines.push(format!(
-            "The reset was used, but current usage couldn't be read. The new numbers can take a few minutes; read them then with `cagents account info {} --refresh`.",
+            "The reset was used, but current usage couldn't be read. The new numbers can take a few minutes; read them then with `{} account info {} --refresh`.",
+            super::super::format::program(),
             request.account
         ));
     } else {

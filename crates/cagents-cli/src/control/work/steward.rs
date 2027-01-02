@@ -130,13 +130,15 @@ fn entry<'a>(queue: &'a Queue, name: &str) -> Result<&'a Entry, AppError> {
         [] => Err(AppError::new(
             "work",
             format!(
-                "Nothing in the steward queue is named {name}. `cagents work steward` lists it."
+                "Nothing in the steward queue is named {name}. `{} work steward` lists it.",
+                program()
             ),
         )),
         _ => Err(AppError::new(
             "work",
             format!(
-                "Several items in the steward queue are named {name}. Use its ID from `cagents work steward`."
+                "Several items in the steward queue are named {name}. Use its ID from `{} work steward`.",
+                program()
             ),
         )),
     }

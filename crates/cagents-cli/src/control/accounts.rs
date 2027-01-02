@@ -307,7 +307,8 @@ fn human(
         ));
         let refresh = || {
             format!(
-                "`cagents account info {} --refresh`",
+                "`{} account info {} --refresh`",
+                super::format::program(),
                 super::format::shell_word(&match typed {
                     Some(typed) => typed.to_owned(),
                     None => reference::typeable(account, &report.accounts, limited),
