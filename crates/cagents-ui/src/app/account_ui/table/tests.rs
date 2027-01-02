@@ -229,7 +229,7 @@ fn providers_that_report_no_usage_share_one_compact_list() {
     let usage = app.account_ui.account_mut(&muse).unwrap().usage_for_test();
     usage.snapshot.as_mut().unwrap().windows = vec![UsageWindow {
         key: "muse:weekly".into(),
-        kind: WindowKind::Weekly,
+        kind: account::WindowKind::Weekly,
         label: "Weekly".into(),
         used: 0.25,
         resets_at: None,
