@@ -813,14 +813,16 @@ impl Cagents {
             spoken,
             count: summary
                 .filter(|_| !open)
-                .and_then(|row| cagents_ui_kit::bot::End::of(row)?.off_label())
+                .and_then(|row| cagents_ui_kit::bot::off(row)?.off_label())
                 .map(|off| (off.into(), crate::ui_controls::CountTone::Neutral)),
             scope: None,
             description: None,
             controls,
             revealed: None,
             head: None,
-            body: open.then(|| self.bot_inspector_body(card, bot_id, cached, summary)),
+            body: open.then(|| {
+                context_sections::Body::Text(self.bot_inspector_body(card, bot_id, cached, summary))
+            }),
         })
     }
 
@@ -839,7 +841,6 @@ impl Cagents {
     ) -> Element<'a, Message> {
         let mut column = widget::column::with_capacity(3)
             .spacing(space::XS)
-            .padding([space::XXS, design::list::GUTTER + design::list::INSET])
             .width(Length::Fill);
 
         if let Some(automation) = cached {
@@ -926,8 +927,8 @@ impl Cagents {
             })
         };
         if let Some(why) = held.map(str::to_owned).or_else(failed) {
-            column = column.push(
-                widget::row::with_children([
+            column = column.push(crate::ui_controls::leading(
+                Some(
                     Icon::Error
                         .handle()
                         .icon()
@@ -938,11 +939,9 @@ impl Cagents {
                             }
                         })))
                         .into(),
-                    design::body(why).width(Length::Fill).into(),
-                ])
-                .spacing(space::XS)
-                .align_y(iced::Alignment::Center),
-            );
+                ),
+                design::body(why).width(Length::Fill),
+            ));
         }
         column.into()
     }
@@ -954,7 +953,7 @@ fn switch_id(card: CardId) -> widget::Id {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::automations::When;
 
@@ -1005,8 +1004,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn card_bot_id_resolves_project_agnostic_bot_from_session_dir_and_never_card_scopes() {
+    /// A terminal pane, and a project-agnostic bot Bots lists with a folder of
+    /// its own, which the pane is not in.
+    fn listed_bot(paused_because: Option<&str>) -> (Cagents, CardId, Uuid, PathBuf) {
         let mut app = crate::app::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
         let bot_id = Uuid::new_v4();
@@ -1023,7 +1023,7 @@ mod tests {
             last_state: Some(crate::automations::FiringState::Succeeded),
             waiting: None,
             blocked: None,
-            paused_because: None,
+            paused_because: paused_because.map(str::to_owned),
             failed_because: None,
             trigger_notes: Vec::new(),
             visibility: crate::automations::Visibility::Headfull,
@@ -1056,6 +1056,25 @@ mod tests {
             receipt_source: None,
             open_from: None,
         }));
+        (app, card, bot_id, bot_dir)
+    }
+
+    fn work_in(app: &mut Cagents, card: CardId, directory: PathBuf) {
+        if let Some(CardKind::Terminal(session)) = app.card_state_mut(card).map(|c| &mut c.kind) {
+            session.launch.working_directory = directory;
+        }
+    }
+
+    /// A bot's own pane, whose inspector says why the bot is paused.
+    pub(in crate::app) fn paused_bot() -> (Cagents, CardId) {
+        let (mut app, card, _, folder) = listed_bot(Some("It reached its limit for today"));
+        work_in(&mut app, card, folder);
+        (app, card)
+    }
+
+    #[test]
+    fn card_bot_id_resolves_project_agnostic_bot_from_session_dir_and_never_card_scopes() {
+        let (mut app, card, bot_id, bot_dir) = listed_bot(None);
 
         // Setting durable.card_scopes alone on a non-bot pane must NEVER match Section::Bot.
         Arc::make_mut(&mut app.durable)
@@ -1075,9 +1094,7 @@ mod tests {
         // Once the pane's own session working directory matches the project-agnostic
         // bot workspace, Section::Bot resolves cleanly without card_scopes.
         Arc::make_mut(&mut app.durable).card_scopes.remove(&card);
-        if let Some(CardKind::Terminal(session)) = app.card_state_mut(card).map(|c| &mut c.kind) {
-            session.launch.working_directory = bot_dir;
-        }
+        work_in(&mut app, card, bot_dir);
         assert_eq!(app.card_bot_id(card), Some(bot_id));
         assert_eq!(
             app.bot_display_name(card, bot_id).as_deref(),

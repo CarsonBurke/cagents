@@ -216,6 +216,25 @@ esac
         self.assertEqual(answer(output, "side-3"), {"subtype": "error", "request_id": "side-3",
                                                     "error": "Overloaded"})
 
+    def test_a_title_asked_for_is_given_and_recorded(self):
+        def titled(request_id, **fields):
+            result, output, _ = self.run_provider(
+                frames=(prompt(1), control("generate_session_title", request_id,
+                                           description="Fix the login", **fields)))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            answer = next(frame["response"] for frame in output
+                          if frame.get("type") == "control_response"
+                          and frame["response"]["request_id"] == request_id)
+            recorded = [json.loads(line) for path in self.config.glob("projects/*/*.jsonl")
+                        for line in path.read_text().splitlines()]
+            return (answer["response"]["title"],
+                    [line["aiTitle"] for line in recorded if line["type"] == "ai-title"])
+
+        self.assertEqual(titled("title-1", persist=True), (None, []))
+        (self.config / "fixture-title").write_text("Login fix\n")
+        self.assertEqual(titled("title-2"), ("Login fix", []))
+        self.assertEqual(titled("title-3", persist=True), ("Login fix", ["Login fix"]))
+
     def run_auth(self, *arguments, config=None):
         environment = {"HOME": str(self.root / "home"),
                        "CLAUDE_CONFIG_DIR": str(self.config if config is None else config),

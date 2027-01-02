@@ -118,6 +118,7 @@ mod retained_receipt_collection_tests;
 pub(super) mod retained_resolution_tests;
 mod retained_resume;
 pub(super) use retained_resume::provider_ended;
+pub(in crate::host) use retained_resume::{LeftSettings, last_settings_left};
 pub(super) mod settings_watch;
 #[cfg(test)]
 mod start_retryability_tests;

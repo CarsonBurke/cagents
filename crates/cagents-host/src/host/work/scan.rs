@@ -721,9 +721,131 @@ fn scan_with<E: ProcessExecutor>(
             tracing::debug!(%error, "which pull request heads are here could not be read at once");
             BTreeSet::new()
         });
+    let tracking_tips = tracking
+        .values()
+        .flatten()
+        .filter_map(|refname| {
+            let tip = tips
+                .iter()
+                .find(|tip| tip.refname.as_os_str() == OsStr::new(refname))?;
+            Some((refname.as_str(), tip.oid.as_str()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    // Pre-batch uncached local `(ancestor, descendant)` reachability queries
+    // into a single `git rev-list --topo-order --parents --stdin` pass instead
+    // of spawning one `git merge-base --is-ancestor` per pull request head.
+    {
+        let is_unreadable = |oid: &str| {
+            unreadable.contains(oid)
+                || (census_kept
+                    && previous.is_some_and(|previous| previous.unreadable.contains(oid)))
+        };
+        let mut batch_pairs: Vec<(&str, &str)> = Vec::new();
+        let mut seen_pairs: HashSet<(&str, &str)> = HashSet::new();
+        fn push_pair<'a>(
+            ancestor: &'a str,
+            descendant: &'a str,
+            is_unreadable: &impl Fn(&str) -> bool,
+            previous: Option<&Local>,
+            seen_pairs: &mut HashSet<(&'a str, &'a str)>,
+            batch_pairs: &mut Vec<(&'a str, &'a str)>,
+        ) {
+            if ancestor == descendant || is_unreadable(ancestor) || is_unreadable(descendant) {
+                return;
+            }
+            if previous.is_some_and(|previous| {
+                previous
+                    .reachable
+                    .contains_key(&(ancestor.to_owned(), descendant.to_owned()))
+            }) {
+                return;
+            }
+            if seen_pairs.insert((ancestor, descendant)) {
+                batch_pairs.push((ancestor, descendant));
+            }
+        }
+        for (name, heads) in &hints.merged {
+            let Some(branch) = branches.get(name) else {
+                continue;
+            };
+            for head in heads {
+                if !is_unreadable(head) {
+                    push_pair(
+                        &branch.oid,
+                        head,
+                        &is_unreadable,
+                        previous,
+                        &mut seen_pairs,
+                        &mut batch_pairs,
+                    );
+                } else if branch.comparison.is_none()
+                    && let Some(base) = &base
+                {
+                    push_pair(
+                        &branch.oid,
+                        &base.oid,
+                        &is_unreadable,
+                        previous,
+                        &mut seen_pairs,
+                        &mut batch_pairs,
+                    );
+                }
+            }
+        }
+        for (name, heads) in &hints.open {
+            let Some(branch) = branches.get(name) else {
+                continue;
+            };
+            for head in heads.keys() {
+                if !is_unreadable(head) {
+                    push_pair(
+                        &branch.oid,
+                        head,
+                        &is_unreadable,
+                        previous,
+                        &mut seen_pairs,
+                        &mut batch_pairs,
+                    );
+                    push_pair(
+                        head,
+                        &branch.oid,
+                        &is_unreadable,
+                        previous,
+                        &mut seen_pairs,
+                        &mut batch_pairs,
+                    );
+                } else if let Some(refs) = tracking.get(name) {
+                    for refname in refs {
+                        if let Some(&fetched) = tracking_tips.get(refname.as_str()) {
+                            push_pair(
+                                &branch.oid,
+                                fetched,
+                                &is_unreadable,
+                                previous,
+                                &mut seen_pairs,
+                                &mut batch_pairs,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if batch_pairs.len() >= 2 && !cancellation.is_cancelled() {
+            match census.batch_is_ancestor(repository, &batch_pairs, cancellation) {
+                Ok(batched) => reachable.extend(batched),
+                Err(error) if cancellation.is_cancelled() => return Err(error.to_string()),
+                Err(error) => {
+                    tracing::debug!(%error, pairs = batch_pairs.len(), "batched ancestry check fell back to individual queries");
+                }
+            }
+        }
+    }
     let mut contains = |ancestor: &str, descendant: &str| -> Option<bool> {
         if ancestor == descendant {
             return Some(true);
+        }
+        if cancellation.is_cancelled() {
+            return None;
         }
         let key = (ancestor.to_owned(), descendant.to_owned());
         let known = reachable
@@ -784,16 +906,6 @@ fn scan_with<E: ProcessExecutor>(
     // have (a push from another machine, a suggestion committed on GitHub) is
     // not an answer; the branch as its remote last fetched it containing the
     // local commit says that commit was pushed there.
-    let tracking_tips = tracking
-        .values()
-        .flatten()
-        .filter_map(|refname| {
-            let tip = tips
-                .iter()
-                .find(|tip| tip.refname.as_os_str() == OsStr::new(refname))?;
-            Some((refname.as_str(), tip.oid.as_str()))
-        })
-        .collect::<BTreeMap<_, _>>();
     for (name, heads) in &hints.open {
         let Some(branch) = branches.get(name) else {
             continue;

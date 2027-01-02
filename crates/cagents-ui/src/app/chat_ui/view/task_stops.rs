@@ -372,12 +372,6 @@ impl Runtime {
             ground: crate::app::pane_inspector::inspector_ground,
             selected: false,
         };
-        let row = |content: Element<'static, Message>| {
-            widget::container(content)
-                .width(Length::Fill)
-                .center_y(Length::Fixed(design::ROW_HEIGHT))
-                .padding(Padding::ZERO.left(design::list::INSET))
-        };
         let listed = &self.snapshot.left_running.listed;
         let more = self.snapshot.left_running.more;
         let mut rows = listed
@@ -395,28 +389,26 @@ impl Runtime {
                     ))
                     .width(Length::Fill);
                 let region = crate::ui_controls::hover_reveal::Region::new();
-                let mut end =
-                    crate::ui_controls::row_end(crate::interaction::tooltip(title, words), None);
+                let mut row = crate::ui_controls::list_row(None, "")
+                    .icon_element(crate::ui_controls::passive_icon(
+                        if task.command {
+                            Icon::Terminal
+                        } else {
+                            Icon::AgentBackground
+                        },
+                        design::ROW_ICON_SIZE,
+                    ))
+                    .label(crate::interaction::tooltip(title, words))
+                    .dense();
                 if let Some(item) = line.stop.filter(|_| able) {
-                    end = end.actions(
+                    row = row.hover_actions(
                         self.stop_button(&line.name, item, inspector_stop_control),
                         &region,
-                        fill,
+                        fill.ground,
                     );
                 }
-                let icon = crate::ui_controls::passive_icon(
-                    if task.command {
-                        Icon::Terminal
-                    } else {
-                        Icon::AgentBackground
-                    },
-                    design::ROW_ICON_SIZE,
-                );
                 crate::ui_controls::hover_reveal::filled_region(
-                    row(widget::row::with_children(vec![icon, end.into()])
-                        .spacing(design::list::GAP)
-                        .align_y(Alignment::Center)
-                        .into()),
+                    row.as_text(),
                     &region,
                     fill,
                     design::RADIUS_S,
@@ -425,12 +417,18 @@ impl Runtime {
             .collect::<Vec<_>>();
         if more > 0 {
             rows.push(
-                row(crate::ui_controls::FadeText::caption(format!("and {more} more")).into())
-                    .padding(Padding::ZERO.left(design::list::label_offset()))
-                    .into(),
+                crate::ui_controls::list_row(None, "")
+                    .icon_element(iced::widget::Space::new())
+                    .label(crate::ui_controls::FadeText::caption(format!(
+                        "and {more} more"
+                    )))
+                    .dense()
+                    .as_text(),
             );
         }
-        widget::column::with_children(rows).into()
+        widget::column::with_children(rows)
+            .spacing(space::XXS)
+            .into()
     }
 }
 

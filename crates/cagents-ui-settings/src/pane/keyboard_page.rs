@@ -1,7 +1,7 @@
 //! The Keyboard page: every shortcut, what its keys are, and pressing others
 //! for it.
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, rc::Rc};
 
 use cagents::settings::{self, KeyboardShortcuts};
 use cagents_ui_kit::{
@@ -261,6 +261,138 @@ fn listener<'a>(name: impl Into<Cow<'a, str>>) -> Element<'a, Action> {
     .into()
 }
 
+struct CachedShortcutAnalysis {
+    values: Vec<(workspace_widget::GlobalShortcut, String)>,
+    pressed_key: Option<keyboard::Event>,
+    preview: ConflictLayout,
+    active_layout: Option<Vec<LayoutKey>>,
+    parsed: Rc<Vec<DraftShortcut>>,
+    warnings: Rc<HashMap<workspace_widget::GlobalShortcut, String>>,
+    errors: Rc<HashMap<workspace_widget::GlobalShortcut, String>>,
+}
+
+impl CachedShortcutAnalysis {
+    fn matches(
+        &self,
+        values: &[(workspace_widget::GlobalShortcut, &str)],
+        pressed_key: Option<&keyboard::Event>,
+        preview: ConflictLayout,
+        active_layout: Option<&[LayoutKey]>,
+    ) -> bool {
+        self.preview == preview
+            && self.pressed_key.as_ref() == pressed_key
+            && (preview != ConflictLayout::Active
+                || pressed_key.is_some()
+                || self.active_layout.as_deref() == active_layout)
+            && self.values.len() == values.len()
+            && self.values.iter().zip(values).all(
+                |((cached_action, cached_value), (action, value))| {
+                    cached_action == action && cached_value.as_str() == *value
+                },
+            )
+    }
+}
+
+struct ShortcutAnalysis {
+    parsed: Rc<Vec<DraftShortcut>>,
+    warnings: Rc<HashMap<workspace_widget::GlobalShortcut, String>>,
+    errors: Rc<HashMap<workspace_widget::GlobalShortcut, String>>,
+}
+
+thread_local! {
+    static SHORTCUT_ANALYSIS_CACHE: RefCell<Option<CachedShortcutAnalysis>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn clear_shortcut_analysis_cache() {
+    SHORTCUT_ANALYSIS_CACHE.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn analyze_shortcuts(
+    values: &[(workspace_widget::GlobalShortcut, &str)],
+    pressed_key: Option<&keyboard::Event>,
+    preview: ConflictLayout,
+    active_layout: Option<&[LayoutKey]>,
+) -> ShortcutAnalysis {
+    SHORTCUT_ANALYSIS_CACHE.with(|cell| {
+        if let Some(cached) = cell.borrow().as_ref()
+            && cached.matches(values, pressed_key, preview, active_layout)
+        {
+            return ShortcutAnalysis {
+                parsed: Rc::clone(&cached.parsed),
+                warnings: Rc::clone(&cached.warnings),
+                errors: Rc::clone(&cached.errors),
+            };
+        }
+        let parsed: Vec<_> = values
+            .iter()
+            .flat_map(|&(action, value)| {
+                settings::parse_chords(value)
+                    .into_iter()
+                    .filter_map(move |chord| {
+                        let binding = settings::parse_shortcut(&chord).ok()?;
+                        Some(DraftShortcut {
+                            action,
+                            binding,
+                            matches_pressed_key: pressed_key.is_some_and(|event| {
+                                workspace_widget::shortcut_event_matches(binding, event)
+                            }),
+                        })
+                    })
+            })
+            .collect();
+        let warnings = shortcut_conflicts::warnings(&parsed, pressed_key, preview, active_layout);
+        let mut errors = HashMap::new();
+        for &(action, value) in values {
+            if let Some(error) =
+                settings::parse_chords(value).iter().find_map(
+                    |chord| match settings::parse_shortcut(chord) {
+                        Err(reason) => Some(sentence(reason)),
+                        Ok(binding) => settings::shortcut_chord_refusal(binding)
+                            .map(sentence)
+                            .or_else(|| {
+                                let other = parsed.iter().find(|other| {
+                                    other.action != action && other.binding == binding
+                                })?;
+                                Some(format!(
+                                    "Also used by {}",
+                                    workspace_widget::shortcut_descriptor(other.action).label
+                                ))
+                            }),
+                    },
+                )
+            {
+                errors.insert(action, error);
+            }
+        }
+        let parsed = Rc::new(parsed);
+        let warnings = Rc::new(warnings);
+        let errors = Rc::new(errors);
+        *cell.borrow_mut() = Some(CachedShortcutAnalysis {
+            values: values
+                .iter()
+                .map(|&(action, value)| (action, value.to_owned()))
+                .collect(),
+            pressed_key: pressed_key.cloned(),
+            preview,
+            active_layout: if preview == ConflictLayout::Active && pressed_key.is_none() {
+                active_layout.map(<[LayoutKey]>::to_vec)
+            } else {
+                None
+            },
+            parsed: Rc::clone(&parsed),
+            warnings: Rc::clone(&warnings),
+            errors: Rc::clone(&errors),
+        });
+        ShortcutAnalysis {
+            parsed,
+            warnings,
+            errors,
+        }
+    })
+}
+
 pub(super) fn keyboard_groups<'a>(
     draft: &'a SettingsDraft,
     invalid: &'a HashMap<SettingsField, String>,
@@ -285,29 +417,16 @@ pub(super) fn keyboard_groups<'a>(
         .into_iter()
         .filter(|(action, _)| !hidden.contains(action))
         .collect();
-    let parsed: Vec<_> = values
-        .iter()
-        .flat_map(|&(action, value)| {
-            settings::parse_chords(value)
-                .into_iter()
-                .filter_map(move |chord| {
-                    let binding = settings::parse_shortcut(&chord).ok()?;
-                    Some(DraftShortcut {
-                        action,
-                        binding,
-                        matches_pressed_key: pressed_key.is_some_and(|event| {
-                            workspace_widget::shortcut_event_matches(binding, event)
-                        }),
-                    })
-                })
-        })
-        .collect();
     let preview = if pressed_key.is_some() || !conflicts_only {
         ConflictLayout::Active
     } else {
         layout
     };
-    let warnings = shortcut_conflicts::warnings(&parsed, pressed_key, preview, active_layout);
+    let ShortcutAnalysis {
+        parsed,
+        warnings,
+        errors,
+    } = analyze_shortcuts(&values, pressed_key, preview, active_layout);
     let mut groups = Vec::new();
     // The main page and the pressed-key filter always check the active layout
     // or the pressed key, so the picker belongs to the conflicts alone.
@@ -353,8 +472,12 @@ pub(super) fn keyboard_groups<'a>(
                     .find(|(candidate, _)| *candidate == action)
                     .expect("registered draft")
                     .1;
-                let warning = warnings.get(&action).map(String::as_str);
-                let trouble = trouble(field, value, &parsed, invalid, warning);
+                let trouble = trouble(
+                    field,
+                    invalid,
+                    errors.get(&action).map(String::as_str),
+                    warnings.get(&action).map(String::as_str),
+                );
                 // A row keeps its place while its keys are changed, though
                 // that may be what settles its conflict.
                 let recording = matches!(
@@ -431,32 +554,15 @@ pub(super) enum Trouble {
 
 fn trouble(
     field: SettingsField,
-    value: &str,
-    parsed: &[DraftShortcut],
     invalid: &HashMap<SettingsField, String>,
+    error: Option<&str>,
     warning: Option<&str>,
 ) -> Option<Trouble> {
     if let Some(reason) = invalid.get(&field) {
         return Some(Trouble::Error(reason.clone()));
     }
-    let action = field.shortcut_action().expect("shortcut field");
-    settings::parse_chords(value)
-        .iter()
-        .find_map(|chord| match settings::parse_shortcut(chord) {
-            Err(reason) => Some(sentence(reason)),
-            Ok(binding) => settings::shortcut_chord_refusal(binding)
-                .map(sentence)
-                .or_else(|| {
-                    let other = parsed
-                        .iter()
-                        .find(|other| other.action != action && other.binding == binding)?;
-                    Some(format!(
-                        "Also used by {}",
-                        workspace_widget::shortcut_descriptor(other.action).label
-                    ))
-                }),
-        })
-        .map(Trouble::Error)
+    error
+        .map(|reason| Trouble::Error(reason.to_owned()))
         .or_else(|| warning.map(|warning| Trouble::Warning(warning.to_owned())))
 }
 
@@ -695,4 +801,62 @@ fn removes(event: &keyboard::Event) -> bool {
             ..
         } if modifiers.is_empty()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_conflict_analysis_is_memoized_until_inputs_change() {
+        clear_shortcut_analysis_cache();
+        let mut draft = SettingsDraft::from_settings(&settings::AppSettings::default());
+        let invalid = HashMap::new();
+        let keys = KeyListener::default();
+        let shown = Shown {
+            conflicts_only: true,
+            layout: ConflictLayout::French,
+            ..Shown::default()
+        };
+
+        let before = shortcut_conflicts::WARNINGS_COMPUTED.get();
+        let _ = keyboard_groups(&draft, &invalid, shown, &keys);
+        assert_eq!(
+            shortcut_conflicts::WARNINGS_COMPUTED.get() - before,
+            1,
+            "first call computes conflict warnings"
+        );
+        let _ = keyboard_groups(&draft, &invalid, shown, &keys);
+        assert_eq!(
+            shortcut_conflicts::WARNINGS_COMPUTED.get() - before,
+            1,
+            "unchanged inputs reuse memoized analysis"
+        );
+
+        // Switching conflict layout invalidates the cache.
+        let us = Shown {
+            layout: ConflictLayout::Us,
+            ..shown
+        };
+        let _ = keyboard_groups(&draft, &invalid, us, &keys);
+        assert_eq!(shortcut_conflicts::WARNINGS_COMPUTED.get() - before, 2);
+        let _ = keyboard_groups(&draft, &invalid, us, &keys);
+        assert_eq!(shortcut_conflicts::WARNINGS_COMPUTED.get() - before, 2);
+
+        // Editing a shortcut invalidates the cache.
+        let changed = draft
+            .shortcut_values()
+            .first()
+            .map(|(action, _)| *action)
+            .expect("at least one shortcut");
+        let field = SettingsField::SHORTCUTS
+            .into_iter()
+            .find(|field| field.shortcut_action() == Some(changed))
+            .expect("matching field");
+        draft.set(field, "Ctrl+Alt+Shift+Q".into());
+        let _ = keyboard_groups(&draft, &invalid, us, &keys);
+        assert_eq!(shortcut_conflicts::WARNINGS_COMPUTED.get() - before, 3);
+        let _ = keyboard_groups(&draft, &invalid, us, &keys);
+        assert_eq!(shortcut_conflicts::WARNINGS_COMPUTED.get() - before, 3);
+    }
 }

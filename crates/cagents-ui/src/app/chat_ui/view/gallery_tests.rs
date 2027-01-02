@@ -557,7 +557,10 @@ fn a_gallery_is_spaced_as_a_block_of_the_transcript() {
         .position(|row| row.aliases.contains(&scroll::item_id("read-slow:image:0")))
         .expect("the gallery's row");
     assert_eq!(rows[gallery - 1].estimate, Rhythm::Line.gap(Rhythm::Block));
-    assert_eq!(rows[gallery + 1].estimate, Rhythm::Block.gap(Rhythm::Block));
+    assert_eq!(
+        rows[gallery + 1].estimate,
+        Rhythm::Block.gap(Rhythm::Message)
+    );
     assert_eq!(rows[gallery - 1].estimate, step::GAP_M);
-    assert_eq!(rows[gallery + 1].estimate, step::GAP_M);
+    assert_eq!(rows[gallery + 1].estimate, step::GAP_L);
 }

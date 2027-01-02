@@ -263,6 +263,47 @@ impl Composer {
         self.joined().0
     }
 
+    /// Whether the draft has neither quotes nor non-whitespace words, without
+    /// allocating a full copy of the draft text.
+    pub fn is_blank(&self) -> bool {
+        self.quotes.is_empty()
+            && (0..self.content.line_count()).all(|index| {
+                self.content
+                    .with_line(index, |line| line.text.trim().is_empty())
+                    == Some(true)
+            })
+    }
+
+    /// Whether [`Self::text`] contains `needle`, avoiding a full draft `String`
+    /// allocation on every view frame in the common cases.
+    pub fn contains(&self, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        if !needle.contains(['\n', '\r']) {
+            if self.quotes.iter().any(|quote| quote.raw.contains(needle)) {
+                return true;
+            }
+            return (0..self.content.line_count()).any(|index| {
+                self.content
+                    .with_line(index, |line| line.text.contains(needle))
+                    == Some(true)
+            });
+        }
+        if self.quotes.is_empty() && !needle.contains('\r') {
+            let first = needle.split('\n').next().unwrap_or_default();
+            let has_first = (0..self.content.line_count()).any(|index| {
+                self.content
+                    .with_line(index, |line| line.text.ends_with(first))
+                    == Some(true)
+            });
+            if !has_first {
+                return false;
+            }
+        }
+        self.text().contains(needle)
+    }
+
     /// The whole message, and where in it the words are.
     pub fn joined(&self) -> (String, usize) {
         let words = self.content.text();
@@ -727,5 +768,49 @@ mod tests {
         assert_eq!(composer.flat().unwrap().cursor().position, end);
         let start = Composer::from(Content::with_text(&format!("{ONE}one")));
         assert_eq!(start.cursor().position, Position { line: 0, column: 0 });
+    }
+
+    #[test]
+    fn composer_is_blank_and_contains_match_text() {
+        let empty = Composer::new();
+        assert!(empty.is_blank());
+        assert!(empty.contains(""));
+        assert!(!empty.contains("hello"));
+
+        let spaces = Composer::from(Content::with_text("   \n\t \n"));
+        assert!(spaces.is_blank());
+        assert!(!spaces.contains("hello"));
+
+        let multi = Composer::from(Content::with_text("first line\nsecond line\nthird line"));
+        assert!(!multi.is_blank());
+        for needle in [
+            "",
+            "second",
+            "missing",
+            "first line\nsecond",
+            "second line\nthird line",
+            "first line\nthird",
+        ] {
+            assert_eq!(
+                multi.contains(needle),
+                multi.text().contains(needle),
+                "needle={needle:?}"
+            );
+        }
+
+        let quoted = composer(&format!("{ONE}Ask about this\nplease"));
+        assert!(!quoted.is_blank());
+        for needle in [
+            "Ask about this",
+            "Ask about this\nplease",
+            "src/lib.rs",
+            "not present",
+        ] {
+            assert_eq!(
+                quoted.contains(needle),
+                quoted.text().contains(needle),
+                "quoted needle={needle:?}"
+            );
+        }
     }
 }

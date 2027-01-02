@@ -56,10 +56,13 @@ use crate::{
         runtime,
     },
     host::{
-        chat::{Availability, StartMode, recorded_agent_for_resume, trust::names_settings},
+        chat::{
+            Availability, LeftSettings, StartMode, last_settings_left, recorded_agent_for_resume,
+            trust::names_settings,
+        },
         model::{
-            Cause, EndedTurn, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid,
-            WaitPhase, WaitsFor,
+            AgentSettings, Cause, ConversationTraces, EndedTurn, HeldRun, KeptSettings as Kept,
+            LimitWait, Moved, Registry, Unsaid, WaitPhase, WaitsFor,
         },
         parting,
         state::LinedUp,
@@ -6180,6 +6183,195 @@ pub(in crate::host) fn chosen_mode(
             let launched = starts_in(&session.launch.recipe, provider);
             agent_mode.filter(|mode| allows_less(provider, mode, &launched))
         })
+}
+
+/// The settings a conversation that no process has goes on with. What leaves
+/// any doubt is left out, since a wrong one is worse than none.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::host) struct GoesOnWith {
+    pub(in crate::host) mode: Option<String>,
+    pub(in crate::host) model: Option<super::transcript::LastModel>,
+}
+
+/// The settings the conversation of `session`, which has no process, goes on
+/// with from the next message, for whoever only reads it. They are found as
+/// that process would be given them. This changes nothing, and waits for
+/// nothing. The caller holds neither the host nor the registry.
+pub(in crate::host) fn goes_on_with(host: &SharedHost, session: &chat::Session) -> GoesOnWith {
+    let launch = &session.launch;
+    let Some(id) = launch.session_id.as_deref() else {
+        return GoesOnWith::default();
+    };
+    let traces = match host.services().execution_registry() {
+        Some(_) => with_registry(host, |registry| {
+            registry.traces_of_conversation(launch.provider, id, &host.proof().boot_id)
+        }),
+        None => Ok(ConversationTraces::default()),
+    };
+    let traces = match traces {
+        Ok(traces) => traces,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read what is saved of a conversation's settings");
+            return GoesOnWith::default();
+        }
+    };
+    let agent = match &traces.agents[..] {
+        [] => None,
+        [first, others @ ..] if others.iter().all(|other| other == first) => Some(first.clone()),
+        _ => return GoesOnWith::default(),
+    };
+    let left = match &traces.last {
+        Some(helper) => last_settings_left(host, launch, helper),
+        None => Ok(None),
+    };
+    // Each chat that has it starts with what its own last process left.
+    let left = match traces.panes {
+        0 | 1 => left.map_err(|_| Untold),
+        _ => Err(Untold),
+    };
+    let mode_left = match &left {
+        Ok(left) => Ok(left.as_ref().and_then(|left| left.mode.clone())),
+        Err(Untold) => Err(Untold),
+    };
+    GoesOnWith {
+        mode: mode_to_go_on_in(
+            host,
+            session,
+            &traces.chats,
+            agent.as_ref().and_then(|agent| agent.mode.as_deref()),
+            mode_left,
+        ),
+        model: model_to_go_on_with(launch, agent, left),
+    }
+}
+
+/// The last process may still run, or nobody knows how it ended.
+struct Untold;
+
+/// The model of [`goes_on_with`]. Claude Code goes by what it is started with,
+/// whichever answered last, and a Codex thread has its own.
+fn model_to_go_on_with(
+    launch: &chat::Launch,
+    agent: Option<AgentSettings>,
+    left: Result<Option<LeftSettings>, Untold>,
+) -> Option<super::transcript::LastModel> {
+    if launch.provider != Provider::Claude {
+        return super::transcript::last_model(launch);
+    }
+    let option = |flag| {
+        let named = chat::fresh::claude_option(&launch.recipe.arguments, flag);
+        named.map(str::to_owned)
+    };
+    // An agent's own replace both options of its launch, also where it was put
+    // back to the defaults, which it has as none.
+    let started = match agent {
+        Some(agent) => (agent.model, agent.effort),
+        None => (option("--model"), option("--effort")),
+    };
+    let (model, effort) = match left.ok()? {
+        Some(left) => (left.model.or(started.0), left.effort.unwrap_or(started.1)),
+        None => started,
+    };
+    Some(super::transcript::LastModel {
+        // The list has it by this name.
+        id: model.unwrap_or_else(|| "default".into()),
+        reasoning: effort,
+    })
+}
+
+/// The permission mode of [`goes_on_with`]: what was [chosen](chosen_mode) in
+/// cagents, unless what the provider recorded since allows less, and else the
+/// one the last process `left` or the launch names. The conversation is shown
+/// in `chats`, and its agent had `agent_mode`.
+fn mode_to_go_on_in(
+    host: &SharedHost,
+    session: &chat::Session,
+    chats: &[TerminalId],
+    agent_mode: Option<&str>,
+    left: Result<Option<String>, Untold>,
+) -> Option<String> {
+    let launch = &session.launch;
+    let provider = launch.provider;
+    let id = launch.session_id.as_deref()?;
+    if !changes_modes(provider) || host.execution().opens_as_defined(Some(id)) {
+        return None;
+    }
+    let modes = host.services().owed_modes();
+    let same = |one: &str, other: &str| same_mode(provider, one, other);
+    let within = |mode| super::super::chat::mode_within_limits(host, session, launch, mode);
+
+    let kept = [id.to_owned()]
+        .into_iter()
+        .chain(chats.iter().map(ToString::to_string))
+        .find_map(|name| Some((modes.kept(&name)?, name)));
+    if let Some((most, _)) = kept.as_ref().filter(|(_, name)| modes.is_most(name)) {
+        // It can have less than that, which only its record tells.
+        let recorded = chat::protocol::recorded_mode(launch, 0)?.mode?;
+        return allows_no_more(provider, most, &recorded).then_some(recorded);
+    }
+    let chosen = kept
+        .map(|(mode, _)| mode)
+        .or_else(|| chosen_mode(host, session, agent_mode.map(str::to_owned)))
+        .map(within)
+        .or_else(|| started_elsewhere(host, session, launch));
+    if let Some(chosen) = chosen {
+        if let Some(recorded) = chat::protocol::recorded_mode(launch, modes.known(id)) {
+            let mode = recorded.mode.as_deref().unwrap_or("readOnly");
+            if !allows_no_more(provider, mode, &chosen) {
+                return recorded.mode;
+            }
+        }
+        // One that ended with less can have been given that since.
+        let outlasts =
+            |left: String| same(&left, &chosen) || allows_no_more(provider, &left, &chosen);
+        let left = left.ok().flatten();
+        return left.is_none_or(outlasts).then_some(chosen);
+    }
+    let left = left.ok()?;
+
+    let launched = match starts_in(&launch.recipe, provider) {
+        PermissionPreview::Known(launched) => launched,
+        _ => None,
+    };
+    let goes_on_in = match provider {
+        // A thread keeps its own settings, whatever it was started with.
+        Provider::Codex => super::transcript::last_mode(launch),
+        Provider::Antigravity => {
+            let saved = chat::protocol::recorded_mode(launch, 0).and_then(|saved| saved.mode);
+            antigravity_goes_on_in(saved, left, launched)
+        }
+        // It starts as the last process ended, and else as it was launched.
+        // What the last message was sent in can be another, and nothing says
+        // whether the person chose that.
+        _ => left.or_else(|| {
+            let launched = launched?;
+            let sent = super::transcript::last_mode(launch);
+            sent.is_none_or(|sent| same(&sent, &launched))
+                .then_some(launched)
+        }),
+    }?;
+    agent_mode
+        .is_none_or(|agent| same(agent, &goes_on_in))
+        .then(|| within(goes_on_in))
+}
+
+/// The mode an Antigravity conversation that nobody chose one for in cagents
+/// goes on in. It was `saved` at its last change, a process that was paused had
+/// the one it `left`, and the next is `launched` in that or what allows less.
+/// The person can have chosen more in the conversation, which isn't told here.
+fn antigravity_goes_on_in(
+    saved: Option<String>,
+    left: Option<String>,
+    launched: Option<String>,
+) -> Option<String> {
+    let provider = Provider::Antigravity;
+    match (saved, left) {
+        (Some(saved), Some(left)) => same_mode(provider, &saved, &left).then_some(saved),
+        (Some(saved), None) => launched
+            .is_none_or(|launched| allows_no_more(provider, &launched, &saved))
+            .then_some(saved),
+        (None, left) => left.or(launched),
+    }
 }
 
 /// Whether nobody is known to have chosen the mode the conversation of

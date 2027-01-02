@@ -8449,11 +8449,18 @@ fn an_agent_cannot_let_a_linked_computer_answer_prompts() {
 #[cfg(target_os = "linux")]
 #[test]
 fn handshake_records_linux_peer_confinement_from_socket() {
+    const SOCKET_ENV: &str = "CAGENTS_TEST_HANDSHAKE_CONFINEMENT_SOCKET";
+    if let Some(socket) = std::env::var_os(SOCKET_ENV) {
+        let mut control =
+            crate::control::ControlClient::connect(std::path::Path::new(&socket)).unwrap();
+        let _ = control.daemon_status();
+        return;
+    }
+
+    // 1. A non-hosted peer (`requires_session_authority == false`) skips Linux
+    // confinement inspection and stays fail-closed (`false`).
     let (_, host) = panic_test_host("peer-confinement-handshake");
     let (client, server) = UnixStream::pair().unwrap();
-    let expected = crate::daemon::peer_credentials(&server)
-        .ok()
-        .is_some_and(|peer| crate::daemon::socket_peer_confinement(&server, peer).is_unconfined());
     let server_host = Arc::clone(&host);
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
     let server_thread = thread::spawn(move || {
@@ -8469,10 +8476,52 @@ fn handshake_records_linux_peer_confinement_from_socket() {
     });
     let mut control = crate::control::ControlClient::from_stream(client).unwrap();
     let _ = control.daemon_status().unwrap();
-    assert_eq!(
-        observed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        expected
-    );
+    assert!(!observed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
     drop(control);
     server_thread.join().unwrap();
+
+    // 2. A hosted peer (direct child process, `requires_session_authority ==
+    // true`) runs `socket_peer_confinement` and records its exact result.
+    let dir = crate::fixture_tempdir().unwrap();
+    let socket = dir.path().join("confinement.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "host::client::tests::handshake_records_linux_peer_confinement_from_socket",
+            "--nocapture",
+        ])
+        .env(SOCKET_ENV, &socket)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (hosted_server, _) = listener.accept().unwrap();
+    let expected = crate::daemon::peer_credentials(&hosted_server)
+        .ok()
+        .is_some_and(|peer| {
+            crate::daemon::socket_peer_confinement(&hosted_server, peer).is_unconfined()
+        });
+    let (hosted_tx, hosted_rx) = std::sync::mpsc::channel();
+    let hosted_host = Arc::clone(&host);
+    let hosted_thread = thread::spawn(move || {
+        serve_connection(
+            hosted_server,
+            8,
+            hosted_host,
+            |host, client_id, request, stream, transcript| {
+                let _ = hosted_tx.send((
+                    host.client_standing().requires_session_authority(client_id),
+                    host.client_standing().peer_unconfined(client_id),
+                ));
+                process_wire_request(host, client_id, request, Some(stream), transcript)
+            },
+        );
+    });
+    let (requires_authority, unconfined) = hosted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(requires_authority);
+    assert_eq!(unconfined, expected);
+    let _ = child.wait();
+    hosted_thread.join().unwrap();
 }

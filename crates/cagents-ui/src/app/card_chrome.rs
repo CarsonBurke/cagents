@@ -1005,7 +1005,18 @@ impl Cagents {
     /// the exact managed process. A replacement conversation owns its title.
     pub(super) fn managed_agent_title<'a>(&'a self, card: &CardState) -> Option<&'a str> {
         use crate::agent_execution::HostedSession;
-        let source = self.chrome_ui.agent_title_sources.get(&card.id)?;
+        let id = crate::model::AgentId::from_uuid(card.id.as_uuid());
+        let label = self.agent_name_label(id)?;
+        // A window started again adopts no run that is open in its bot's own
+        // folder already, so the run itself says what it presents.
+        let source = self
+            .chrome_ui
+            .agent_title_sources
+            .get(&card.id)
+            .or_else(|| {
+                let mut agents = self.workspace_model.agents.iter();
+                agents.find(|agent| agent.id == id)?.session.as_ref()
+            })?;
         let matches = match (source, &card.kind) {
             (HostedSession::Chat(source), CardKind::Chat(current)) => {
                 crate::agent_execution::same_chat_process(source, current)
@@ -1015,14 +1026,7 @@ impl Cagents {
             }
             _ => false,
         };
-        matches
-            .then(|| {
-                self.chrome_ui
-                    .agent_labels
-                    .get(&crate::model::AgentId::from_uuid(card.id.as_uuid()))
-                    .map(String::as_str)
-            })
-            .flatten()
+        matches.then_some(label)
     }
 
     /// Provider activity belongs in the status icon, including restored titles.
@@ -1152,6 +1156,27 @@ impl Cagents {
         }
     }
 
+    /// The name of the bot whose run chat `card` shows, for one that nothing
+    /// else names. A build that titled such a chat with the line cagents heads
+    /// a permission request with may have saved that as its `own`, and the
+    /// run's agent may be gone; the bot's folder still says whose it was.
+    fn bot_of_chat(
+        &self,
+        card: &CardState,
+        session: &crate::chat::Session,
+        own: &str,
+    ) -> Option<&str> {
+        let id = crate::model::AgentId::from_uuid(card.id.as_uuid());
+        let agent = self.workspace_model.agents.iter().find(|run| run.id == id);
+        match agent.map(|agent| &agent.origin) {
+            Some(crate::agent_execution::Origin::Automation { id }) => self.bot_name(*id),
+            _ if crate::agent_execution::mailbox::opens_with_heading(own) => {
+                self.folder_bot_name(&session.launch.recipe.working_directory)
+            }
+            _ => None,
+        }
+    }
+
     /// What chat `card` is called without a name given to its pane, by the
     /// order [`crate::workspace_model::ChatNames`] keeps for every place that
     /// names a chat. `own` is what its conversation is titled.
@@ -1190,6 +1215,7 @@ impl Cagents {
             }),
         }
         .title()
+        .or_else(|| self.bot_of_chat(card, session, own))
         .unwrap_or(NEW_CHAT)
     }
 

@@ -151,7 +151,7 @@ mod asked_steps;
 pub(in crate::app) mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
-pub(in crate::app) use background_close::shares_conversation;
+pub(in crate::app) use background_close::{returned_pane_source_matches, shares_conversation};
 mod agents;
 mod beginning;
 #[cfg(test)]
@@ -283,7 +283,7 @@ pub(super) use text_copy::copy_saying;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
-mod view;
+pub(in crate::app) mod view;
 pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
 mod warm;
@@ -2890,6 +2890,14 @@ impl CachedItem {
                 .iter()
                 .map(edit_card::Slot::retained_bytes)
                 .sum::<usize>()
+    }
+
+    /// The texts an opened step shows.
+    fn tool_texts(&self) -> impl Iterator<Item = &tool_text::ToolText> {
+        self.tool_input
+            .iter()
+            .chain(&self.tool_output)
+            .chain(&self.patches)
     }
 
     /// The texts an opened step shows.

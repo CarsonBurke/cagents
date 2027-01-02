@@ -19,12 +19,14 @@ use std::hash::Hasher as _;
 #[derive(Debug, Default)]
 pub struct Tracker {
     subscriptions: FxHashMap<u64, Execution>,
+    generation: u64,
 }
 
 #[derive(Debug)]
 pub struct Execution {
     _cancel: futures::channel::oneshot::Sender<()>,
     listener: Option<queue::Sender>,
+    generation: u64,
 }
 
 impl Tracker {
@@ -32,6 +34,7 @@ impl Tracker {
     pub fn new() -> Self {
         Self {
             subscriptions: FxHashMap::default(),
+            generation: 0,
         }
     }
 
@@ -70,7 +73,16 @@ impl Tracker {
         use futures::stream::StreamExt;
 
         let mut futures: Vec<BoxFuture<()>> = Vec::new();
-        let mut alive = std::collections::HashSet::new();
+        let next = self.generation.wrapping_add(1);
+        let generation = if next == 0 {
+            for execution in self.subscriptions.values_mut() {
+                execution.generation = 0;
+            }
+            1
+        } else {
+            next
+        };
+        self.generation = generation;
 
         for recipe in recipes {
             let id = {
@@ -80,9 +92,8 @@ impl Tracker {
                 hasher.finish()
             };
 
-            let _ = alive.insert(id);
-
-            if self.subscriptions.contains_key(&id) {
+            if let Some(execution) = self.subscriptions.get_mut(&id) {
+                execution.generation = generation;
                 continue;
             }
 
@@ -117,13 +128,15 @@ impl Tracker {
                     } else {
                         Some(event_sender)
                     },
+                    generation,
                 },
             );
 
             futures.push(Box::pin(future));
         }
 
-        self.subscriptions.retain(|id, _| alive.contains(id));
+        self.subscriptions
+            .retain(|_, execution| execution.generation == generation);
 
         futures
     }
@@ -143,5 +156,62 @@ impl Tracker {
             .values()
             .filter_map(|connection| connection.listener.as_ref())
             .for_each(|listener| listener.send(event.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BoxStream;
+    use crate::subscription::EventStream;
+    use std::hash::Hash;
+
+    struct DummyRecipe(u64);
+
+    impl Recipe for DummyRecipe {
+        type Output = u64;
+
+        fn hash(&self, state: &mut Hasher) {
+            self.0.hash(state);
+        }
+
+        fn stream(self: Box<Self>, _input: EventStream) -> BoxStream<Self::Output> {
+            Box::pin(futures::stream::pending())
+        }
+    }
+
+    fn recipes(ids: &[u64]) -> impl Iterator<Item = Box<dyn Recipe<Output = u64>>> + '_ {
+        ids.iter()
+            .map(|&id| Box::new(DummyRecipe(id)) as Box<dyn Recipe<Output = u64>>)
+    }
+
+    #[test]
+    fn tracker_update_starts_keeps_dedups_and_drops_across_generations() {
+        let (sender, _receiver) = mpsc::channel(4);
+        let mut tracker = Tracker::new();
+
+        // Start two recipes; duplicate id in the same call spawns only once.
+        let spawned = tracker.update(recipes(&[1, 2, 1]), sender.clone());
+        assert_eq!(spawned.len(), 2);
+        assert_eq!(tracker.subscriptions.len(), 2);
+
+        // Steady-state update keeps both without spawning new futures.
+        let spawned = tracker.update(recipes(&[2, 1]), sender.clone());
+        assert!(spawned.is_empty());
+        assert_eq!(tracker.subscriptions.len(), 2);
+
+        // Dropping recipe 1 and adding recipe 3 spawns only 3 and retains 2 & 3.
+        let mut kept_and_dropped = tracker.update(recipes(&[2, 3]), sender.clone());
+        assert_eq!(kept_and_dropped.len(), 1);
+        assert_eq!(tracker.subscriptions.len(), 2);
+        drop(kept_and_dropped.pop());
+
+        // Generation wraparound from `u64::MAX` still retains active entries
+        // and drops absent ones.
+        tracker.generation = u64::MAX;
+        let spawned = tracker.update(recipes(&[3, 4]), sender);
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(tracker.subscriptions.len(), 2);
+        assert_eq!(tracker.generation, 1);
     }
 }

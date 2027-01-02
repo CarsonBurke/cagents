@@ -233,7 +233,7 @@ impl Cagents {
         .padding(
             Padding::ZERO
                 .horizontal(super::pane_inspector::CARD_PADDING)
-                .bottom(super::pane_inspector::CARD_PADDING),
+                .bottom(space::XS),
         )
         .width(Length::Fill)
         .into()

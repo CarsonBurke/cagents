@@ -161,6 +161,7 @@ impl Draft {
         &'a self,
         models: &'a Models,
         commands: &'a [commands::Summary],
+        accounts: &[AccountChoice],
         turned_off: &BTreeSet<Provider>,
         steward_queue: bool,
         calendar: &Calendar,
@@ -182,7 +183,12 @@ impl Draft {
                 group("", "", rows).view("", ""),
                 self.other_triggers(calendar),
                 Some(self.instructions(commands)),
-                group("Agent", "", self.agent_rows(models, turned_off)).view("", ""),
+                group(
+                    "How it runs",
+                    "",
+                    self.agent_rows(models, accounts, turned_off),
+                )
+                .view("", ""),
             ]
             .into_iter()
             .flatten()
@@ -331,51 +337,71 @@ impl Draft {
 
     /// When a schedule starts it.
     fn schedule_rows(&self) -> Vec<Setting<'_, Action>> {
-        let mut rows = vec![select_row(
+        let mut repeats = select_row(
             "Repeats",
-            "",
+            self.next_run(),
             SCHEDULES.to_vec(),
             Some(self.schedule),
             Action::Schedule,
-        )];
+        );
         if self.schedule == 3 {
-            rows.push(select_row(
-                "Day",
-                "",
-                WEEKDAYS.to_vec(),
-                Some(self.weekday),
-                Action::Weekday,
-            ));
+            repeats = repeats.beside(
+                crate::ui_controls::field::select(
+                    WEEKDAYS.to_vec(),
+                    Some(self.weekday),
+                    Action::Weekday,
+                )
+                .name("Day")
+                .into(),
+            );
         }
-        let next = self.next_run();
-        rows.push(match self.schedule {
-            0 => typed_row(
-                "Minutes past the hour",
-                next,
-                "0",
-                &self.minute,
-                Field::Minute,
-                AMOUNT_INPUT_WIDTH,
-            ),
-            4 => typed_row(
-                "Cron",
-                next,
-                "0 9 * * 1-5",
-                &self.cron,
-                Field::Cron,
-                TEXT_INPUT_WIDTH,
-            ),
-            _ => typed_row(
-                "Time",
-                next,
-                "9:30",
-                &self.time,
-                Field::Time,
-                TIME_INPUT_WIDTH,
-            ),
-        });
-        rows.push(field("Timezone", "", self.timezone_picker()));
+        let at = match self.schedule {
+            0 => widget::row::with_children([
+                crate::design::body("at minute").into(),
+                typed_input("Minutes past the hour", "0", &self.minute, Field::Minute)
+                    .width(Length::Fixed(AMOUNT_INPUT_WIDTH))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
+            4 => typed_input("Cron", "0 9 * * 1-5", &self.cron, Field::Cron)
+                .width(Length::Fixed(TEXT_INPUT_WIDTH))
+                .into(),
+            _ => typed_input("Time", "9:30", &self.time, Field::Time)
+                .width(Length::Fixed(TIME_INPUT_WIDTH))
+                .into(),
+        };
+        let mut rows = vec![repeats.beside(at)];
+        rows.extend(self.timezone_row());
         rows
+    }
+
+    /// Whose clock the schedule goes by, where that isn't this computer's, and
+    /// the way back to it.
+    fn timezone_row(&self) -> Option<Setting<'_, Action>> {
+        let zones = self.timezone_choices();
+        if zones.len() == 1 {
+            return None;
+        }
+        let chosen = zones
+            .iter()
+            .position(|zone| *zone == self.timezone)
+            .or(Some(0));
+        let names = zones
+            .iter()
+            .enumerate()
+            .map(|(index, zone)| match index {
+                0 => format!("This computer’s ({zone})"),
+                _ => zone.clone(),
+            })
+            .collect();
+        Some(
+            select_row("Timezone", "", names, chosen, move |choice| {
+                Action::Field(Field::Timezone, zones[choice].clone())
+            })
+            .error((!self.knows_timezone()).then_some(UNKNOWN_TIMEZONE)),
+        )
     }
 }
 
@@ -452,10 +478,8 @@ impl Draft {
                 widget::column::with_capacity(2)
                     .spacing(space::S)
                     .push(
-                        widget::container(
-                            widget::scrollable(whole(revealed.unwrap_or(text))).width(Length::Fill),
-                        )
-                        .max_height(INSTRUCTIONS_MAX_HEIGHT),
+                        widget::container(crate::design::scrolled(whole(revealed.unwrap_or(text))))
+                            .max_height(INSTRUCTIONS_MAX_HEIGHT),
                     )
                     .push_maybe(hides.then(|| crate::design::description(crate::hidden_text::NOTE)))
                     .into()
@@ -592,12 +616,21 @@ fn typed_row<'a>(
     field(
         label,
         detail,
-        crate::ui_controls::field::text(example, value)
-            .name(label)
-            .on_input(move |value| Action::Field(typed, value))
+        typed_input(label, example, value, typed)
             .width(Length::Fixed(width))
             .into(),
     )
+}
+
+fn typed_input<'a>(
+    name: &'static str,
+    example: impl Into<Cow<'a, str>>,
+    value: &'a str,
+    typed: Field,
+) -> crate::ui_controls::field::TextInput<'a, Action> {
+    crate::ui_controls::field::text(example, value)
+        .name(name)
+        .on_input(move |value| Action::Field(typed, value))
 }
 
 /// How many seconds something takes.
@@ -618,6 +651,8 @@ fn seconds_row<'a>(
         ),
     )
 }
+
+const UNKNOWN_TIMEZONE: &str = "This computer doesn’t know this timezone. Choose this computer’s.";
 
 const CHANGED_ELSEWHERE: &str = "This bot was changed elsewhere since you opened it. Save again to replace those changes with yours, or leave without saving to see them.";
 
@@ -684,7 +719,7 @@ impl Draft {
     }
 
     /// Whose events start it and where it runs, then which of the project's
-    /// checkouts.
+    /// checkouts where that isn't the main one.
     fn place_rows(&self) -> Vec<Setting<'_, Action>> {
         let label = if self.watches() {
             "Projects"
@@ -694,14 +729,14 @@ impl Draft {
         let place = self.place();
         let (names, places): (Vec<_>, Vec<_>) = self.places().into_iter().unzip();
         let chosen = places.iter().position(|offered| Some(*offered) == place);
-        let effect = self.place_effect();
-        let checkouts = self.project_targets();
+        let checkouts = self.checkout_choices();
         // Which checkout is nothing to choose for an agent with no work there,
         // unless the one it has is gone.
         let chooses_checkout = matches!(place, Some(Place::Project(_)))
             && checkouts.len() > 1
             && (!self.only_answers_prompts()
                 || self.gone_checkout.is_some() && self.gone_checkout == self.target);
+        let effect = self.place_effect(chooses_checkout);
         let drops_devices = self.drops_devices().filter(|_| self.answers_prompts());
         let mut rows = vec![select_row(
             label,
@@ -737,19 +772,48 @@ impl Draft {
     }
 
     /// What the choice of place doesn't say of it: that its runs change files
-    /// the person may be working on.
-    fn place_effect(&self) -> &'static str {
+    /// the person may be working on. It stands by the choice of a checkout
+    /// where the form is `choosing` one, and by the project otherwise.
+    fn place_effect(&self, choosing: bool) -> &'static str {
+        if self.only_answers_prompts() {
+            return "";
+        }
+        let stewards = self.stewards();
         match self.place() {
             None => "",
-            Some(_) if self.only_answers_prompts() => "",
-            Some(Place::Project(_)) if self.stewards() => {
-                "An item without a worktree is worked on in this checkout, uncommitted changes included."
+            Some(Place::Project(_)) => {
+                let Some(checkout) = self
+                    .target
+                    .filter(|_| self.target != self.gone_checkout)
+                    .and_then(|index| self.targets.get(index))
+                else {
+                    return "";
+                };
+                let named = choosing || !checkout.main;
+                match (stewards, named) {
+                    (true, true) => {
+                        "An item without a worktree is worked on in this checkout, uncommitted changes included."
+                    }
+                    (true, false) => {
+                        "An item without a worktree is worked on in its main checkout, uncommitted changes included."
+                    }
+                    (false, true) => {
+                        "Runs work in this checkout itself, uncommitted changes included."
+                    }
+                    // A plain folder has no checkouts to tell apart.
+                    (false, false) if checkout.target.repository == checkout.target.directory => "",
+                    (false, false) => {
+                        "Runs work in its main checkout, uncommitted changes included."
+                    }
+                }
             }
-            Some(_) if self.stewards() => {
+            Some(_) if stewards => {
                 "An item without a worktree is worked on in its project’s main checkout, uncommitted changes included."
             }
             Some(Place::OwnFolder) => "",
-            Some(_) => "Runs work in this checkout itself, uncommitted changes included.",
+            Some(Place::KeptCheckout) => {
+                "Runs work in this checkout itself, uncommitted changes included."
+            }
         }
     }
 
@@ -758,21 +822,21 @@ impl Draft {
     fn agent_rows<'a>(
         &'a self,
         models: &'a Models,
+        accounts: &[AccountChoice],
         turned_off: &BTreeSet<Provider>,
     ) -> Vec<Setting<'a, Action>> {
         let provider = provider(self.provider);
         let known = models;
         let models = self.models(known);
-        let mut rows = vec![
-            self.account_row(turned_off),
-            field(
-                "Model",
-                "",
-                self.launch
-                    .model_select(models, |id| known.label(provider, id), Action::Model)
-                    .into(),
-            ),
-        ];
+        let mut rows = vec![self.agent_row(turned_off)];
+        rows.extend(self.account_row(accounts));
+        rows.push(field(
+            "Model",
+            "",
+            self.launch
+                .model_select(models, |id| known.label(provider, id), Action::Model)
+                .into(),
+        ));
         if self.launch.custom {
             rows.push(typed_row(
                 "Model ID",
@@ -861,13 +925,48 @@ impl Draft {
         rows
     }
 
-    /// The agent and the account its runs use, as one choice.
-    fn account_row(&self, turned_off: &BTreeSet<Provider>) -> Setting<'_, Action> {
-        let (names, choices): (Vec<_>, Vec<_>) = self.agent_choices(turned_off).into_iter().unzip();
-        let chosen = choices
+    /// The agent its runs use.
+    fn agent_row(&self, turned_off: &BTreeSet<Provider>) -> Setting<'_, Action> {
+        let choices = self.offered_providers(turned_off);
+        let agents: Vec<_> = choices.iter().map(|index| provider(*index)).collect();
+        let select = crate::ui_controls::field::select(
+            agents.iter().map(|agent| agent.label()).collect::<Vec<_>>(),
+            choices.iter().position(|index| *index == self.provider),
+            move |choice| Action::Agent(choices[choice]),
+        )
+        .providers(agents)
+        .name("Agent");
+        field("Agent", "", select.into())
+    }
+
+    /// What each of the accounts `choices` is called, and what it has left as
+    /// `listed` now.
+    pub(super) fn account_options(
+        &self,
+        choices: &[DraftAccount],
+        listed: &[AccountChoice],
+    ) -> (Vec<String>, Vec<String>) {
+        choices
             .iter()
-            .position(|choice| *choice == (self.provider, self.account));
-        let providers = choices.iter().map(|(index, _)| provider(*index)).collect();
+            .map(|choice| {
+                let DraftAccount::Listed(index) = choice else {
+                    return (AUTO.to_owned(), String::new());
+                };
+                let account = &self.accounts[*index];
+                let now = listed.iter().find(|listed| listed.id == account.id);
+                (
+                    account.label.clone(),
+                    now.and_then(|now| now.left.clone()).unwrap_or_default(),
+                )
+            })
+            .unzip()
+    }
+
+    /// Which of that agent's accounts they use, where there is a choice.
+    fn account_row(&self, listed: &[AccountChoice]) -> Option<Setting<'_, Action>> {
+        let choices = self.account_choices()?;
+        let (names, left) = self.account_options(&choices, listed);
+        let chosen = choices.iter().position(|choice| *choice == self.account);
         let detail: Cow<'_, str> = if self.may_leave_account() {
             "Runs may move to another account when this one is out of usage. Choose it again to keep them on it.".into()
         } else if self.account == DraftAccount::Auto {
@@ -881,44 +980,23 @@ impl Draft {
             None
         };
         let select = crate::ui_controls::field::select(names, chosen, move |index| {
-            let (provider, account) = choices[index];
-            Action::Agent(provider, account)
+            Action::Account(choices[index])
         })
-        .providers(providers)
+        .notes(left)
         .name("Account");
-        field("Account", detail, select.into()).error(error)
+        Some(field("Account", detail, select.into()).error(error))
     }
 
-    /// The timezone is typed to search the system's zones; a match fills it.
-    fn timezone_picker(&self) -> Element<'_, Action> {
-        let mut column = widget::column::with_children(vec![
-            crate::ui_controls::field::search("City or region", &self.timezone)
-                .name("Timezone")
-                .on_input(|value| Action::Field(Field::Timezone, value))
-                .into(),
-        ])
-        .spacing(space::XS)
-        .width(TEXT_INPUT_WIDTH);
-        if let Some(matches) = &self.timezone_matches {
-            if matches.is_empty() && !self.timezone.trim().is_empty() {
-                column = column.push(crate::design::description(
-                    "No timezone matches this search.",
-                ));
-            }
-            for name in matches.iter().copied() {
-                column = column.push(
-                    widget::button::custom(crate::design::body(name))
-                        .class(crate::ui_controls::control_style(false, None))
-                        .width(Length::Fill)
-                        .on_press(Action::Field(Field::Timezone, name.to_owned())),
-                );
-            }
-        }
-        column.into()
+    fn knows_timezone(&self) -> bool {
+        jiff::tz::db().get(self.timezone.trim()).is_ok()
     }
 
-    /// When the schedule as entered runs next, or why it cannot run.
+    /// When the schedule as entered runs next, or why it cannot run, unless
+    /// that is its timezone, whose own row says so.
     pub(super) fn next_run(&self) -> String {
+        if !self.knows_timezone() {
+            return self.pattern().err().unwrap_or_default();
+        }
         let calendar = Calendar::now();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
