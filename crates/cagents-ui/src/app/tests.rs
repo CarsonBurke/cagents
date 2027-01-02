@@ -14896,6 +14896,65 @@ mod repository_clone_navigation {
         ));
     }
 
+    /// A file opened from a stash says so, in a pane of its own and beside the
+    /// buffer it is edited in.
+    #[tokio::test]
+    async fn a_stashes_file_is_said_to_be_from_a_stash() {
+        let fixture = Fixture::new().await;
+        let (mut app, first, second, key) = dirty_first_browser(&fixture).await;
+        git(&fixture, &["stash", "push", "-q", "--", "other.txt"]);
+        let oid = |revision: &str| {
+            crate::repository::Oid::parse_object(git(&fixture, &["rev-parse", revision])).unwrap()
+        };
+        let (stash, parent) = (oid("stash@{0}"), oid("stash@{0}^1"));
+        for (path, card) in [("other.txt", second), ("current.txt", first)] {
+            let task = app.update(Message::Sidebar(SidebarAction::OpenStashFile {
+                key: key.clone(),
+                path: RepoPath::parse(path).unwrap(),
+                old_path: None,
+                oid: stash.clone(),
+                parent: Some(parent.clone()),
+            }));
+            settle(&mut app, task).await;
+            let runtime = runtime(&app, card);
+            assert!(runtime.shows_diff(), "{path}");
+            assert_eq!(runtime.opened_commit_label().as_deref(), Some("Stash"));
+        }
+    }
+
+    /// A stash's file held while its open editor saves keeps its Stash label
+    /// when the held press replays after the save finishes.
+    #[tokio::test]
+    async fn a_stashes_file_keeps_its_stash_label_when_held_for_a_save() {
+        let fixture = Fixture::new().await;
+        let (mut app, first, _second, key) = dirty_first_browser(&fixture).await;
+        git(&fixture, &["stash", "push", "-q", "--", "other.txt"]);
+        let oid = |revision: &str| {
+            crate::repository::Oid::parse_object(git(&fixture, &["rev-parse", revision])).unwrap()
+        };
+        let (stash, parent) = (oid("stash@{0}"), oid("stash@{0}^1"));
+        let saving = app.update(Message::Repository(RepositoryAction::Save {
+            card: first,
+            overwrite: false,
+        }));
+        assert!(runtime(&app, first).is_saving());
+        drop(app.update(Message::Sidebar(SidebarAction::OpenStashFile {
+            key,
+            path: RepoPath::parse("current.txt").unwrap(),
+            old_path: None,
+            oid: stash,
+            parent: Some(parent),
+        })));
+        assert!(app.holds_a_press());
+        assert!(!runtime(&app, first).shows_diff());
+        settle(&mut app, saving).await;
+        assert!(!runtime(&app, first).is_saving());
+        assert!(!app.holds_a_press());
+        let runtime = runtime(&app, first);
+        assert!(runtime.shows_diff());
+        assert_eq!(runtime.opened_commit_label().as_deref(), Some("Stash"));
+    }
+
     /// History and branch rows open committed comparisons through the same
     /// route.
     #[tokio::test]

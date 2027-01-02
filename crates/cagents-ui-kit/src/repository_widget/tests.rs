@@ -16138,6 +16138,7 @@ fn a_committed_comparison_is_named_again_once_per_head() {
         parent: Some(fixture_oid(2)),
     };
     runtime.diff_basis = shown.clone();
+    runtime.last_commit = Some(shown.clone());
     runtime.list_head = Some(Some(fixture_oid(3).as_str().into()));
     let unchanged = |runtime: &mut RepositoryRuntime| {
         let identity = list_identity(runtime, card);
@@ -16187,6 +16188,89 @@ fn a_committed_comparison_is_named_again_once_per_head() {
     };
     document.active_save = None;
     assert!(unchanged(&mut runtime) > 0, "asked again after the save");
+}
+
+/// Resolving a committed basis does not set or clear `last_commit` when the
+/// subsequent `ApplyDiffBasis` is rejected (e.g. while saving), and an
+/// explicit `ApplyDiffBasis` matching `last_commit` clears it when not chosen
+/// as `LastCommit`.
+#[tokio::test]
+async fn diff_basis_resolved_updates_last_commit_only_when_applied() {
+    use cosmic::iced::futures::StreamExt;
+    async fn run_task(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
+        let mut tasks = vec![task];
+        while let Some(task) = tasks.pop() {
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        tasks.push(runtime.update(action));
+                    }
+                }
+            }
+        }
+    }
+
+    let card = CardId::new();
+    let (mut runtime, identity) = working_diff_runtime(card, "old\n", "new\n");
+    let commit = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: Some(fixture_oid(2)),
+    };
+    let branch = DiffBasis::MergeBaseToHead {
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(1),
+        merge_base: fixture_oid(3),
+    };
+
+    // Saving rejects ApplyDiffBasis for LastCommit: `last_commit` stays None.
+    runtime.diff_basis = DiffBasis::IndexToWorktree;
+    runtime.basis_resolution = Some(BasisResolution::Resolving(CommittedChoice::LastCommit));
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("an editable buffer")
+    };
+    document.active_save = Some(SaveTicket {
+        id: 1,
+        identity: identity.clone(),
+        revision: document.revision,
+        history_revision: u64::MAX,
+        basis: None,
+        snapshot_source: document.content.text_snapshot(),
+        snapshot: document.content.text(),
+    });
+    let task = runtime.update(RepositoryAction::DiffBasisResolved {
+        identity: identity.clone(),
+        choice: CommittedChoice::LastCommit,
+        result: Ok(ResolvedBasis::Ready(commit.clone())),
+    });
+    run_task(&mut runtime, task).await;
+    assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+    assert_eq!(runtime.last_commit, None);
+
+    // Saving rejects ApplyDiffBasis for Branch: existing `last_commit` stays.
+    runtime.diff_basis = commit.clone();
+    runtime.last_commit = Some(commit.clone());
+    runtime.basis_resolution = Some(BasisResolution::Resolving(CommittedChoice::Branch));
+    let task = runtime.update(RepositoryAction::DiffBasisResolved {
+        identity,
+        choice: CommittedChoice::Branch,
+        result: Ok(ResolvedBasis::Ready(branch)),
+    });
+    run_task(&mut runtime, task).await;
+    assert_eq!(runtime.diff_basis, commit);
+    assert_eq!(runtime.last_commit, Some(commit.clone()));
+
+    // Once the save ends, opening that same commit directly via
+    // ApplyDiffBasis (not via SelectCommittedBasis(LastCommit)) clears
+    // `last_commit` so it stays pinned as HEAD moves.
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("an editable buffer")
+    };
+    document.active_save = None;
+    drop(runtime.update(RepositoryAction::ApplyDiffBasis {
+        card,
+        basis: commit,
+    }));
+    assert_eq!(runtime.last_commit, None);
 }
 
 /// Each hunk of the working comparison stages as its own patch against the
@@ -17568,6 +17652,62 @@ fn the_diff_header_is_one_line_and_wraps_in_a_narrow_pane() {
             assert_eq!(at(name).y >= line, lines == 2, "{name} at {width}");
         }
     }
+}
+
+/// The header says which commit a file is compared in, and offers Last commit
+/// beside an older one. A stash's file is said to be from a stash: its commit
+/// is one nobody made.
+#[test]
+fn the_diff_header_names_the_commit_it_compares() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    let oid = fixture_oid(5);
+    runtime.diff_basis = DiffBasis::CommitToParent {
+        oid: oid.clone(),
+        parent: Some(fixture_oid(4)),
+    };
+    let compares = |runtime: &RepositoryRuntime| {
+        let mut header = diff_chrome(card, runtime, staging_review(card));
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(header.as_widget());
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(1200.0, 400.0)),
+        );
+        let nodes =
+            header
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|node| node.node().label() == Some("Compare"))
+            .and_then(|node| node.node().value().map(str::to_owned))
+            .expect("the comparison is a control of the header")
+    };
+    let older = format!("Commit {}", oid.short());
+    assert_eq!(
+        compares(&runtime),
+        older,
+        "no list has said where `HEAD` is"
+    );
+    runtime.list_head = Some(Some(fixture_oid(6).as_str().into()));
+    assert_eq!(compares(&runtime), older);
+    assert!(runtime.can_select_committed_basis(CommittedChoice::LastCommit));
+    runtime.basis_resolution = Some(BasisResolution::Resolving(CommittedChoice::LastCommit));
+    assert_eq!(compares(&runtime), "Last commit");
+    runtime.basis_resolution = None;
+    runtime.list_head = Some(Some(oid.as_str().into()));
+    assert_eq!(compares(&runtime), "Last commit");
+    runtime.list_head = Some(Some(fixture_oid(6).as_str().into()));
+    runtime.note_stash(oid);
+    assert_eq!(compares(&runtime), "Stash");
+    assert_eq!(runtime.comparison_label(), "Stash");
 }
 
 /// The controls keep their places while a comparison is read, and as a file

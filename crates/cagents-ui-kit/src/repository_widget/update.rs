@@ -1982,6 +1982,8 @@ impl RepositoryRuntime {
                 self.selected = None;
                 self.leave_diff_text();
                 self.committed_selection = None;
+                self.last_commit = None;
+                self.pending_basis_choice = None;
                 self.document = DocumentState::None;
                 self.document_watch = None;
                 self.document_reading = false;
@@ -2259,6 +2261,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 };
                 let identity = self.current_identity(card, selected.path.clone());
+                self.pending_basis_choice = None;
                 self.basis_resolution = Some(BasisResolution::Resolving(CommittedChoice::Branch));
                 let host = self.host.clone();
                 cosmic::task::future(async move {
@@ -2289,6 +2292,7 @@ impl RepositoryRuntime {
                 }
                 self.capture_native_viewport();
                 self.set_source_surface(SourceSurface::Diff);
+                self.pending_basis_choice = None;
                 self.basis_resolution = Some(BasisResolution::Resolving(choice));
                 self.diffs
                     .retain(|(_, state)| !matches!(state, DiffState::Loading { .. }));
@@ -2309,18 +2313,22 @@ impl RepositoryRuntime {
                 match result {
                     Ok(ResolvedBasis::Ready(basis)) => {
                         self.basis_resolution = None;
+                        self.pending_basis_choice = Some((choice, basis.clone()));
                         return cosmic::task::message(RepositoryAction::ApplyDiffBasis {
                             card: identity.card,
                             basis,
                         });
                     }
                     Ok(ResolvedBasis::NeedsBase { candidates }) => {
+                        self.pending_basis_choice = None;
                         self.basis_resolution = Some(BasisResolution::NeedsBase(candidates));
                     }
                     Ok(ResolvedBasis::NoCommit) => {
+                        self.pending_basis_choice = None;
                         self.basis_resolution = Some(BasisResolution::NoCommits);
                     }
                     Err(error) => {
+                        self.pending_basis_choice = None;
                         self.basis_resolution = Some(BasisResolution::Unavailable(error));
                     }
                 }
@@ -2383,6 +2391,9 @@ impl RepositoryRuntime {
                 // read, and the reader on their line.
                 let follows = self.hand_over_rows(&basis);
                 self.diffs.retain(|(candidate, _)| *candidate != previous);
+                if self.last_commit.as_ref() == Some(&previous) {
+                    self.last_commit = Some(basis.clone());
+                }
                 self.diff_basis = basis;
                 self.review_line_anchor = None;
                 if !follows {
@@ -2393,6 +2404,10 @@ impl RepositoryRuntime {
                 load
             }
             RepositoryAction::ApplyDiffBasis { card, basis } => {
+                let resolved_choice = self
+                    .pending_basis_choice
+                    .take()
+                    .and_then(|(choice, resolved)| (resolved == basis).then_some(choice));
                 if !self.can_select_diff_basis(&basis) {
                     return Task::none();
                 }
@@ -2401,6 +2416,18 @@ impl RepositoryRuntime {
                 self.basis_resolution = None;
                 self.followed = None;
                 self.departed = None;
+                let keep_committed_selection = resolved_choice.is_none()
+                    && self.source_surface == SourceSurface::Diff
+                    && self.diff_basis == basis
+                    && self
+                        .committed_selection
+                        .as_ref()
+                        .is_some_and(|(selected, _)| *selected == basis);
+                if !keep_committed_selection {
+                    self.committed_selection = None;
+                }
+                self.last_commit =
+                    (resolved_choice == Some(CommittedChoice::LastCommit)).then(|| basis.clone());
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
                 self.review_line_anchor = None;

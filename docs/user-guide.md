@@ -593,7 +593,7 @@ the inspector's **⋯** menu. While **Untracked** is folded, open it first: stas
 committing every change wait until your new files are listed. Ignored files stay.
 **Stashes**, below the changes, lists what was put aside, by you or by an agent, in
 any worktree of the repository. Click one to list its files, and a file to see its
-diff. **Restore** brings one back into the worktree you are
+diff, which is marked **Stash**. **Restore** brings one back into the worktree you are
 in and takes it off the list. If you have changes to the same files, commit or stash
 those first. If it conflicts with what was committed since, it stays on the list until
 you delete it.

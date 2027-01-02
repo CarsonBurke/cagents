@@ -1159,13 +1159,9 @@ impl Cagents {
                 parent,
             } => {
                 let opener = self.panel_opener();
-                self.open_committed_file(
-                    key,
-                    path,
-                    old_path,
-                    DiffBasis::CommitToParent { oid, parent },
-                    opener,
-                )
+                let basis = DiffBasis::CommitToParent { oid, parent };
+                self.open_stash_comparison(key, path, old_path, basis, opener)
+                    .0
             }
             SidebarAction::RestoreStash { key, stash } => {
                 let request = RepositoryRequest::RestoreStash {

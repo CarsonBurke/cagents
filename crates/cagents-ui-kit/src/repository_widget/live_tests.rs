@@ -2682,13 +2682,12 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
         choice: CommittedChoice::LastCommit,
     });
     settle(&mut runtime, task).await;
-    assert_eq!(
-        runtime.diff_basis,
-        DiffBasis::CommitToParent {
-            oid: two.clone(),
-            parent: Some(base.clone()),
-        }
-    );
+    let second = DiffBasis::CommitToParent {
+        oid: two.clone(),
+        parent: Some(base.clone()),
+    };
+    assert_eq!(runtime.diff_basis, second);
+    assert_eq!(runtime.opened_commit_label(), None, "it is the last one");
 
     let three = commit(root, "three\n");
     let task = runtime.refresh_visible(card);
@@ -2746,11 +2745,25 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
         "Branch follows HEAD from the same base"
     );
 
-    // A commit opened from History is the one meant.
-    let opened = DiffBasis::CommitToParent {
-        oid: five,
-        parent: Some(base),
-    };
+    // An older commit opened beside the file's open buffer is the one meant.
+    let task = runtime.update(RepositoryAction::ApplyDiffBasis {
+        card,
+        basis: second.clone(),
+    });
+    settle(&mut runtime, task).await;
+    let task = runtime.refresh_visible(card);
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.diff_basis, second, "not taken for Last commit");
+
+    // So is one opened from History in the buffer's place, even the commit that
+    // Last commit means as it is opened.
+    let task = runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    });
+    settle(&mut runtime, task).await;
+    let opened = runtime.diff_basis.clone();
+    assert!(matches!(&opened, DiffBasis::CommitToParent { oid, .. } if *oid == five));
     let task = runtime.update(RepositoryAction::OpenCommittedFile {
         card,
         path: crate::repository::RepoPath::parse("notes.md").unwrap(),
@@ -2758,10 +2771,117 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
         basis: opened.clone(),
     });
     settle(&mut runtime, task).await;
+    assert_eq!(runtime.opened_commit_label(), None, "`HEAD` is at it");
     commit(root, "six\n");
     let task = runtime.refresh_visible(card);
     settle(&mut runtime, task).await;
     assert_eq!(runtime.diff_basis, opened, "an opened commit stays put");
+    let DiffBasis::CommitToParent { oid, .. } = &opened else {
+        unreachable!()
+    };
+    assert_eq!(
+        runtime.opened_commit_label(),
+        Some(format!("Commit {}", oid.short())),
+        "and is no longer the last one"
+    );
+}
+
+/// Opening `HEAD` from History and later switching back to Last commit (via
+/// Unstaged or directly) clears the pinned selection so Last commit follows
+/// `HEAD` again.
+#[tokio::test]
+async fn last_commit_follows_head_after_opening_head_from_history() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "Fixture"]);
+    git(root, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::write(root.join("notes.md"), "one\n").unwrap();
+    git(root, &["add", "notes.md"]);
+    git(root, &["commit", "-qm", "one"]);
+    let one = crate::repository::Oid::parse(git(root, &["rev-parse", "HEAD"])).unwrap();
+    let two = commit(root, "two\n");
+
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::new(RepositoryView {
+        project: crate::model::ProjectId::new(),
+        repository: root.join(".git"),
+        worktree: root.into(),
+        selected_file: None,
+        reveal: None,
+    });
+    let task = runtime.refresh_visible(card);
+    settle(&mut runtime, task).await;
+
+    let head_basis = DiffBasis::CommitToParent {
+        oid: two.clone(),
+        parent: Some(one),
+    };
+    let task = runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: crate::repository::RepoPath::parse("notes.md").unwrap(),
+        old_path: None,
+        basis: head_basis.clone(),
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.diff_basis, head_basis);
+
+    std::fs::write(root.join("notes.md"), "two\nuncommitted\n").unwrap();
+    let task = runtime.refresh_visible(card);
+    settle(&mut runtime, task).await;
+    let task = runtime.update(RepositoryAction::ApplyDiffBasis {
+        card,
+        basis: DiffBasis::IndexToWorktree,
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+
+    let task = runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.diff_basis, head_basis);
+    assert_eq!(runtime.opened_commit_label(), None);
+
+    let three = commit(root, "three\n");
+    let task = runtime.refresh_visible(card);
+    settle(&mut runtime, task).await;
+    let moved_three = DiffBasis::CommitToParent {
+        oid: three.clone(),
+        parent: Some(two),
+    };
+    assert_eq!(
+        runtime.diff_basis, moved_three,
+        "Last commit follows HEAD after Unstaged -> Last commit"
+    );
+    assert_eq!(runtime.opened_commit_label(), None);
+
+    // Switching directly from an opened `HEAD` commit to Last commit also
+    // clears the pinned selection.
+    let task = runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: crate::repository::RepoPath::parse("notes.md").unwrap(),
+        old_path: None,
+        basis: moved_three.clone(),
+    });
+    settle(&mut runtime, task).await;
+    let task = runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    });
+    settle(&mut runtime, task).await;
+    let four = commit(root, "four\n");
+    let task = runtime.refresh_visible(card);
+    settle(&mut runtime, task).await;
+    assert_eq!(
+        runtime.diff_basis,
+        DiffBasis::CommitToParent {
+            oid: four,
+            parent: Some(three),
+        },
+        "Last commit follows HEAD after direct selection"
+    );
 }
 
 /// The file an agent goes on working on while its change is read: line 120 of
