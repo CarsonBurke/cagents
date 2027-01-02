@@ -192,7 +192,7 @@ fn a_request_cannot_redraw_the_terminal_and_an_answered_one_offers_no_answer() {
         human.contains("Permissions: The agent's default"),
         "{human}"
     );
-    assert!(human.contains("Approved as automation"), "{human}");
+    assert!(human.contains("Approved as bot"), "{human}");
     assert!(!human.contains("--revision"), "{human}");
 }
 
@@ -445,7 +445,7 @@ fn the_listing_reads_every_page_of_every_open_project() {
 #[test]
 fn an_answer_carries_the_revision_that_was_read() {
     for (accept, state, said) in [
-        (true, approved(), "Approved “Weekday recap” as automation "),
+        (true, approved(), "Approved “Weekday recap” as bot "),
         (
             false,
             ProposalState::Declined,

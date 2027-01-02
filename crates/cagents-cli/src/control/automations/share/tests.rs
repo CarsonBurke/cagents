@@ -194,7 +194,7 @@ fn asked(shared: Vec<Shared>) -> Import {
         shared,
         folder: None,
         request: Uuid::from_u128(7),
-        again: "cagents automation import bots.json".into(),
+        again: "cagents bot import bots.json".into(),
         width: 100,
     }
 }
@@ -225,14 +225,14 @@ fn an_export_says_what_each_does_and_where_without_this_computers_paths() {
     let output = export_from(vec![first, first], Some(&path), &mut service)
         .unwrap()
         .output;
-    assert!(output.human.starts_with("Exported 1 automation to "));
+    assert!(output.human.starts_with("Exported 1 bot to "));
     assert!(output.human.ends_with(HOLDS_AS_WRITTEN));
     assert_eq!(read(&std::fs::read(&path).unwrap()).unwrap().len(), 1);
 
     let error = export_from(vec![], None, &mut Fake::default())
         .err()
         .unwrap();
-    assert_eq!(error.message, "There are no automations to export");
+    assert_eq!(error.message, "There are no bots to export");
 }
 
 #[test]
@@ -395,7 +395,7 @@ fn an_import_shows_all_that_each_would_run_and_turns_nothing_on() {
     assert!(
         output
             .human
-            .starts_with("Imported 1 automation, paused until you turn it on.\n\n")
+            .starts_with("Imported 1 bot, paused until you turn it on.\n\n")
     );
     for line in [
         cagents::hidden_text::NOTE,
@@ -532,15 +532,13 @@ fn an_import_that_fails_in_part_says_which_and_repeats_without_doubles() {
     assert_eq!(output.exit_code(), ExitCode::from(4));
     assert_eq!(service.saved.len(), 1);
     assert!(
-        output
-            .human
-            .starts_with("Imported 1 of 2 automations, paused"),
+        output.human.starts_with("Imported 1 of 2 bots, paused"),
         "{}",
         output.human
     );
     assert!(output.human.contains("\n  “Review web”: Not this one\n"));
     assert!(output.human.contains(&format!(
-        "`cagents automation import bots.json --request-id {}`",
+        "`cagents bot import bots.json --request-id {}`",
         Uuid::from_u128(7)
     )));
 

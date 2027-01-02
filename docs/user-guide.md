@@ -1880,7 +1880,7 @@ still running.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.
+`cagents bot list` and `show`. Once that is seen to, turn it on again to carry on.
 
 ### Where an automation's runs appear
 
@@ -2108,41 +2108,45 @@ a run is under way or was interrupted, end or settle it first.
 The same operations are available without a window:
 
 ```sh
-cagents automation create --definition automation.json
-cagents automation show AUTOMATION_ID
-cagents automation enable AUTOMATION_ID --revision REVISION --confirm
-cagents automation run-now AUTOMATION_ID --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
-cagents automation enable AUTOMATION_ID --revision REVISION --command-revision COMMAND_REVISION --confirm
-cagents automation history
-cagents automation history AUTOMATION_ID --limit 50
-cagents automation audit AUTOMATION_ID --limit 50
-cagents automation run FIRING_ID
+cagents bot create --definition automation.json
+cagents bot show BOT
+cagents bot enable BOT --revision REVISION --confirm
+cagents bot run-now BOT --execution-revision EXECUTION_REVISION --request-id REQUEST_UUID --confirm
+cagents bot enable BOT --revision REVISION --command-revision COMMAND_REVISION --confirm
+cagents bot history
+cagents bot history BOT --limit 50
+cagents bot audit BOT --limit 50
+cagents bot run FIRING_ID
 ```
+
+`BOT` is the bot's name, in any case, or its ID or the first four or more
+characters of it. Where several bots fit, the command does nothing and lists
+them. `cagents automation` still works as `cagents bot` does.
 
 For an automation that runs a saved command, `enable` and `run-now` also take the
 command's revision that `show` gave, so that what you agree to is what you read.
 
-**Show changes** in an automation's details, or `automation audit`, lists each
+**Show changes** in an automation's details, or `bot audit`, lists each
 change, pause and recovery, with when and why it happened; `audit` also says
 whether it was you or cagents.
 
 When an automation is paused because of its folder, `show` says so, and with
 `--json` in `paused_because`. If the folder now at its path is the right one,
-`cagents automation edit AUTOMATION_ID --revision REVISION`, without
+`cagents bot edit BOT --revision REVISION`, without
 `--definition`, saves the automation as it is with that folder;
-`cagents automation enable` then turns it on.
+`cagents bot enable` then turns it on.
 
 Read both revisions from `show`. Use the same request UUID when you retry a run
 whose answer was lost; a new one means a new run. `run-now` returns once the run
 is accepted, without waiting for it to end, so a run that fails later still exits
 0. It exits 4 only if the run could not start, or a retry finds it already failed,
-cancelled or interrupted. `cagents automation run FIRING_ID`, with the ID it prints
+cancelled or interrupted. `cagents bot run FIRING_ID`, with the ID it prints
 first, shows how the run ended. For an automation that answers permission prompts,
 `run-now` has it answer what is waiting, and says so when nothing is.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
-To make another like it, `cagents automation duplicate AUTOMATION_ID` adds a
+To make another like it, `cagents bot duplicate BOT` adds a
 paused copy.
 
 #### Change what starts a bot
@@ -2179,9 +2183,9 @@ output, a permission request or an item in the steward queue waits for that run 
 #### Share automations as a file
 
 ```sh
-cagents automation export --output bots.json
-cagents automation export AUTOMATION_ID AUTOMATION_ID --output bots.json
-cagents automation import bots.json
+cagents bot export --output bots.json
+cagents bot export BOT BOT --output bots.json
+cagents bot import bots.json
 ```
 
 Without an ID, `export` writes all of them, up to 100 in a file. The file is JSON
@@ -2212,10 +2216,10 @@ but it can't import or duplicate any.
 An agent can't create or change an automation. It can ask you to:
 
 ```sh
-cagents automation propose --definition automation.json --wait
+cagents bot propose --definition automation.json --wait
 ```
 
-`cagents automation propose --help` shows what a definition looks like. Unless
+`cagents bot propose --help` shows what a definition looks like. Unless
 it says otherwise, the automation works in the folder the agent asked from.
 
 The request appears in the chat that asked, above its message box, or above the
@@ -2230,10 +2234,10 @@ which then runs whenever one of its triggers starts it; **Decline** adds nothing
 You can also answer from a terminal:
 
 ```sh
-cagents automation proposals
-cagents automation proposals REQUEST_ID
-cagents automation approve REQUEST_ID --revision REVISION
-cagents automation decline REQUEST_ID --revision REVISION
+cagents bot proposals
+cagents bot proposals REQUEST_ID
+cagents bot approve REQUEST_ID --revision REVISION
+cagents bot decline REQUEST_ID --revision REVISION
 ```
 
 The first lists the unanswered requests of every open project. With an ID it
@@ -2319,16 +2323,16 @@ couldn't decide this: …" when its runs failed or its answer couldn't be given,
 decided nothing, such as failed ones, are under **Runs**; **Run history** has
 them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
 answer prompts it left for you or that waited before you turned it on. In a terminal,
-use `cagents automation run-now`. A waiting prompt says whether an automation will
+use `cagents bot run-now`. A waiting prompt says whether an automation will
 decide it or has left it for you, and offers **Turn off for this chat**, which also
 holds when you resume it; when no prompt is waiting, use
-`cagents automation session SESSION_ID off` (or `on`). Only you can change these
+`cagents bot session SESSION_ID off` (or `on`). Only you can change these
 settings.
 
 ```sh
-cagents automation session SESSION_ID off
-cagents automation decisions --session SESSION_ID
-cagents automation decisions --automation AUTOMATION_ID --limit 50
+cagents bot session SESSION_ID off
+cagents bot decisions --session SESSION_ID
+cagents bot decisions --bot BOT --limit 50
 ```
 
 Their chats quote the prompts they answer, so `cagents ls` leaves them out and

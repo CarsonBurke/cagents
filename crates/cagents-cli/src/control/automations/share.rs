@@ -17,7 +17,7 @@ use cagents::{
 };
 
 /// What these commands ask of the daemon, and of the repositories here.
-trait Service {
+pub(super) trait Service {
     fn send(&mut self, request: Request) -> Result<Response, ControlError>;
 
     /// `request`, asked again of a daemon that takes over from this one.
@@ -34,13 +34,13 @@ trait Service {
     fn command(&mut self, name: &str) -> Result<Option<commands::Command>, String>;
 }
 
-struct Connection {
+pub(super) struct Connection {
     client: ControlClient,
     authority: Authority,
 }
 
 impl Connection {
-    fn open(context: &ServiceRequestContext) -> Result<Self, AppError> {
+    pub(super) fn open(context: &ServiceRequestContext) -> Result<Self, AppError> {
         Ok(Self {
             client: context.connect()?,
             authority: context.authority.clone(),
@@ -112,10 +112,7 @@ pub(super) fn import(
     request: Option<Uuid>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    person_only(
-        context,
-        "An inherited agent capability cannot import automations",
-    )?;
+    person_only(context, "An agent can't import bots")?;
     let shared = read_file(file)?;
     let folder = project
         .clone()
@@ -135,10 +132,7 @@ pub(super) fn duplicate(
     id: Uuid,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    person_only(
-        context,
-        "An inherited agent capability cannot copy automations",
-    )?;
+    person_only(context, "An agent can't copy bots")?;
     let made = duplicate_with(id, &mut Connection::open(context)?)?;
     Ok(response_output(
         "automation.duplicate",
@@ -166,30 +160,30 @@ fn show(id: Uuid, service: &mut impl Service) -> Result<Box<Automation>, AppErro
     }
 }
 
-/// The ID and name of every automation.
-fn all(service: &mut impl Service) -> Result<Vec<(Uuid, String)>, AppError> {
-    let mut found: Vec<(Uuid, String)> = Vec::new();
+/// Every bot the caller may list.
+pub(super) fn all(service: &mut impl Service) -> Result<Vec<Summary>, AppError> {
+    let mut found: Vec<Summary> = Vec::new();
     loop {
         let request = Request::List {
-            after: found.last().map(|(id, _)| *id),
+            after: found.last().map(|bot| bot.id),
             limit: MAX_HISTORY_PAGE,
         };
         let Response::Listed(page) = service.send(request).map_err(protocol_error)? else {
             return Err(unexpected());
         };
         let full = page.len() >= MAX_HISTORY_PAGE;
-        found.extend(page.into_iter().map(|entry| (entry.id, entry.name)));
+        found.extend(page);
         if !full {
             return Ok(found);
         }
     }
 }
 
-/// "1 automation", "2 automations".
+/// "1 bot", "2 bots".
 fn count(automations: usize) -> String {
     match automations {
-        1 => "1 automation".into(),
-        several => format!("{several} automations"),
+        1 => "1 bot".into(),
+        several => format!("{several} bots"),
     }
 }
 
@@ -220,9 +214,9 @@ fn export_from(
 ) -> Result<Exported, AppError> {
     let failed = |error: String| AppError::new("automation_export", error);
     if ids.is_empty() {
-        ids = all(service)?.into_iter().map(|(id, _)| id).collect();
+        ids = all(service)?.into_iter().map(|bot| bot.id).collect();
         if ids.is_empty() {
-            return Err(failed("There are no automations to export".into()));
+            return Err(failed("There are no bots to export".into()));
         }
     } else {
         let mut seen = std::collections::HashSet::new();
@@ -230,8 +224,8 @@ fn export_from(
     }
     if ids.len() > MAX_AUTOMATIONS {
         return Err(failed(format!(
-            "A file has at most {MAX_AUTOMATIONS} automations, and these are {}. \
-             Name the ones to export by their IDs.",
+            "A file has at most {MAX_AUTOMATIONS} bots, and these are {}. \
+             Name the ones to export.",
             ids.len()
         )));
     }
@@ -317,7 +311,7 @@ fn read_file(path: &Path) -> Result<Vec<Shared>, AppError> {
 fn again(file: &Path, project: Option<&Path>) -> String {
     let word = |path: &Path| super::super::format::shell_word(&path.to_string_lossy());
     let mut again = format!(
-        "{} automation import {}",
+        "{} bot import {}",
         super::super::format::program(),
         word(file)
     );

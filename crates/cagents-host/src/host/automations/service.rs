@@ -473,7 +473,7 @@ fn process_hosted(
             require_scope(&automation.definition.agent.target.repository)?;
             Ok(Response::Automation(Box::new(automation)))
         }
-        Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
+        Request::History { id, before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
             .project_automation_history(&repository, id, before, limit).map(Response::History).map_err(Into::into),
         Request::Audit { id, before, limit } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -489,7 +489,6 @@ fn process_hosted(
             require_scope(&detail.definition.agent.target.repository)?;
             Ok(Response::Detail(Box::new(detail)))
         }
-        Request::History { id: None, .. } => Err("Choose an automation ID for scoped run history".into()),
         _ => Err(Error::PermissionDenied("An agent's child-execution capability does not grant automation management. Prepare a proposal for explicit user approval.".into())),
     }
 }
@@ -1939,6 +1938,28 @@ mod tests {
                 [arrived_own, departed_own],
             )
         };
+        // Without an ID it reads what ran in its project, and nothing else.
+        let Response::History(page) = process_under_control(
+            &host,
+            authority.clone(),
+            Request::History {
+                id: None,
+                before: None,
+                limit: 2,
+            },
+        )
+        .unwrap() else {
+            panic!("expected history");
+        };
+        let [arrived_own, departed_own] = own_firings;
+        assert_eq!(
+            page.firings
+                .iter()
+                .map(|firing| firing.id)
+                .collect::<Vec<_>>(),
+            [departed_own, arrived_own]
+        );
+        assert_eq!(page.next, None, "the page boundary ignores other projects");
         for (id, own_firing) in [arrived, departed].into_iter().zip(own_firings) {
             let Response::History(page) = process_under_control(
                 &host,
