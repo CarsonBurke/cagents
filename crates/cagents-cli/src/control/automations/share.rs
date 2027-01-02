@@ -451,7 +451,7 @@ fn import_with(asked: Import, service: &mut impl Service) -> Result<CommandOutpu
         width,
     } = asked;
     let ids = Ids::new(request, &shared, folder.as_deref())?;
-    if ids.reused(all(service)?.into_iter().map(|(id, _)| id)) {
+    if ids.reused(all(service)?.into_iter().map(|bot| bot.id)) {
         return Err(AppError::new(
             "automation_import",
             format!(
@@ -622,7 +622,7 @@ fn added(shared: &Shared, has_command: bool, automation: &Automation, width: usi
 fn duplicate_with(id: Uuid, service: &mut impl Service) -> Result<Box<Automation>, AppError> {
     let original = show(id, service)?;
     let names: std::collections::HashSet<_> =
-        all(service)?.into_iter().map(|(_, name)| name).collect();
+        all(service)?.into_iter().map(|bot| bot.name).collect();
     let create = Request::Create {
         id: Some(Uuid::new_v4()),
         definition: original.definition.duplicate(|name| names.contains(name)),

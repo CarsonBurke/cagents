@@ -2794,7 +2794,7 @@ fn read_channel_titles(client: &mut ControlClient) -> BTreeMap<ChannelId, String
 /// Reads the names of linked computers that agents here may use from this
 /// computer's local `device-trust.json`, without making any daemon IPC or
 /// network roundtrip. Fails open with an empty list if absent or unreadable.
-pub(super) fn locally_linked_devices() -> Vec<String> {
+fn locally_linked_devices() -> Vec<String> {
     cagents::instance::project_dirs()
         .map(|dirs| dirs.data_dir().join("device-trust.json"))
         .map(|path| locally_linked_devices_at(&path))

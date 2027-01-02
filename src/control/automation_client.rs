@@ -337,7 +337,7 @@ fn bot_feature_lacks(operation: &Request) -> Option<&'static str> {
 /// [`crate::terminal_ipc::named::AutomationJson`] can't carry, as the
 /// refusal names it; `None` when it carries all of it.
 fn baseline_lacks(operation: &Request) -> Option<&'static str> {
-    const ANSWERING: &str = "automations that answer permission prompts";
+    const ANSWERING: &str = "bots that answer permission prompts";
     match operation {
         Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
@@ -351,17 +351,17 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
             if definition.when.answers_prompts() {
                 Some(ANSWERING)
             } else if definition.when.stewards() {
-                Some("automations that work through the steward queue")
+                Some("bots that work through the steward queue")
             } else if definition.when.is_external() || definition.when.is_shell_command() {
                 Some("bot triggers")
             } else if definition.when.schedule().is_none() {
-                Some("automations that run when a pull request merges")
+                Some("bots that run when a pull request merges")
             } else if definition.builtin.is_some() {
-                Some("built-in automations")
+                Some("built-in bots")
             } else if definition.reuse_minutes.is_some() {
                 Some("a reuse time")
             } else if definition.command.is_some() {
-                Some("automations that run a saved command")
+                Some("bots that run a saved command")
             } else if !definition.bot.is_default() {
                 Some("bot settings")
             } else {

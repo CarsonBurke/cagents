@@ -36,27 +36,20 @@ impl<'a> Bots<'a> {
             self.context.hosted_agent(),
         )
     }
-
-    pub fn optional(&mut self, bot: Option<BotRef>) -> Result<Option<Uuid>, AppError> {
-        bot.map(|bot| self.id(bot)).transpose()
-    }
 }
 
-/// The bot called `typed`, whatever its case, or else the one whose ID starts
-/// so. Several are refused, naming each with an ID that is its alone. An agent
-/// that is `hosted` here sees its own project's bots.
+/// The bot called `typed`, whatever its case, or whose ID starts so. Several
+/// are refused, naming each with an ID that is its alone. An agent that is
+/// `hosted` here sees its own project's bots.
 fn find(known: &[Summary], typed: &str, program: &str, hosted: bool) -> Result<Uuid, AppError> {
-    let called = typed.to_lowercase();
-    let mut found: Vec<&Summary> = known
+    let called = typed.trim().to_lowercase();
+    let found: Vec<&Summary> = known
         .iter()
-        .filter(|bot| bot.name.trim().to_lowercase() == called)
+        .filter(|bot| {
+            bot.name.trim().to_lowercase() == called
+                || called.len() >= MIN_ID_PREFIX && bot.id.to_string().starts_with(&called)
+        })
         .collect();
-    if found.is_empty() && typed.len() >= MIN_ID_PREFIX {
-        found = known
-            .iter()
-            .filter(|bot| bot.id.to_string().starts_with(&called))
-            .collect();
-    }
     let shown = super::super::format::visible(typed);
     match found.as_slice() {
         [bot] => Ok(bot.id),
@@ -69,7 +62,11 @@ fn find(known: &[Summary], typed: &str, program: &str, hosted: bool) -> Result<U
         )),
         several => {
             let ids: Vec<String> = several.iter().map(|bot| bot.id.to_string()).collect();
-            let length = super::super::format::abbreviation(ids.iter().map(String::as_str));
+            let known: Vec<String> = known.iter().map(|bot| bot.id.to_string()).collect();
+            let length = super::super::format::abbreviation_among(
+                ids.iter().map(String::as_str),
+                known.iter().map(String::as_str),
+            );
             let mut message =
                 format!("\"{shown}\" names more than one bot. Name one of these by its ID:");
             for (bot, id) in several.iter().zip(&ids) {
@@ -117,8 +114,6 @@ mod tests {
         let find = |typed: &str| find(&bots, typed, "cagents --device lab", false);
         assert_eq!(find("daily REVIEW").unwrap(), bots[0].id);
         assert_eq!(find("1A2B0000-1").unwrap(), bots[1].id);
-        // A name comes before an ID.
-        assert_eq!(find("cafe").unwrap(), bots[3].id);
         assert_eq!(find("cafe0").unwrap(), bots[2].id);
 
         let missing = find("bee").unwrap_err();
@@ -131,7 +126,9 @@ mod tests {
             missing.message
         );
         for (typed, first) in [
-            ("releases", "1a2b0000  Releases  "),
+            ("releases", "1a2b0000-1  Releases  "),
+            // One bot's name that starts another's ID names neither.
+            ("cafe", "beef0000  cafe  "),
             ("1a2b", "1a2b0000-0  Daily review  "),
         ] {
             let several = find(typed).unwrap_err();

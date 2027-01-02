@@ -134,7 +134,7 @@ pub(super) fn execute_with_context(
         Request::List { after: None, .. }
             if !cagents::device::is_remote() && !context.hosted_agent() =>
         {
-            elsewhere(&super::sessions::locally_linked_devices())
+            elsewhere(&cagents::device::list().unwrap_or_default())
         }
         _ => None,
     };
@@ -154,7 +154,11 @@ pub(super) fn execute_with_context(
     if unchanged.is_some() || !request.allowed_from_hosted_conversation() {
         person_only(
             context,
-            "An agent can't change bots. `cagents bot propose` asks the person to approve one",
+            if matches!(request, Request::PromptDecisions { .. }) {
+                "Only the person can read what a bot decided"
+            } else {
+                "An agent can't change bots. `cagents bot propose` asks the person to approve one"
+            },
         )?;
     }
     let mut client = context.connect()?;
@@ -241,17 +245,17 @@ pub(super) fn execute_with_context(
     Ok(output)
 }
 
-/// That `linked` computers have bots of their own, and how to list one's.
-fn elsewhere(linked: &[String]) -> Option<String> {
-    let first = linked.first()?;
-    let names: Vec<_> = linked
+/// That the `saved` computers have bots of their own, and how to list one's.
+fn elsewhere(saved: &[cagents::device::Device]) -> Option<String> {
+    let first = saved.first()?;
+    let names: Vec<_> = saved
         .iter()
-        .map(|device| super::format::visible(device))
+        .map(|device| super::format::visible(&device.name))
         .collect();
     Some(format!(
-        "(bots on linked computers aren't listed: {}; `{} bot list` lists one's)",
+        "(bots on other computers aren't listed: {}; `{} bot list` lists one's)",
         names.join(", "),
-        super::format::device_program(first)
+        super::format::device_program(&first.name)
     ))
 }
 
@@ -1077,7 +1081,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
             && !firing.trigger.outlives_interruption();
         lines.push(
             if cut_off {
-                "Its automation is paused because this run was cut off. Check what its chat got done, end that chat, then turn the automation on again."
+                "The bot is paused because this run was cut off. Check what its chat got done, end that chat, then turn the bot on again."
             } else {
                 "Its session hasn't closed yet, and the bot counts it as running until it has. Subagents that are still working keep it open."
             }
@@ -2571,6 +2575,20 @@ mod tests {
     }
 
     #[test]
+    fn a_list_says_which_computers_it_leaves_out() {
+        let saved = |name: &str| cagents::device::Device {
+            name: name.into(),
+            host: name.into(),
+            executable: "cagents".into(),
+        };
+        assert_eq!(elsewhere(&[]), None);
+        assert_eq!(
+            elsewhere(&[saved("lab"), saved("studio")]).unwrap(),
+            "(bots on other computers aren't listed: lab, studio; `cagents --device lab bot list` lists one's)"
+        );
+    }
+
+    #[test]
     fn an_edit_must_name_every_field() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), definition_in_help(&["automation", "create"])).unwrap();
@@ -2580,7 +2598,7 @@ mod tests {
         assert!(
             error
                 .message
-                .ends_with("automation create --help` shows a definition"),
+                .ends_with("bot create --help` shows a definition"),
             "{}",
             error.message
         );
@@ -3291,7 +3309,7 @@ mod tests {
         );
         assert!(!cut_off.contains("Took "), "{cut_off}");
         assert!(
-            cut_off.contains("Its automation is paused because this run was cut off."),
+            cut_off.contains("The bot is paused because this run was cut off."),
             "{cut_off}"
         );
         assert!(
@@ -3313,7 +3331,7 @@ mod tests {
             "{detached}"
         );
         assert!(
-            !detached.contains("Its automation is paused because this run was cut off."),
+            !detached.contains("The bot is paused because this run was cut off."),
             "{detached}"
         );
 
