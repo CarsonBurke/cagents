@@ -253,7 +253,11 @@ cagents daemon stop --confirm
 - A daemon that is still reconnecting the chats and terminals an earlier one
   left refuses to stop. `daemon stop` and `daemon preflight` then ask again for
   up to 30 seconds and say so on stderr, except under `--json`. If it still
-  isn't done, they fail with its refusal and nothing was stopped.
+  isn't done, they fail with its refusal and nothing was stopped. The dialog
+  that confirms a stop from the tray also waits up to 30 seconds, and can be
+  cancelled meanwhile.
+  `daemon restart` waits as long for the count it shows, and `--check` for five
+  seconds; after that the counts are unknown.
 - After shutdown is accepted, `daemon stop` waits up to 30 seconds for that
   daemon process to exit, so `cagents daemon stop && cagents daemon start` can
   restart it after its listener and inventory lease drain. A timeout fails
