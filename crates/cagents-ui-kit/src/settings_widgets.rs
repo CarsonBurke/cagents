@@ -9,7 +9,7 @@ use cosmic::{
     iced::{self, Length},
     widget,
 };
-use std::borrow::Cow;
+use std::{any::Any, borrow::Cow};
 
 mod switch_row;
 
@@ -33,6 +33,7 @@ pub struct Setting<'a, Message> {
     keywords: String,
     choices: &'a [String],
     line: Line,
+    subject: Option<Box<dyn Any>>,
 }
 
 /// How a setting's row lies in its card.
@@ -46,6 +47,17 @@ enum Line {
 }
 
 impl<'a, Message: Clone + 'a> Setting<'a, Message> {
+    /// Says which setting the row sets, for [`Group::retain`] to ask of.
+    pub fn about(mut self, subject: impl Any) -> Self {
+        self.subject = Some(Box::new(subject));
+        self
+    }
+
+    /// What [`Self::about`] said the row sets.
+    pub fn subject<T: Any>(&self) -> Option<&T> {
+        self.subject.as_ref()?.downcast_ref()
+    }
+
     /// Makes the row only as tall as its control, for a table of many.
     pub fn dense(mut self) -> Self {
         self.line = Line::Dense(None);
@@ -96,11 +108,29 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
 
     /// Shows `line` in place of the control, for a setting that is changed
     /// somewhere else. Everything that finds the setting still does.
-    pub fn set_elsewhere(mut self, line: String) -> Self {
-        self.control = design::body(line)
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into();
+    pub fn set_elsewhere(self, line: String) -> Self {
+        self.replaced_by(
+            design::body(line)
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
+    /// Adds a sentence to what is said of the setting.
+    pub fn also(mut self, sentence: String) -> Self {
+        self.detail = if self.detail.is_empty() {
+            sentence.into()
+        } else {
+            format!("{} {sentence}", self.detail).into()
+        };
+        self
+    }
+
+    /// Shows `control`, under the setting's name, in place of the one it has.
+    /// Everything that finds the setting still does.
+    pub fn replaced_by(mut self, control: Element<'a, Message>) -> Self {
+        self.control = control;
         self.beside.clear();
         self.error = None;
         self.warning = None;
@@ -321,6 +351,7 @@ pub fn field<'a, Message: Clone + 'a>(
         switch: false,
         choices: &[],
         line: Line::Ordinary,
+        subject: None,
     }
 }
 
@@ -380,6 +411,13 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
     /// page or a group they used to be under.
     pub fn keywords(mut self, keywords: &'static str) -> Self {
         self.keywords = keywords;
+        self
+    }
+
+    /// Drops the rows `keep` refuses, from the page and from what a search
+    /// finds. A group left with none isn't shown.
+    pub fn retain(mut self, keep: impl FnMut(&Setting<'a, Message>) -> bool) -> Self {
+        self.settings.retain(keep);
         self
     }
 
@@ -591,17 +629,11 @@ pub fn headed<'a, Message: 'a>(
 fn surface<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(content)
         .padding(design::BORDER_WIDTH)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(design::raised(theme).into()),
-                border: iced::Border {
-                    color: design::hairline(theme),
-                    width: design::BORDER_WIDTH,
-                    radius: design::RADIUS_M.into(),
-                },
-                ..Default::default()
-            }
-        }))
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
         .width(Length::Fill)
         .into()
 }
@@ -651,7 +683,7 @@ pub fn editor_options<'a, Message: Clone + 'static>(
     on_wrap_prose: impl Fn(bool) -> Message + 'a,
     on_syntax: impl Fn(EditorSyntaxTheme) -> Message + Send + Sync + 'static,
 ) -> Vec<Setting<'a, Message>> {
-    vec![
+    let mut options = vec![
         toggle(
             "Save files automatically",
             "If a file also changed on disk, you choose which to keep.",
@@ -668,13 +700,20 @@ pub fn editor_options<'a, Message: Clone + 'static>(
             on_wrap,
         )
         .keywords("Word wrap word_wrap"),
-        toggle(
-            "Wrap Markdown and text",
-            "Even when other files aren’t wrapped.",
-            wrap.prose,
-            on_wrap_prose,
-        )
-        .keywords("Word wrap word_wrap prose markdown"),
+    ];
+    // Every file wraps while long lines do, these among them.
+    if !wrap.lines {
+        options.push(
+            toggle(
+                "Wrap Markdown and text",
+                "Even when other files aren’t wrapped.",
+                wrap.prose,
+                on_wrap_prose,
+            )
+            .keywords("Word wrap word_wrap prose markdown"),
+        );
+    }
+    options.push(
         choice(
             "Code colors",
             "In editors, diffs and chats.",
@@ -688,7 +727,8 @@ pub fn editor_options<'a, Message: Clone + 'static>(
             move |index| on_syntax(EditorSyntaxTheme::ALL[index]),
         )
         .keywords("Syntax theme highlighting editor_syntax_theme"),
-    ]
+    );
+    options
 }
 
 /// Content identity shared by the ADE settings pane and standalone editor.
@@ -824,6 +864,28 @@ mod tests {
             for query in queries {
                 assert!(settings[index].matches("Editor", query), "{query}");
             }
+        }
+    }
+
+    /// Markdown and text wrap with every other file, so their own switch
+    /// would do nothing then.
+    #[test]
+    fn prose_has_its_own_wrapping_only_while_other_files_have_none() {
+        for lines in [false, true] {
+            let offered = editor_options(
+                false,
+                crate::settings::EditorWrap { lines, prose: true },
+                EditorSyntaxTheme::default(),
+                |_| (),
+                true,
+                |_| (),
+                |_| (),
+                |_| (),
+                |_| (),
+            )
+            .iter()
+            .any(|setting| setting.matches("", "Wrap Markdown"));
+            assert_eq!(offered, !lines);
         }
     }
 

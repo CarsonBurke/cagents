@@ -896,7 +896,13 @@ pub(super) fn filtered_projects<'a>(
     };
     let mut filtered: Vec<(usize, FilteredProject<'a>)> = projects
         .iter()
-        .filter_map(|project| {
+        .enumerate()
+        .filter_map(|(index, project)| {
+            let menus = ProjectMenus {
+                between: (index > 0, index + 1 < projects.len()),
+                arranged: !project.navigation_order.is_empty(),
+                ..menus
+            };
             let project_rank = prepared
                 .as_ref()
                 .and_then(|prepared| project.search_rank_prepared(&query, prepared));
@@ -1027,14 +1033,9 @@ pub(super) fn filtered_projects<'a>(
                 (Vec::new(), Vec::new())
             };
             let (worktrees, worktree_ranks) = if let Some(prepared) = &prepared {
-                let ranked = nav.drawn_worktrees_ranked(project, &query, prepared, project_matches);
-                sort_ranked_worktrees(project, nav.worktree_sort, ranked)
+                nav.drawn_worktrees_ranked_sorted(project, &query, prepared, project_matches)
             } else {
-                let worktrees = worktrees_in_display_order(
-                    project,
-                    nav.worktree_sort,
-                    nav.drawn_unfiltered_worktrees(project),
-                );
+                let worktrees = nav.drawn_unfiltered_worktrees_in_display_order(project);
                 (worktrees, Vec::new())
             };
             let visible = match nav.filter {
@@ -1118,10 +1119,272 @@ fn filtered_bots<'a>(
     found.into_iter().unzip()
 }
 
+/// Maximum number of cached project worktree display orders / search prefixes
+/// kept per thread.
+const WORKTREE_CACHE_CAPACITY: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times `cached_worktree_display_order` sorted a project's
+    /// worktrees from scratch.
+    static WORKTREE_DISPLAY_ORDER_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many individual `SidebarWorktree::search_rank_prepared` evaluations
+    /// ran inside `rank_worktrees_in_display_order`.
+    static WORKTREE_SEARCH_SCORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct CachedWorktreeOrder {
+    worktrees_revision: u64,
+    sort: crate::settings::WorktreeSort,
+    primary_path: PathBuf,
+    /// Worktree indices `0..project.worktrees.len()` sorted in exact display
+    /// order (primary first, then `compare_worktree_display_order`, stable on
+    /// ties).
+    ordered: Arc<[u32]>,
+}
+
+struct WorktreeSearchCacheEntry {
+    project_id: ProjectId,
+    worktrees_revision: u64,
+    sort: crate::settings::WorktreeSort,
+    primary_path: PathBuf,
+    query: String,
+    /// `(display_pos, search_rank)` sorted by `display_pos` ascending for every
+    /// worktree where `search_rank_prepared` returned `Some(rank)`.
+    matched: Vec<(u32, usize)>,
+}
+
+thread_local! {
+    static WORKTREE_ORDER_CACHE: std::cell::RefCell<Vec<CachedWorktreeOrder>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static WORKTREE_SEARCH_CACHE: std::cell::RefCell<Vec<WorktreeSearchCacheEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn cached_worktree_display_order(
+    project: &SidebarProject,
+    sort: crate::settings::WorktreeSort,
+) -> Arc<[u32]> {
+    let revision = SharedRevisioned::revision(&project.worktrees);
+    let primary_path = project.primary_worktree();
+    WORKTREE_ORDER_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries.iter().position(|entry| {
+            entry.worktrees_revision == revision
+                && entry.sort == sort
+                && entry.primary_path.as_path() == primary_path
+        }) {
+            if pos > 0 {
+                let entry = entries.remove(pos);
+                entries.insert(0, entry);
+            }
+            return Arc::clone(&entries[0].ordered);
+        }
+        #[cfg(test)]
+        WORKTREE_DISPLAY_ORDER_SORTS.with(|count| count.set(count.get() + 1));
+        let len = project.worktrees.len();
+        assert!(len <= u32::MAX as usize, "worktree count exceeds u32");
+        let primary = project.primary_row().map(|row| project.worktrees[row].id);
+        let mut indices: Vec<u32> = (0..len).map(|index| index as u32).collect();
+        indices.sort_by(|&left_idx, &right_idx| {
+            let left = &project.worktrees[left_idx as usize];
+            let right = &project.worktrees[right_idx as usize];
+            let left_primary = Some(left.id) == primary;
+            let right_primary = Some(right.id) == primary;
+            right_primary
+                .cmp(&left_primary)
+                .then_with(|| compare_worktree_display_order(sort, left, right))
+        });
+        let ordered: Arc<[u32]> = Arc::from(indices);
+        if entries.len() >= WORKTREE_CACHE_CAPACITY {
+            entries.pop();
+        }
+        entries.insert(
+            0,
+            CachedWorktreeOrder {
+                worktrees_revision: revision,
+                sort,
+                primary_path: primary_path.to_path_buf(),
+                ordered: Arc::clone(&ordered),
+            },
+        );
+        ordered
+    })
+}
+
+/// All worktrees of `project` in exact display order, reusing the per-revision
+/// precomputed `u32` permutation so repeated frames avoid `O(W log W)` string
+/// and path comparisons.
+pub(super) fn all_worktrees_in_display_order(
+    project: &SidebarProject,
+    sort: crate::settings::WorktreeSort,
+) -> Vec<&SidebarWorktree> {
+    if project.worktrees.is_empty() {
+        return Vec::new();
+    }
+    let ordered = cached_worktree_display_order(project, sort);
+    ordered
+        .iter()
+        .map(|&index| &project.worktrees[index as usize])
+        .collect()
+}
+
+/// Whether `new_query`'s matching worktrees are guaranteed to be a subset of
+/// `prev_query`'s matching worktrees under [`SidebarWorktree::search_rank_prepared`].
+///
+/// `PreparedQuery::score` is a subsequence check (monotonic under prefix
+/// extension), and the `folded_path.find` fallback only activates when
+/// `query.contains('/')`, so introducing `'/'` for the first time can match
+/// worktrees that were previously unmatched and must trigger a full scan.
+fn worktree_query_narrows(prev_query: &str, new_query: &str) -> bool {
+    !prev_query.is_empty()
+        && new_query.starts_with(prev_query)
+        && (prev_query.contains('/') || !new_query.contains('/'))
+}
+
+/// Filters and ranks `project.worktrees` for `query`, ordering by
+/// `(search_rank, display_pos)` using a cached `u32` display order and prefix
+/// search narrowing. Matches `drawn_worktrees_ranked` + `sort_ranked_worktrees`
+/// identically.
+pub(super) fn rank_worktrees_in_display_order<'a>(
+    project: &'a SidebarProject,
+    sort: crate::settings::WorktreeSort,
+    query: &str,
+    prepared: &crate::search_match::PreparedQuery<'_>,
+    selected: Option<WorktreeId>,
+    project_matches: bool,
+) -> (Vec<&'a SidebarWorktree>, Vec<usize>) {
+    if project.worktrees.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let ordered = cached_worktree_display_order(project, sort);
+    let revision = SharedRevisioned::revision(&project.worktrees);
+    let primary_path = project.primary_worktree();
+
+    // Reuse cached exact matches or narrow from a strictly monotonic prefix.
+    let matched: Vec<(u32, usize)> = WORKTREE_SEARCH_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        let cached_pos = entries.iter().position(|entry| {
+            entry.project_id == project.id
+                && entry.worktrees_revision == revision
+                && entry.sort == sort
+                && entry.primary_path.as_path() == primary_path
+        });
+        if let Some(pos) = cached_pos {
+            if pos > 0 {
+                let entry = entries.remove(pos);
+                entries.insert(0, entry);
+            }
+            let entry = &mut entries[0];
+            if entry.query == query {
+                return entry.matched.clone();
+            }
+            if worktree_query_narrows(&entry.query, query) {
+                let mut narrowed = Vec::with_capacity(entry.matched.len());
+                for &(display_pos, _) in &entry.matched {
+                    #[cfg(test)]
+                    WORKTREE_SEARCH_SCORES.with(|count| count.set(count.get() + 1));
+                    let worktree = &project.worktrees[ordered[display_pos as usize] as usize];
+                    if let Some(rank) = worktree.search_rank_prepared(query, prepared) {
+                        narrowed.push((display_pos, rank));
+                    }
+                }
+                entry.query.clear();
+                entry.query.push_str(query);
+                entry.matched.clone_from(&narrowed);
+                return narrowed;
+            }
+        }
+        let mut full = Vec::new();
+        for (display_pos, &wt_idx) in ordered.iter().enumerate() {
+            #[cfg(test)]
+            WORKTREE_SEARCH_SCORES.with(|count| count.set(count.get() + 1));
+            let worktree = &project.worktrees[wt_idx as usize];
+            if let Some(rank) = worktree.search_rank_prepared(query, prepared) {
+                full.push((display_pos as u32, rank));
+            }
+        }
+        if let Some(pos) = entries
+            .iter()
+            .position(|entry| entry.project_id == project.id)
+        {
+            entries.remove(pos);
+        } else if entries.len() >= WORKTREE_CACHE_CAPACITY {
+            entries.pop();
+        }
+        entries.insert(
+            0,
+            WorktreeSearchCacheEntry {
+                project_id: project.id,
+                worktrees_revision: revision,
+                sort,
+                primary_path: primary_path.to_path_buf(),
+                query: query.to_owned(),
+                matched: full.clone(),
+            },
+        );
+        full
+    });
+
+    if project_matches {
+        let mut ranked_matches: Vec<(usize, u32)> = matched
+            .iter()
+            .map(|&(display_pos, rank)| (rank, display_pos))
+            .collect();
+        ranked_matches.sort_unstable();
+        let mut worktrees = Vec::with_capacity(ordered.len());
+        let mut ranks = Vec::with_capacity(ordered.len());
+        for (rank, display_pos) in ranked_matches {
+            worktrees.push(&project.worktrees[ordered[display_pos as usize] as usize]);
+            ranks.push(rank);
+        }
+        // `matched` is sorted by `display_pos` ascending, so a single linear
+        // pass appends all non-matching worktrees in exact display order.
+        let mut match_cursor = 0usize;
+        for (display_pos, &wt_idx) in ordered.iter().enumerate() {
+            if let Some(&(matched_pos, _)) = matched.get(match_cursor)
+                && matched_pos as usize == display_pos
+            {
+                match_cursor += 1;
+                continue;
+            }
+            worktrees.push(&project.worktrees[wt_idx as usize]);
+            ranks.push(usize::MAX);
+        }
+        return (worktrees, ranks);
+    }
+
+    let mut keyed: Vec<(usize, u32)> = matched
+        .iter()
+        .map(|&(display_pos, rank)| (rank, display_pos))
+        .collect();
+    if let Some(selected_id) = selected {
+        let already_included = matched.iter().any(|&(display_pos, _)| {
+            project.worktrees[ordered[display_pos as usize] as usize].id == selected_id
+        });
+        if !already_included
+            && let Some(display_pos) = ordered
+                .iter()
+                .position(|&wt_idx| project.worktrees[wt_idx as usize].id == selected_id)
+        {
+            keyed.push((usize::MAX, display_pos as u32));
+        }
+    }
+    keyed.sort_unstable();
+    let mut worktrees = Vec::with_capacity(keyed.len());
+    let mut ranks = Vec::with_capacity(keyed.len());
+    for (rank, display_pos) in keyed {
+        worktrees.push(&project.worktrees[ordered[display_pos as usize] as usize]);
+        ranks.push(rank);
+    }
+    (worktrees, ranks)
+}
+
 /// Orders worktrees with precomputed search ranks in a single pass: search rank
 /// first, then primary worktree first, then the user's worktree sort order,
 /// then path. Matches `worktrees_in_display_order` followed by a stable sort
 /// by rank.
+#[cfg(test)]
 fn sort_ranked_worktrees<'a>(
     project: &SidebarProject,
     sort: crate::settings::WorktreeSort,
@@ -1168,30 +1431,6 @@ fn compare_worktree_display_order(
         },
     }
     .then_with(|| left.path.cmp(&right.path))
-}
-
-/// Those of a project's worktrees a list draws, `rows`, in the order
-/// [`ordered_members`] takes them in: as sorted, a search's best matches first.
-pub(super) fn listed_worktrees<'a>(
-    project: &SidebarProject,
-    nav: &NavigationListState,
-    query: &str,
-    rows: impl IntoIterator<Item = &'a SidebarWorktree>,
-) -> Vec<&'a SidebarWorktree> {
-    if !query.is_empty() {
-        let prepared = crate::search_match::PreparedQuery::new(query);
-        let ranked = rows
-            .into_iter()
-            .map(|worktree| {
-                let rank = worktree
-                    .search_rank_prepared(query, &prepared)
-                    .unwrap_or(usize::MAX);
-                (worktree, rank)
-            })
-            .collect();
-        return sort_ranked_worktrees(project, nav.worktree_sort, ranked).0;
-    }
-    worktrees_in_display_order(project, nav.worktree_sort, rows)
 }
 
 /// The one place a project's worktree rows are ordered for display.
@@ -1702,7 +1941,7 @@ pub fn workspace_rows<'a>(
                 .map(|channel| Current::Channel(project, channel)),
         );
         destinations.extend(
-            worktrees_in_display_order(project, state.nav.worktree_sort, &project.worktrees)
+            all_worktrees_in_display_order(project, state.nav.worktree_sort)
                 .into_iter()
                 .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
                 .map(|worktree| Current::Worktree(project, worktree)),
@@ -1893,4 +2132,194 @@ pub(super) fn folder_name(key: &ActiveWorktreeKey) -> String {
 
 pub(super) fn entity_id(kind: &str, id: impl std::fmt::Display) -> Id {
     stable_id(format!("{kind}.{id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::WorktreeSort;
+    use uuid::Uuid;
+
+    fn make_worktree(
+        seed: u128,
+        path: &str,
+        branch: Option<&str>,
+        created_at: Option<i64>,
+    ) -> SidebarWorktree {
+        let mut wt = SidebarWorktree::new(
+            WorktreeId::from_uuid(Uuid::from_u128(seed)),
+            PathBuf::from(path),
+            branch.map(str::to_owned),
+            false,
+            false,
+            None,
+            None,
+            None,
+        );
+        wt.created_at_unix_ms = created_at;
+        wt
+    }
+
+    fn naive_ranked(
+        project: &SidebarProject,
+        sort: WorktreeSort,
+        query: &str,
+        selected: Option<WorktreeId>,
+        project_matches: bool,
+    ) -> (Vec<WorktreeId>, Vec<usize>) {
+        let prepared = crate::search_match::PreparedQuery::new(query);
+        let rows: Vec<_> = project
+            .worktrees
+            .iter()
+            .filter_map(|worktree| {
+                let rank = worktree.search_rank_prepared(query, &prepared);
+                if project_matches || selected == Some(worktree.id) || rank.is_some() {
+                    Some((worktree, rank.unwrap_or(usize::MAX)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let (worktrees, ranks) = sort_ranked_worktrees(project, sort, rows);
+        (worktrees.into_iter().map(|wt| wt.id).collect(), ranks)
+    }
+
+    #[test]
+    fn prefix_narrowing_and_cached_display_order_match_full_scan_across_sorts_and_queries() {
+        let repo = PathBuf::from("/workspace/cagents");
+        let mut worktrees = vec![make_worktree(
+            1,
+            "/workspace/cagents",
+            Some("main"),
+            Some(100),
+        )];
+        for index in 2u128..=80 {
+            let branch = match index % 5 {
+                0 => format!("feat/alpha-{index}"),
+                1 => format!("fix/beta-{index}"),
+                2 => format!("docs/gamma-{index}"),
+                3 => format!("feat/zeta-{index}"),
+                _ => format!("chore/delta-{index}"),
+            };
+            let path = if index == 42 {
+                "/workspace/nested/special-path-only".to_owned()
+            } else {
+                format!("/workspace/wt/{index}")
+            };
+            let created = if index % 7 == 0 {
+                None
+            } else {
+                Some(1_000 + ((index * 37) % 50) as i64)
+            };
+            worktrees.push(make_worktree(index, &path, Some(&branch), created));
+        }
+        let selected_unmatched = worktrees[20].id;
+        let selected_matched = worktrees[5].id;
+        let project = SidebarProject::new(
+            ProjectId::from_uuid(Uuid::from_u128(999)),
+            RepositoryId(Uuid::from_u128(998)),
+            "cagents".to_owned(),
+            repo,
+            worktrees,
+            Vec::new(),
+        );
+
+        let queries = [
+            "f",
+            "fe",
+            "feat",
+            "feat/a",
+            "feat/alpha",
+            "feat/a",
+            "f",
+            "nested",
+            "nested/",
+            "nested/spec",
+            "nested/special",
+            "zzz-none",
+        ];
+
+        for sort in [
+            WorktreeSort::Alphabetical,
+            WorktreeSort::Newest,
+            WorktreeSort::Oldest,
+        ] {
+            // Verify unfiltered display order matches `worktrees_in_display_order`.
+            let expected_all: Vec<_> =
+                worktrees_in_display_order(&project, sort, &project.worktrees)
+                    .into_iter()
+                    .map(|wt| wt.id)
+                    .collect();
+            let actual_all: Vec<_> = all_worktrees_in_display_order(&project, sort)
+                .into_iter()
+                .map(|wt| wt.id)
+                .collect();
+            assert_eq!(actual_all, expected_all, "sort={sort:?}");
+
+            for project_matches in [false, true] {
+                for selected in [None, Some(selected_unmatched), Some(selected_matched)] {
+                    for query in queries {
+                        let prepared = crate::search_match::PreparedQuery::new(query);
+                        let (actual_wts, actual_ranks) = rank_worktrees_in_display_order(
+                            &project,
+                            sort,
+                            query,
+                            &prepared,
+                            selected,
+                            project_matches,
+                        );
+                        let actual_ids: Vec<_> = actual_wts.into_iter().map(|wt| wt.id).collect();
+                        let (expected_ids, expected_ranks) =
+                            naive_ranked(&project, sort, query, selected, project_matches);
+                        assert_eq!(
+                            actual_ids, expected_ids,
+                            "sort={sort:?} project_matches={project_matches} selected={selected:?} query={query:?}"
+                        );
+                        assert_eq!(
+                            actual_ranks, expected_ranks,
+                            "sort={sort:?} project_matches={project_matches} selected={selected:?} query={query:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify monotonic prefix extension narrows the candidate count and avoids resorting.
+        let sort = WorktreeSort::Newest;
+        let q0 = "feat";
+        let p0 = crate::search_match::PreparedQuery::new(q0);
+        let _ = rank_worktrees_in_display_order(&project, sort, q0, &p0, None, false);
+
+        // Introducing '/' enables path-fallback matching, so it safely rescans.
+        let q1 = "feat/";
+        let p1 = crate::search_match::PreparedQuery::new(q1);
+        let _ = rank_worktrees_in_display_order(&project, sort, q1, &p1, None, false);
+
+        let sorts_before = WORKTREE_DISPLAY_ORDER_SORTS.with(std::cell::Cell::get);
+        let scores_before = WORKTREE_SEARCH_SCORES.with(std::cell::Cell::get);
+        let q2 = "feat/alpha";
+        let p2 = crate::search_match::PreparedQuery::new(q2);
+        let (matched, _) = rank_worktrees_in_display_order(&project, sort, q2, &p2, None, false);
+        assert!(!matched.is_empty());
+        assert_eq!(
+            WORKTREE_DISPLAY_ORDER_SORTS.with(std::cell::Cell::get),
+            sorts_before,
+            "display order must be reused from cache"
+        );
+        let narrowed_scores = WORKTREE_SEARCH_SCORES.with(std::cell::Cell::get) - scores_before;
+        assert!(
+            narrowed_scores < project.worktrees.len(),
+            "prefix extension scored {narrowed_scores} of {} worktrees",
+            project.worktrees.len()
+        );
+
+        // Exact repeat query does zero scoring.
+        let scores_before = WORKTREE_SEARCH_SCORES.with(std::cell::Cell::get);
+        let _ = rank_worktrees_in_display_order(&project, sort, q2, &p2, None, false);
+        assert_eq!(
+            WORKTREE_SEARCH_SCORES.with(std::cell::Cell::get),
+            scores_before,
+            "identical repeat query must hit cache with zero scoring"
+        );
+    }
 }

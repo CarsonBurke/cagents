@@ -1007,9 +1007,16 @@ def gives_opened_bots_away(version):
     return number is not None and number <= (0, 2, 19)
 
 
-def bot_troubles(pane, chat, conversation, token, runs):
-    """What is wrong where a bot that ran so many times goes on in `chat`, and its pane names `pane`."""
-    asked = sum(entry.get("kind") == "user" and f"{token} " in (entry.get("text") or "") for entry in conversation)
+# How a run opens whose chat was given the bot's instructions before, see src/chat/run_again.rs. It names the bot by its
+# ID. Releases up to 0.2.27 give the instructions again instead.
+RUNS_AGAIN = "This is a new run of the instructions you were given earlier in this chat."
+
+
+def bot_troubles(pane, chat, conversation, bot, token, runs):
+    """What is wrong where `bot`, which ran so many times, goes on in `chat`, and its pane names `pane`. `token` is in
+    its instructions."""
+    said = [entry.get("text") or "" for entry in conversation if entry.get("kind") == "user"]
+    asked = sum(f"{token} " in text or text.startswith(RUNS_AGAIN) and f" {bot}`" in text for text in said)
     return [*([f"its pane names {pane}, and it goes on in {chat}"] if pane != chat else ()),
             *([f"its conversation holds {asked} of its {runs} runs"] if asked != runs else ())]
 
@@ -2577,7 +2584,8 @@ class InstalledProof(Proof):
                 _, out, _, _ = self.cli("agent", "status", self.bot["agent"])
                 troubles[:] = bot_troubles(pane_chat(self.workspace_db_path, self.bot["agent"]),
                                            out["data"]["agent"]["session"]["Chat"]["id"],
-                                           self.conversation(self.bot["agent"]), self.bot["token"], self.bot["runs"])
+                                           self.conversation(self.bot["agent"]), self.bot["id"], self.bot["token"],
+                                           self.bot["runs"])
                 return not troubles
             # The first run has nothing to go on in yet, and releases up to 0.2.19 don't tell a person this.
             if self.bot["runs"] > 1:
@@ -3658,7 +3666,10 @@ class InstalledProof(Proof):
                 self.windows.join(timeout=5.0)
         if self.has_desktop:
             try:
-                self.rehearse("desktop", "stop")
+                for line in self.rehearse("desktop", "stop").splitlines():
+                    if line.startswith("crashed: "):
+                        # A window that crashed as it closed lost nobody's work, so this refuses no update.
+                        print(f"prove-update: {line}", file=sys.stderr, flush=True)
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 self.record_failure("desktop_left", "harness", str(error))
         try:

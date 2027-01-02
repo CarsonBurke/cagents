@@ -34,6 +34,10 @@ impl ProcessExecutor for FakeExecutor {
         self.commands.lock().unwrap().push(command.clone());
         self.outputs.lock().unwrap().pop().unwrap()
     }
+
+    fn supports_concurrent_reads(&self) -> bool {
+        false
+    }
 }
 
 pub fn success(stdout: &[u8]) -> Result<ProcessOutput, ProcessFailure> {

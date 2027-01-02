@@ -41,6 +41,9 @@ pub const GAP: f32 = space::S;
 /// too, whether or not the line itself has a glyph.
 pub const TEXT_INDENT: f32 = ICON + GAP;
 
+/// How much further in each level of a tree starts its icon column.
+pub const TREE_INDENT: u16 = 12;
+
 /// How far inside an icon button its glyph is drawn: the button is a target
 /// `control` square, and what the eye lines up is the `glyph`.
 pub const fn glyph_inset(control: f32, glyph: u16) -> f32 {

@@ -3,7 +3,9 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::{ClaimCas, Forgone, Led, PreLaunchClaim, PromptAtRisk, Registry, Sandbox, Selection},
+    model::{
+        ClaimCas, Did, Forgone, Led, PreLaunchClaim, PromptAtRisk, Registry, Sandbox, Selection,
+    },
     parting,
     state::{ClientId, HostState, SharedHost},
     torture_fault,
@@ -14,6 +16,7 @@ use crate::{
         AcceptanceError, Accepted, Agent, Authority, Destination, HostedSession, Interrupted,
         Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update, WAITS_FOR_NEWER,
     },
+    automations::CHAT_AT_WORK,
     chat::{self, Command, PromptMode, runtime::Rejection},
     model::{AgentId, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ServerResponse},
@@ -1474,10 +1477,31 @@ pub(super) fn start(host: &SharedHost, accepted: &Accepted) -> Result<Start, Str
     start_with_interrupt(host, accepted, false).map(|(start, _)| start)
 }
 
+/// As [`start`], for a run of an automation, with why it waits if it does.
+pub(super) fn start_automation(
+    host: &SharedHost,
+    accepted: &Accepted,
+) -> Result<(Start, &'static str), String> {
+    let mut waits = "it can't start yet.";
+    let (start, _) = start_saying(host, accepted, false, &mut waits)?;
+    Ok((start, waits))
+}
+
 fn start_with_interrupt(
     host: &SharedHost,
     accepted: &Accepted,
     interrupt: bool,
+) -> Result<StartDecision, String> {
+    start_saying(host, accepted, interrupt, &mut "")
+}
+
+/// Sets `waits` to why the run waits, where more is known of that than that it
+/// does.
+fn start_saying(
+    host: &SharedHost,
+    accepted: &Accepted,
+    interrupt: bool,
+    waits: &mut &'static str,
 ) -> Result<StartDecision, String> {
     let registry = registry(host)?;
     let id = accepted.run.id;
@@ -1650,6 +1674,7 @@ fn start_with_interrupt(
             return Err(fail(format!("Not started: {error}")));
         }
         if !store.take_agent_slot(id, now())? {
+            *waits = "as many agents run as may at once.";
             return Ok((Start::Queued { behind: None }, None));
         }
         run = store.agent_run(id)?;
@@ -1713,9 +1738,20 @@ fn start_with_interrupt(
         && matches!(provider, Some(Provider::Ready | Provider::Gone(_)))
         && let Some(source) = hosted_chat(&agent)
     {
+        if kept_chat::as_defined(host, &registry, &agent, source, id, &with)? {
+            let agent = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent(agent.id)?;
+            dispatch_accepted(host, current(agent))?;
+            return Ok((Start::Sent { resumed: false }, None));
+        }
         let source = match kept_chat::end_process(host, &registry, &agent, source, &with)? {
             kept_chat::Ended::Gone(source) => source,
-            kept_chat::Ended::Waits => return Ok((Start::Queued { behind: None }, None)),
+            kept_chat::Ended::Waits => {
+                *waits = kept_chat::waits_for(host, &agent);
+                return Ok((Start::Queued { behind: None }, None));
+            }
             kept_chat::Ended::GivenAway(why) => return Err(fail(why)),
         };
         if let super::model::PutBack::To(with) = &with
@@ -1732,7 +1768,10 @@ fn start_with_interrupt(
         return Ok((Start::Sent { resumed: true }, None));
     }
     match provider {
-        Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
+        Some(Provider::Busy(target)) => {
+            *waits = CHAT_AT_WORK;
+            Ok((Start::Queued { behind: None }, target))
+        }
         None | Some(Provider::Ready) => {
             if cut_off {
                 host.execution().cut_run_goes_on(now());
@@ -4296,14 +4335,11 @@ fn finish_failure_registry(
 /// firing.
 fn unsent_cause(diagnostic: &str) -> &str {
     match diagnostic {
-        NOT_IDLE => CONVERSATION_BUSY,
+        NOT_IDLE => CHAT_AT_WORK,
         SHUT_DOWN => "cagents was closed before it could start.",
         diagnostic => diagnostic,
     }
 }
-
-/// Why a run whose conversation has other work did not start yet.
-pub(super) const CONVERSATION_BUSY: &str = "its chat is still busy with other work.";
 
 /// Fails a run of an automation that could not start however often it was
 /// tried, for `why`. Its prompt was never sent.
@@ -7122,7 +7158,7 @@ fn control(
                     && matches!(agent.origin, Origin::Automation { .. })
                     && widens
                 {
-                    kept_chat::note_use(host, &registry(host)?, agent, None)?;
+                    kept_chat::note_use(host, &registry(host)?, agent, Did::Allowed, None)?;
                 }
                 let answer = || {
                     submit_answer(host, chat, handle, widens, || {

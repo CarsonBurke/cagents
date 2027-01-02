@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    delivery::{DeliveryQueue, Outbound},
+    delivery::{DeliveryQueue, publish_retaining},
     service::{self, Next},
     state::ClientId,
 };
@@ -32,16 +32,12 @@ pub(super) struct Watch(Arc<Mutex<Inner>>);
 
 #[derive(Default)]
 struct Inner {
-    watchers: BTreeMap<ClientId, Watcher>,
+    watchers: BTreeMap<ClientId, Weak<DeliveryQueue>>,
+    proof: Option<Arc<HostSessionProof>>,
     sampling: bool,
     revision: u64,
     /// The last reading sent, which is what every watcher shows.
     latest: Option<DeviceStats>,
-}
-
-struct Watcher {
-    delivery: Weak<DeliveryQueue>,
-    proof: Arc<HostSessionProof>,
 }
 
 impl Watch {
@@ -86,7 +82,8 @@ impl Watch {
         delivery: Weak<DeliveryQueue>,
         proof: Arc<HostSessionProof>,
     ) -> (u64, Option<DeviceStats>) {
-        inner.watchers.insert(client, Watcher { delivery, proof });
+        inner.watchers.insert(client, delivery);
+        inner.proof = Some(proof);
         if !inner.sampling {
             // A reading from an earlier watch is stale by now.
             inner.latest = None;
@@ -117,17 +114,11 @@ impl Watch {
         inner.revision += 1;
         inner.latest = Some(stats);
         let revision = inner.revision;
-        inner.watchers.retain(|_, watcher| {
-            let Some(delivery) = watcher.delivery.upgrade() else {
-                return false;
-            };
-            delivery
-                .push(Outbound::broadcast(
-                    &watcher.proof,
-                    ServerMessage::DeviceStats { revision, stats },
-                ))
-                .is_ok()
-        });
+        if let Some(proof) = inner.proof.clone() {
+            publish_retaining(&proof, &mut inner.watchers, None, || {
+                ServerMessage::DeviceStats { revision, stats }
+            });
+        }
         Next::Continue
     }
 
@@ -138,7 +129,7 @@ impl Watch {
         let mut inner = self.inner();
         inner
             .watchers
-            .retain(|_, watcher| watcher.delivery.strong_count() > 0);
+            .retain(|_, delivery| delivery.strong_count() > 0);
         if inner.watchers.is_empty() {
             inner.sampling = false;
             return false;

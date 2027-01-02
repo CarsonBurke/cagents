@@ -575,7 +575,7 @@ mod tests {
             "channel",
             "terminal",
             "device",
-            "automation",
+            "bot",
         ];
 
         for shell in [

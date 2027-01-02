@@ -1,6 +1,8 @@
 //! Asking a provider how its sign-in stands and which models it offers
 //! through its Agent Client Protocol server alone, as for OpenCode and
 //! Mistral Vibe: neither reports an identity or its limits there.
+//! OpenCode's CLI lists the services it is signed in to (see
+//! [`super::sign_in`]).
 //!
 //! The shared ACP probe opens a session without prompting a model, and
 //! closes and deletes it again where the server can. Both providers have only
@@ -10,26 +12,35 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use tokio::{process::Command, time::Instant};
+
 use super::{
     CatalogObservation, Identity, Observed, Probed, UsageSnapshot, UsageStatus,
     acp::{self, Opened},
+    sign_in,
 };
 use crate::{
     account::Account,
     agent::{Acp, Provider},
 };
 
-/// Probes the selected account.
+/// Probes the selected account, and asks what it is signed in to.
 pub(super) async fn probe(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-) -> Result<Probed, String> {
+    deadline: Instant,
+) -> Result<(Probed, sign_in::Reading), String> {
     let Observed {
         value: opened,
         observed_at,
     } = open(account, program, search_path).await?;
-    Ok(probed(account.provider, opened, observed_at))
+    let reading = if account.provider == Provider::OpenCode && opened.signed_in {
+        sign_in::opencode(opencode_command(account, program, search_path), deadline).await
+    } else {
+        sign_in::Reading::Unknown
+    };
+    Ok((probed(account.provider, opened, observed_at), reading))
 }
 
 /// Lists the models the selected account offers.
@@ -55,13 +66,20 @@ async fn open(
     let server = server(provider, acp, program, search_path)?;
     let workspace = tempfile::tempdir()
         .map_err(|_| format!("{label}'s probe directory could not be prepared"))?;
-    let mut command = super::command_with_path(account, &server, search_path);
-    if provider == Provider::OpenCode {
-        // A probe never starts an update.
-        command.env(crate::agent::opencode::DISABLE_AUTOUPDATE_ENV, "1");
-    }
+    let mut command = if provider == Provider::OpenCode {
+        opencode_command(account, &server, search_path)
+    } else {
+        super::command_with_path(account, &server, search_path)
+    };
     command.args(acp.acp_args);
     acp::probe_session(command, workspace.path()).await
+}
+
+/// OpenCode's CLI, which never starts an update for a probe.
+fn opencode_command(account: &Account, program: &Path, search_path: Option<&OsStr>) -> Command {
+    let mut command = super::command_with_path(account, program, search_path);
+    command.env(crate::agent::opencode::DISABLE_AUTOUPDATE_ENV, "1");
+    command
 }
 
 /// The program that serves ACP beside the installed `program`.
@@ -106,12 +124,7 @@ fn probed(provider: Provider, opened: Opened, observed_at: u64) -> Probed {
         );
     }
     Probed {
-        identity: Some(Identity {
-            email: None,
-            organization: None,
-            plan: None,
-            disputed_by: None,
-        }),
+        identity: Some(Identity::default()),
         snapshot: UsageSnapshot::state(
             UsageStatus::Ok,
             format!("{label} does not report its limits"),

@@ -374,6 +374,7 @@ fn shaped_hit_testing_keeps_multiline_offsets_and_outside_drag_direction() {
             bounds: Size::new(300.0, 200.0),
             size: selectable.size,
             font: selectable.font,
+            shaping: iced::widget::text::Shaping::Advanced,
         }),
         ..Default::default()
     };
@@ -855,6 +856,7 @@ fn link_hit_uses_glyph_metadata_across_wrapping_and_bidi_boundaries() {
             bounds: Size::new(110.0, f32::INFINITY),
             size: design::TEXT_TRANSCRIPT.into(),
             font: iced::Font::default(),
+            shaping: iced::widget::text::Shaping::Advanced,
         }),
         ..Default::default()
     };
@@ -1016,6 +1018,7 @@ fn shaped(spans: Arc<[Span<'static, markdown::Uri>]>, width: f32) -> State {
             bounds: Size::new(width, f32::INFINITY),
             size: design::TEXT_TRANSCRIPT.into(),
             font: iced::Font::default(),
+            shaping: iced::widget::text::Shaping::Advanced,
         }),
         ..Default::default()
     }

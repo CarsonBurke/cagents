@@ -4,7 +4,7 @@ use super::{FIELDS_HELP, PathBuf};
 pub struct SessionsArgs {
     /// List every open project, the chats and terminals on linked devices
     /// that agents here may use (also included by --attention, and counted by
-    /// a plain listing), and the agents of automations that answer permission
+    /// a plain listing), and the agents of bots that answer permission
     /// prompts, which plain listings leave out. With --channel, list that
     /// channel, those agents included.
     #[arg(long, conflicts_with = "project")]

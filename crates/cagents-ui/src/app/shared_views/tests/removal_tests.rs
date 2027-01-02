@@ -2215,10 +2215,13 @@ fn a_refused_terminal_source_update_speaks_only_for_a_shown_pane() {
             }
             let held = view_holding(&app, &scope);
             registry_refuses(&mut app, operation, change, held);
-            let expected: &[&str] = if close {
-                &[]
+            let expected = if close {
+                Vec::new()
             } else {
-                &[PANE_CHANGED_ELSEWHERE]
+                vec![pane_changed_elsewhere(
+                    &app.notice_pane_name(original.id).unwrap(),
+                    false,
+                )]
             };
             assert_eq!(notices(&app), expected, "{name}, closed {close}");
         }
@@ -2432,7 +2435,7 @@ fn superseded_terminal_metadata_conflict_suppresses_warning_and_retries_presenta
     }
     registry_refuses(&mut app, operation, change, held);
 
-    // No spurious PANE_CHANGED_ELSEWHERE warning is shown, and the user's
+    // No spurious warning that it changed elsewhere is shown, and the user's
     // rename/resize is retried on top of the daemon's newer resume_hint.
     assert!(
         notices(&app).is_empty(),
@@ -3249,9 +3252,9 @@ fn a_deferred_removal_survives_a_restart() {
 }
 
 /// Once the views have answered, a refused capture closes a pane here only
-/// for a real change by another window, and never a running terminal's:
-/// a removal held up only for now, as while the terminal's start is on its
-/// way, keeps the pane, as does a running terminal another window changed.
+/// for a real change by another window, and never a running terminal's: one
+/// another window changed keeps its pane, and while the terminal's start is on
+/// its way the close waits for it.
 #[test]
 fn a_running_listed_terminal_whose_capture_is_refused_stays() {
     let directory = tempfile::tempdir_in("/var/tmp").unwrap();
@@ -3279,7 +3282,11 @@ fn a_running_listed_terminal_whose_capture_is_refused_stays() {
             "{change}"
         );
         assert!(
-            app.notice_stands(NoticeKey::CloseKept(pane.id)),
+            if change == "starting" {
+                app.close_held(pane.id)
+            } else {
+                app.notice_stands(NoticeKey::CloseKept(pane.id))
+            },
             "{change}: it says so: {:?}",
             notices(&app)
         );

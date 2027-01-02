@@ -5582,6 +5582,11 @@ fn place(host: &SharedHost, chat: TerminalId) -> Option<Place> {
     Some(place)
 }
 
+/// What the conversation of `session` is called where its mode is kept.
+pub(super) fn conversation(host: &SharedHost, session: &chat::Session) -> String {
+    place(host, session.id).map_or_else(|| conversation_of(session), |place| place.name)
+}
+
 /// The name of the [place](place) of `chat`, for a look at every open
 /// conversation: it leaves out how the next process is started, which is all a
 /// launch says, with its environment.
@@ -7627,8 +7632,7 @@ pub(super) fn owe_chosen_mode(
         return Ok(());
     };
     let mode = super::super::chat::mode_within_limits(host, session, &session.launch, mode);
-    let conversation =
-        place(host, session.id).map_or_else(|| conversation_of(session), |place| place.name);
+    let conversation = conversation(host, session);
     let modes = host.services().owed_modes();
     // What they choose from here on comes after this.
     let _held = modes

@@ -464,6 +464,7 @@ impl Cagents {
     /// Its row waits for the checkout to list the worktree, which it never
     /// will again.
     pub(super) fn forget_worktree_creation(&mut self, path: &Path) {
+        self.withdraw_worktree_setup(path);
         let creations = &mut self.device_ui.creations;
         self.worktree_operations.retain(|&id, operation| {
             let forgotten = operation.finished

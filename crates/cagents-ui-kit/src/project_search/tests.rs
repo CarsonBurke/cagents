@@ -463,3 +463,91 @@ fn matches_at_the_edges_of_lines_are_found_among_other_lines() {
         assert_eq!(matches.len(), expected, "{query}");
     }
 }
+
+#[test]
+fn literal_case_sensitive_fast_path_matches_regex_output_exactly() {
+    let fixture = tempfile::tempdir().unwrap();
+    write_fixture(
+        fixture.path(),
+        &[
+            (
+                "nested/plain/file.txt",
+                "alpha\r\nbeta Needle beta Needle\r\nNeedle\nNEEDLE\ncafé Needle end\ntail",
+            ),
+            ("nested/plain/empty_hits.txt", "nothing here\njust text\n"),
+            ("nested/plain/sub/deep.txt", "before\nNeedle\nafter"),
+        ],
+    );
+    let literal_options = Options {
+        find: FindOptions {
+            case_sensitive: true,
+            regex: false,
+            whole_word: false,
+        },
+        ..Options::default()
+    };
+    let regex_options = Options {
+        find: FindOptions {
+            case_sensitive: true,
+            regex: true,
+            whole_word: false,
+        },
+        ..Options::default()
+    };
+    let (lit_outcome, lit_matches) =
+        run(fixture.path(), "Needle", literal_options, Limits::DEFAULT);
+    let (re_outcome, re_matches) = run(fixture.path(), "Needle", regex_options, Limits::DEFAULT);
+    assert_eq!(lit_outcome, re_outcome);
+    assert_eq!(lit_matches, re_matches);
+    assert_eq!(lit_matches.len(), 5);
+
+    // Multi-line literal query produces zero matches (lines never contain newlines).
+    let (_, newline_matches) = run(
+        fixture.path(),
+        "Needle\nNEEDLE",
+        Options {
+            find: FindOptions {
+                case_sensitive: true,
+                regex: false,
+                whole_word: false,
+            },
+            ..Options::default()
+        },
+        Limits::DEFAULT,
+    );
+    assert!(newline_matches.is_empty());
+
+    // Per-file truncation matches regex mode.
+    let tight = Limits {
+        matches_per_file: 2,
+        ..Limits::DEFAULT
+    };
+    let (lit_tight, lit_tight_matches) = run(
+        fixture.path(),
+        "Needle",
+        Options {
+            find: FindOptions {
+                case_sensitive: true,
+                regex: false,
+                whole_word: false,
+            },
+            ..Options::default()
+        },
+        tight,
+    );
+    let (re_tight, re_tight_matches) = run(
+        fixture.path(),
+        "Needle",
+        Options {
+            find: FindOptions {
+                case_sensitive: true,
+                regex: true,
+                whole_word: false,
+            },
+            ..Options::default()
+        },
+        tight,
+    );
+    assert_eq!(lit_tight, re_tight);
+    assert_eq!(lit_tight_matches, re_tight_matches);
+}

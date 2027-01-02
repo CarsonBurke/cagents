@@ -3,8 +3,8 @@
 
 use crate::{
     automations::{
-        AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE, Firing, FiringState, LifecycleCause,
-        Summary, When,
+        AWAITING_COMMAND, AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE, Firing, FiringState,
+        LifecycleCause, Summary, When,
     },
     interaction,
     moment::Calendar,
@@ -316,15 +316,16 @@ impl Standing {
             running => std::iter::once(label).chain(running).collect(),
         };
         if state != AttentionState::UsageWait {
-            words.extend(run_due(row));
+            words.extend(run_due(row, goes_on && self.running.is_some()));
         }
         words
     }
 }
 
-/// What a run of `row` waits for while its chat is at something else. A wait
-/// for the person is told as the bot's warning.
-fn run_due(row: &Summary) -> Option<String> {
+/// What a run of `row` waits for while its chat is at something else, which is
+/// `named` where it's known what that left running. A wait for the person is
+/// told as the bot's warning.
+fn run_due(row: &Summary, named: bool) -> Option<String> {
     let waits = row
         .waiting
         .as_deref()
@@ -332,6 +333,9 @@ fn run_due(row: &Summary) -> Option<String> {
     // A retry has many causes, and what the chat is at is only one of them.
     if waits == AWAITING_RETRY {
         return Some("Another run is waiting to start".to_owned());
+    }
+    if waits == AWAITING_COMMAND && named {
+        return Some("Another run is waiting for that to end".to_owned());
     }
     let mut rest = waits.chars();
     let first = rest.next()?;
@@ -567,6 +571,7 @@ mod tests {
     /// has too.
     #[test]
     fn a_queued_run_hides_nothing_its_bot_does() {
+        use crate::automations::AWAITING_CHAT;
         let working = AttentionSummary {
             working: 1,
             ..AttentionSummary::default()
@@ -587,6 +592,8 @@ mod tests {
             ..busy.clone()
         };
         let usage = queued(AWAITING_USAGE);
+        let command = queued(AWAITING_COMMAND);
+        let chat = queued(AWAITING_CHAT);
         for (row, chats, running, doing, said) in [
             (
                 &busy,
@@ -601,6 +608,27 @@ mod tests {
                 Some(WAIT),
                 Doing::Background,
                 format!("{WAIT} · Another run is waiting to start"),
+            ),
+            (
+                &command,
+                background,
+                Some(WAIT),
+                Doing::Background,
+                format!("{WAIT} · Another run is waiting for that to end"),
+            ),
+            (
+                &command,
+                background,
+                None,
+                Doing::Background,
+                "Running something in the background · Another run is waiting for a command in its chat".into(),
+            ),
+            (
+                &chat,
+                working,
+                None,
+                Doing::Working,
+                "Working · Another run is waiting for its chat".into(),
             ),
             (
                 &usage,
@@ -640,13 +668,17 @@ mod tests {
     /// Each reason a run is held by is told in its own words.
     #[test]
     fn a_held_run_says_what_for() {
-        use crate::automations::{AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION};
+        use crate::automations::{
+            AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CHAT, AWAITING_CONNECTION,
+        };
         for (waiting, doing) in [
             (AWAITING_USAGE, Some(Doing::AwaitingUsage)),
             (AWAITING_AGENT_SLOT, Some(Doing::Held)),
             (AWAITING_CAPACITY, Some(Doing::Held)),
             (AWAITING_CONNECTION, Some(Doing::Held)),
             (AWAITING_RETRY, Some(Doing::Held)),
+            (AWAITING_CHAT, Some(Doing::Held)),
+            (AWAITING_COMMAND, Some(Doing::Held)),
             // Only the person can give it, so the bot is marked with a warning.
             (AWAITING_SIGN_IN, None),
         ] {

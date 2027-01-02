@@ -1127,7 +1127,8 @@ impl State {
     ) -> Element<'a, super::Action> {
         let mut controls = widget::column::with_capacity(4)
             .spacing(space::S)
-            .padding(space::M);
+            // The fields' edges are those of the rows' highlights.
+            .padding(Padding::from([space::M, list::GUTTER]));
         let line = || {
             widget::row::with_capacity(3)
                 .spacing(space::S)
@@ -1147,7 +1148,7 @@ impl State {
             switch => controls.push_maybe(switch).push(find).push(filter),
         };
         if !notes.is_empty() {
-            controls = controls.push(quiet_caption(notes.join(" · ")));
+            controls = controls.push(among_rows(quiet_caption(notes.join(" · "))));
         }
         controls.into()
     }
@@ -1168,7 +1169,7 @@ impl State {
         let controls = self.list_controls(width, find, filter.into(), Vec::new(), modal_open);
         let listed = issues.rows.as_deref().unwrap_or_default();
         let note = |text: &'static str| {
-            widget::container(quiet_caption(text)).padding([space::S, space::M])
+            widget::container(quiet_caption(text)).padding([space::S, list::INSET])
         };
         let mut windowed = 0;
         let rows: Vec<Element<'_, super::Action>> = match &issues.rows {
@@ -1249,7 +1250,7 @@ impl State {
                         .then_some(super::Action::Issues(Action::LoadMore)),
                 ),
             )
-            .padding([0.0, space::M, space::S, space::M])
+            .padding(list::edge_padding(0.0, space::S).left(list::icon_x()))
         });
         let numbered = number_in(&issues.query).map(|number| {
             opens_number(
@@ -1385,7 +1386,7 @@ impl State {
         let Some(detail) = &open.detail else {
             let said = error.unwrap_or_else(|| {
                 widget::container(quiet_caption("Loading the issue…"))
-                    .padding(space::M)
+                    .padding([space::M, page_header::MARGIN])
                     .into()
             });
             return Some(
@@ -1441,21 +1442,28 @@ impl State {
                     .view(width)
                     .map(|action| super::Action::Issues(Action::Body(action)))
             };
-            let mut said = widget::column::with_capacity(1 + open.rows.len()).spacing(space::M);
-            if detail.earlier {
-                said = said.push(
-                    crate::ui_controls::button::quiet("Earlier activity on GitHub")
-                        .on_press(super::Action::Issues(Action::OnGitHub)),
-                );
-            }
-            for row in &open.rows {
-                said = said.push(conversation_row(row, &open.texts, width, text_action));
-            }
             let mut page = widget::column::with_capacity(4)
                 .push_maybe(facts)
                 .push(body)
                 .spacing(space::L);
             if detail.earlier || !open.rows.is_empty() {
+                let calendar = crate::ui_controls::Calendar::now();
+                let mut said = widget::column::with_capacity(1 + open.rows.len()).spacing(space::M);
+                if detail.earlier {
+                    said = said.push(
+                        crate::ui_controls::button::quiet("Earlier activity on GitHub")
+                            .on_press(super::Action::Issues(Action::OnGitHub)),
+                    );
+                }
+                for row in &open.rows {
+                    said = said.push(conversation_row(
+                        row,
+                        &open.texts,
+                        width,
+                        &calendar,
+                        text_action,
+                    ));
+                }
                 page = page.push(design::horizontal_rule()).push(said);
             }
             page.into()
@@ -1573,8 +1581,8 @@ impl State {
         }
         widget::container(answer.push(buttons))
             .width(Length::Fill)
-            .max_width(room + 2.0 * space::M)
-            .padding([space::S, space::M])
+            .max_width(room + 2.0 * page_header::MARGIN)
+            .padding([space::S, page_header::MARGIN])
             .into()
     }
 
@@ -1939,6 +1947,21 @@ mod tests {
         act(&mut state, Action::AskAgent);
         assert!(state.take_effects().is_empty());
         assert!(api.comments.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_long_issue_holds_its_place_as_it_is_scrolled() {
+        let (mut state, api) = pane("long");
+        *api.issues.lock().unwrap() = vec![IssueDetail {
+            entries: super::super::tests::uneven_comments(),
+            ..detail(9)
+        }];
+        act(&mut state, Action::Open(9));
+        let scroll = state.issues.open.as_ref().unwrap().scroll.clone();
+        super::super::tests::assert_comments_hold_their_place(
+            |width| state.issue_page(width, false).unwrap(),
+            &scroll,
+        );
     }
 
     #[test]

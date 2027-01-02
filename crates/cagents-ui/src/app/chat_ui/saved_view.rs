@@ -539,6 +539,9 @@ impl Cagents {
     /// itself, under the start that does so. Off screen, one keeps waiting
     /// for its agent alone until it is shown.
     pub(in crate::app) fn show_restoring_pages(&mut self) -> Task<Message> {
+        if self.chat_ui.phases.is_empty() {
+            return Task::none();
+        }
         let restoring: Vec<_> = self
             .workspace
             .mounted_visibility()
@@ -606,6 +609,9 @@ impl Cagents {
     /// Begins to time each page on screen that waits for a start it didn't
     /// before.
     fn time_page_waits(&mut self) -> Task<Message> {
+        if self.chat_ui.phases.is_empty() {
+            return Task::none();
+        }
         let begun: Vec<_> = self
             .workspace
             .mounted_visibility()
@@ -894,6 +900,9 @@ impl Cagents {
             })
             .map(|(card, _)| card)
             .collect();
+        if wanted.is_empty() {
+            return timed;
+        }
         Task::batch(
             std::iter::once(timed).chain(
                 wanted

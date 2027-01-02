@@ -60,10 +60,10 @@
 
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 use crate::model::ProjectId;
+pub use crate::pull_request_signals::scope::{IncrementalScope, Reference, Scope};
 use crate::pull_request_signals::scope::{
     QUALIFIER_BYTES, Qualifier, qualifier, qualifier_floor, references_within,
 };
-pub use crate::pull_request_signals::scope::{Reference, Scope};
 use crate::sidebar::SidebarProject;
 use crate::ui_controls::{Holds, ReferenceKind, ReferenceState, WorktreePullRequestState};
 #[cfg(test)]
@@ -1918,7 +1918,7 @@ pub fn named(text: &str) -> Vec<Named> {
             .map(Named::Link),
     );
     if text.contains('#') {
-        let scope = Scope::of(text, false);
+        let scope = Scope::repositories_only(text, false);
         for reference in mentions(text) {
             if reference.repository.is_none() && !scope.repositories.is_empty() {
                 named.extend(scope.qualified(reference.number).map(Named::Reference));
@@ -1934,22 +1934,107 @@ pub fn named(text: &str) -> Vec<Named> {
 #[derive(Default)]
 pub struct NamedLinks {
     bytes: usize,
+    committed: usize,
     last_word_has_marker: bool,
+    has_hash: bool,
+    pr_urls: Vec<PullRequestKey>,
+    pr_url_ids: HashSet<Id>,
+    issue_urls: Vec<PullRequestKey>,
+    issue_url_ids: HashSet<Id>,
+    mentions: Vec<Reference>,
+    mention_set: HashSet<Reference>,
+    scope: IncrementalScope,
     links: Arc<[Named]>,
 }
 
 impl NamedLinks {
     /// Reuse the previous names when the append can neither introduce a name
-    /// nor extend one. Appends that can change the message's scope are read
-    /// whole, since a new repository hint can qualify an earlier number.
+    /// nor extend one. Complete lines are committed incrementally without
+    /// running the Markdown prose-count parser.
     pub fn update(&mut self, text: &str) -> Arc<[Named]> {
+        self.update_inner(text, None)
+    }
+
+    /// Like [`Self::update`], reusing an already-updated [`IncrementalScope`]
+    /// from the parser on the same `text` so repository hints are not scanned
+    /// twice.
+    pub fn update_with_scope(&mut self, text: &str, scope: &mut IncrementalScope) -> Arc<[Named]> {
+        self.update_inner(text, Some(scope))
+    }
+
+    fn update_inner(
+        &mut self,
+        text: &str,
+        external_scope: Option<&mut IncrementalScope>,
+    ) -> Arc<[Named]> {
+        if text.len() < self.bytes {
+            *self = Self::default();
+        }
         let suffix = &text[self.bytes..];
         // A possible reference, URL or repository selector has '#' or '/' in
         // its token. Keep watching the previous token until whitespace closes
         // it, since even plain letters can change an unfinished reference.
         let markers = ['#', '/'];
         if !suffix.is_empty() && (self.last_word_has_marker || suffix.contains(markers)) {
-            self.links = named(text).into();
+            let new_committed = text[self.committed..]
+                .rfind('\n')
+                .map_or(self.committed, |nl| self.committed + nl + 1);
+            if new_committed > self.committed {
+                let newly = &text[self.committed..new_committed];
+                for key in crate::pull_request_signals::pull_request_urls(newly) {
+                    if self.pr_url_ids.insert(Id::of(&key)) {
+                        self.pr_urls.push(key);
+                    }
+                }
+                for key in crate::pull_request_signals::issue_urls(newly) {
+                    if self.issue_url_ids.insert(Id::of(&key)) {
+                        self.issue_urls.push(key);
+                    }
+                }
+                if newly.contains('#') {
+                    self.has_hash = true;
+                    for reference in mentions(newly) {
+                        if self.mention_set.insert(reference.clone()) {
+                            self.mentions.push(reference);
+                        }
+                    }
+                }
+                self.committed = new_committed;
+            }
+
+            let tail = &text[self.committed..];
+            let has_hash = self.has_hash || tail.contains('#');
+            let mut next = Vec::with_capacity(self.pr_urls.len() + self.issue_urls.len());
+            next.extend(
+                self.pr_urls
+                    .iter()
+                    .cloned()
+                    .chain(crate::pull_request_signals::pull_request_urls(tail))
+                    .map(Named::Link),
+            );
+            next.extend(
+                self.issue_urls
+                    .iter()
+                    .cloned()
+                    .chain(crate::pull_request_signals::issue_urls(tail))
+                    .map(Named::Link),
+            );
+            if has_hash {
+                let scope = match external_scope {
+                    Some(tracker) => tracker.repositories_only(text, false),
+                    None => self.scope.repositories_only(text, false),
+                };
+                for reference in self.mentions.iter().cloned().chain(mentions(tail)) {
+                    if reference.repository.is_none() && !scope.repositories.is_empty() {
+                        next.extend(scope.qualified(reference.number).map(Named::Reference));
+                    }
+                    next.push(Named::Reference(reference));
+                }
+            }
+            deduplicate(&mut next);
+            if next.as_slice() != &*self.links {
+                self.links = next.into();
+            }
             self.last_word_has_marker = suffix
                 .rsplit_once(char::is_whitespace)
                 .is_none_or(|(_, word)| word.contains(markers));

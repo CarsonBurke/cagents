@@ -2802,11 +2802,13 @@ impl Registry {
         claim_agent_interaction_in(&self.db, id, run)
     }
 
-    /// Lets a person direct `agent`, whose process ran with `before`. Whether
-    /// that changed what the workspace or its automation has of its chat.
+    /// Lets a person who `did` this direct `agent`, whose process ran with
+    /// `before`. Whether that changed what the workspace or its automation has
+    /// of its chat.
     pub(in crate::host) fn claim_chat_interaction(
         &mut self,
         agent: &Agent,
+        did: super::Did,
         before: &super::RanWith,
         now_ms: u64,
     ) -> Result<bool, String> {
@@ -2826,7 +2828,7 @@ impl Registry {
             return Err("The conversation changed before taking interactive control".into());
         }
         let detached =
-            super::automations::person_directs_automation_chat(&tx, &current, before, now_ms)?;
+            super::automations::person_directs_automation_chat(&tx, &current, did, before, now_ms)?;
         claim_agent_interaction_in(&tx, agent.id, None)?;
         if detached {
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
@@ -4864,6 +4866,7 @@ impl Registry {
     /// Presentation identities come from each agent's first accepted task,
     /// even when its provider has never been attached by a window, or from the
     /// saved conversation it went on with or the saved command that started it.
+    /// A bot's agent whose task names nothing goes by its bot.
     /// Later runs and provider titles do not rename the original delegated
     /// task.
     #[cfg(test)]
@@ -4909,12 +4912,16 @@ impl Registry {
             let request = run.zip(request).and_then(|(run, request)| {
                 readable("agent_runs", &run, decode::<Submit>(&request))
             });
+            let name = agent.name.as_deref().unwrap_or_default();
+            let task = request.as_ref().map(Submit::subject);
+            let bot = match agent.origin {
+                Origin::Automation { id } => super::chat_names::bot_named(&self.db, id, name, task)
+                    .map_err(|error| error.to_string())?,
+                _ => None,
+            };
             labels.push((
                 agent.id,
-                crate::agent_execution::agent_label(
-                    agent.name.as_deref().unwrap_or_default(),
-                    request.as_ref().map(Submit::subject),
-                ),
+                bot.unwrap_or_else(|| crate::agent_execution::agent_label(name, task)),
             ));
         }
         Ok(labels)

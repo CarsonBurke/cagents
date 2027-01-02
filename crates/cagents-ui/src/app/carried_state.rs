@@ -141,6 +141,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn has_owed_looks(&self) -> bool {
+        self.looks.has_owed()
+    }
+
     /// Opens what the window that saves `workspace` in `store` carries.
     pub(super) fn open(store: &StateStore, workspace: crate::model::WorkspaceId) -> Self {
         let (opened, found) = Carried::open_with_view_facets(store, workspace, FACETS, VIEW_FACETS);

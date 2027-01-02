@@ -849,6 +849,54 @@ pub(in crate::host::model) fn chat_placement(
     Ok(ChatPlacement { panes, predecessor })
 }
 
+/// [`chat_placement`] of each of `sessions`. Only those that no pane shows
+/// directly take a read of their own.
+pub(in crate::host::model) fn chat_placements_batch(
+    db: &Connection,
+    sessions: &[crate::model::TerminalId],
+) -> Result<HashMap<crate::model::TerminalId, ChatPlacement>, String> {
+    let mut placements: HashMap<_, _> = sessions
+        .iter()
+        .map(|session| {
+            let placement = ChatPlacement {
+                panes: BTreeSet::new(),
+                predecessor: false,
+            };
+            (*session, placement)
+        })
+        .collect();
+    if placements.is_empty() {
+        return Ok(placements);
+    }
+    let ids: Vec<String> = placements.keys().map(ToString::to_string).collect();
+    let ids = serde_json::to_string(&ids).map_err(|error| error.to_string())?;
+    let mut statement = db
+        .prepare_cached(
+            "SELECT resource, id FROM panes
+              WHERE resource IN (SELECT value FROM json_each(?1))
+                AND kind IN ('chat', 'terminal')",
+        )
+        .map_err(sql)?;
+    let mut rows = statement.query([ids]).map_err(sql)?;
+    while let Some(row) = rows.next().map_err(sql)? {
+        let session = row
+            .get::<_, String>(0)
+            .map_err(sql)?
+            .parse::<crate::model::TerminalId>()
+            .map_err(|error| format!("Saved resource ID is unreadable: {error}"))?;
+        if let Some(placement) = placements.get_mut(&session) {
+            placement.panes.insert(saved_card_id(row.get(1))?);
+        }
+    }
+    for (session, placement) in &mut placements {
+        if placement.panes.is_empty() {
+            placement.panes = predecessor_panes(db, *session)?;
+            placement.predecessor = true;
+        }
+    }
+    Ok(placements)
+}
+
 fn saved_card_id(id: rusqlite::Result<String>) -> Result<CardId, String> {
     id.map_err(sql)?
         .parse::<CardId>()

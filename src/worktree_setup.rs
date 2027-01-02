@@ -394,7 +394,7 @@ impl SetupPlan {
     }
 
     /// The commands as one shell command that stops at the first failure.
-    fn command(&self) -> Option<String> {
+    pub fn command(&self) -> Option<String> {
         self.requires_trust().then(|| {
             self.commands
                 .iter()

@@ -217,7 +217,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
         | Message::ToggleAllInspectors
-        | Message::ToggleInspectorsFrom(_)
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::LeavePaneInspector(_)
@@ -237,6 +236,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::TrustProject { .. }
         | Message::ProjectPage(project_page::Action::Asked(_))
         | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
+        | Message::DeviceDaemonSettings(device_daemon_settings::Action::Retry)
         | Message::DeviceWorktreeCleanup(
             device_worktree_cleanup::Action::Retry
                 | device_worktree_cleanup::Action::CheckOtherComputers
@@ -278,6 +278,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::MergePullRequest(_)
         | Message::Steward(_)
         | Message::BotChatFound(_) => false,
+        Message::WorktreeSetupReview(action) => action.blocked_while_modal(),
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::Start(action) => action.is_from_reader(),
         Message::QuickChat(action) => action.is_from_reader(),
@@ -469,6 +470,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::PullRequestDraftChanged(_)
                 | Message::PullRequestRetryConfirmed(_)
                 | Message::PullRequestReadAgain
+                | Message::SetUpGitHub(_)
                 | Message::PullRequestDictate
                 | Message::PullRequestDictationStop
                 | Message::PullRequestDictationDiscard
@@ -484,6 +486,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::TrustProject { .. }
                 | Message::ProjectPage(project_page::Action::Asked(_))
                 | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
+                | Message::DeviceDaemonSettings(device_daemon_settings::Action::Retry)
                 | Message::DeviceWorktreeCleanup(
                     device_worktree_cleanup::Action::Retry
                         | device_worktree_cleanup::Action::CheckOtherComputers
@@ -514,6 +517,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::CandidatesSelection(_)
         )
         || matches!(message, Message::MergePullRequest(action) if !action.is_answer())
+        || matches!(message, Message::WorktreeSetupReview(action) if !action.is_answer())
         // The strip reports its width on every frame until it is kept.
         || matches!(message, Message::Viewport { event, .. }
             if !matches!(event, WorkspaceViewportEvent::Resized(_)))
@@ -588,7 +592,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             }
             | Message::ToggleContextInspector
             | Message::ToggleAllInspectors
-            | Message::ToggleInspectorsFrom(_)
             | Message::TogglePaneInspector(_)
             | Message::ClosePaneInspector(_)
             | Message::LeavePaneInspector(_)

@@ -1338,7 +1338,7 @@ where
             code
         }
         Err(mut error) => {
-            device_handles::elsewhere(&mut error.message, &handles);
+            device_handles::locate(&mut error.message, &handles);
             emit_error(cli.global.json, &error);
             error_exit_code(&error)
         }
@@ -2611,12 +2611,13 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 human.push_str(&format!("\nwaiting: {waiting}"));
             }
             if matches!(shutdown, Some(ShutdownState::CleanupFailed { .. })) {
-                human.push_str(
+                let program = format::program();
+                human.push_str(&format!(
                     "\nThe background service still holds the lock that keeps another background service from starting. It could not confirm that every process of its chats and terminals has closed.\n\
-                     On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`.\n\
-                     The background service retries automatically. To retry now, run `cagents daemon stop`.\n\
+                     Run `{program} terminal list` to find open terminals. To close one, run `{program} terminal close <terminal-id>`.\n\
+                     The background service retries automatically. To retry now, run `{program} daemon stop`.\n\
                      Find the log under `daemon-events/` in the directory shown by `cagents diagnostics` on that device.",
-                );
+                ));
             }
             if running {
                 add_connection_diagnostics(&mut data, &mut human);
@@ -2965,7 +2966,8 @@ fn stop_daemon_at_with_report_delay(
                     AppError::new(
                         "invalid_capability",
                         format!(
-                            "--confirm value is not a capability from `cagents daemon preflight`: {error}"
+                            "--confirm value is not a capability from `{} daemon preflight`: {error}",
+                            format::program()
                         ),
                     )
                 })?;
@@ -2976,7 +2978,10 @@ fn stop_daemon_at_with_report_delay(
             if !io::stdin().is_terminal() {
                 return Err(AppError::new(
                     "confirmation_required",
-                    "interactive confirmation requires a terminal; pass a capability from `cagents daemon preflight` to --confirm, or use --require-empty",
+                    format!(
+                        "interactive confirmation requires a terminal; pass a capability from `{} daemon preflight` to --confirm, or use --require-empty",
+                        format::program()
+                    ),
                 ));
             }
             let preflight = patience::until_taken_up(timeout, || client.shutdown_preflight())
@@ -3090,8 +3095,9 @@ fn finish_daemon_stop(
             return Err(AppError {
                 kind: "shutdown_timeout",
                 message: format!(
-                    "Shutdown was accepted, but the background service did not exit within {} seconds{detail}; it may still be draining. Check `cagents daemon status` before restarting.",
-                    timeout.as_secs()
+                    "Shutdown was accepted, but the background service did not exit within {} seconds{detail}; it may still be draining. Check `{} daemon status` before restarting.",
+                    timeout.as_secs(),
+                    format::program()
                 ),
                 details: Some(output.data),
             });
@@ -3196,8 +3202,9 @@ pub fn shutdown_outcome_message(outcome: &ShutdownOutcome) -> String {
         ),
         ShutdownOutcome::ConfirmationRequired { current_count } => format!(
             "Shutdown rejected: confirmation_required, current_count={current_count}, termination_requested=false; \
-             chats or terminals are still open — re-run with `cagents daemon stop --confirm`, or \
-             `cagents daemon stop --confirm \"$(cagents daemon preflight)\"` when no terminal is attached"
+             chats or terminals are still open — re-run with `{program} daemon stop --confirm`, or \
+             `{program} daemon stop --confirm \"$({program} daemon preflight)\"` when no terminal is attached",
+            program = format::program()
         ),
         ShutdownOutcome::Expired => {
             "Shutdown confirmation expired; refresh confirmation (termination_requested=false)"

@@ -10199,6 +10199,56 @@ fn the_main_checkout_offers_no_deletion() {
     assert!(deletes(true, 2));
 }
 
+/// A project moves only past another, and only an order the person made can
+/// be reset.
+#[test]
+fn a_projects_menu_offers_only_the_moves_that_move_it() {
+    let projects: Vec<_> = (1..=3)
+        .map(|id| {
+            let mut entry = project();
+            entry.id = project_id(id);
+            entry
+        })
+        .collect();
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, projects);
+    let state = SidebarState::default();
+    let offered = |model: &SidebarModel| {
+        filtered_projects(model, &state, false)
+            .iter()
+            .map(|listed| {
+                project_menu_commands(
+                    listed.project.id,
+                    None,
+                    true,
+                    GitHubOffer::Absent,
+                    listed.menus,
+                    Some(1),
+                )
+                .into_iter()
+                .map(|(_, _, command)| command)
+                .filter(|command| {
+                    matches!(
+                        command,
+                        ProjectCommand::MoveUp
+                            | ProjectCommand::MoveDown
+                            | ProjectCommand::ResetSidebarOrder
+                    )
+                })
+                .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    use ProjectCommand::{MoveDown, MoveUp, ResetSidebarOrder};
+    assert_eq!(
+        offered(&model),
+        [vec![MoveDown], vec![MoveUp, MoveDown], vec![MoveUp]]
+    );
+    let worktree = crate::workspace_model::NavigationItem::Worktree("/repo/feature".into());
+    model.projects.truncate(1);
+    model.projects[0].navigation_order = vec![worktree];
+    assert_eq!(offered(&model), [vec![ResetSidebarOrder]]);
+}
+
 /// A checkout of a project that could not be read offers only what needs
 /// neither the checkout nor its repository.
 #[test]
@@ -10225,6 +10275,8 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
                 steward: true,
                 pull_requests: None,
                 fold: None,
+                between: (false, false),
+                arranged: false,
             },
             Some(selected),
         )
@@ -10623,6 +10675,8 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 steward: false,
                 pull_requests: None,
                 fold: None,
+                between: (false, false),
+                arranged: false,
             },
             Some(1),
         )
@@ -10649,7 +10703,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     )));
     for github in [
         GitHubOffer::Absent,
-        GitHubOffer::Refused("Sign in with gh auth login"),
+        GitHubOffer::Refused(GitHubRefusal::SignedOut),
         GitHubOffer::Ready,
     ] {
         for row in [worktree, None] {
@@ -10667,7 +10721,15 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
             );
             assert_eq!(
                 offers(ProjectCommand::RepositoryUrl),
-                github == GitHubOffer::Ready,
+                github != GitHubOffer::Absent,
+                "{device:?}"
+            );
+            assert_eq!(
+                device.contains(&(
+                    "Sign in to GitHub on amd".into(),
+                    ProjectCommand::SetUpGitHub
+                )),
+                github == GitHubOffer::Refused(GitHubRefusal::SignedOut),
                 "{device:?}"
             );
             assert!(
@@ -10765,7 +10827,7 @@ fn chosen_in_menu(
 #[test]
 fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
     const PULL_REQUEST: &str = "Open or create pull request";
-    const REASON: &str = "Sign in with gh auth login";
+    const REASON: &str = "GitHub rate limit reached. Waiting until reset.";
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
     let checkout = |has_branch, github, device, known_pull_request| {
         context_controls(
@@ -10785,7 +10847,7 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
             RowOffers::default(),
         )
     };
-    let refused = GitHubOffer::Refused(REASON);
+    let refused = GitHubOffer::Refused(GitHubRefusal::Because(REASON));
     for (device, reason) in [
         (None, REASON.to_owned()),
         (Some("amd"), format!("On amd: {REASON}")),
@@ -10800,8 +10862,11 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
     }
     // A checkout without a branch has its own reason.
     assert_eq!(
-        chosen_in_menu(checkout(false, refused, None, false), REASON),
-        None
+        chosen_in_menu(
+            checkout(false, refused, None, false),
+            "Open or create pull request (detached HEAD)"
+        ),
+        Some(Vec::new())
     );
     assert_eq!(
         chosen_in_menu(
@@ -10822,6 +10887,70 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
             "{github:?}"
         );
     }
+}
+
+/// A project whose GitHub CLI is signed out or missing keeps what it offers on
+/// GitHub, greyed, beside what puts that right and where.
+#[test]
+fn a_project_without_github_offers_to_set_it_up() {
+    let entry = |refusal, device, label: &str| {
+        chosen_in_menu(
+            context_controls(
+                widget::Space::new().width(900).height(900),
+                project_id(17),
+                None,
+                false,
+                true,
+                true,
+                GitHubOffer::Refused(refusal),
+                ProjectMenus {
+                    device,
+                    ..ProjectMenus::default()
+                },
+                Some(1),
+                RowOffers::default(),
+            ),
+            label,
+        )
+    };
+    for (refusal, device, reason, remedy) in [
+        (
+            GitHubRefusal::SignedOut,
+            None,
+            "Not signed in to GitHub",
+            "Sign in to GitHub",
+        ),
+        (
+            GitHubRefusal::SignedOut,
+            Some("amd"),
+            "Not signed in to GitHub on amd",
+            "Sign in to GitHub on amd",
+        ),
+        (
+            GitHubRefusal::NoCli,
+            Some("amd"),
+            "GitHub CLI isn't installed on amd",
+            "Get GitHub CLI",
+        ),
+    ] {
+        for greyed in ["Pull requests", "Open repository on GitHub", reason] {
+            assert_eq!(entry(refusal, device, greyed), Some(Vec::new()), "{greyed}");
+        }
+        assert_eq!(
+            entry(refusal, device, remedy),
+            Some(vec![SidebarAction::ProjectCommand {
+                project_id: project_id(17),
+                worktree_id: None,
+                command: ProjectCommand::SetUpGitHub,
+            }]),
+            "{remedy}"
+        );
+    }
+    // Waiting is all there is to do about a rate limit.
+    assert_eq!(
+        entry(GitHubRefusal::Because("Later."), None, "Sign in to GitHub"),
+        None
+    );
 }
 
 /// An unborn branch has no commits to start a worktree from, so that entry is
@@ -18513,6 +18642,34 @@ fn quiet_pane() -> SidebarCard {
     )
 }
 
+/// The row of a pane in no channel says whose menu a right click asks for;
+/// the window around the sidebar, which knows the pane, answers.
+#[test]
+fn a_right_click_on_a_loose_pane_names_it_for_its_menu() {
+    use cosmic::iced::{Point, advanced::mouse};
+    let pane = quiet_pane();
+    let mut sidebar = Sidebar::roomy();
+    sidebar.model.projects[0].panes.push(pane.clone());
+    // The list draws the panes of a checkout whose row is hidden.
+    sidebar
+        .state
+        .set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
+    let menu = sidebar.state.pane_menu();
+    let (rows, _) = sidebar.attention_frame();
+    let middle = |name: &str| {
+        let [left, top, right, bottom] = rows
+            .iter()
+            .find(|(row, _)| row.contains(name))
+            .unwrap_or_else(|| panic!("{name} in {rows:?}"))
+            .1;
+        Point::new((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0)
+    };
+    sidebar.click(mouse::Button::Left, middle("Fix login"));
+    assert_eq!(menu.get(), None);
+    sidebar.click(mouse::Button::Right, middle("Fix login"));
+    assert_eq!(menu.get(), Some(pane.id));
+}
+
 #[test]
 fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
@@ -25400,7 +25557,6 @@ fn channel_and_pane_rows_open_in_a_new_slot_only_while_the_workspace_shows() {
 #[test]
 fn a_row_says_how_to_open_it_in_a_new_slot_and_its_menu_does_so() {
     let channel = ChannelId::new();
-    let card = CardId::new();
     assert_eq!(with_new_slot_hint(Cow::Borrowed("First"), false), "First");
     assert_eq!(
         with_new_slot_hint(Cow::Borrowed("First"), true),
@@ -25411,10 +25567,6 @@ fn a_row_says_how_to_open_it_in_a_new_slot_and_its_menu_does_so() {
     assert_eq!(
         ChannelContextCommand(channel, false, ChannelMenuCommand::OpenInNewSlot).message(),
         SidebarAction::OpenInNewSlot(SelectionRow::Channel(channel))
-    );
-    assert_eq!(
-        CardContextCommand::OpenInNewSlot(card).message(),
-        SidebarAction::OpenInNewSlot(SelectionRow::Card(card))
     );
 }
 
@@ -26958,6 +27110,41 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
             "modal_open Escape should propagate: {messages:?}"
         );
     }
+}
+
+/// The folder cagents makes for a bot is called by its ID, which tells no one
+/// whose it is.
+#[test]
+fn a_pane_in_a_bots_own_folder_names_the_bot() {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let id = uuid::Uuid::from_u128(0x7065_726d);
+    let [chat, plain] = [211, 212].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let folder = cagents::automations::bot_workspace_dir(Path::new("/data"), id);
+    let durable = pane_workspace(&[(chat, folder.as_path()), (plain, Path::new("/srv/notes"))]);
+    let mut state = expanded_worktree_state();
+    refresh_attention(&mut state, &mut model, &durable);
+    let places = |model: &SidebarModel| {
+        let rows = model.other_folders.iter();
+        rows.map(|row| row.place(None).map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(places(&model)[0], Some(id.to_string()));
+
+    // The list of bots may come later, and a bot may get another name.
+    for name in ["Reviewer", "Permission reviewer"] {
+        model.set_bots(vec![SidebarBot {
+            id,
+            name: name.into(),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            places(&model),
+            [Some(name.to_owned()), Some("notes".into())]
+        );
+    }
+    // A chat that goes by its bot doesn't say it twice.
+    model.set_panes(&state, &[None], |_| Some("Permission reviewer".into()));
+    assert_eq!(places(&model), [None, Some("notes".into())]);
 }
 
 #[test]

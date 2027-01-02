@@ -41,6 +41,7 @@ mod agents;
 mod automations;
 mod candidates;
 mod chats;
+mod daemon_settings;
 mod device;
 mod project_trust;
 mod terminals;
@@ -78,7 +79,7 @@ pub(super) fn serve(
     negotiated: Capabilities,
     pending_transcript: &mut Option<PendingTranscript>,
 ) -> bool {
-    let proof = current_proof(host);
+    let proof = host.proof_arc();
     if let Err(error) = validate_proof(Some(&frame.proof), &proof) {
         let _ = push_error(delivery, host, frame.request_id, error);
         return false;
@@ -158,7 +159,7 @@ pub(super) fn serve(
                 // released the control and agent gates and published the edit.
                 reply_fixture::delay_open_pane_reply(|| host.client_standing().peer_pid(client_id));
             }
-            let mut reply = super::super::delivery::Outbound::named(reply);
+            let mut reply = super::super::delivery::Outbound::named(&proof, reply);
             let flushed = if hook_claim.is_some() {
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 reply = reply.with_flush_notify(tx);
@@ -170,12 +171,7 @@ pub(super) fn serve(
                 replay.push(reply).is_ok()
                     && extras.into_iter().all(|message| {
                         replay
-                            .push(ServerEnvelope {
-                                version: PROTOCOL_VERSION,
-                                request_id: None,
-                                proof: proof.clone(),
-                                message,
-                            })
+                            .push(super::super::delivery::Outbound::broadcast(&proof, message))
                             .is_ok()
                     })
             } else {
@@ -523,6 +519,9 @@ fn dispatch(
         }
         Some(crate::device_service::worktree_cleanup::Request::CAPABILITY) => {
             worktree_cleanup::answer(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::daemon_settings::Request::CAPABILITY) => {
+            daemon_settings::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {

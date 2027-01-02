@@ -8470,7 +8470,8 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
             // and renders at the list's own width plus the inner inset.
             assert_eq!(
                 node.size().width,
-                design::MODEL_POPUP_WIDTH + 2.0 * space::XXS
+                crate::ui_controls::popover_parts_width(design::MODEL_POPUP_WIDTH, PICKER_INSET)
+                    - 2.0 * design::BORDER_WIDTH
             );
             let choices = operated(
                 &mut menu,
@@ -10762,7 +10763,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             .expect("copy saved draft control");
         let toggle = all
             .iter()
-            .find(|node| node.node().label() == Some("Inspectors"))
+            .find(|node| node.node().label() == Some("Toggle inspector"))
             .and_then(|node| node.node().bounds())
             .expect("floating toggle remains accessible");
         assert!(copy.width() > 0.0 && toggle.width() > 0.0);
@@ -15159,6 +15160,44 @@ fn a_bare_enter_submits_only_when_the_preference_asks() {
         ),
         None
     );
+}
+
+/// Waiting only on what it left running, an agent that takes messages mid-turn
+/// takes what is queued too: the composer offers one way to send, also for a
+/// message taken back from the queue. One that takes none still queues.
+#[test]
+fn an_agent_waiting_on_background_work_is_sent_to_one_way() {
+    let (mut runtime, _handle) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.detail = "Working".into();
+    snapshot.capabilities.queue = true;
+    snapshot.capabilities.steer = true;
+    assert_eq!(
+        runtime.submit_modes(),
+        [PromptMode::Steer, PromptMode::Queue]
+    );
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+    assert_eq!(runtime.submit_modes(), [PromptMode::Steer]);
+    assert!(
+        runtime.can_submit(PromptMode::Queue),
+        "the keyboard still queues"
+    );
+    runtime.resend = Some(PromptMode::Queue);
+    assert_eq!(runtime.submit_modes(), [PromptMode::Steer]);
+    // A permission mode chosen meanwhile begins with the next turn, which a
+    // message can still wait for.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = Some("default".into());
+    snapshot.next_permission_mode = Some("plan".into());
+    assert_eq!(
+        runtime.submit_modes(),
+        [PromptMode::Queue, PromptMode::Steer]
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.next_permission_mode = None;
+    snapshot.capabilities.steer = false;
+    assert_eq!(runtime.submit_modes(), [PromptMode::Queue]);
 }
 
 /// The submit control's tooltip names the chord bound to it and, while a

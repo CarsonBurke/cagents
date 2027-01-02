@@ -146,6 +146,8 @@ fn the_bot_is_on_the_device_of_the_window() {
         return;
     }
     assert_eq!(host(), None);
+    assert_eq!(crate::device::computer(), "this computer");
+    assert_eq!(crate::device::a_terminal(), "a terminal");
     crate::device::save(crate::device::Device {
         name: "media-box".into(),
         host: "media-box".into(),
@@ -154,6 +156,8 @@ fn the_bot_is_on_the_device_of_the_window() {
     .unwrap();
     crate::device::select(Some("media-box")).unwrap();
     assert_eq!(host(), Some("media-box"));
+    assert_eq!(crate::device::computer(), "media-box");
+    assert_eq!(crate::device::a_terminal(), "a terminal on media-box");
 
     // What that computer says of itself is told by its name.
     let (mut state, _) = form();

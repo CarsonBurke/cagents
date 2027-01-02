@@ -6,7 +6,7 @@ use crate::{
     error::{Error, Result, from_optional_result, from_result, from_result_with_len, infallible},
     ffi::{self, TerminalData as Data, TerminalOption as Opt},
     key,
-    screen::{GridRef, Screen},
+    screen::{GridRef, Screen, ScreenPages},
     style::{Palette, RawPalette, RgbColor},
 };
 
@@ -194,6 +194,155 @@ impl<'cb> Terminal<'cb> {
         })?;
         // SAFETY: the reference came from this terminal, which it borrows.
         Ok(unsafe { GridRef::from_raw(grid_ref) })
+    }
+
+    /// Moves `reference` up by one row in O(1) time, stepping to the previous
+    /// storage page when `reference` is at row 0 of its page. Returns `None`
+    /// when `reference` is already on the oldest row of the active screen.
+    ///
+    /// Kept private because `ghostty_terminal_selection_adjust` requires
+    /// `reference` to belong to `self`'s active screen without checking.
+    fn grid_ref_row_up<'t>(&'t self, reference: &GridRef<'t>) -> Result<Option<GridRef<'t>>> {
+        if let Some(y) = reference.inner.y.checked_sub(1) {
+            return Ok(Some(unsafe {
+                GridRef::from_raw(ffi::GridRef {
+                    y,
+                    ..reference.inner
+                })
+            }));
+        }
+        let mut selection = ffi::Selection {
+            start: reference.inner,
+            end: reference.inner,
+            rectangle: false,
+        };
+        // SAFETY: `self` is live, `reference` borrows `self`, and
+        // `SelectionAdjust::UP` only reads the active screen's page links to
+        // update `selection.end` in place.
+        from_result(unsafe {
+            ffi::ghostty_terminal_selection_adjust(
+                self.as_raw(),
+                &raw mut selection,
+                ffi::SelectionAdjust::UP,
+            )
+        })?;
+        // At row 0 of the oldest page, `UP` falls back to `BEGINNING_OF_LINE`
+        // on the same page node with `y == 0`.
+        if selection.end.node == reference.inner.node && selection.end.y == 0 {
+            return Ok(None);
+        }
+        // SAFETY: Ghostty produced `selection.end` from `self`'s page list.
+        Ok(Some(unsafe { GridRef::from_raw(selection.end) }))
+    }
+
+    /// Builds an O(P) index of every storage page on the active screen (at
+    /// `column`), enabling O(1)-amortized row lookups without repeated
+    /// page-list walks. Returns `Err(Error::InvalidValue)` after a failed
+    /// resize whose pages may differ in width.
+    pub fn screen_pages(&self, column: u16) -> Result<ScreenPages<'_>> {
+        if self.has_failed_resize() {
+            return Err(Error::InvalidValue);
+        }
+        let total = self.total_rows()? as u64;
+        let active_rows = self.rows()?;
+        if total == 0 || active_rows == 0 {
+            return Ok(ScreenPages::new(Vec::new(), 0));
+        }
+        let mut current = self.grid_ref(Point::Active(PointCoordinate {
+            x: column,
+            y: u32::from(active_rows - 1),
+        }))?;
+        let mut rev_pages = Vec::new();
+        let mut counted = 0u64;
+        loop {
+            let row_count = current
+                .page_row()
+                .checked_add(1)
+                .ok_or(Error::InvalidValue)?;
+            let top = current.at_page_row(0)?;
+            rev_pages.push((row_count, current));
+            counted += u64::from(row_count);
+            if counted > total {
+                return Err(Error::InvalidValue);
+            }
+            match self.grid_ref_row_up(&top)? {
+                Some(prev) => {
+                    if prev.page_col() != column {
+                        return Err(Error::InvalidValue);
+                    }
+                    current = prev;
+                }
+                None => break,
+            }
+        }
+        if counted != total {
+            return Err(Error::InvalidValue);
+        }
+        rev_pages.reverse();
+        Ok(ScreenPages::new(rev_pages, total))
+    }
+
+    /// Resolves `count` contiguous screen rows starting at `start_row` (at
+    /// `column`) with a single page-list walk instead of one per row.
+    pub fn screen_row_refs(
+        &self,
+        start_row: u64,
+        count: usize,
+        column: u16,
+    ) -> Result<Vec<GridRef<'_>>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let total = self.total_rows()? as u64;
+        let active_rows = self.rows()?;
+        let end_row = start_row
+            .checked_add((count - 1) as u64)
+            .ok_or(Error::InvalidValue)?;
+        if end_row >= total || active_rows == 0 {
+            return Err(Error::InvalidValue);
+        }
+        let screen_ref = |row: u64| -> Result<GridRef<'_>> {
+            let y = u32::try_from(row).map_err(|_| Error::InvalidValue)?;
+            self.grid_ref(Point::Screen(PointCoordinate { x: column, y }))
+        };
+        let end_ref = if !self.has_failed_resize() && end_row >= total / 2 {
+            let mut current = self.grid_ref(Point::Active(PointCoordinate {
+                x: column,
+                y: u32::from(active_rows - 1),
+            }))?;
+            let mut rows_above_end = total - 1 - end_row;
+            loop {
+                let page_y = u64::from(current.page_row());
+                if rows_above_end <= page_y {
+                    break current.at_page_row((page_y - rows_above_end) as u16)?;
+                }
+                rows_above_end -= page_y + 1;
+                let top = current.at_page_row(0)?;
+                match self.grid_ref_row_up(&top)? {
+                    Some(prev) if prev.page_col() == column => current = prev,
+                    _ => break screen_ref(end_row)?,
+                }
+            }
+        } else {
+            screen_ref(end_row)?
+        };
+        let mut refs = Vec::with_capacity(count);
+        let mut cur = end_ref;
+        refs.push(cur.clone());
+        for i in 1..count {
+            match self.grid_ref_row_up(&cur)? {
+                Some(prev) if prev.page_col() == column => {
+                    cur = prev;
+                    refs.push(cur.clone());
+                }
+                _ => {
+                    cur = screen_ref(end_row - i as u64)?;
+                    refs.push(cur.clone());
+                }
+            }
+        }
+        refs.reverse();
+        Ok(refs)
     }
 
     /// Tracks a grid position across updates to the terminal.
@@ -967,5 +1116,122 @@ mod tests {
         let mut terminal = terminal(0);
         terminal.vt_write(b"1\r\n2\r\n3\r\n4\r\n5");
         assert_eq!(terminal.scrollback_rows().unwrap(), 0);
+    }
+
+    #[test]
+    fn screen_pages_and_row_refs_match_point_screen_across_pages() {
+        let mut terminal = Terminal::new(Options {
+            cols: 120,
+            rows: 8,
+            max_scrollback: 8 * 1024 * 1024,
+        })
+        .unwrap();
+        for row in 0..3_000u32 {
+            terminal.vt_write(format!("row-{row:04}\r\n").as_bytes());
+        }
+        let total = terminal.total_rows().unwrap() as u64;
+        assert!(total > 2_500);
+        let pages = terminal.screen_pages(119).unwrap();
+        assert_eq!(pages.total_rows(), total);
+
+        let bottom = pages.row(total - 1).unwrap();
+        assert!(
+            u64::from(bottom.page_row()) + 1 < total,
+            "history must span multiple pages"
+        );
+
+        // Verify sequential and random lookups match Point::Screen cell-for-cell.
+        for row in [0, 1, 50, total / 2, total - 5, total - 1] {
+            let expected = terminal
+                .grid_ref(Point::Screen(PointCoordinate {
+                    x: 119,
+                    y: row as u32,
+                }))
+                .unwrap();
+            let indexed = pages.row(row).unwrap();
+            assert_eq!(
+                indexed.at_column(0).unwrap().cell().unwrap(),
+                expected.at_column(0).unwrap().cell().unwrap()
+            );
+            assert_eq!(indexed.row().unwrap(), expected.row().unwrap());
+        }
+
+        // Verify screen_row_refs from top, middle, and bottom ranges.
+        for (start, count) in [(0, 16), (total / 2 - 8, 20), (total - 16, 16)] {
+            let refs = terminal.screen_row_refs(start, count, 119).unwrap();
+            assert_eq!(refs.len(), count);
+            for (offset, got) in refs.iter().enumerate() {
+                let expected = terminal
+                    .grid_ref(Point::Screen(PointCoordinate {
+                        x: 119,
+                        y: (start + offset as u64) as u32,
+                    }))
+                    .unwrap();
+                assert_eq!(
+                    got.at_column(4).unwrap().cell().unwrap(),
+                    expected.at_column(4).unwrap().cell().unwrap()
+                );
+            }
+        }
+
+        // Stepping up from row 0 returns None.
+        let top = pages.row(0).unwrap();
+        assert!(terminal.grid_ref_row_up(&top).unwrap().is_none());
+    }
+
+    #[test]
+    fn screen_pages_and_row_refs_match_after_pruning_and_compression() {
+        let mut terminal = Terminal::new(Options {
+            cols: 120,
+            rows: 8,
+            // Small scrollback cap so older pages are pruned before indexing.
+            max_scrollback: 16 * 1024,
+        })
+        .unwrap();
+        for row in 0..4_000u32 {
+            terminal.vt_write(format!("pruned-{row:04}\r\n").as_bytes());
+        }
+        let total = terminal.total_rows().unwrap() as u64;
+        assert!(
+            total > 10 && total < 4_000,
+            "expected pruned history, got {total}"
+        );
+
+        let _ = terminal.compress(CompressionMode::Full).unwrap();
+
+        let pages = terminal.screen_pages(119).unwrap();
+        assert_eq!(pages.total_rows(), total);
+        for row in [0, 1, total / 2, total - 1] {
+            let expected = terminal
+                .grid_ref(Point::Screen(PointCoordinate {
+                    x: 119,
+                    y: row as u32,
+                }))
+                .unwrap();
+            let indexed = pages.row(row).unwrap();
+            assert_eq!(
+                indexed.at_column(7).unwrap().cell().unwrap(),
+                expected.at_column(7).unwrap().cell().unwrap()
+            );
+        }
+
+        let count = (total as usize).min(12);
+        for start in [0, total / 2, total.saturating_sub(count as u64)] {
+            let len = count.min((total - start) as usize);
+            let refs = terminal.screen_row_refs(start, len, 119).unwrap();
+            assert_eq!(refs.len(), len);
+            for (offset, got) in refs.iter().enumerate() {
+                let expected = terminal
+                    .grid_ref(Point::Screen(PointCoordinate {
+                        x: 119,
+                        y: (start + offset as u64) as u32,
+                    }))
+                    .unwrap();
+                assert_eq!(
+                    got.at_column(7).unwrap().cell().unwrap(),
+                    expected.at_column(7).unwrap().cell().unwrap()
+                );
+            }
+        }
     }
 }
