@@ -22,7 +22,7 @@ use cosmic::{
 
 use super::{
     ConflictLayout,
-    form::{SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField},
+    form::{SearchEngine, SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField},
 };
 
 mod daemon_settings;
@@ -2194,15 +2194,12 @@ vec![settings_group("", "", fields),            settings_group(
                             (LinkOpenGesture::ControlClick, false) => {
                                 "Ctrl+Shift+click opens it in cagents."
                             }
-                            (LinkOpenGesture::ControlClick, true) => {
-                                "Cmd+Shift+click opens it in cagents."
-                            }
                             (LinkOpenGesture::ControlShiftClick, false) => {
                                 "Ctrl+click opens it in cagents."
                             }
-                            (LinkOpenGesture::ControlShiftClick, true) => {
-                                "Cmd+click opens it in cagents."
-                            }
+                            // cagents has no browser there, so both open the
+                            // system's.
+                            (_, true) => "",
                         },
                         SettingsField::LinkOpenGesture,
                         [
@@ -2251,6 +2248,23 @@ vec![settings_group("", "", fields),            settings_group(
                 "The browser in cagents",
                 "",
                 vec![
+                    settings_choice(
+                        "",
+                        SettingsField::BrowserSearchEngine,
+                        SearchEngine::ALL
+                            .iter()
+                            .map(|engine| {
+                                let chosen = !draft.browser_search_custom
+                                    && engine.address == draft.browser_search_url;
+                                (engine.name, engine.name, chosen)
+                            })
+                            .chain([(
+                                SearchEngine::CUSTOM,
+                                SearchEngine::CUSTOM,
+                                draft.browser_search_custom,
+                            )]),
+                    )
+                    .keywords("browser search url engine address browser_search_url"),
                     setting_input(
                         "{query} stands for what you type.",
                         &draft.browser_search_url,
@@ -5130,8 +5144,10 @@ mod keyboard_table_tests {
                 SettingsField::ResumeSessionsAfterReboot,
             ),
             ("Automatic checks", SettingsField::CheckForUpdates),
-            ("Browser search URL", SettingsField::BrowserSearchUrl),
+            #[cfg(target_os = "linux")]
+            ("Browser search URL", SettingsField::BrowserSearchEngine),
             ("System default gesture", SettingsField::LinkOpenGesture),
+            #[cfg(target_os = "linux")]
             ("Link handling", SettingsField::LinkOpenDestination),
             ("Native chat", SettingsField::ChatEnterSends),
         ] {

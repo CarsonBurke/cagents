@@ -3374,6 +3374,45 @@ fn leaving_the_settings_pane_commits_its_pending_drafts() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn choosing_a_search_engine_replaces_the_address_being_written() {
+    let engine = SettingsField::BrowserSearchEngine;
+    let address = SettingsField::BrowserSearchUrl;
+    let mut app = context_inspector_test_app(false);
+    let stock = app.settings.browser_search_url.clone();
+    assert!(!app.settings_ui.draft.offers(address));
+    drop(app.update(Message::SettingsChanged {
+        field: engine,
+        value: "Custom".into(),
+    }));
+    assert!(app.settings_ui.draft.offers(address));
+    assert_eq!(app.settings.browser_search_url, stock);
+
+    // Reading the settings again leaves the field where it is.
+    app.refresh_settings_draft();
+    assert!(app.settings_ui.draft.offers(address));
+
+    // One refused, one waiting to be saved: the engine ends both.
+    drop(app.apply_setting_input(address, "nowhere".into()));
+    assert!(app.settings_ui.invalid.contains_key(&address));
+    drop(app.update(Message::SettingsDraftChanged {
+        field: address,
+        value: "https://example.com/?q={query}".into(),
+    }));
+    drop(app.update(Message::SettingsChanged {
+        field: engine,
+        value: "Google".into(),
+    }));
+    assert_eq!(
+        app.settings.browser_search_url,
+        "https://www.google.com/search?q={query}"
+    );
+    assert!(app.settings_ui.pending.is_empty());
+    assert!(app.settings_ui.invalid.is_empty());
+    assert!(!app.settings_ui.draft.offers(address));
+}
+
 #[test]
 fn dropping_the_window_saves_settings_drafts_still_debouncing() {
     let directory = tempfile::tempdir().unwrap();

@@ -20,6 +20,58 @@ fn valid_settings_edits_request_persistence_and_unchanged_values_do_not() {
     assert_eq!(updated.sidebar_width, settings.sidebar_width);
 }
 
+/// The file holds an address whichever way it was chosen, so any version
+/// searches with it.
+#[test]
+fn a_search_engine_is_chosen_by_name_and_kept_as_its_address() {
+    let engine = SettingsField::BrowserSearchEngine;
+    let address = SettingsField::BrowserSearchUrl;
+    let settings = AppSettings::default();
+    assert_eq!(
+        SearchEngine::at(&settings.browser_search_url).map(|engine| engine.name),
+        Some("DuckDuckGo")
+    );
+    for offered in &SearchEngine::ALL {
+        let chosen = AppSettings {
+            browser_search_url: offered.address.into(),
+            ..settings.clone()
+        };
+        assert!(chosen.clone().validate().is_ok(), "{offered:?}");
+        assert!(!SettingsDraft::from_settings(&chosen).offers(address));
+        let from = AppSettings {
+            browser_search_url: "https://example.com/?q={query}".into(),
+            ..settings.clone()
+        };
+        let SettingsDecision::Persist(updated) = settings_update(&from, engine, offered.name)
+        else {
+            panic!("choosing {offered:?} must change the address");
+        };
+        assert_eq!(updated.browser_search_url, offered.address);
+    }
+
+    // Choosing to write one starts at the address in use and saves nothing.
+    let mut draft = SettingsDraft::from_settings(&settings);
+    assert_eq!(
+        settings_update(&settings, engine, SearchEngine::CUSTOM),
+        SettingsDecision::Unchanged
+    );
+    draft.set(engine, SearchEngine::CUSTOM.into());
+    assert_eq!(draft.browser_search_url, settings.browser_search_url);
+    assert_eq!(draft.offers(address), cfg!(target_os = "linux"));
+    // The field stays while what is in it passes through a known address.
+    draft.set(address, "https://www.google.com/search?q={query}".into());
+    assert!(draft.browser_search_custom);
+    draft.set(engine, "Kagi".into());
+    assert!(!draft.browser_search_custom);
+
+    // One the person wrote before engines had names.
+    let own = AppSettings {
+        browser_search_url: "https://example.com/?q={query}".into(),
+        ..settings
+    };
+    assert!(SettingsDraft::from_settings(&own).browser_search_custom);
+}
+
 #[test]
 fn account_usage_display_edits_apply_to_settings_and_draft() {
     let settings = AppSettings::default();
@@ -501,6 +553,7 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         | SettingsField::EditorFontFamily
         | SettingsField::InterfaceFontFamily
         | SettingsField::ChatFontFamily => vec![too_long],
+        SettingsField::BrowserSearchEngine => vec!["AltaVista".into()],
         SettingsField::BrowserSearchUrl => {
             vec!["not-a-url".into(), "https://example.com/search".into()]
         }
@@ -622,6 +675,7 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::TerminalFontSize,
         SettingsField::TerminalFontFamily,
         SettingsField::ConfirmMultilinePaste,
+        SettingsField::BrowserSearchEngine,
         SettingsField::BrowserSearchUrl,
         SettingsField::EditorFontFamily,
         SettingsField::EditorFontSize,
