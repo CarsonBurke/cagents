@@ -294,6 +294,9 @@ pub(super) enum NoticeKey {
     WindowVersionMismatch,
     /// Something asked for that has to wait. The end of the wait withdraws it.
     Wait(Wait),
+    /// Something asked for that is done by itself once it can be. See
+    /// [`held_press`](super::held_press).
+    HeldPress(u64),
 }
 
 /// What a refusal asks the reader to wait for. The advice is wrong once the
@@ -391,7 +394,6 @@ impl TerminalTopic {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CloseKeptCondition {
     Transferring,
-    TerminalStarting,
     ReviewCheckout,
     ViewsConnecting,
     UpdatePrepared,

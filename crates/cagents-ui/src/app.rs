@@ -103,6 +103,7 @@ mod fixture_seed;
 mod folder_projects;
 mod git_ui;
 mod held_key;
+mod held_press;
 mod history_ui;
 mod key_filter;
 mod keyboard_focus;
@@ -728,6 +729,8 @@ pub struct Cagents {
     pending_panel_open: Option<PendingPanelOpen>,
     /// Diff panes whose "Save and stage" is waiting on its save.
     stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
+    /// Presses waiting for what is in their way to end.
+    held_presses: held_press::State,
     /// When a diff's header last staged a file and went on to the next.
     review_advanced: Option<Instant>,
     /// Each pane's search of its worktree's files.
@@ -1947,6 +1950,7 @@ impl Application for Cagents {
             tab_moves_focus: false,
             pending_panel_open: None,
             stage_after_save: HashMap::new(),
+            held_presses: held_press::State::default(),
             review_advanced: None,
             file_searches: file_search::Searches::default(),
             deferred_navigation: VecDeque::new(),

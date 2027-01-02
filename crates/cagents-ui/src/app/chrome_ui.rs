@@ -708,6 +708,10 @@ pub(super) fn notice_reopen_id(id: u64) -> String {
     format!("chrome.notices.reopen.{id}")
 }
 
+pub(super) fn notice_call_off_id(id: u64) -> String {
+    format!("chrome.notices.call-off.{id}")
+}
+
 pub(super) fn notice_why_missed_id(id: u64) -> String {
     format!("chrome.notices.why-missed.{id}")
 }
@@ -4677,7 +4681,9 @@ impl Cagents {
             },
         };
         match self.cards.get(&id) {
-            _ if self.close_waiting_its_turn(id) => Some(busy("Waiting to close")),
+            _ if self.close_waiting_its_turn(id) || self.close_held(id) => {
+                Some(busy("Waiting to close"))
+            }
             _ if self.terminal_close_in_progress(id) => Some(busy("Checking before closing")),
             _ if self.pane_transfer_pending(id) => Some(busy("Moving to channel")),
             _ if self.reopen_preparing(id) => Some(busy("Reopening chat")),

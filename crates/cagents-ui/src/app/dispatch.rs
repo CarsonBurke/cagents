@@ -1984,6 +1984,7 @@ impl Cagents {
             } => self.terminal_released(card, terminal, outcome),
             Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
             Message::CloseChatAgain(card, tries) => self.close_chat_again(card, tries),
+            Message::HeldPress(action) => self.update_held_press(action),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
                 if self.dialogs.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();
@@ -4503,6 +4504,8 @@ impl Cagents {
                 .settle_choices(self.settings.account_usage_display)
         );
         let takeover_reveal = self.maybe_reveal_takeover();
+        // After everything above that may end what they wait for.
+        let held_presses = self.settle_held_presses();
         Task::batch([
             settled_projection,
             task,
@@ -4526,6 +4529,7 @@ impl Cagents {
             start_page,
             device_trust,
             takeover_reveal,
+            held_presses,
             device_worktree_cleanup,
             device_daemon_settings,
         ])

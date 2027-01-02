@@ -590,11 +590,8 @@ impl Cagents {
     fn close_kept_condition_holds(&self, card: CardId, condition: CloseKeptCondition) -> bool {
         match condition {
             CloseKeptCondition::Transferring => self.pane_transfer_pending(card),
-            CloseKeptCondition::TerminalStarting => self.pending_terminal_spawn(card),
             CloseKeptCondition::ReviewCheckout => self.has_review_checkout_blocker(card),
-            CloseKeptCondition::ViewsConnecting => {
-                self.shared_views_unanswered() || self.shared_views.held_ended.contains(&card)
-            }
+            CloseKeptCondition::ViewsConnecting => self.terminal_views_unanswered(card),
             CloseKeptCondition::UpdatePrepared => self.window_exit.update_prepared,
         }
     }
@@ -824,7 +821,6 @@ impl Cagents {
     /// start, once it has started or reconnected: neither holds any more.
     pub(super) fn resolve_terminal_notices(&mut self, card: CardId) {
         self.resolve_notice(NoticeKey::TerminalStart(card));
-        self.resolve_close_kept_if(card, CloseKeptCondition::TerminalStarting);
         for topic in TerminalTopic::RECOVERABLE {
             self.resolve_notice(NoticeKey::Terminal(card, topic));
         }

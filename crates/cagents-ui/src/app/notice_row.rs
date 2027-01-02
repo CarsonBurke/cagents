@@ -556,6 +556,10 @@ impl Cagents {
                     Message::NoticeRow(Action::ReopenKept(*card)),
                 )]
             }
+            Some(NoticeKey::HeldPress(id)) => self
+                .held_press_action(*id, chrome_ui::notice_call_off_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::BotRunMissed(bot)) => vec![NoticeAction::new(
                 "See why",
                 "Open the bot's page, which says why the run never began",
