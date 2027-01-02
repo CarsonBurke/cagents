@@ -384,6 +384,17 @@ impl Runtime {
         self.disconnected && self.handle().is_none()
     }
 
+    /// Whether the saved page is all this window has of a chat that the
+    /// daemon may be running all the same: it refused to let the window in, or
+    /// can't be reached. The page doesn't show what its agent does now.
+    pub(super) fn may_work_unseen(&self) -> bool {
+        self.never_attached()
+            && !matches!(
+                self.rejoin,
+                reattach::Rejoin::Left | reattach::Rejoin::DaemonStopped
+            )
+    }
+
     /// Whether no agent has told this window the chat's settings yet, so that
     /// all there is to go by is what was saved of them.
     pub(super) fn settings_unheard(&self) -> bool {
@@ -1327,6 +1338,71 @@ mod tests {
             assert!(!said.contains(REASON), "{said}");
             assert!(!said.contains("Finished with error"), "{said}");
         }
+    }
+
+    /// A window that opens as the daemon takes a working chat over is refused
+    /// it at first. The saved page shows the chat as its file has it, which is
+    /// at rest, and may not say so of one that is at work.
+    #[test]
+    fn a_working_chat_that_is_not_let_in_yet_is_not_called_inactive() {
+        use reattach::{
+            Rejoin,
+            tests::{attempt, make_attempt},
+        };
+        let busy = || chat::StartFailure::retry(chat::OWNERSHIP_CHANGING);
+        let (mut app, card, _) = refused(Provider::Claude, busy());
+        let view = opening(&app, card);
+        let mut kept = page("Running the tests.");
+        Arc::make_mut(&mut kept.items[1]).at = Some(chat::now_ms().unwrap() - 60_000);
+        let handle = saved(&app, card, kept);
+        answer(&mut app, view, Ok(handle));
+        preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+        // Through the quick attempts, the slow ones and where they end.
+        let mut stood = Vec::new();
+        loop {
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.snapshot.items.len(), 2);
+            assert!(runtime.settled() && runtime.last_active.is_some());
+            assert_eq!(runtime.closing_caption(), None, "{:?}", runtime.rejoin);
+            stood.push(runtime.rejoin);
+            if runtime.rejoin == Rejoin::Settled {
+                break;
+            }
+            make_attempt(&mut app, card);
+            let target = attempt(&app, card).unwrap();
+            answer_start(&mut app, target, Err(busy()));
+        }
+        stood.dedup();
+        assert_eq!(stood, [Rejoin::Quiet, Rejoin::Lingering, Rejoin::Settled]);
+
+        // Let in, it shows its turn and what it runs on.
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        let target = attempt(&app, card).unwrap();
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        republish(&handle, |snapshot| {
+            snapshot.items = page("Running the tests.").items;
+            snapshot.busy = true;
+            snapshot.selected_model = Some("fixture-model".into());
+        });
+        answer_start(&mut app, target, Ok(handle.clone()));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        assert!(runtime.connected() && runtime.snapshot.busy);
+        assert_eq!(
+            runtime.snapshot.selected_model.as_deref(),
+            Some("fixture-model")
+        );
+        assert_eq!(runtime.closing_caption(), None);
+
+        // At rest, when it last did something is known again.
+        let target = runtime.target;
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            Arc::make_mut(&mut snapshot.items[1]).at = Some(chat::now_ms().unwrap() - 60_000);
+        });
+        let (caption, _) = chat_runtime(&app, card).closing_caption().unwrap();
+        assert!(caption.starts_with("Last active "), "{caption}");
     }
 
     /// What the box's controls are called, in order.

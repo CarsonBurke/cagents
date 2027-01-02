@@ -1607,7 +1607,11 @@ impl Runtime {
         let (caption, full) = if let Some(stamp) = &self.finished_stamp {
             (self.closing_outcome().caption(&stamp.when), &stamp.full)
         } else {
-            let active = self.last_active.as_ref()?;
+            // Its saved page ends where the file does, not where its agent is.
+            let active = self
+                .last_active
+                .as_ref()
+                .filter(|_| !self.may_work_unseen())?;
             (format!("Last active {}", active.when), &active.full)
         };
         // A chat the provider will run again by itself is not done.
