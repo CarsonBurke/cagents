@@ -12,7 +12,7 @@ use super::{request_failure, work_ui::transport, *};
 use crate::{
     candidates::{
         items::ItemRef,
-        steward::{Mode, Queue, Request},
+        steward::{Mode, Queue, Request, Taken},
     },
     candidates_ui, design,
     steward_ui::Command,
@@ -498,7 +498,9 @@ impl Cagents {
         let queue = &self.steward.queue;
         self.candidates_ui.set_steward(queue.clone());
         self.automation_ui.offer_steward_queue(queue.is_some());
-        self.sidebar_model.steward_queue = queue.is_some();
+        self.sidebar_model.stewarded = queue
+            .as_ref()
+            .map_or(Taken::NOTHING, |queue| queue.taken.clone());
         for runtime in self.cards.values_mut() {
             if let CardRuntime::PullRequests(pane) = runtime {
                 pane.review.set_steward(queue.clone());
@@ -838,7 +840,13 @@ mod tests {
             entry(1, Mode::Merge, None),
             entry(2, Mode::Soft, Some(uuid::Uuid::new_v4())),
         ];
-        drop(app.update_steward_ui(answered(3, Ok(Some(Queue { entries })))));
+        drop(app.update_steward_ui(answered(
+            3,
+            Ok(Some(Queue {
+                entries,
+                ..Default::default()
+            })),
+        )));
         let left = app.candidates_ui.selected();
         let keys: Vec<_> = left.iter().map(|row| &row.key).collect();
         assert_eq!(keys, [&ItemKey::Branch("fix/2".into())]);
@@ -869,7 +877,7 @@ mod tests {
             note: None,
         };
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        assert!(!app.sidebar_model.steward_queue);
+        assert_eq!(app.sidebar_model.stewarded, Taken::NOTHING);
         let mut ticket = 0;
         let mut said = |entry: &Entry| {
             ticket += 1;
@@ -878,9 +886,18 @@ mod tests {
                 ticket,
                 path: "/src/atlas-zoom".into(),
                 label: "fix/zoom".into(),
-                result: Ok((Queue { entries }, item.clone())),
+                result: Ok((
+                    Queue {
+                        entries,
+                        ..Default::default()
+                    },
+                    item.clone(),
+                )),
             }));
-            assert!(app.sidebar_model.steward_queue, "its menu offers it");
+            assert!(
+                app.sidebar_model.stewarded.includes(&item.project),
+                "its menu offers it"
+            );
             app.status.take().expect("the person is told").message
         };
         assert_eq!(
@@ -1173,6 +1190,7 @@ mod tests {
         };
         app.steward.queue = Some(Arc::new(Queue {
             entries: vec![entry.clone()],
+            ..Default::default()
         }));
 
         drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates(Vec::new())));
@@ -1193,6 +1211,7 @@ mod tests {
         entry.finished_at_unix_ms = Some(2);
         app.steward.queue = Some(Arc::new(Queue {
             entries: vec![entry],
+            ..Default::default()
         }));
 
         drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates(Vec::new())));
@@ -1234,6 +1253,7 @@ mod tests {
                 agent: Some(agent_id),
                 note: None,
             }],
+            ..Default::default()
         }));
 
         drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates(Vec::new())));

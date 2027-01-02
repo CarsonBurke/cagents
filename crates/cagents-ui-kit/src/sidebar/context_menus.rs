@@ -160,7 +160,9 @@ pub(super) struct ProjectMenus<'a> {
     /// The row's branch has no commits yet (an unborn `HEAD`), so no new
     /// worktree can start from it.
     pub(super) unborn: bool,
-    /// The daemon keeps a steward queue to put a worktree's work on.
+    /// The projects whose work a bot takes off the steward queue.
+    pub(super) stewarded: Option<&'a Taken>,
+    /// The project is one of them, so a worktree's work can be put there.
     pub(super) steward: bool,
     /// How many of the project's pull requests wait for the person's review,
     /// or `None` where the project has no list of them to open.
@@ -172,6 +174,18 @@ pub(super) struct ProjectMenus<'a> {
     pub(super) between: (bool, bool),
     /// The person arranged the project's channels and worktrees themselves.
     pub(super) arranged: bool,
+}
+
+impl ProjectMenus<'_> {
+    /// For the rows of `project`.
+    pub(super) fn of(self, project: &SidebarProject) -> Self {
+        Self {
+            steward: self
+                .stewarded
+                .is_some_and(|taken| taken.includes(&project.repository)),
+            ..self
+        }
+    }
 }
 
 /// How many rows Delete in a row's menu deletes, or `None` where it has

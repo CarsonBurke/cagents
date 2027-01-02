@@ -27,6 +27,7 @@ use url::Url;
 
 use crate::{
     agent::Provider,
+    candidates::steward::Taken,
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
     github::{GitHubAvailability, PullRequest},
     model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
@@ -458,9 +459,9 @@ pub struct SidebarModel {
     pub beside_start_page: bool,
     /// Whether `device` has yet to answer, and its projects with it.
     pub awaiting_device: bool,
-    /// Whether the daemon keeps a steward queue, which a worktree's menu then
-    /// offers to put its work on.
-    pub steward_queue: bool,
+    /// The projects whose worktrees' menus offer to put their work on the
+    /// steward queue.
+    pub stewarded: Taken,
     /// Daemon-owned bots, shown in full when the sidebar switches to Bot Mode.
     /// Otherwise each is under its project, which
     /// [`SidebarState::set_project_bots`] has, or in the Bots section.
@@ -703,7 +704,7 @@ impl SidebarModel {
             device: None,
             beside_start_page: false,
             awaiting_device: false,
-            steward_queue: false,
+            stewarded: Taken::NOTHING,
         }
     }
 
@@ -736,7 +737,7 @@ impl SidebarModel {
             device: None,
             beside_start_page: false,
             awaiting_device: false,
-            steward_queue: false,
+            stewarded: Taken::NOTHING,
         }
     }
 
@@ -749,7 +750,8 @@ impl SidebarModel {
             selected_undeletable: 0,
             known_pull_request: false,
             unborn: false,
-            steward: self.steward_queue,
+            stewarded: Some(&self.stewarded),
+            steward: false,
             pull_requests: None,
             fold: None,
             between: (false, false),

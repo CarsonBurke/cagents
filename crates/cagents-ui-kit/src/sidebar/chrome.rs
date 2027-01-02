@@ -901,7 +901,7 @@ pub(super) fn filtered_projects<'a>(
             let menus = ProjectMenus {
                 between: (index > 0, index + 1 < projects.len()),
                 arranged: !project.navigation_order.is_empty(),
-                ..menus
+                ..menus.of(project)
             };
             let project_rank = prepared
                 .as_ref()

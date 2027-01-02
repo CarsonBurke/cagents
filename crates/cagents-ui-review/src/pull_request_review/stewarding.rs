@@ -120,11 +120,15 @@ impl State {
         let mut choices = steward_ui::choices(self.steward.as_deref()?, &self.queue_item()?);
         if !open {
             // A merged or closed pull request can still be inspected or taken
-            // off the queue, never queued for stewarding anew.
+            // off the queue, never queued for stewarding anew, which setting up
+            // a bot is for.
             choices.retain(|choice| {
                 !matches!(
                     choice.command,
-                    Some(steward_ui::Command::Ask(Request::Mark { .. }))
+                    Some(
+                        steward_ui::Command::Ask(Request::Mark { .. })
+                            | steward_ui::Command::OpenPrMerger
+                    )
                 )
             });
             if let Some(first) = choices.first_mut() {
@@ -161,7 +165,7 @@ impl State {
 mod tests {
     use super::{super::test_support, *};
     use crate::{
-        candidates::steward::{Mode, State as Stage},
+        candidates::steward::{Mode, State as Stage, Taken},
         github::{GitHubActor, GitHubHeadRepository},
         steward_ui::Command,
         work::ItemKey,
@@ -206,6 +210,7 @@ mod tests {
                 },
                 Stage::Queued,
             )],
+            ..Default::default()
         }))
     }
 
@@ -246,7 +251,12 @@ mod tests {
         let mut state = reviewing();
         let item = state.queue_item().unwrap();
         let entry = |stage| steward_ui::test_support::entry(item.clone(), stage);
-        let queue = |entries| Some(Arc::new(Queue { entries }));
+        let queue = |entries| {
+            Some(Arc::new(Queue {
+                entries,
+                ..Default::default()
+            }))
+        };
         let mark = |mode| {
             Command::Ask(Request::Mark {
                 items: vec![item.clone()],
@@ -306,8 +316,14 @@ mod tests {
             for has_agent in [true, false] {
                 let mut entry = steward_ui::test_support::entry(item.clone(), Stage::Done);
                 entry.agent = has_agent.then(crate::model::AgentId::new);
+                let taken = if has_agent {
+                    Taken::Everywhere
+                } else {
+                    Taken::NOTHING
+                };
                 state.set_steward(Some(Arc::new(Queue {
                     entries: vec![entry],
+                    taken,
                 })));
                 assert!(state.offers_stewarding());
                 assert!(state.steward_note().is_some());
@@ -326,7 +342,7 @@ mod tests {
                 assert!(
                     !texts
                         .iter()
-                        .any(|text| text == "Steward" || text == "Steward and merge"),
+                        .any(|text| text.starts_with("Steward") || text == "Set up PR merger"),
                     "{closed_state} (has_agent={has_agent}): {texts:?}"
                 );
             }

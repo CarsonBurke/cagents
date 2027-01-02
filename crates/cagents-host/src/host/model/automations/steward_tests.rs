@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     candidates::{
         items::ItemRef,
-        steward::{Entry, Mode, State, Work},
+        steward::{Entry, Mode, State, Taken, Work},
     },
     host::model::steward_queue::Waiting,
     work::ItemKey,
@@ -282,6 +282,40 @@ fn ten_items_each_get_one_run_and_an_outcome_across_a_restart() {
     assert_eq!(history.firings.len(), 10);
     // The items it works on leave the automation no channel of its own.
     assert_eq!(automation.channel, None);
+}
+
+/// An older window reads the queue without it, and a newer one takes an older
+/// daemon's queue as one that is taken everywhere.
+#[test]
+fn the_queue_says_whose_work_a_bot_that_is_on_takes() {
+    let mut queue = Queue::new(1);
+    let own = queue.checkout.repository.clone();
+    let other = std::path::Path::new("/src/other");
+    let taken = |queue: &Queue| queue.registry.steward_queue().unwrap().taken;
+    assert!(taken(&queue).includes(&own) && !taken(&queue).includes(other));
+    queue.enabled(false);
+    assert_eq!(taken(&queue), Taken::NOTHING);
+
+    let mut everywhere = definition_of(&queue.checkout, 1);
+    everywhere.when = crate::automations::When::StewardQueue {
+        scope: crate::automations::PromptScope::Everywhere,
+        at_once: 1,
+    };
+    let saved = queue
+        .registry
+        .create_automation(everywhere, 300, test_identity())
+        .unwrap();
+    assert_eq!(taken(&queue), Taken::NOTHING, "it isn't on yet");
+    queue
+        .registry
+        .set_event_automation_enabled(saved.id, saved.revision, true, true, 310)
+        .unwrap();
+    assert!(taken(&queue).includes(other));
+
+    let older = serde_json::json!({"entries": []});
+    let read: crate::candidates::steward::Queue = serde_json::from_value(older.clone()).unwrap();
+    assert_eq!(read.taken, Taken::Everywhere);
+    assert_eq!(serde_json::to_value(read).unwrap(), older);
 }
 
 #[test]

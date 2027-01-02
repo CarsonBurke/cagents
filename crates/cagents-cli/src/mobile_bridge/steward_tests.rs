@@ -1,4 +1,8 @@
-use cagents::{candidates::steward::Taker, model::AgentId, work::ItemKey};
+use cagents::{
+    candidates::steward::{Taken, Taker},
+    model::AgentId,
+    work::ItemKey,
+};
 use uuid::Uuid;
 
 use super::*;
@@ -51,6 +55,7 @@ fn answer(
     let subject = ItemRef::of(&item);
     let before = Queue {
         entries: before(&subject),
+        ..Default::default()
     };
     let mut after = Some(after(&subject));
     let mut asked = None;
@@ -114,6 +119,26 @@ fn an_item_says_how_it_stands_in_the_queue_as_the_desktop_does() {
 }
 
 #[test]
+fn only_work_that_a_bot_takes_can_be_marked() {
+    let computer = Computer::new();
+    let item = computer.item();
+    let subject = ItemRef::of(&item);
+    for entries in [vec![], vec![entry(subject, State::Failed)]] {
+        for (taken, can_mark) in [
+            (Taken::NOTHING, false),
+            (Taken::Projects(vec![item.project.clone()]), true),
+            (Taken::Everywhere, true),
+        ] {
+            let queue = Queue {
+                entries: entries.clone(),
+                taken,
+            };
+            assert_eq!(stewarding(&queue, &item, &[]).can_mark, can_mark);
+        }
+    }
+}
+
+#[test]
 fn one_that_will_be_merged_says_so() {
     let merges = read(|item| {
         vec![Entry {
@@ -135,6 +160,7 @@ fn marking_leaves_the_merge_to_the_person() {
     let queued = |item: &ItemRef| {
         Ok(Some(Queue {
             entries: vec![entry(item.clone(), State::Queued)],
+            ..Default::default()
         }))
     };
     let new: fn(&ItemRef) -> Vec<Entry> = |_| Vec::new();
@@ -181,6 +207,7 @@ fn one_is_taken_off_by_its_own_entry() {
         |item| {
             Ok(Some(Queue {
                 entries: vec![ahead(item)],
+                ..Default::default()
             }))
         },
     );

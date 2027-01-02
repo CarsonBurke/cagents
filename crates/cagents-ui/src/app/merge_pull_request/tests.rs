@@ -1702,6 +1702,7 @@ fn active_steward_run_guards_merge_while_done_or_queued_does_not() {
         let mut app = crate::app::tests::context_inspector_test_app(true);
         app.steward.queue = Some(Arc::new(Queue {
             entries: vec![entry],
+            ..Default::default()
         }));
         drop(app.open_merge_question(asking()));
         drop(answer_now(&mut app, question(Vec::new(), None)));
@@ -1923,6 +1924,7 @@ fn fork_pr_with_missing_head_repository_and_same_branch_name_does_not_match_loca
             agent: None,
             note: None,
         }],
+        ..Default::default()
     }));
 
     let mut fork_question = question(Vec::new(), None);

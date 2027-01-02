@@ -5299,6 +5299,7 @@ mod tests {
                     note: None,
                 },
             ],
+            ..Default::default()
         });
         exchange_matches_its_recording(329, &request, &reply);
     }

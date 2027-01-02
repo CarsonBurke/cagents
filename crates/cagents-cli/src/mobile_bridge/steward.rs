@@ -95,7 +95,7 @@ impl Request {
 fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewarding {
     let Some(entry) = queue.of(&ItemRef::of(item)) else {
         return api::Stewarding {
-            can_mark: true,
+            can_mark: queue.taken.includes(&item.project),
             ..Default::default()
         };
     };
@@ -115,7 +115,7 @@ fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewardi
         }),
         text: steward::line(queue, entry, landing),
         notes,
-        can_mark: ended(entry),
+        can_mark: ended(entry) && queue.taken.includes(&item.project),
         can_remove: !entry.is_held(),
     }
 }

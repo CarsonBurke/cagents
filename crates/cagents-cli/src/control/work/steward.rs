@@ -287,6 +287,7 @@ mod tests {
                 queued(2 << 120, "other", None),
                 queued(3 << 120, "other", Some("https://github.com/me/lib/pull/7")),
             ],
+            ..Default::default()
         }
     }
 
@@ -406,6 +407,7 @@ mod tests {
         // Failed before starting an agent: only the firing can be inspected.
         let mut queue = Queue {
             entries: vec![queued(1 << 120, "fix", None)],
+            ..Default::default()
         };
         queue.entries[0].state = State::Failed;
         queue.entries[0].firing = Some(firing);

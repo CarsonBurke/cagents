@@ -65,6 +65,17 @@ pub fn mode_detail(mode: Mode) -> &'static str {
     }
 }
 
+/// Where no bot that is on takes the work.
+fn set_up() -> Choice {
+    Choice {
+        label: "Set up PR merger",
+        detail: "Turn it on to steward work",
+        icon: Icon::MergedPullRequest,
+        command: Some(Command::OpenPrMerger),
+        divided: false,
+    }
+}
+
 /// What can be done with `item` as the queue has it.
 pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
     let mark = |mode: Mode| Choice {
@@ -77,8 +88,16 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
         })),
         divided: false,
     };
+    // Nothing would come of marking work that no bot takes.
+    let marks = || {
+        if queue.taken.includes(&item.project) {
+            vec![mark(Mode::Soft), mark(Mode::Merge)]
+        } else {
+            vec![set_up()]
+        }
+    };
     let Some(entry) = queue.of(item) else {
-        return vec![mark(Mode::Soft), mark(Mode::Merge)];
+        return marks();
     };
     let chat = entry.agent.map(|agent| Choice {
         label: "Open its chat",
@@ -128,7 +147,8 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
                 ..chat
             })
             .into_iter()
-            .chain([mark(Mode::Soft), mark(Mode::Merge), remove])
+            .chain(marks())
+            .chain([remove])
             .collect();
     }
     let mut waiting = queue
@@ -146,13 +166,7 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
     };
     let mut choices = Vec::with_capacity(5);
     if entry.automation.is_none() {
-        choices.push(Choice {
-            label: "Set up PR merger",
-            detail: "No automation that is on takes this",
-            icon: Icon::MergedPullRequest,
-            command: Some(Command::OpenPrMerger),
-            divided: false,
-        });
+        choices.push(set_up());
     }
     let before_moves = choices.len();
     if first != Some(entry.id) {
@@ -190,23 +204,32 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
 }
 
 /// What can be done with `items` together, as each may be anywhere in the
-/// queue: mark them all, and take off those that no run has.
+/// queue: mark those that a bot takes, and take off those that no run has.
 pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
-    let mut choices: Vec<_> = [
-        (Mode::Soft, "Steward selected"),
-        (Mode::Merge, "Steward and merge selected"),
-    ]
-    .map(|(mode, label)| Choice {
-        label,
-        detail: mode_detail(mode),
-        icon: mode_icon(mode),
-        command: Some(Command::Ask(Request::Mark {
-            items: items.to_vec(),
-            mode,
-        })),
-        divided: false,
-    })
-    .into();
+    let taken: Vec<_> = items
+        .iter()
+        .filter(|item| queue.taken.includes(&item.project))
+        .cloned()
+        .collect();
+    let mut choices: Vec<_> = if taken.is_empty() {
+        vec![set_up()]
+    } else {
+        [
+            (Mode::Soft, "Steward selected"),
+            (Mode::Merge, "Steward and merge selected"),
+        ]
+        .map(|(mode, label)| Choice {
+            label,
+            detail: mode_detail(mode),
+            icon: mode_icon(mode),
+            command: Some(Command::Ask(Request::Mark {
+                items: taken.clone(),
+                mode,
+            })),
+            divided: false,
+        })
+        .into()
+    };
     let entries = Lookup::new(queue);
     let mut ids: Vec<_> = items
         .iter()
@@ -230,7 +253,7 @@ pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
 
 /// What one key does with `items` together: mark those that aren't on the queue
 /// yet or came off it finished, or once all of them wait there, take them off.
-/// Nothing where an agent has them all.
+/// Nothing where an agent has them all, or no bot would take them.
 pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
     let mut waiting = Vec::new();
     let mut unmarked = Vec::new();
@@ -238,7 +261,8 @@ pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
         match queue.of(item) {
             Some(entry) if entry.is_held() => {}
             Some(entry) if entry.state == State::Queued => waiting.push(entry.id),
-            Some(_) | None => unmarked.push(item.clone()),
+            Some(_) | None if queue.taken.includes(&item.project) => unmarked.push(item.clone()),
+            Some(_) | None => {}
         }
     }
     if !unmarked.is_empty() {
@@ -471,7 +495,7 @@ pub type Shared = Option<Arc<Queue>>;
 #[doc(hidden)]
 pub mod test_support {
     use super::*;
-    use crate::candidates::steward::Taker;
+    use crate::candidates::steward::{Taken, Taker};
     use uuid::Uuid;
 
     pub fn branch(name: &str) -> ItemRef {
@@ -529,6 +553,7 @@ mod tests {
                 entry(branch("asks"), State::NeedsMe),
                 entry(branch("done"), State::Done),
             ],
+            ..Default::default()
         };
         let said: Vec<_> = queue
             .entries
@@ -546,6 +571,7 @@ mod tests {
     fn one_that_waits_says_when_more_than_its_turn_is_missing() {
         let mut queue = Queue {
             entries: vec![entry(branch("one"), State::Queued)],
+            ..Default::default()
         };
         queue.entries[0].note = Some("Its project is closed".into());
         assert_eq!(words(&queue, &queue.entries[0], None), "Queued 1 · held up");
@@ -620,6 +646,46 @@ mod tests {
     }
 
     #[test]
+    fn work_that_no_bot_takes_is_offered_the_pr_merger_instead() {
+        let set_up = |choice: &Choice| choice.command == Some(Command::OpenPrMerger);
+        let mut queue = Queue {
+            entries: vec![
+                entry(branch("one"), State::Queued),
+                entry(branch("done"), State::Done),
+            ],
+            taken: Taken::NOTHING,
+        };
+        assert_eq!(labels(&queue, &branch("new")), ["Set up PR merger"]);
+        assert_eq!(
+            labels(&queue, &branch("done")),
+            ["Open its chat", "Set up PR merger", "Take off the queue"]
+        );
+        assert_eq!(toggle(&queue, &[branch("new")]), None);
+        assert_eq!(
+            toggle(&queue, &[branch("new"), branch("one")]),
+            Some(Command::Ask(Request::Remove {
+                ids: vec![queue.entries[0].id]
+            })),
+            "what waits still comes off"
+        );
+        let all = choices_for_all(&queue, &[branch("new"), branch("one")]);
+        assert!(set_up(&all[0]) && all.len() == 2, "{all:?}");
+
+        // Only the work of the projects that are taken is marked.
+        let mut other = branch("new");
+        other.project = "/src/other".into();
+        queue.taken = Taken::Projects(vec![other.project.clone()]);
+        assert_eq!(labels(&queue, &other), ["Steward", "Steward and merge"]);
+        let both = [branch("new"), other.clone()];
+        let marks_other = Some(Command::Ask(Request::Mark {
+            items: vec![other],
+            mode: Mode::Soft,
+        }));
+        assert_eq!(toggle(&queue, &both), marks_other);
+        assert_eq!(choices_for_all(&queue, &both)[0].command, marks_other);
+    }
+
+    #[test]
     fn one_key_marks_what_is_not_marked_and_then_takes_it_all_back() {
         let queue = Queue {
             entries: vec![
@@ -627,6 +693,7 @@ mod tests {
                 entry(branch("one"), State::Queued),
                 entry(branch("done"), State::Done),
             ],
+            ..Default::default()
         };
         let of = |names: &[&str]| {
             let items: Vec<_> = names.iter().map(|name| branch(name)).collect();
@@ -653,6 +720,7 @@ mod tests {
         failed.mode = Mode::Merge;
         let queue = Queue {
             entries: vec![failed],
+            ..Default::default()
         };
         assert_eq!(
             toggle(&queue, &[branch("one")]),
@@ -671,6 +739,7 @@ mod tests {
                 entry(branch("one"), State::Queued),
                 entry(branch("done"), State::Done),
             ],
+            ..Default::default()
         };
         let all = |names: &[&str]| {
             let items: Vec<_> = names.iter().map(|name| branch(name)).collect();
@@ -720,6 +789,7 @@ mod tests {
         };
         let queue = Queue {
             entries: vec![waits("one"), waits("two"), waits("three")],
+            ..Default::default()
         };
         let offered = choices(&queue, &branch("two"));
         assert_eq!(offered[0].command, Some(Command::OpenPrMerger));
@@ -758,6 +828,7 @@ mod tests {
                 entry(branch("three"), State::Queued),
                 entry(branch("done"), State::Done),
             ],
+            ..Default::default()
         };
         assert_eq!(
             labels(&queue, &branch("new")),
@@ -819,6 +890,7 @@ mod tests {
     fn the_only_one_that_waits_has_nowhere_to_move() {
         let queue = Queue {
             entries: vec![entry(branch("one"), State::Queued)],
+            ..Default::default()
         };
         assert_eq!(
             labels(&queue, &branch("one")),
@@ -840,6 +912,7 @@ mod tests {
                 ),
                 entry(branch("b"), State::Queued),
             ],
+            ..Default::default()
         };
         let lookup = Lookup::new(&queue);
         for item in [
@@ -872,6 +945,7 @@ mod tests {
         starting.agent = None;
         let queue = Queue {
             entries: vec![starting],
+            ..Default::default()
         };
         let mut menu: Element<'_, Command> =
             popover_choices(choices(&queue, &branch("starts")), |command| command);
