@@ -30,8 +30,10 @@ older-head applicability case to tolerate.
                     run one group's suites, or the [SUITE, "I/N"] units a
                     planned job lists: shard I of N runs every Nth test of the
                     suite, so its shards cover it exactly, and 1/1 runs it
-                    whole. --base runs the suites that `plan --base` picks, and
-                    those of the source checks that load a changed file.
+                    whole. --base runs the suites that declare a file this
+                    checkout changed since it left REV, uncommitted and new
+                    files included, since they are what the suites test, and
+                    those of the source checks that load one.
                     Without any of these, run every group, one after another,
                     then the source checks' suites. --workers runs that many
                     units at once: one by default, and WORKERS on GitHub
@@ -247,6 +249,8 @@ JOBS = (
               syntax=(("sh", "scripts/darwin-cc"),)),
         Suite("docs links", "tests/check_docs_links.py", sources=("scripts/check-docs-links", "scripts/script_loader.py"),
               reads=("docs/*.md", "website/lib/docs.js", "website/lib/docs-tasks.js")),
+        Suite("provider surface", "tests/provider_surface.py",
+              sources=("scripts/provider-surface", "scripts/script_loader.py"), reads=("docs/provider-surface/*",)),
         Suite("GitHub's runs on main", "tests/github_runs.py", sources=("scripts/github_runs.py",),
               reads=(".github/workflows/*.yml",)),
         Suite("release prebuild", "tests/prebuild_release.py",
@@ -561,7 +565,8 @@ JOBS = (
               sources=(*CODEX_PEER, "tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-permission-review.py")),
         # The proof's own rules: routes, comparisons, reports. The switches run
         # only on fw16 (see "Proving updates" in docs/development.md).
-        Suite("update proof", "tests/prove_update.py", sources=(*PROOF_SCRIPTS, "scripts/rehearse-update")),
+        Suite("update proof", "tests/prove_update.py",
+              sources=(*PROOF_SCRIPTS, "scripts/rehearse-update", "src/chat/run_again.rs")),
         # Reads the window's source for the names of the controls that a rehearsal presses.
         Suite("update proof controls", "tests/prove_update_controls.py",
               sources=("scripts/prove_update_app.py", "src/chat/permission_mode.rs",
@@ -575,7 +580,8 @@ JOBS = (
         Suite("rehearsal key", "tests/rehearsal_key.py",
               sources=("scripts/rehearsal-key", "scripts/script_loader.py", "src/update/release-keys.pub")),
         Suite("release rehearsal", "tests/release_rehearsal.py",
-              sources=("scripts/release-rehearsal", "scripts/native_slots.py", "scripts/script_loader.py")),
+              sources=(*PROOF_SCRIPTS, "scripts/release-rehearsal", "scripts/native_slots.py",
+                       "scripts/rehearse-update")),
         Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
         Suite("update proof network", "tests/prove_network.py",
               sources=("scripts/prove-network", "scripts/prove_update_github.py", "scripts/rehearse-update",
@@ -1138,13 +1144,20 @@ def last_passed(root):
 
 
 def changed_paths(root, base, head="HEAD"):
-    """The paths that differ between BASE and HEAD; None when Git cannot say."""
+    """The paths that differ between BASE and HEAD, or the files Git tracks in the
+    checkout as they are when HEAD is None; None when Git cannot say."""
     # Without rename detection a moved file is both of its paths.
     result = subprocess.run(["git", "-C", str(root), "diff", "--no-renames", "--no-ext-diff", "--name-only", "-z",
-                             base, head, "--"], capture_output=True)
+                             base, *([] if head is None else [head]), "--"], capture_output=True)
     if result.returncode:
         return None
     return sorted({os.fsdecode(path) for path in result.stdout.split(b"\0") if path})
+
+
+def new_files(root):
+    """The files of the checkout that Git neither tracks nor ignores."""
+    listed = subprocess.run(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"], capture_output=True)
+    return [os.fsdecode(path) for path in listed.stdout.split(b"\0") if path]
 
 
 def declarations(text):
@@ -1169,16 +1182,17 @@ def declarations(text):
 
 
 def redeclared(root, base, head="HEAD"):
-    """The suites whose entries here differ between BASE and HEAD, when their
-    entries are all that does; None when anything else does or Git cannot say.
-    Comments count for nothing."""
-    texts = [subprocess.run(["git", "-C", str(root), "show", f"{revision}:{RUNNER[0]}"], capture_output=True, text=True)
-             for revision in (base, head)]
-    if any(shown.returncode for shown in texts):
-        return None
+    """The suites whose entries here differ between BASE and HEAD, or the
+    checkout's file when HEAD is None, when their entries are all that does;
+    None when anything else does or Git cannot say. Comments count for nothing."""
+    def shown(revision):
+        return subprocess.run(["git", "-C", str(root), "show", f"{revision}:{RUNNER[0]}"], capture_output=True, text=True,
+                              check=True).stdout
+
     entries = []
     try:
-        (before, rest), (after, same) = (declarations(shown.stdout) for shown in texts)
+        (before, rest), (after, same) = map(declarations, (
+            shown(base), (root / RUNNER[0]).read_text() if head is None else shown(head)))
         # With the same code around them, both versions' entries mean the same.
         if rest != same:
             return None
@@ -1187,10 +1201,15 @@ def redeclared(root, base, head="HEAD"):
             nodes = sorted(declared.values(), key=lambda node: node.lineno)
             exec(compile(ast.Module(nodes, []), RUNNER[0], "exec"), values)
             entries.append({suite.name: suite for job in values["JOBS"] for suite in job.suites})
-    except (SyntaxError, NameError, KeyError, TypeError, AttributeError):
+    except (OSError, subprocess.SubprocessError, SyntaxError, NameError, KeyError, TypeError, AttributeError):
         return None
     before, after = entries
     return frozenset(name for name, suite in after.items() if before.get(name) != suite)
+
+
+def known(suites, path):
+    """Whether a suite declares PATH, or none needs to."""
+    return matches(path, (*UNREAD, *UNTESTED)) or any(declares(suite, path) for suite in suites)
 
 
 def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.relative_to(ROOT).as_posix()),
@@ -1215,7 +1234,7 @@ def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.
             continue
         if matches(path, RUNNER):
             return tuple(jobs), f"{path} runs the suites, so every suite runs"
-        if path not in unselected and not matches(path, (*UNREAD, *UNTESTED)) and not any(declares(suite, path) for suite in suites):
+        if path not in unselected and not known(suites, path):
             return tuple(jobs), f"no suite declares {path}, so every suite runs"
     selected = []
     for job in jobs:
@@ -1230,8 +1249,14 @@ def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.
 
 
 def select_since(root, base, head="HEAD"):
-    """`select` for what HEAD changes since BASE, and those paths."""
+    """`select` for what HEAD, or the checkout when it is None, changes since BASE, and those paths."""
     changed = changed_paths(root, base, head) if base else None
+    if head is None and changed is not None:
+        # Any other new file may be a note or a log, in scripts/ too, where one that
+        # no suite declares would run every suite. What loads one has changed too.
+        suites = [suite for job in JOBS for suite in job.suites]
+        changed = sorted({*changed, *(path for path in new_files(root)
+                                      if known(suites, path) and any(affects(suite, path) for suite in suites))})
     entries = redeclared(root, base, head) if RUNNER[0] in (changed or ()) else None
     return *select(JOBS, changed, entries=entries), changed
 
@@ -1513,11 +1538,12 @@ def run(root, job_name=None, jobs=JOBS, verbose=None, units=None, durations=None
 
 
 def run_since(root, base, verbose=None, workers=1):
-    """Run the suites that HEAD's changes since it left BASE affect; the first failure's status."""
+    """Run the suites that the checkout's changes since HEAD left BASE affect; the first failure's status."""
     since = merge_base(root, base)
     if since is None:
         raise ContractError(f"HEAD has no commit in common with {base}")
-    jobs, reason, changed = select_since(root, since)
+    # The suites test the files as they are here, committed or not.
+    jobs, reason, changed = select_since(root, since, head=None)
     print(reason, flush=True)
     imports = script_imports.Imports(root)
     source = [fixture for fixture in SOURCE_FIXTURES
@@ -1653,7 +1679,8 @@ def main():
                             default=WORKERS if default_verbose() else 1,
                             help=f"units to run at once (default 1, and {WORKERS} on GitHub Actions)")
     run_parser.add_argument("--units", type=unit_list, help='a planned job\'s JSON list of [SUITE, "I/N"] units')
-    run_parser.add_argument("--base", help="run what HEAD's committed changes since its merge base with BASE affect")
+    run_parser.add_argument("--base", help="run what this checkout's changes since its merge base with BASE affect, "
+                                           "uncommitted ones included")
     run_parser.add_argument("job", nargs="?", metavar="group")
     durations_parser = commands.add_parser("durations")
     durations_parser.add_argument("logs", nargs="*", type=Path)

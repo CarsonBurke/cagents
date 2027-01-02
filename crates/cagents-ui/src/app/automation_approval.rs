@@ -544,7 +544,7 @@ fn failure<'a>(reason: String) -> Element<'a, Message> {
         .class(cosmic::theme::Text::Custom(design::destructive_text))
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill);
-    widget::container(widget::scrollable(reason))
+    widget::container(design::scrolled(reason))
         .max_height(FAILURE_HEIGHT)
         .width(Length::Fill)
         .into()

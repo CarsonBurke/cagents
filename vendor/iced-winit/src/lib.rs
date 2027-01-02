@@ -38,6 +38,7 @@ use winit::raw_window_handle::HasWindowHandle;
 pub mod a11y;
 pub mod clipboard;
 pub mod conversion;
+pub mod dnd_cache;
 pub mod frame_pacing;
 pub mod handoff;
 pub mod input_hold;
@@ -1294,7 +1295,7 @@ async fn run_instance<P>(
                         logical_size,
                         id,
                         window.raw.clone(),
-                        window.prev_dnd_destination_rectangles_count,
+                        &mut window.dnd_rectangles_cache,
                         &mut clipboard,
                     ),
                 );
@@ -3099,7 +3100,7 @@ fn build_user_interface<'a, P: Program>(
     size: Size,
     id: window::Id,
     raw: Arc<dyn winit::window::Window>,
-    prev_dnd_destination_rectangles_count: usize,
+    dnd_rectangles_cache: &mut dnd_cache::DndRectanglesCache,
     clipboard: &mut Clipboard,
 ) -> UserInterface<'a, P::Message, P::Theme, P::Renderer>
 where
@@ -3113,15 +3114,17 @@ where
     let user_interface = UserInterface::build(view, size, cache, renderer);
     layout_span.finish();
 
-    let dnd_rectangles = user_interface
-        .dnd_rectangles(prev_dnd_destination_rectangles_count, renderer);
-    let new_dnd_rectangles_count = dnd_rectangles.as_ref().len();
-    if new_dnd_rectangles_count > 0 || prev_dnd_destination_rectangles_count > 0
-    {
-        clipboard.register_dnd_destination(
-            DndSurface(Arc::new(Box::new(raw.clone()))),
-            dnd_rectangles.into_native_rectangles(),
-        );
+    if clipboard.window_id().is_some() {
+        let dnd_rectangles = user_interface
+            .dnd_rectangles(dnd_rectangles_cache.capacity(), renderer);
+        if let Some(rectangles) =
+            dnd_rectangles_cache.update(dnd_rectangles.into_native_rectangles())
+        {
+            clipboard.register_dnd_destination(
+                DndSurface(Arc::new(Box::new(raw.clone()))),
+                rectangles,
+            );
+        }
     }
 
     user_interface
@@ -3314,6 +3317,9 @@ where
                                 )
                             })
                             .unwrap_or_else(Clipboard::unconnected);
+                        for (_, remaining) in window_manager.iter_mut() {
+                            remaining.dnd_rectangles_cache.clear();
+                        }
                     }
 
                     events.push((
@@ -3778,7 +3784,7 @@ where
                             size,
                             id,
                             window.raw.clone(),
-                            window.prev_dnd_destination_rectangles_count,
+                            &mut window.dnd_rectangles_cache,
                             clipboard,
                         )
                     },
@@ -3799,6 +3805,9 @@ where
                 rectangles,
             } => {
                 clipboard.register_dnd_destination(surface, rectangles);
+                for (_, window) in window_manager.iter_mut() {
+                    window.dnd_rectangles_cache.clear();
+                }
             }
             iced_runtime::dnd::DndAction::EndDnd => {
                 clipboard.end_dnd();
@@ -3849,7 +3858,7 @@ where
             window.state.logical_size(),
             id,
             window.raw.clone(),
-            window.prev_dnd_destination_rectangles_count,
+            &mut window.dnd_rectangles_cache,
             clipboard,
         )
     })
@@ -3883,7 +3892,7 @@ fn ensure_all_window_interfaces<'a, P: Program, C>(
                 window.state.logical_size(),
                 id,
                 window.raw.clone(),
-                window.prev_dnd_destination_rectangles_count,
+                &mut window.dnd_rectangles_cache,
                 clipboard,
             ))
         },
@@ -3933,7 +3942,7 @@ where
                     window.state.logical_size(),
                     id,
                     window.raw.clone(),
-                    window.prev_dnd_destination_rectangles_count,
+                    &mut window.dnd_rectangles_cache,
                     clipboard,
                 ))
             }
@@ -3976,7 +3985,7 @@ where
                     window.state.logical_size(),
                     id,
                     window.raw.clone(),
-                    window.prev_dnd_destination_rectangles_count,
+                    &mut window.dnd_rectangles_cache,
                     clipboard,
                 ),
             ))

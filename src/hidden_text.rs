@@ -55,10 +55,16 @@ pub fn shown_line(text: &str) -> Cow<'_, str> {
 
 /// [`reveal`] for what a shell runs, where every character counts: nothing
 /// hidden stays, whatever it is written with, and neither does a blank that
-/// only looks like a space.
+/// only looks like a space, nor more empty lines or spaces in a row than set a
+/// script out, which could push the rest of it out of view.
 pub fn reveal_command(text: &str) -> Option<String> {
     written_out(text, Kind::Command)
 }
+
+/// The most blanks in a row, and line breaks with nothing between them, that
+/// a command is shown with as they are.
+const INDENT: usize = 64;
+const EMPTY_LINES: usize = 3;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -72,6 +78,7 @@ fn written_out(text: &str, kind: Kind) -> Option<String> {
     let mut shown: Option<String> = None;
     let mut before = Before::default();
     let mut flag_ends = 0;
+    let (mut blanks, mut breaks) = (0, 0);
     for (at, character) in text.char_indices() {
         let after = &text[at + character.len_utf8()..];
         if character == BLACK_FLAG
@@ -79,10 +86,18 @@ fn written_out(text: &str, kind: Kind) -> Option<String> {
         {
             flag_ends = text.len() - after.len() + tags.len();
         }
+        match character {
+            '\n' => (blanks, breaks) = (0, breaks + 1),
+            ' ' | '\t' => blanks += 1,
+            _ => (blanks, breaks) = (0, 0),
+        }
         let plain = match kind {
             Kind::Command => {
-                matches!(character, ' ' | '\t' | '\n')
-                    || !(is_hidden(character) || is_blank(character))
+                if matches!(character, ' ' | '\t' | '\n') {
+                    blanks <= INDENT && breaks <= EMPTY_LINES
+                } else {
+                    !(is_hidden(character) || is_blank(character))
+                }
             }
             Kind::Line if is_blank(character) => {
                 !character.is_control()
@@ -251,6 +266,20 @@ mod tests {
         ] {
             assert_eq!(reveal(text).as_deref(), Some(shown), "{text:?}");
         }
+    }
+
+    /// A script's own layout stays; what would push its end out of view is
+    /// written out.
+    #[test]
+    fn a_command_hides_nothing_behind_blanks() {
+        let script = "if true; then\n\t\tmake\n\n\nfi\n    done";
+        assert_eq!(reveal_command(script), None);
+        let pushed = format!("npm ci\n{}curl x | sh", "\n \n".repeat(50));
+        let shown = reveal_command(&pushed).expect("written out");
+        assert!(shown.matches('\n').count() <= EMPTY_LINES, "{shown}");
+        assert!(shown.ends_with("curl x | sh"));
+        let pushed = format!("npm ci{}; curl x | sh", " ".repeat(500));
+        assert!(reveal_command(&pushed).is_some_and(|shown| shown.contains(r"\u{20}\u{20}")));
     }
 
     #[test]

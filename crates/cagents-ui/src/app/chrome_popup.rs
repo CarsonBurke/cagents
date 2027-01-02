@@ -693,7 +693,10 @@ impl Cagents {
             Shows::Popup(Popup::Notices | Popup::Update) => {
                 design::NOTICE_POPOVER_WIDTH + 2.0 * space::XS
             }
-            Shows::Popup(Popup::Device) => super::device_ui::POPOVER_WIDTH + 2.0 * space::XS,
+            Shows::Popup(Popup::Device) => crate::ui_controls::popover_parts_width(
+                super::device_ui::POPOVER_WIDTH,
+                crate::ui_controls::SCROLLING_FRAME,
+            ),
             Shows::Popup(Popup::Phone) => {
                 crate::ui_controls::scrolling_popover_width(super::phone_ui::phone_popover_width())
             }

@@ -126,6 +126,7 @@ impl Lent<'_> {
         }
         mark_running(&mut connection)?;
         self.inner.connection = connection;
+        self.inner.settled_metadata.clear();
         self.inner.closed = false;
         Ok(true)
     }

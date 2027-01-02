@@ -158,7 +158,7 @@ pub(crate) fn explicit_session_directory(launch: &LaunchRecipe) -> Option<PathBu
 /// so every folder is looked through. `/move` takes one out of a folder that the
 /// launch names.
 #[cfg(feature = "host")]
-pub(super) fn session_file(launch: &LaunchRecipe, id: &str) -> Option<PathBuf> {
+pub fn session_file(launch: &LaunchRecipe, id: &str) -> Option<PathBuf> {
     let paths = |directory: &Path| {
         let entries = std::fs::read_dir(directory).into_iter().flatten();
         entries.flatten().map(|entry| entry.path())

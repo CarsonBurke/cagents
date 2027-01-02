@@ -97,6 +97,7 @@ fn entry(email: &str, at: u64, windows: Vec<UsageWindow>) -> Entry {
             organization: Some("Org".into()),
             plan: None,
             disputed_by: None,
+            sign_in_name: None,
         }),
         snapshot,
         inventory_observed_at: None,

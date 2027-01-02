@@ -47,6 +47,7 @@ struct BarAccounts<'a> {
 }
 
 /// One account as the bar draws it.
+#[derive(Clone, PartialEq)]
 struct Segment {
     provider: Provider,
     /// The account's name where the bar needs to tell it apart: the chat in
@@ -373,12 +374,304 @@ fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f
     (warns, exhausted, (lead_group, -lead_used))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times the pure retained status bar builder ran.
+    static STATUS_BAR_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every input read by [`build_status_bar`] while no status-bar popup or
+/// transient answer row is open. Passing this owned value to
+/// [`cagents_ui_kit::retained_subtree::RetainedSubtree::pure`] skips
+/// rebuilding the status bar and running its multi-pass [`crate::ui_controls::Shedding`]
+/// layout on every unchanged frame.
+#[derive(Clone, PartialEq)]
+struct StatusBarProps {
+    app_theme: settings::AppTheme,
+    system_is_dark: bool,
+    system_is_high_contrast: bool,
+    #[cfg(target_os = "linux")]
+    popup_surfaces: bool,
+    trailing_edge_inset: u32,
+    window_corners_sharp: bool,
+    has_popup_accounts: bool,
+    answer_takes_figures: bool,
+    segments: Vec<Segment>,
+    notice_attended: bool,
+    phone_said: Option<String>,
+    device_load: crate::app::device_load_ui::DeviceLoadStatusProps,
+    phone_pairing: bool,
+    phone_connected: usize,
+    device_label: String,
+    device_switching: Option<String>,
+}
+
+fn build_closed_segment_control(
+    shed: &crate::ui_controls::Shedding,
+    segment: &Segment,
+) -> Element<'static, Message> {
+    let content = crate::ui_controls::at_level(
+        shed,
+        DETAILS.iter().map(|detail| {
+            segment
+                .view(*detail)
+                .unwrap_or_else(|| iced::widget::Space::new().into())
+        }),
+    );
+    let opener = segment.scope.opener();
+    let button = widget::button::custom(content)
+        .name(segment.words())
+        .description(segment.tip.plain())
+        .id(opener)
+        .selected(false)
+        .class(crate::ui_controls::control_style(false, None))
+        .height(CHIP_HEIGHT)
+        .padding(Padding::from([0.0, design::GRID_UNIT * 1.5]))
+        .on_press(Message::AccountUi(Action::AccountList(segment.scope)));
+    chrome_ui::closed_chrome_popover(
+        chrome_ui::Popup::Accounts(segment.scope),
+        crate::interaction::tooltip(button, segment.tip.clone()),
+    )
+}
+
+fn build_status_bar(props: &StatusBarProps) -> Element<'static, Message> {
+    #[cfg(test)]
+    STATUS_BAR_BUILDS.with(|builds| builds.set(builds.get() + 1));
+
+    let accounts: Element<'static, Message> = if !props.has_popup_accounts {
+        iced::widget::Space::new().into()
+    } else {
+        let icon = chrome_ui::closed_chrome_popover(
+            chrome_ui::Popup::Accounts(PopupScope::All),
+            crate::ui_controls::icon_button(Icon::Users, "Accounts")
+                .compact()
+                .id(PopupScope::All.opener())
+                .selected(false)
+                .on_press(Message::AccountUi(Action::AccountList(PopupScope::All))),
+        );
+        if props.answer_takes_figures || props.segments.is_empty() {
+            icon
+        } else {
+            let shed = crate::ui_controls::Shedding::default();
+            let shown: Vec<Vec<bool>> = props
+                .segments
+                .iter()
+                .map(|segment| {
+                    DETAILS
+                        .iter()
+                        .map(|detail| segment.figure_detail(*detail) != FigureDetail::Hidden)
+                        .collect()
+                })
+                .collect();
+            let mut items: Vec<Element<'static, Message>> =
+                Vec::with_capacity(2 * props.segments.len());
+            for (index, segment) in props.segments.iter().enumerate() {
+                if index > 0 {
+                    let ruled = (0..DETAILS.len())
+                        .map(|level| {
+                            shown[index][level] && shown[..index].iter().any(|before| before[level])
+                        })
+                        .collect();
+                    items.push(crate::ui_controls::shown_at(
+                        &shed,
+                        ruled,
+                        widget::container(design::vertical_rule())
+                            .height(RULE_HEIGHT)
+                            .padding([0.0, space::XXS]),
+                    ));
+                }
+                items.push(crate::ui_controls::shown_at(
+                    &shed,
+                    shown[index].clone(),
+                    build_closed_segment_control(&shed, segment),
+                ));
+            }
+            widget::row::with_children(vec![
+                icon,
+                crate::ui_controls::shedding(
+                    shed,
+                    DETAILS.len(),
+                    widget::row::with_children(items).align_y(Alignment::Center),
+                ),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into()
+        }
+    };
+
+    let notice_row: Element<'static, Message> = widget::row::with_children(vec![
+        crate::interaction::attended(
+            widget::Id::new("notices.row"),
+            widget::container(iced::widget::Space::new().width(Length::Fill)).width(Length::Fill),
+            None,
+            props.notice_attended,
+            |attended| Message::NoticeRow(crate::app::notice_row::Action::Attended(attended)),
+        ),
+        crate::interaction::said(widget::Id::new("phone.said"), props.phone_said.clone()),
+    ])
+    .into();
+
+    let (phone_label, phone_tone) = if props.phone_pairing {
+        (
+            "Pairing a phone".to_owned(),
+            Some(design::accent_color as fn(&cosmic::Theme) -> iced::Color),
+        )
+    } else if props.phone_connected > 0 {
+        (
+            if props.phone_connected == 1 {
+                "Phone connected".to_owned()
+            } else {
+                format!("{} phones connected", props.phone_connected)
+            },
+            Some(design::success_color as fn(&cosmic::Theme) -> iced::Color),
+        )
+    } else {
+        ("Phone".to_owned(), None)
+    };
+    let mut phone_control = crate::ui_controls::icon_button(Icon::Phone, phone_label)
+        .compact()
+        .id(widget::Id::new(crate::app::phone_ui::CONTROL_ID))
+        .selected(false)
+        .on_press(Message::Phone(crate::app::phone_ui::Action::Menu(true)));
+    if let Some(tone) = phone_tone {
+        phone_control = phone_control.tone(design::Tone::Themed(tone));
+    }
+    let phone_control = chrome_ui::closed_chrome_popover(chrome_ui::Popup::Phone, phone_control);
+
+    let (device_leading, device_label): (Option<Element<'static, Message>>, String) =
+        match &props.device_switching {
+            Some(target) => (
+                Some(crate::ui_controls::activity_spinner(
+                    12.0,
+                    design::accent_color,
+                )),
+                format!("Switching to {target}…"),
+            ),
+            None => (None, props.device_label.clone()),
+        };
+    let device_control = widget::button::custom(
+        widget::row::with_children(
+            device_leading
+                .into_iter()
+                .chain([
+                    design::caption(device_label.clone())
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        .into(),
+                    widget::icon(Icon::ChevronUp.handle()).size(12).into(),
+                ])
+                .collect::<Vec<_>>(),
+        )
+        .spacing(space::XS)
+        .align_y(Alignment::Center),
+    )
+    .name(format!("Device: {device_label}. Choose a device"))
+    .id(widget::Id::new(crate::app::device_ui::MENU_CONTROL_ID))
+    .selected(false)
+    .class(crate::ui_controls::control_style(false, None))
+    .height(20)
+    .padding(Padding::from([0.0, design::GRID_UNIT * 1.5]))
+    .on_press(Message::Device(crate::app::device_ui::Action::Menu(true)));
+    let device_control = chrome_ui::closed_chrome_popover(
+        chrome_ui::Popup::Device,
+        crate::interaction::tooltip(device_control, "Choose the device this window works on"),
+    );
+
+    let device_row: Element<'static, Message> = widget::row::with_children(vec![
+        crate::app::device_load_ui::build_device_load_status(&props.device_load),
+        phone_control,
+        device_control,
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .into();
+
+    let lead = widget::row::with_children(vec![accounts, notice_row])
+        .spacing(space::S)
+        .align_y(Alignment::Center);
+    let bar = widget::container(crate::ui_controls::trailing(lead, device_row, space::S))
+        .width(Length::Fill)
+        .height(STATUS_BAR_HEIGHT - design::BORDER_WIDTH)
+        .padding(Padding {
+            right: space::S + f32::from_bits(props.trailing_edge_inset),
+            ..Padding::from([0.0, space::S])
+        })
+        .align_y(Alignment::Center);
+    let rounded = !props.window_corners_sharp;
+    design::chrome_layer(
+        widget::column::with_children(vec![design::chrome_horizontal_rule(), bar.into()])
+            .width(Length::Fill),
+        move |radius| iced::border::bottom(if rounded { radius } else { 0.0 }),
+    )
+    .into()
+}
+
 impl Cagents {
     /// The bar along the bottom of the window, or None while it is hidden.
     pub(in crate::app) fn status_bar(&self) -> Option<Element<'_, Message>> {
         if !self.settings.show_status_bar {
             return None;
         }
+        let live_popover = matches!(
+            self.chrome_ui.open_popup(),
+            Some(
+                chrome_ui::Popup::Accounts(_) | chrome_ui::Popup::Phone | chrome_ui::Popup::Device
+            )
+        );
+        if live_popover || self.has_status_bar_answer() {
+            return Some(
+                cagents_ui_kit::retained_subtree::RetainedSubtree::<StatusBarProps, Message>::live(
+                    self.status_bar_live(),
+                )
+                .with_size(iced::Size::new(Length::Fill, Length::Shrink))
+                .into(),
+            );
+        }
+        let props = self.status_bar_props();
+        Some(
+            cagents_ui_kit::retained_subtree::RetainedSubtree::pure(props, build_status_bar)
+                .with_size(iced::Size::new(Length::Fill, Length::Shrink))
+                .into(),
+        )
+    }
+
+    fn status_bar_props(&self) -> StatusBarProps {
+        let system = self.core.system_theme().cosmic();
+        let has_popup_accounts = self.popup_accounts().next().is_some();
+        let answer_takes_figures = has_popup_accounts && self.answer_takes_figures();
+        let segments = if has_popup_accounts && !answer_takes_figures {
+            self.bar_segments()
+        } else {
+            Vec::new()
+        };
+        let selected = crate::device::selected()
+            .map(|device| device.name.as_str())
+            .unwrap_or("local");
+        let (phone_pairing, phone_connected) = self.phone_status_props();
+        StatusBarProps {
+            app_theme: self.settings.app_theme,
+            system_is_dark: system.is_dark,
+            system_is_high_contrast: system.is_high_contrast,
+            #[cfg(target_os = "linux")]
+            popup_surfaces: crate::app::chrome_popup::surfaces(),
+            trailing_edge_inset: self.trailing_edge_inset().to_bits(),
+            window_corners_sharp: self.window_corners_sharp(),
+            has_popup_accounts,
+            answer_takes_figures,
+            segments,
+            notice_attended: self.notice_row_attended(),
+            phone_said: self.phone_said(),
+            device_load: self.device_load_status_props(),
+            phone_pairing,
+            phone_connected,
+            device_label: crate::app::device_ui::device_label(selected).to_owned(),
+            device_switching: self.device_switching_label(),
+        }
+    }
+
+    /// Live status bar builder used while a status-bar popover or transient
+    /// answer row is open.
+    fn status_bar_live(&self) -> Element<'_, Message> {
         let lead = widget::row::with_children(vec![self.status_bar_accounts(), self.notice_row()])
             .spacing(space::S)
             .align_y(Alignment::Center);
@@ -399,14 +692,12 @@ impl Cagents {
         })
         .align_y(Alignment::Center);
         let rounded = !self.window_corners_sharp();
-        Some(
-            design::chrome_layer(
-                widget::column::with_children(vec![design::chrome_horizontal_rule(), bar.into()])
-                    .width(Length::Fill),
-                move |radius| iced::border::bottom(if rounded { radius } else { 0.0 }),
-            )
-            .into(),
+        design::chrome_layer(
+            widget::column::with_children(vec![design::chrome_horizontal_rule(), bar.into()])
+                .width(Length::Fill),
+            move |radius| iced::border::bottom(if rounded { radius } else { 0.0 }),
         )
+        .into()
     }
 
     /// The bar's trailing end: how loaded the device is, the phones
@@ -895,15 +1186,11 @@ impl Cagents {
     /// What the bar calls `account`, with its agent's name where its own
     /// does not begin with it. The one login of an agent that says nothing
     /// of who it is goes by the agent alone.
-    fn bar_name(&self, account: &AccountState) -> (Option<&'static str>, String) {
+    pub(super) fn bar_name(&self, account: &AccountState) -> (Option<&'static str>, String) {
         let state = &self.account_ui;
         let agent = account.name();
         let alone = !self.provider_has_several_accounts(account.account.provider);
-        if alone
-            && account.account.is_system()
-            && account.email(&state.registry).is_none()
-            && state.registry.label(&account.account).is_none()
-        {
+        if alone && account.account.is_system() && !account.is_named(&state.registry) {
             return (None, agent.to_owned());
         }
         let name = state.short_name(account);
@@ -1085,11 +1372,16 @@ impl Cagents {
 
     /// Everything an account's figures say: each limit it reports by name,
     /// with what is left of it and when it resets.
-    fn account_tip(&self, account: &AccountState, now: Millis) -> RichTip<'static> {
+    pub(super) fn account_tip(&self, account: &AccountState, now: Millis) -> RichTip<'static> {
         let title = self.agent_and_name(account);
-        match account_gauge(account, now, self.settings.account_usage_display) {
+        let services = account.services_beyond(&title);
+        let tip = match account_gauge(account, now, self.settings.account_usage_display) {
             Some(gauge) => gauge.detail(RichTip::new(title)),
             None => chip(account, &title, now, self.settings.account_usage_display).tooltip,
+        };
+        match services {
+            Some(services) => tip.note(format!("Signed in to {services}")),
+            None => tip,
         }
     }
 

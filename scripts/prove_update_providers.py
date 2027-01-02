@@ -586,6 +586,7 @@ def codex_scenario(base, review, desk, cwd, rollout):
             self._advance(self.thread)
             asked = {"id": f"{turn}-user", **review.peer.user_message(params)}
             rollout.started(codex_home, self.thread, turn)
+            self._record_settings(codex_home, turn)
             rollout.asked(codex_home, self.thread, turn, asked)
             desk.begin(self.thread, turn, text)
             return [{"id": identifier, "result": {"turn": started}},

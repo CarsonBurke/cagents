@@ -4733,3 +4733,73 @@ fn text_editor_and_text_input_ignore_extra_modifiers_on_select_all_copy_and_cut(
         "Cmd/Ctrl+X cuts the selected text: {emitted:?}",
     );
 }
+
+#[test]
+fn gutter_line_numbers_cache_across_redraws_and_invalidate_on_size_change() {
+    let text: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    let content = Content::with_text(&text);
+    let mut editor: TextEditor<'_, highlighter::PlainText, ()> =
+        TextEditor::new(&content).size(13.0).height(Length::Fill);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = widget::Tree::new(&editor as &dyn Widget<(), cosmic::Theme, cosmic::Renderer>);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0));
+    let node = editor.layout(&mut tree, &renderer, &limits);
+    let viewport = Rectangle::with_size(Size::new(600.0, 400.0));
+    let theme = cosmic::Theme::dark();
+
+    editor.draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let first_builds = tree
+        .state
+        .downcast_ref::<State<highlighter::PlainText>>()
+        .gutter_cache
+        .borrow()
+        .builds;
+    assert!(first_builds > 0, "first draw shapes visible gutter numbers");
+
+    // Repeated redraw at the same viewport/font/size builds zero new paragraphs.
+    editor.draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let second_builds = tree
+        .state
+        .downcast_ref::<State<highlighter::PlainText>>()
+        .gutter_cache
+        .borrow()
+        .builds;
+    assert_eq!(second_builds, first_builds);
+
+    // Changing text size invalidates the cache and reshapes visible numbers.
+    let mut resized: TextEditor<'_, highlighter::PlainText, ()> =
+        TextEditor::new(&content).size(16.0).height(Length::Fill);
+    let resized_node = resized.layout(&mut tree, &renderer, &limits);
+    resized.draw(
+        &tree,
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        Layout::new(&resized_node),
+        mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let resized_builds = tree
+        .state
+        .downcast_ref::<State<highlighter::PlainText>>()
+        .gutter_cache
+        .borrow()
+        .builds;
+    assert!(resized_builds > second_builds);
+}

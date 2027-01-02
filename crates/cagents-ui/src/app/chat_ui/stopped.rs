@@ -1148,9 +1148,11 @@ impl Runtime {
         }
 
         let guidance = self.error.clone().unwrap_or_else(|| {
-            format!(
-                "{} isn't installed. Install it, then try again.",
-                provider.label()
+            super::lifecycle::format_missing_provider_note(
+                provider.label(),
+                crate::device::selected().map(|device| device.name.as_str()),
+                None,
+                true,
             )
         });
         let target = self.target;

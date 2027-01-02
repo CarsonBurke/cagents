@@ -38,11 +38,14 @@ pub fn transcript_path(id: crate::model::TerminalId) -> Option<std::path::PathBu
 }
 
 /// Whether a terminal that runs `recipe` may record its output. A provider's
-/// sign-in may not, as its screen can carry a pasted authorization code, nor
-/// may a clone, whose Git can show what was typed when it asked for a name.
+/// sign-in and GitHub's may not, as their screens can carry an authorization
+/// code, nor may a clone, whose Git can show what was typed when it asked for
+/// a name.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn records_output(recipe: &crate::model::LaunchRecipe) -> bool {
-    !crate::account::login::is_sign_in(recipe) && crate::clone_recipe::folder(recipe).is_none()
+    !crate::account::login::is_sign_in(recipe)
+        && !crate::github_sign_in::signs_in(recipe)
+        && crate::clone_recipe::folder(recipe).is_none()
 }
 
 /// Heads a transcript whose older output made room for newer. Pruning allows

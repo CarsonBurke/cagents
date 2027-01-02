@@ -8,6 +8,35 @@ use std::{borrow::Cow, collections::BTreeMap};
 mod face;
 mod notice;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpdateButtonAction {
+    ReviewJob,
+    Restart,
+    Apply,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct UpdateButtonProps {
+    label: String,
+    action: Option<UpdateButtonAction>,
+    enabled: bool,
+}
+
+pub(super) fn build_update_button(props: &UpdateButtonProps) -> Element<'static, Message> {
+    let action = props.action.map(|action| {
+        Message::UpdateUi(match action {
+            UpdateButtonAction::ReviewJob => Action::ReviewJob,
+            UpdateButtonAction::Restart => Action::Restart,
+            UpdateButtonAction::Apply => Action::Apply,
+        })
+    });
+    crate::ui_controls::icon_button(Icon::Update, props.label.clone())
+        .selected(true)
+        .on_press_maybe(props.enabled.then_some(action).flatten())
+        .id(widget::Id::new("application-update"))
+        .into()
+}
+
 /// What started an update check.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum CheckOrigin {
@@ -33,7 +62,7 @@ pub(super) struct State {
     poll_again: bool,
     poll_retry: bool,
     listening_for_progress: Option<String>,
-    review_deferred: bool,
+    pub(super) review_deferred: bool,
     /// Why the update waits for this window, as its notice last said.
     awaits_window: Option<Cow<'static, str>>,
     /// Whether this window runs from an installation tree, the only place an
@@ -1392,6 +1421,8 @@ impl Cagents {
             || self.chat_ui.transition_pending()
             || self.chat_ui.closing_in_background()
             || self.terminal_closing_in_background()
+            || self.chat_closes_held()
+            || self.presses_held()
         {
             return Some("Finish pending operations and dialogs before updating.".into());
         }
@@ -1584,11 +1615,7 @@ impl Cagents {
     /// Whether the user can see the settings pane, which also shows a
     /// project's page.
     pub(super) fn settings_pane_visible(&self) -> bool {
-        self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Settings
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        })
+        self.utility_pane_visible(&CardKind::Settings)
     }
 
     /// Focus returning is when a stale window is about to be used again.
@@ -1874,6 +1901,10 @@ impl Cagents {
         ring
     }
 
+    pub(super) fn has_live_update_control(&self) -> bool {
+        self.update_ui.face.button().is_some() || self.idle_wait().is_some()
+    }
+
     pub(super) fn update_control(&self) -> Option<Element<'_, Message>> {
         if let Some(control) = self.face_control() {
             return Some(control);
@@ -1881,10 +1912,15 @@ impl Cagents {
         if let Some(wait) = self.idle_wait() {
             return Some(self.waiting_control(&wait, self.update_popup_is_open()));
         }
+        self.update_button_props().as_ref().map(build_update_button)
+    }
+
+    /// Owned props for the non-face, non-waiting header update button, used by
+    /// the retained workspace chrome header.
+    pub(super) fn update_button_props(&self) -> Option<UpdateButtonProps> {
         let state = &self.update_ui;
-        let (icon, label, action) = if state.updating() {
+        let (label, action) = if state.updating() {
             (
-                Icon::Update,
                 state.job.as_ref().map_or_else(
                     || "Preparing application update".to_owned(),
                     |job| {
@@ -1899,30 +1935,27 @@ impl Cagents {
                     .job
                     .as_ref()
                     .and_then(UpdateJob::active_confirmation)
-                    .map(|_| Message::UpdateUi(Action::ReviewJob)),
+                    .map(|_| UpdateButtonAction::ReviewJob),
             )
         } else if state.restarting {
             (
-                Icon::Update,
                 "Saving and reopening windows with the installed build".to_owned(),
                 None,
             )
         } else if state.superseded.is_some() {
             (
-                Icon::Update,
                 "A newer build is installed; reopen windows to use it".to_owned(),
-                Some(Message::UpdateUi(Action::Restart)),
+                Some(UpdateButtonAction::Restart),
             )
         } else if let Some(UpdateState::Available { release }) = &state.result
             && !self.service_updates()
         {
             (
-                Icon::Update,
                 format!(
                     "Update to {} (saves and restarts application windows)",
                     release.version
                 ),
-                Some(Message::UpdateUi(Action::Apply)),
+                Some(UpdateButtonAction::Apply),
             )
         } else {
             return None;
@@ -1933,7 +1966,7 @@ impl Cagents {
         // surfaces asynchronously through the notices popover.
         let blocker = matches!(
             action,
-            Some(Message::UpdateUi(Action::Apply | Action::Restart))
+            Some(UpdateButtonAction::Apply | UpdateButtonAction::Restart)
         )
         .then(|| self.window_update_blocker())
         .flatten();
@@ -1942,13 +1975,11 @@ impl Cagents {
             None => label,
         };
         let enabled = !self.modal_is_open() && action.is_some() && blocker.is_none();
-        Some(
-            crate::ui_controls::icon_button(icon, label)
-                .selected(true)
-                .on_press_maybe(enabled.then_some(action).flatten())
-                .id(widget::Id::new("application-update"))
-                .into(),
-        )
+        Some(UpdateButtonProps {
+            label,
+            action,
+            enabled,
+        })
     }
 
     fn open_update_log(&mut self, path: &std::path::Path) -> Task<Message> {

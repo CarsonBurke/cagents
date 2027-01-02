@@ -1,3 +1,4 @@
+use super::terminal_close::tests::carry_held_presses;
 use super::*;
 use crate::model::{BootId, HostIncarnation, HostSessionId};
 
@@ -931,7 +932,7 @@ fn a_terminal_proven_gone_leaves_through_ordinary_removal() {
 }
 
 #[test]
-fn a_proof_of_absence_cannot_retire_a_pane_that_changed_or_is_starting() {
+fn a_proof_of_absence_cannot_retire_a_pane_that_changed() {
     let (mut app, card, _, _) = live_app();
     let _ = app.update(Message::CloseCard(card));
     // Any change, even one keeping the identity and proof, means the proof was
@@ -951,22 +952,62 @@ fn a_proof_of_absence_cannot_retire_a_pane_that_changed_or_is_starting() {
     );
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(app.workspace.pending_close().is_none());
+}
 
-    let (mut app, card, _, _) = live_app();
+/// Nothing was hosted for a pane that began to start meanwhile. That answer is
+/// about what it held before, so its close waits for the start and then asks
+/// the daemon again, about what runs by then.
+#[tokio::test]
+async fn a_proof_of_absence_from_before_a_start_closes_nothing() {
+    let (mut app, card, terminal, _) = live_app();
     let _ = app.update(Message::CloseCard(card));
+    let before = app.terminal_close_state.intent.clone().unwrap();
     app.begin_terminal_start(card);
-    report_close(&mut app, terminal_close::CloseOutcome::NotHosted);
-    assert!(
-        app.terminal_close_state
-            .intent
-            .as_ref()
-            .unwrap()
-            .detail
-            .as_deref()
-            .unwrap()
-            .contains("starting")
-    );
-    assert!(app.workspace.pending_close().is_none());
+    let absent = Message::TerminalCloseFinished {
+        card,
+        terminal,
+        proof: before.proof.clone(),
+        generation: before.generation,
+        outcome: Box::new(terminal_close::CloseOutcome::NotHosted),
+    };
+    let keeps = |app: &Cagents| {
+        app.card_state(card).unwrap().existence.is_open()
+            && app.workspace.pending_close().is_none()
+            && !app.terminal_close_state.closed_cards.contains(&card)
+            && !app.terminal_close_state.proven_gone_cards.contains(&card)
+    };
+    let _ = app.update(absent.clone());
+    assert!(app.close_held(card));
+    assert!(app.terminal_close_state.intent.is_none());
+    assert!(!app.terminal_close_state.attempts.contains(&terminal));
+    assert!(keeps(&app));
+    assert_eq!(carry_held_presses(&mut app).await, 0, "it still starts");
+
+    let started = HostSessionProof {
+        host_session_id: HostSessionId::new("started"),
+        ..before.proof.clone()
+    };
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.continuity = TerminalContinuity::Live {
+        host_session_id: started.host_session_id.clone(),
+        boot_id: started.boot_id.clone(),
+        host_incarnation: started.host_incarnation.clone(),
+    };
+    let _ = app.finish_terminal_start(card);
+    assert_eq!(carry_held_presses(&mut app).await, 1);
+    let asks = |app: &Cagents| {
+        let intent = app.terminal_close_state.intent.as_ref().unwrap();
+        intent.pending && intent.proof == started && intent.generation != before.generation
+    };
+    assert!(asks(&app), "the daemon is asked about what runs now");
+    assert!(keeps(&app));
+
+    // The answer from before the start can't settle that question either.
+    let _ = app.update(absent);
+    assert!(asks(&app));
+    assert!(keeps(&app));
 }
 
 #[test]
@@ -1487,6 +1528,7 @@ fn pending_spawn_close_does_not_remove_card_or_reject_future_completion() {
         boot_id: proof.boot_id,
         host_incarnation: proof.host_incarnation,
     };
+    drop(app.finish_terminal_start(card));
     let _ = app.update(Message::CloseCard(card));
     assert!(app.terminal_close_state.intent.is_some());
     assert_eq!(app.terminal_close_state.attempts.len(), 1);

@@ -764,6 +764,7 @@ impl cosmic::Application for Reconnect {
         widget::container(super::dialog_ui::scrolling_with_actions_at_bottom(
             widget::column::with_children(rows).spacing(space::L),
             footer,
+            space::XL,
             Padding::ZERO.bottom(space::M),
             design::base,
         ))

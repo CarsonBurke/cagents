@@ -940,7 +940,7 @@ impl OwedModes {
 
     /// Knows only what `registry` has, as the next daemon does.
     #[cfg(test)]
-    pub(super) fn start_again(&self, registry: &Registry) {
+    pub(in crate::host) fn start_again(&self, registry: &Registry) {
         *self.state() = State::default();
         self.load(registry).unwrap();
     }

@@ -35,6 +35,13 @@ struct Named {
     families: [Option<&'static str>; 4],
     /// Whether that also holds for tabs, in every face that is named.
     tabs: bool,
+    /// Whether [`iced::widget::text::Shaping::Basic`] shapes ASCII text into
+    /// the exact same glyphs as [`iced::widget::text::Shaping::Advanced`] for
+    /// every standard monospace face (true when the monospace font has no
+    /// ASCII programming ligatures).
+    basic_all: bool,
+    /// Whether that also holds for tabs.
+    basic_tabs: bool,
 }
 
 fn named() -> &'static Named {
@@ -61,6 +68,22 @@ pub fn concrete(font: Font) -> Font {
 pub fn covers(text: &str) -> bool {
     text.bytes()
         .all(|byte| matches!(byte, b' '..=b'~') || (byte == b'\t' && named().tabs))
+}
+
+/// Whether `font` (the generic monospace family) shapes `text` identically
+/// under [`iced::widget::text::Shaping::Basic`] and
+/// [`iced::widget::text::Shaping::Advanced`].
+pub fn basic_shaping(font: Font, text: &str) -> bool {
+    if variant(font).is_none() {
+        return false;
+    }
+    let named = named();
+    if !named.basic_all {
+        return false;
+    }
+    text.bytes().all(|byte| {
+        matches!(byte, b' '..=b'~' | b'\n' | b'\r') || (byte == b'\t' && named.basic_tabs)
+    })
 }
 
 /// Which of the four faces syntax highlighting asks for `font` is, if it is
@@ -122,11 +145,38 @@ fn resolve() -> Named {
         .zip(families)
         .filter(|(_, family)| family.is_some())
         .all(|(generic, _)| glyphs(TABS, generic) == glyphs(TABS, by_name(generic)));
-    Named { families, tabs }
+    let basic_all = faces().into_iter().zip(families).all(|(generic, family)| {
+        let effective = family.map_or(generic, |_| by_name(generic));
+        let advanced = glyphs_with(PROBE, generic, iced::widget::text::Shaping::Advanced);
+        advanced.iter().all(|glyph| glyph.1 != 0)
+            && advanced == glyphs_with(PROBE, effective, iced::widget::text::Shaping::Basic)
+            && advanced == glyphs_with(PROBE, generic, iced::widget::text::Shaping::Basic)
+    });
+    let basic_tabs = basic_all
+        && faces().into_iter().zip(families).all(|(generic, family)| {
+            let effective = family.map_or(generic, |_| by_name(generic));
+            let advanced = glyphs_with(TABS, generic, iced::widget::text::Shaping::Advanced);
+            advanced == glyphs_with(TABS, effective, iced::widget::text::Shaping::Basic)
+                && advanced == glyphs_with(TABS, generic, iced::widget::text::Shaping::Basic)
+        });
+    Named {
+        families,
+        tabs,
+        basic_all,
+        basic_tabs,
+    }
 }
 
 /// What `text` shapes into in `font`: each glyph's face, id and placement.
 fn glyphs(text: &str, font: Font) -> Vec<(fontdb::ID, u16, u32, u32)> {
+    glyphs_with(text, font, iced::widget::text::Shaping::Advanced)
+}
+
+fn glyphs_with(
+    text: &str,
+    font: Font,
+    shaping: iced::widget::text::Shaping,
+) -> Vec<(fontdb::ID, u16, u32, u32)> {
     let spans = [iced::widget::text::Span::<'_, (), Font>::new(text)];
     let paragraph = Paragraph::with_spans(iced::advanced::Text {
         content: spans.as_slice(),
@@ -136,7 +186,7 @@ fn glyphs(text: &str, font: Font) -> Vec<(fontdb::ID, u16, u32, u32)> {
         font,
         align_x: Default::default(),
         align_y: iced::alignment::Vertical::Top,
-        shaping: iced::widget::text::Shaping::Advanced,
+        shaping,
         wrapping: iced::widget::text::Wrapping::None,
         ellipsize: Default::default(),
     });

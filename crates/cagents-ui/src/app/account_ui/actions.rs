@@ -102,6 +102,7 @@ impl Cagents {
         &self,
         archived: bool,
     ) -> Vec<crate::automation_ui::AccountChoice> {
+        let usage = self.account_ui.choices(self.settings.account_usage_display);
         let mut choices: Vec<_> = self
             .account_ui
             .accounts
@@ -120,6 +121,7 @@ impl Cagents {
                 id: state.id.clone(),
                 new_chats: !self.account_ui.registry.automatic(state.account.provider)
                     && self.account_ui.registry.is_default(&state.account),
+                left: usage.left(state.account.provider, &state.id),
             })
             .collect();
         // Each provider's stay together, in the order the providers came.
@@ -155,6 +157,7 @@ impl Cagents {
                 provider: Provider::Omp,
                 id: omp.id(),
                 new_chats: false,
+                left: None,
             });
         }
         choices
@@ -203,8 +206,7 @@ impl Cagents {
 
     /// Whether the Accounts pane is open and on screen.
     pub(in crate::app) fn accounts_pane_on_screen(&self) -> bool {
-        self.utility_card(&CardKind::Accounts)
-            .is_some_and(|card| self.workspace.visibility(card) == Some(VisibilityClass::Visible))
+        self.utility_pane_visible(&CardKind::Accounts)
     }
 
     /// The Accounts pane came into view in the focused window, by a change
@@ -1285,6 +1287,7 @@ impl Cagents {
             .then(|| cache.clone().zip(account.cache_key()))
             .flatten();
         let signed_in = request.record_finished_login();
+        let after_sign_in = request.after_sign_in();
         let settle = signed_in
             .then(|| cache.clone().map(|cache| (cache, account.clone())))
             .flatten();
@@ -1328,13 +1331,17 @@ impl Cagents {
                     SignIn::Unknown
                 };
                 tokio::task::spawn_blocking(move || {
-                    crate::device_service::check_account(account, force || login_changed, sign_in)
+                    crate::device_service::check_account(
+                        account,
+                        force || login_changed || after_sign_in,
+                        sign_in,
+                    )
                 })
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
                 .unwrap_or_else(|error| Outcome::Failed(error.into()))
-            } else if force && login_changed {
+            } else if after_sign_in {
                 probe::run_after_sign_in(account, cache).await
             } else {
                 probe::run(account, cache, force).await
@@ -2625,7 +2632,7 @@ impl Cagents {
                     }
                 }
             }
-            Action::LoginVerified { key, outcome } => self.login_verified(key, outcome),
+            Action::LoginVerified { key, outcome } => self.login_verified(key, *outcome),
             Action::LoginSettled { key, result } => {
                 self.login_settled(key, result.map(|settled| *settled))
             }
@@ -4736,11 +4743,11 @@ impl Cagents {
                     Err(error) => Outcome::Failed(error.to_string().into()),
                 }
             } else {
-                probe::run(account, None, true).await
+                probe::run_after_sign_in(account, None).await
             };
             Message::AccountUi(Action::LoginVerified {
                 key,
-                outcome: with_callback_unread(unread, outcome),
+                outcome: Box::new(with_callback_unread(unread, outcome)),
             })
         })
     }
@@ -5038,7 +5045,7 @@ impl Cagents {
                 let now = now_ms();
                 let name = identity
                     .as_ref()
-                    .and_then(|identity| identity.email.as_deref())
+                    .and_then(Identity::address)
                     .map(|email| self.account_ui.display_address(email).into_owned())
                     .unwrap_or_else(|| {
                         format!(

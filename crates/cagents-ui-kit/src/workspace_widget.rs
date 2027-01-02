@@ -464,7 +464,7 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::OpenWorktrees,
-        label: "Candidates, second shortcut",
+        label: "Candidates",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
