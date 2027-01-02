@@ -36,11 +36,12 @@ fn code_lines_mount_only_the_viewport_and_find_uses_unmounted_source_ranges() {
     assert_eq!(ranges.row_at(text.len()), Some(COUNT - 1));
     let calls = Cell::new(0);
     let mut column = lines::<Message>(
+        text.as_str().into(),
         ranges.clone(),
         1,
         ESTIMATE,
         Some((IDENTITY, START)),
-        |range| {
+        |range, _| {
             calls.set(calls.get() + 1);
             let (width, height) = if range.start == 0 {
                 (400.0, 35.0)
