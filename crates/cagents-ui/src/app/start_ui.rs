@@ -499,7 +499,6 @@ impl Cagents {
         .direction(iced::widget::scrollable::Direction::Vertical(
             design::scrollbar(),
         ))
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill);
         // It stands apart from the list, which goes with the first agent that
@@ -563,7 +562,10 @@ impl Cagents {
             widget::column::with_children(vec![
                 introduction(
                     "This window’s saved layout couldn’t be opened",
-                    "Your chats are still on this computer. You can open a project folder now, but this window won’t remember it.",
+                    format!(
+                        "Your chats are still on {}. You can open a project folder now, but this window won’t remember it.",
+                        crate::device::computer()
+                    ),
                 ),
                 button::primary("Reopen window")
                     .instead("Reopening…", reopening)

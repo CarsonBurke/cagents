@@ -29,7 +29,7 @@ use cagents_ui_kit::{
         SidebarWorktree, SourceControlModel, WorktreePanel,
     },
     splitter::{self, Splitter},
-    ui_controls::{self, Icon, icon_button, popover, toolbar_actions},
+    ui_controls::{self, Icon, icon_button, toolbar_actions},
     workspace_widget,
 };
 use cagents_ui_review::pull_request_review::{self, ReviewSource};
@@ -49,6 +49,8 @@ use std::{
 
 /// The toolbar control that opens the notices.
 const NOTICES_CONTROL_ID: &str = "ceditor.notices";
+/// How far what the notices popover says is from its frame.
+const NOTICES_INSET: f32 = design::space::L;
 /// The notices popover's own close button, where the keyboard goes when the
 /// command it was on goes away.
 const NOTICES_CLOSE_ID: &str = "ceditor.notices.close";
@@ -2160,14 +2162,9 @@ impl Editor {
         }
         let navigation =
             widget::column::with_children(SettingsCategory::ALL.into_iter().map(|category| {
-                widget::button::custom(design::body(category.label()))
-                    .class(cagents_ui_kit::sidebar::sidebar_button_style(
-                        category == self.settings_category,
-                    ))
+                ui_controls::list_row(None, category.label())
                     .selected(category == self.settings_category)
                     .on_press(Message::SelectSettingsCategory(category))
-                    .height(design::ROW_HEIGHT)
-                    .width(Length::Fill)
                     .into()
             }))
             .spacing(design::GRID_UNIT)

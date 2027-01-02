@@ -2,7 +2,7 @@
 mod removal;
 pub(crate) mod transactions;
 
-use crate::agent::Provider;
+use crate::{agent::Provider, terminal_ipc::named::SignIn};
 use transactions::{
     forget_account, launch_fence, register_pending, release_pending, with_restore_probe,
 };
@@ -358,7 +358,7 @@ fn change(
             let (identity, snapshot) = match runtime.block_on(probe::run_with_standard_deadline(
                 account.clone(),
                 None,
-                true,
+                SignIn::Finished,
             )) {
                 Outcome::Answered {
                     identity, snapshot, ..
@@ -536,7 +536,7 @@ fn restore_reserved(
         runtime.block_on(probe::run_with_standard_deadline(
             account,
             Cache::installation(),
-            true,
+            SignIn::Finished,
         ))
     })
     .ok_or("This account is already being restored; try again in a moment")?;

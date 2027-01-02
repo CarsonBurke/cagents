@@ -64,7 +64,6 @@ fn history_space(key: u64, height: f32, notice: Option<HistoryNotice>) -> Logica
         estimate: height,
         aliases: Rc::from([]),
         rhythm: Some(Rhythm::Opening),
-        footer: 0.0,
         build: RowBuild::HistorySpace { height, notice },
     }
 }
@@ -183,7 +182,7 @@ struct SuffixKey {
     /// Whether what the person pressed about one that waits to go on is yet to
     /// be answered, and why it was refused.
     cut_off_press: Option<(bool, Option<String>)>,
-    closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
+    closing_caption: Option<(TurnOutcome, String, String, Option<String>)>,
     unloaded_after_bits: u32,
     history_notice: Option<HistoryNotice>,
     queued_hash: Option<u64>,
@@ -245,7 +244,6 @@ struct TranscriptKey {
     page_previews_version: u64,
     edit_previews_version: u64,
     model_catalogs_version: u64,
-    closing_answer_hash: Option<u64>,
     live_tail: (bool, Option<u64>),
     strip_global: (
         bool,
@@ -264,7 +262,6 @@ struct LogicalRowSpec {
     estimate: f32,
     aliases: Rc<[iced::advanced::widget::Id]>,
     rhythm: Option<Rhythm>,
-    footer: f32,
     build: RowBuild,
 }
 
@@ -281,15 +278,12 @@ struct TurnMemoEntry {
     has_page_previews: bool,
     has_edits: bool,
     has_thinking: bool,
-    ends_with_answer: bool,
     has_notices: bool,
     had_copy_feedback: bool,
     had_preview_request: bool,
     flat_range: Range<usize>,
     in_rhythm: Option<Rhythm>,
-    in_footer: f32,
     out_rhythm: Option<Rhythm>,
-    out_footer: f32,
 }
 
 /// Cached descriptor table and per-turn entries for one conversation's main
@@ -307,12 +301,11 @@ pub(in crate::app::chat_ui) struct TranscriptMemo {
     turn_by_key: HashMap<String, usize>,
     prefix_rows: Vec<LogicalRowSpec>,
     prefix_len: usize,
-    prefix_out: (Option<Rhythm>, f32),
+    prefix_out: Option<Rhythm>,
     suffix_start: usize,
     descriptors: Rc<Vec<virtualized::Descriptor>>,
     builds: Rc<Vec<RowBuild>>,
     stamp: virtualized::DescriptorStamp,
-    last_closing_answer: Option<String>,
     last_subagents_fp: u64,
     last_find_matched: Vec<usize>,
     #[cfg(test)]
@@ -336,12 +329,11 @@ impl Default for TranscriptMemo {
             turn_by_key: HashMap::new(),
             prefix_rows: Vec::new(),
             prefix_len: 0,
-            prefix_out: (None, 0.0),
+            prefix_out: None,
             suffix_start: 0,
             descriptors: Rc::new(Vec::new()),
             builds: Rc::new(Vec::new()),
             stamp: virtualized::DescriptorStamp::fresh(),
-            last_closing_answer: None,
             last_subagents_fp: 0,
             last_find_matched: Vec::new(),
             #[cfg(test)]
@@ -369,17 +361,16 @@ impl TranscriptMemo {
     }
 
     /// Emits `specs` with rhythm-derived spacer rows into `descriptors`/`builds`,
-    /// advancing `(last_rhythm, trailing_footer)`.
+    /// advancing `last_rhythm`.
     fn emit_specs(
         specs: &[LogicalRowSpec],
         descriptors: &mut Vec<virtualized::Descriptor>,
         builds: &mut Vec<RowBuild>,
         last_rhythm: &mut Option<Rhythm>,
-        trailing_footer: &mut f32,
     ) {
         for spec in specs {
             if let (Some(last), Some(next)) = (*last_rhythm, spec.rhythm) {
-                let gap = (last.gap(next) - *trailing_footer).max(0.0);
+                let gap = last.gap(next);
                 if gap > 0.0 {
                     let key = match spec.key {
                         0 => descriptors.len() as u64,
@@ -417,7 +408,6 @@ impl TranscriptMemo {
             builds.push(spec.build.clone());
             if spec.rhythm.is_some() {
                 *last_rhythm = spec.rhythm;
-                *trailing_footer = spec.footer;
             }
         }
     }
@@ -453,7 +443,6 @@ struct DraftRow {
     estimate: f32,
     aliases: Vec<iced::advanced::widget::Id>,
     rhythm: Option<Rhythm>,
-    footer: f32,
     build: RowBuild,
 }
 
@@ -513,7 +502,6 @@ impl Runtime {
             estimate,
             aliases: Rc::from([anchor.clone()]),
             rhythm: Some(if card { Rhythm::Opening } else { Rhythm::Line }),
-            footer: 0.0,
             build: RowBuild::Notice {
                 incident_index,
                 anchor,
@@ -549,7 +537,6 @@ impl Runtime {
                         estimate: spec.estimate,
                         aliases: spec.aliases.to_vec(),
                         rhythm: spec.rhythm,
-                        footer: spec.footer,
                         build: spec.build,
                     });
                 }
@@ -636,7 +623,7 @@ impl Runtime {
                 0 => std::mem::take(&mut leading),
                 _ => Vec::with_capacity(1),
             };
-            let (item, footer) = match part {
+            let item = match part {
                 TurnPart::Steps => {
                     aliases.reserve(turn.steps.len());
                     for placed in &turn.steps {
@@ -653,7 +640,7 @@ impl Runtime {
                             inspect_item(placed.index, Some(placed.slot), step_cached);
                         }
                     }
-                    (None, 0.0)
+                    None
                 }
                 TurnPart::Edits => {
                     has_edits = true;
@@ -667,32 +654,22 @@ impl Runtime {
                             inspect_item(placed.index, Some(placed.slot), step_cached);
                         }
                     }
-                    (None, 0.0)
+                    None
                 }
                 TurnPart::Prompt(index) => {
                     let item = &items[index];
                     aliases.push(scroll::item_id(&item.id));
                     inspect_item(index, None, cached);
-                    let footer = match item.content {
-                        ItemContent::Delivery { .. } if !self.delivery_carries_actions(item) => 0.0,
-                        _ => MESSAGE_ACTION_FOOTER,
-                    };
-                    (Some(item), footer)
+                    Some(item)
                 }
                 TurnPart::Card(prose) | TurnPart::Prose(prose) => {
                     let placed = &turn.prose[prose];
                     let item = &items[placed.index];
                     aliases.push(scroll::item_id(&item.id));
                     inspect_item(placed.index, Some(placed.slot), cached);
-                    let footer = match (part, cached) {
-                        (TurnPart::Prose(_), Some(cached)) => {
-                            self.prose_action_footer(item, cached, placed.slot)
-                        }
-                        _ => 0.0,
-                    };
-                    (Some(item), footer)
+                    Some(item)
                 }
-                TurnPart::Worked => (None, 0.0),
+                TurnPart::Worked => None,
                 TurnPart::Gallery { .. } => {
                     for index in Self::turn_gallery_indices(turn, part) {
                         if let Some(item) = items.get(index) {
@@ -702,7 +679,7 @@ impl Runtime {
                             inspect_item(index, None, pic_cached);
                         }
                     }
-                    (None, 0.0)
+                    None
                 }
                 TurnPart::AttachedFiles { .. } => {
                     for &index in Self::turn_attached_file_indices(turn, part) {
@@ -713,25 +690,25 @@ impl Runtime {
                             inspect_item(index, None, file_cached);
                         }
                     }
-                    (None, 0.0)
+                    None
                 }
             };
             let rhythm = match part {
                 TurnPart::Prompt(index)
                     if matches!(items[index].content, ItemContent::Delivery { .. }) =>
                 {
-                    if step::is_compaction_notice(&items[index].content) {
+                    if chat::is_compacted_notice(&items[index].content) {
                         Rhythm::Block
                     } else {
                         Rhythm::Line
                     }
                 }
+                TurnPart::Prompt(_)
+                | TurnPart::Gallery { prompt: true, .. }
+                | TurnPart::AttachedFiles { .. } => Rhythm::Message,
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
-                TurnPart::Prompt(_) => Rhythm::Opening,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
-                TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
-                    Rhythm::Block
-                }
+                TurnPart::Gallery { .. } | TurnPart::Edits => Rhythm::Block,
                 TurnPart::Prose(prose) => self.placed_rhythm(&turn.prose[prose]),
             };
             let estimate = match (part, item) {
@@ -742,7 +719,7 @@ impl Runtime {
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => timeline_row(),
                 (TurnPart::Card(_), Some(_)) => coordination::card_estimate(cached),
-                (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
+                (_, Some(item)) => row_estimate(item, rhythm, content_width),
                 (_, None) => self.steps_row_estimate(turn),
             };
             if rows == 0 {
@@ -756,7 +733,6 @@ impl Runtime {
                 estimate,
                 aliases,
                 rhythm: Some(rhythm),
-                footer,
                 build: RowBuild::TurnPart { turn_index, part },
             });
             push_notices(&mut draft, rows);
@@ -770,7 +746,6 @@ impl Runtime {
                 estimate: 0.0,
                 aliases: leading,
                 rhythm: None,
-                footer: 0.0,
                 build: RowBuild::EmptyTurn,
             });
             push_notices(&mut draft, 0);
@@ -783,7 +758,6 @@ impl Runtime {
                 estimate: row.estimate,
                 aliases: Rc::from(row.aliases),
                 rhythm: row.rhythm,
-                footer: row.footer,
                 build: row.build,
             })
             .collect();
@@ -799,15 +773,12 @@ impl Runtime {
             has_page_previews,
             has_edits,
             has_thinking,
-            ends_with_answer: self.turn_ends_with_answer(turn, self.at_work()),
             has_notices,
             had_copy_feedback,
             had_preview_request,
             flat_range: 0..0,
             in_rhythm: None,
-            in_footer: 0.0,
             out_rhythm: None,
-            out_footer: 0.0,
         }
     }
 
@@ -836,7 +807,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::EarlierFailed { notice },
             });
         } else if self.snapshot.has_earlier {
@@ -846,7 +816,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::EarlierHistory {
                     paging_earlier,
                     disabled: paging_disabled,
@@ -863,7 +832,6 @@ impl Runtime {
                 estimate: design::line_body() + 2.0 * step::GAP_S,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::Beginning(says.clone()),
             });
         }
@@ -888,7 +856,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::EmptyState { page },
             });
         }
@@ -993,20 +960,10 @@ impl Runtime {
             )
         });
         // Every settled turn (whose outcome is known) closes with a unified
-        // turn-state row one row below the final message at normal font size,
-        // rather than pinning a persistent copy icon inside the answer's footer.
+        // turn-state row one row below the final message at normal font size.
         let closing_caption = if unknown_outcome.is_none() {
-            closing_caption_raw.map(|(caption, full, again)| {
-                let copy_hash = self.closing_answer().map(|id| {
-                    let mut hasher = crate::fingerprint::hasher();
-                    id.hash(&mut hasher);
-                    if let Some(feedback) = &self.copy_feedback {
-                        (&feedback.key, feedback.refusal.as_deref()).hash(&mut hasher);
-                    }
-                    hasher.finish()
-                });
-                (self.closing_outcome(), caption, full, again, copy_hash)
-            })
+            closing_caption_raw
+                .map(|(caption, full, again)| (self.closing_outcome(), caption, full, again))
         } else {
             None
         };
@@ -1017,7 +974,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::UnknownOutcome,
             });
         } else if unanswered.is_some() {
@@ -1027,7 +983,6 @@ impl Runtime {
                 estimate: 60.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::Unanswered,
             });
         } else if unexplained_failure.is_some() {
@@ -1037,7 +992,6 @@ impl Runtime {
                 estimate: 120.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::UnexplainedFailure,
             });
         } else if cut_off.is_some() {
@@ -1047,17 +1001,15 @@ impl Runtime {
                 estimate: 100.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::CutOff,
             });
-        } else if let Some((_, caption, full, again, _)) = &closing_caption {
+        } else if let Some((_, caption, full, again)) = &closing_caption {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
                 estimate: timeline_row(),
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Line),
-                footer: 0.0,
                 build: RowBuild::ClosingCaption {
                     caption: caption.clone(),
                     full: full.clone(),
@@ -1097,7 +1049,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::Queued,
             });
         }
@@ -1117,7 +1068,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::LocalUnconfirmed(local_unconfirmed),
             });
             local_unconfirmed += 1;
@@ -1135,7 +1085,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::LocalAccepted(local_accepted),
             });
             local_accepted += 1;
@@ -1153,7 +1102,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::LocalUnsent(local_unsent),
             });
             local_unsent += 1;
@@ -1168,7 +1116,6 @@ impl Runtime {
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
                 build: RowBuild::SentAhead(sent_ahead),
             });
             sent_ahead += 1;
@@ -1230,7 +1177,6 @@ impl Runtime {
                 estimate: timeline_row(),
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Line),
-                footer: 0.0,
                 build: RowBuild::ClosingActivity,
             });
         }
@@ -1344,8 +1290,6 @@ impl Runtime {
             self.preview_gallery.hash(&mut hasher);
             hasher.finish()
         });
-        let closing_answer = self.closing_answer();
-        let closing_answer_hash = closing_answer.map(hash_value);
         let live_tail = (
             self.snapshot.busy && !self.snapshot.has_later,
             self.snapshot
@@ -1395,7 +1339,6 @@ impl Runtime {
             } else {
                 0
             },
-            closing_answer_hash,
             live_tail,
             strip_global,
         };
@@ -1498,39 +1441,18 @@ impl Runtime {
             descs.clear();
             builds.clear();
             let mut last_rhythm = None;
-            let mut trailing_footer = 0.0;
-            TranscriptMemo::emit_specs(
-                &memo.prefix_rows,
-                descs,
-                builds,
-                &mut last_rhythm,
-                &mut trailing_footer,
-            );
+            TranscriptMemo::emit_specs(&memo.prefix_rows, descs, builds, &mut last_rhythm);
             memo.prefix_len = descs.len();
-            memo.prefix_out = (last_rhythm, trailing_footer);
+            memo.prefix_out = last_rhythm;
             for turn in &mut memo.turns {
                 turn.in_rhythm = last_rhythm;
-                turn.in_footer = trailing_footer;
                 let start = descs.len();
-                TranscriptMemo::emit_specs(
-                    &turn.rows,
-                    descs,
-                    builds,
-                    &mut last_rhythm,
-                    &mut trailing_footer,
-                );
+                TranscriptMemo::emit_specs(&turn.rows, descs, builds, &mut last_rhythm);
                 turn.flat_range = start..descs.len();
                 turn.out_rhythm = last_rhythm;
-                turn.out_footer = trailing_footer;
             }
             memo.suffix_start = descs.len();
-            TranscriptMemo::emit_specs(
-                &suffix_specs,
-                descs,
-                builds,
-                &mut last_rhythm,
-                &mut trailing_footer,
-            );
+            TranscriptMemo::emit_specs(&suffix_specs, descs, builds, &mut last_rhythm);
             memo.stamp = virtualized::DescriptorStamp {
                 shape: virtualized::next_revision(),
                 revision: virtualized::next_revision(),
@@ -1568,37 +1490,18 @@ impl Runtime {
             }
 
             let turn_count_changed = self.turns.len() != memo.turns.len();
-            if turns_stamp_changed || snapshot_changed {
-                let working = self.at_work();
+            if turns_stamp_changed {
                 for (turn_index, turn) in self.turns.iter().enumerate() {
-                    if memo.turns.get(turn_index).is_none_or(|old| {
-                        old.ends_with_answer != self.turn_ends_with_answer(turn, working)
-                            || (turns_stamp_changed
-                                && old.turn_hash != turn.structure_fingerprint())
-                    }) {
+                    if memo
+                        .turns
+                        .get(turn_index)
+                        .is_none_or(|old| old.turn_hash != turn.structure_fingerprint())
+                    {
                         mark(&mut dirty_turns, turn_index);
                     }
                 }
             }
 
-            if prev_key.closing_answer_hash != key.closing_answer_hash {
-                for target_id in memo
-                    .last_closing_answer
-                    .as_deref()
-                    .into_iter()
-                    .chain(closing_answer)
-                {
-                    for (index, item) in self.snapshot.items.iter().enumerate() {
-                        if item.id == target_id
-                            && let Some(turns) = memo.item_to_turns.get(&index)
-                        {
-                            for &turn_index in turns {
-                                mark(&mut dirty_turns, turn_index);
-                            }
-                        }
-                    }
-                }
-            }
             if prev_key.live_tail != key.live_tail {
                 for (turn_index, turn) in memo.turns.iter().enumerate() {
                     if turn.has_thinking {
@@ -1761,13 +1664,11 @@ impl Runtime {
                     Vec<virtualized::Descriptor>,
                     Vec<RowBuild>,
                     Option<Rhythm>,
-                    f32,
                 )> = Vec::with_capacity(updated_turns.len());
                 let mut can_patch = true;
                 for (turn_index, entry) in &updated_turns {
                     let old = &memo.turns[*turn_index];
                     let mut last_rhythm = old.in_rhythm;
-                    let mut trailing_footer = old.in_footer;
                     let mut tmp_descs = Vec::with_capacity(old.flat_range.len());
                     let mut tmp_builds = Vec::with_capacity(old.flat_range.len());
                     TranscriptMemo::emit_specs(
@@ -1775,29 +1676,19 @@ impl Runtime {
                         &mut tmp_descs,
                         &mut tmp_builds,
                         &mut last_rhythm,
-                        &mut trailing_footer,
                     );
-                    if tmp_descs.len() != old.flat_range.len()
-                        || last_rhythm != old.out_rhythm
-                        || trailing_footer.to_bits() != old.out_footer.to_bits()
-                    {
+                    if tmp_descs.len() != old.flat_range.len() || last_rhythm != old.out_rhythm {
                         can_patch = false;
                         break;
                     }
-                    candidate_slices.push((
-                        *turn_index,
-                        tmp_descs,
-                        tmp_builds,
-                        last_rhythm,
-                        trailing_footer,
-                    ));
+                    candidate_slices.push((*turn_index, tmp_descs, tmp_builds, last_rhythm));
                 }
                 if can_patch {
                     let mut shape_same = true;
                     let mut any_changed = false;
                     let mut dirty_min = usize::MAX;
                     let mut dirty_max = 0usize;
-                    for ((turn_index, _), (_, tmp_descs, _, _, _)) in
+                    for ((turn_index, _), (_, tmp_descs, _, _)) in
                         updated_turns.iter().zip(&candidate_slices)
                     {
                         let range = &memo.turns[*turn_index].flat_range;
@@ -1818,16 +1709,14 @@ impl Runtime {
                     if any_changed {
                         let descs = Rc::make_mut(&mut memo.descriptors);
                         let builds = Rc::make_mut(&mut memo.builds);
-                        for ((turn_index, mut entry), (_, tmp_descs, tmp_builds, out_r, out_f)) in
+                        for ((turn_index, mut entry), (_, tmp_descs, tmp_builds, out_r)) in
                             updated_turns.iter().cloned().zip(candidate_slices)
                         {
                             let old = &memo.turns[turn_index];
                             let range = old.flat_range.clone();
                             entry.flat_range = range.clone();
                             entry.in_rhythm = old.in_rhythm;
-                            entry.in_footer = old.in_footer;
                             entry.out_rhythm = out_r;
-                            entry.out_footer = out_f;
                             for (offset, (new_desc, new_build)) in
                                 tmp_descs.into_iter().zip(tmp_builds).enumerate()
                             {
@@ -1849,15 +1738,13 @@ impl Runtime {
                             };
                         }
                     } else {
-                        for ((turn_index, mut entry), (_, _, _, out_r, out_f)) in
+                        for ((turn_index, mut entry), (_, _, _, out_r)) in
                             updated_turns.iter().cloned().zip(candidate_slices)
                         {
                             let old = &memo.turns[turn_index];
                             entry.flat_range = old.flat_range.clone();
                             entry.in_rhythm = old.in_rhythm;
-                            entry.in_footer = old.in_footer;
                             entry.out_rhythm = out_r;
-                            entry.out_footer = out_f;
                             memo.turns[turn_index] = entry;
                         }
                     }
@@ -1894,64 +1781,43 @@ impl Runtime {
 
                 let descs = Rc::make_mut(&mut memo.descriptors);
                 let builds = Rc::make_mut(&mut memo.builds);
-                let (start_turn, mut last_rhythm, mut trailing_footer) = match splice_turn {
+                let (start_turn, mut last_rhythm) = match splice_turn {
                     None => {
                         descs.clear();
                         builds.clear();
                         let mut r = None;
-                        let mut f = 0.0;
-                        TranscriptMemo::emit_specs(
-                            &memo.prefix_rows,
-                            descs,
-                            builds,
-                            &mut r,
-                            &mut f,
-                        );
+                        TranscriptMemo::emit_specs(&memo.prefix_rows, descs, builds, &mut r);
                         memo.prefix_len = descs.len();
-                        memo.prefix_out = (r, f);
-                        (0, r, f)
+                        memo.prefix_out = r;
+                        (0, r)
                     }
                     Some(0) => {
                         descs.truncate(memo.prefix_len);
                         builds.truncate(memo.prefix_len);
-                        (0, memo.prefix_out.0, memo.prefix_out.1)
+                        (0, memo.prefix_out)
                     }
                     Some(turn_index) if turn_index <= memo.turns.len() => {
                         let prev_turn = &memo.turns[turn_index - 1];
                         let cut = prev_turn.flat_range.end;
                         descs.truncate(cut);
                         builds.truncate(cut);
-                        (turn_index, prev_turn.out_rhythm, prev_turn.out_footer)
+                        (turn_index, prev_turn.out_rhythm)
                     }
                     Some(_) => {
                         descs.truncate(memo.prefix_len);
                         builds.truncate(memo.prefix_len);
-                        (0, memo.prefix_out.0, memo.prefix_out.1)
+                        (0, memo.prefix_out)
                     }
                 };
                 for turn in &mut memo.turns[start_turn..] {
                     turn.in_rhythm = last_rhythm;
-                    turn.in_footer = trailing_footer;
                     let start = descs.len();
-                    TranscriptMemo::emit_specs(
-                        &turn.rows,
-                        descs,
-                        builds,
-                        &mut last_rhythm,
-                        &mut trailing_footer,
-                    );
+                    TranscriptMemo::emit_specs(&turn.rows, descs, builds, &mut last_rhythm);
                     turn.flat_range = start..descs.len();
                     turn.out_rhythm = last_rhythm;
-                    turn.out_footer = trailing_footer;
                 }
                 memo.suffix_start = descs.len();
-                TranscriptMemo::emit_specs(
-                    &suffix_specs,
-                    descs,
-                    builds,
-                    &mut last_rhythm,
-                    &mut trailing_footer,
-                );
+                TranscriptMemo::emit_specs(&suffix_specs, descs, builds, &mut last_rhythm);
                 if turns_stamp_changed || turn_count_changed {
                     memo.rebuild_indices();
                 }
@@ -1972,7 +1838,6 @@ impl Runtime {
                 }
             }
         }
-        memo.last_closing_answer = closing_answer.map(str::to_owned);
         memo.last_subagents_fp = new_subagents_fp;
         memo.global = Some(global);
         memo.snapshot_id.record(&self.snapshot);
@@ -2605,11 +2470,10 @@ mod tests {
         );
     }
 
-    /// What a sentence the agent writes is depends on what it does next, so
-    /// the command it goes on to moves nothing: the row beneath the sentence
-    /// stays where it is until the closing caption takes its place.
+    /// Whatever the agent goes on to after a sentence, and once it is done,
+    /// what is beneath the sentence stays as far from it.
     #[test]
-    fn a_sentence_keeps_what_is_beneath_it_in_place_until_the_agent_is_done() {
+    fn a_sentence_keeps_what_is_beneath_it_in_place() {
         fn beneath(runtime: &Runtime) -> (f32, bool) {
             let settings =
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
@@ -2632,31 +2496,18 @@ mod tests {
         }
         let (mut runtime, handle) = frame_cost::live_runtime(&seeded_turns(4));
         publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = true);
-        assert_eq!(beneath(&runtime), (step::GAP_M, false), "written");
+        assert_eq!(beneath(&runtime), (step::GAP_L, false), "written");
 
         publish_runtime(&mut runtime, &handle, |snapshot| {
             snapshot
                 .items
                 .push(Arc::new(tool_item("t-next", "cargo check", 43_000)));
         });
-        assert_eq!(beneath(&runtime), (step::GAP_M, false), "a command");
+        assert_eq!(beneath(&runtime), (step::GAP_L, false), "a command");
 
-        // The turn is over, but not the work: no caption closes it yet.
         publish_runtime(&mut runtime, &handle, |snapshot| {
             snapshot.items.pop();
             snapshot.busy = false;
-            snapshot
-                .subagents
-                .push(crate::app::chat_ui::tests::subagent(
-                    "child",
-                    chat::ToolStatus::Running,
-                    Vec::new(),
-                ));
-        });
-        assert_eq!(beneath(&runtime), (step::GAP_M, false), "a subagent works");
-
-        publish_runtime(&mut runtime, &handle, |snapshot| {
-            snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
             snapshot.finished_at = Some(50_000);
         });
         assert_eq!(beneath(&runtime), (step::GAP_L, true), "done");

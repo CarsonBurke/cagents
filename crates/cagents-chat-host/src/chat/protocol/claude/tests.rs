@@ -7378,7 +7378,7 @@ fn synthetic_context_history_preserves_opaque_context_without_rewriting_source()
         vec!["raw-summary:0"]
     );
     assert!(
-        matches!(&contexts[0].content, ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body: original } if from.is_empty() && sender.is_empty() && summary == COMPACTED && original.as_bytes() == body.as_bytes())
+        matches!(&contexts[0].content, ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body: original } if from.is_empty() && sender.is_empty() && summary == crate::chat::COMPACTED_NOTICE && original.as_bytes() == body.as_bytes())
     );
     source.rewind().unwrap();
     let mut after = String::new();
@@ -15231,6 +15231,7 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         resumed: true,
         settings: saved.clone(),
         limits: serde_json::Map::new(),
+        named: false,
     };
     let session_id = identity.session_id.clone();
     let mut adapter = Claude {
@@ -15337,6 +15338,7 @@ fn restored_settings_keep_what_a_project_that_is_off_forbids() {
             resumed: true,
             settings: saved,
             limits: serde_json::Map::new(),
+            named: false,
         }),
         ..Claude::default()
     };

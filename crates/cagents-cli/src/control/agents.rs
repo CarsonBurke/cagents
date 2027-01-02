@@ -4643,10 +4643,9 @@ fn run_steps(
             format!("{program} agent requests {name}"),
             "lists what it asks",
         )],
-        // Omp conversations cannot be read back yet, and an agent that never
-        // started a session has no conversation to read.
+        // An agent that never started a session has no conversation to read.
         State::Failed | State::Cancelled | State::Interrupted
-            if agent.session.is_some() && agent.spec.provider != cagents::agent::Provider::Omp =>
+            if agent.session.is_some() && agent.spec.provider.conversation_can_be_read() =>
         {
             vec![(format!("{program} transcript {name}"), "reads its chat")]
         }

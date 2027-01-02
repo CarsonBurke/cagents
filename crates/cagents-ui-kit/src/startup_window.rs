@@ -345,6 +345,9 @@ impl cosmic::Application for Window {
                 .into(),
         ])
         .spacing(space::S);
+        // The body's scrollbar lies at the window's edge, so each part keeps
+        // the side margin itself.
+        let margin = iced::Padding::from([0.0, space::XL]);
         widget::container(
             widget::column::with_children(vec![
                 widget::row::with_children(vec![
@@ -355,6 +358,7 @@ impl cosmic::Application for Window {
                         .into(),
                 ])
                 .spacing(space::S)
+                .padding(margin)
                 .align_y(iced::Alignment::Center)
                 .into(),
                 // The gaps either side of the body scroll with it, so the
@@ -365,20 +369,17 @@ impl cosmic::Application for Window {
                     widget::scrollable(
                         widget::column::with_children(body)
                             .spacing(space::L)
-                            .padding(crate::design::with_vertical_rail(iced::Padding::from([
-                                space::L,
-                                0.0,
-                            ])))
+                            .padding([space::L, space::XL])
                             .width(iced::Length::Fill),
                     )
                     .height(iced::Length::Fill),
                     crate::design::base,
                 ),
-                footer.into(),
+                footer.padding(margin).into(),
             ])
             .height(iced::Length::Fill),
         )
-        .padding(space::XL)
+        .padding([space::XL, 0.0])
         .width(iced::Length::Fill)
         .height(iced::Length::Fill)
         .into()

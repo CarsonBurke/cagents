@@ -51,6 +51,7 @@ pub fn parse_auth_status(status: &Value) -> Result<Identity, UsageStatus> {
         organization: text("orgName"),
         plan: plan_metadata(status).name(),
         disputed_by: None,
+        sign_in_name: None,
     })
 }
 

@@ -83,7 +83,7 @@ pub(super) fn apply(transaction: &Transaction<'_>, edit: &ModelEdit) -> Result<b
                 });
                 merge_navigation_fallback(&mut items, fallback);
                 if items.len() > MAX_ITEMS {
-                    return Err("too many retained navigation items; use Reset sidebar order in the project menu".into());
+                    return Err("too many retained navigation items; use Reset this project's order in the project's menu".into());
                 }
                 let moved = reorder_navigation(&mut items, source, before.as_ref());
                 if stored.is_none() && !moved {

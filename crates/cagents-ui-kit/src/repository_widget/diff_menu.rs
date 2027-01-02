@@ -111,7 +111,7 @@ pub fn text_without_removed<D: Document + ?Sized>(
 }
 
 /// A greyed menu entry with the reason it can't be used beneath its name.
-pub(crate) fn refused_entry<M: Clone + 'static>(
+pub fn refused_entry<M: Clone + 'static>(
     label: impl Into<Cow<'static, str>>,
     refusal: impl Into<Cow<'static, str>>,
     icon: Option<widget::icon::Handle>,

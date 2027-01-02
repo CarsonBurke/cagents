@@ -41,6 +41,7 @@ mod read_only;
 pub mod readable;
 mod request_answer;
 mod request_summary;
+pub mod run_again;
 pub mod running_commands;
 pub mod schedule;
 pub mod sent;
@@ -352,7 +353,7 @@ impl LocalTime {
 pub fn local_time(unix_seconds: i64) -> Option<LocalTime> {
     let at = jiff::Timestamp::from_second(unix_seconds)
         .ok()?
-        .to_zoned(jiff::tz::TimeZone::system());
+        .to_zoned(crate::moment::system_time_zone());
     Some(LocalTime {
         day_of_year: i32::from(at.day_of_year()) - 1,
         year: i32::from(at.year()) - 1900,
@@ -801,8 +802,7 @@ pub const ACP_MAX_IMAGE_BYTES: u64 = 16 * MIB;
 
 /// A provider's [`Event::Status`] detail while its turn waits only on
 /// commands the agent left running in the background, having said all it
-/// will until they finish. The turn is still open, and a message sent now
-/// waits for it.
+/// will until they finish. The turn is still open.
 pub const WAITING_ON_BACKGROUND_WORK: &str = "Waiting on background work";
 
 /// Inline tool images are spooled to private files before entering a snapshot.
@@ -1069,16 +1069,22 @@ impl Session {
         }
     }
 
+    /// Whether `self` and `other` name the exact same allocation, daemon
+    /// epoch, account/recipe, paired terminal, and Codex listener so native
+    /// continuity learned on `other` may be imported onto `self`.
+    pub fn same_continuity_identity(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.proof == other.proof
+            && self.launch.provider == other.launch.provider
+            && self.launch.recipe == other.launch.recipe
+            && self.terminal == other.terminal
+            && self.owned_codex_listener == other.owned_codex_listener
+    }
+
     /// Runtime projections may learn provider identity/capability, but may
     /// never borrow it from another allocation, account or daemon epoch.
     pub fn learn_native_continuity_from(&mut self, observed: &Self) {
-        if self.id == observed.id
-            && self.proof == observed.proof
-            && self.launch.provider == observed.launch.provider
-            && self.launch.recipe == observed.launch.recipe
-            && self.terminal == observed.terminal
-            && self.owned_codex_listener == observed.owned_codex_listener
-        {
+        if self.same_continuity_identity(observed) {
             self.learn_native_continuity(&observed.native_continuity);
         }
     }
@@ -3583,6 +3589,22 @@ impl DeliveryKind {
     }
 }
 
+/// The summary of the notice that marks where a provider put a summary in the
+/// place of all that the conversation held before.
+pub const COMPACTED_NOTICE: &str = "Context compacted";
+
+/// Whether `content` is the marker of [`COMPACTED_NOTICE`].
+pub fn is_compacted_notice(content: &ItemContent) -> bool {
+    matches!(
+        content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            summary,
+            ..
+        } if summary.trim() == COMPACTED_NOTICE
+    )
+}
+
 /// The summary of the notice that marks where the person stopped a turn.
 /// It says who stopped it, so it neither repeats the stopped step's own
 /// "Stopped" just above it nor reads as the agent giving up.
@@ -4006,7 +4028,9 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
 fn prompt_end(text: &str) -> Option<usize> {
     let opening = text.trim_start();
     let line = opening.find('\n').unwrap_or(opening.len());
-    let (length, _) = leading_prompt(opening, line)?;
+    let length = leading_prompt(opening, line)
+        .map(|(length, _)| length)
+        .or_else(|| run_again::opening(opening))?;
     Some(text.len() - opening.len() + length)
 }
 

@@ -32,9 +32,17 @@ pub(super) struct State {
     /// Automatic finished-worktree deletion policy of the device this window
     /// works with. `None` when it works with this computer.
     pub(super) device_worktree_cleanup: Option<device_worktree_cleanup::State>,
+    /// What the background service of the device this window works with goes
+    /// by. `None` when it works with this computer, whose settings hold it.
+    pub(super) device_daemon_settings: Option<device_daemon_settings::State>,
     /// On-demand finished-worktree deletion status of other saved computers
     /// when this window works with this computer.
     pub(super) fleet_worktree_cleanup: device_worktree_cleanup::FleetState,
+    /// This computer's Git was asked its version since the Projects page, or
+    /// a search, came into view.
+    git_asked: bool,
+    /// The version it has, when that is too old to credit cagents in commits.
+    pub(super) outdated_git: Option<String>,
 }
 
 impl State {
@@ -59,7 +67,10 @@ impl State {
             device_trust: None,
             project_trust: Default::default(),
             device_worktree_cleanup: None,
+            device_daemon_settings: None,
             fleet_worktree_cleanup: Default::default(),
+            git_asked: false,
+            outdated_git: None,
         }
     }
 
@@ -751,6 +762,28 @@ mod tests {
 }
 
 impl Cagents {
+    /// Whether the person can see the Projects settings, on their page or in
+    /// a search.
+    pub(super) fn projects_settings_visible(&self) -> bool {
+        (self.settings_ui.category == SettingsCategory::Projects
+            || !self.settings_ui.search.trim().is_empty())
+            && self.settings_visible()
+    }
+
+    /// Asks this computer's Git its version each time the Projects settings
+    /// come into view, for an upgrade to be noticed. In a device's window its
+    /// background service tells of the device's.
+    pub(super) fn sync_settings_git(&mut self) -> Task<Message> {
+        let visible = self.projects_settings_visible() && !crate::device::is_remote();
+        if std::mem::replace(&mut self.settings_ui.git_asked, visible) || !visible {
+            return Task::none();
+        }
+        cosmic::task::future(async {
+            let asked = tokio::task::spawn_blocking(crate::agent::coauthor::outdated_git);
+            Message::SettingsGitAsked(asked.await.ok().flatten())
+        })
+    }
+
     pub(super) fn settings_pane(&self) -> Element<'_, Message> {
         if let Some(page) = self.project_page_view() {
             return page;
@@ -782,7 +815,9 @@ impl Cagents {
                     .collect(),
                 project_trust: self.project_trust(),
                 trust_unreadable: self.trust_unreadable(),
+                daemon_settings: self.daemon_settings(),
                 worktree_cleanup: self.worktree_cleanup_settings(),
+                outdated_git: self.outdated_git(),
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,
@@ -805,6 +840,9 @@ pub(super) fn message(action: cagents_ui_settings::Action) -> Message {
         Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
         Action::Project(command) => Message::ProjectPage(project_page::Action::Asked(command)),
         Action::ReadDeviceTrust => Message::DeviceProjectTrust(device_project_trust::Action::Retry),
+        Action::ReadDeviceDaemonSettings => {
+            Message::DeviceDaemonSettings(device_daemon_settings::Action::Retry)
+        }
         Action::ReadDeviceWorktreeCleanup => {
             Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::Retry)
         }

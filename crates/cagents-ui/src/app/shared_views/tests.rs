@@ -14923,3 +14923,142 @@ fn remote_transfer_mid_drag_clears_resize_state_and_projects_destination_width()
         "canonical destination width (0.5) must project rather than leaving the abandoned 0.68 drag"
     );
 }
+
+/// A rename the registry refuses is made once more on the pane as it is now.
+/// Refused again, it says which pane and which name; a resize says nothing,
+/// and nor does a name the pane has by now.
+#[test]
+fn a_refused_pane_edit_is_made_again_then_named() {
+    use super::super::workspace_model_sync::{ModelUpdate, TestModelRequests};
+
+    let edit = |app: &mut Cagents, rx: &TestModelRequests| {
+        let request = rx.try_recv_request().expect("the edit is asked for");
+        let ModelEdit::ChangeView {
+            scope,
+            operation,
+            change,
+            ..
+        } = request.edit
+        else {
+            panic!("expected a pane edit, not {:?}", request.edit);
+        };
+        drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+            scope,
+            operation,
+            error: "fixture refusal".into(),
+        }));
+        change
+    };
+    let refused = |change: fn(&mut Pane)| {
+        let (mut app, source, _, pane) = channel_move_fixture();
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let mut wanted = pane.clone();
+        change(&mut wanted);
+        let operation = uuid::Uuid::new_v4();
+        app.shared_views.pending.push((
+            operation,
+            Scope::Channel(source),
+            Change::Update {
+                before: pane.clone(),
+                pane: wanted,
+            },
+        ));
+        drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+            scope: Scope::Channel(source),
+            operation,
+            error: "fixture refusal".into(),
+        }));
+        assert_eq!(app.status, None);
+        (app, rx, pane)
+    };
+
+    let (mut app, rx, pane) = refused(|pane| pane.user_title = Some("Build watch".into()));
+    let Change::Update { pane: again, .. } = edit(&mut app, &rx) else {
+        panic!("the rename is made again");
+    };
+    assert_eq!(again.user_title.as_deref(), Some("Build watch"));
+    assert!(app.shared_views.pending.is_empty(), "twice is enough");
+    assert!(rx.try_recv_request().is_err());
+    assert_eq!(
+        app.status.as_ref().unwrap().message,
+        format!(
+            "“{}” couldn't be renamed to “Build watch”. Try it again.",
+            pane.shown_title()
+        )
+    );
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&pane.id),
+        pane.user_title.as_ref()
+    );
+
+    let (mut app, rx, _) = refused(|pane| pane.width_fraction = 0.31);
+    edit(&mut app, &rx);
+    assert!(app.shared_views.pending.is_empty());
+    assert_eq!(app.status, None, "a width is seen, not told of");
+
+    let (app, rx, _) = refused(|_| {});
+    assert!(app.shared_views.pending.is_empty(), "nothing is left to do");
+    assert!(rx.try_recv_request().is_err());
+}
+
+/// Only a later edit of the same thing stands in for a refused one: a resize
+/// made since doesn't lose a rename, and a second rename does replace it.
+#[test]
+fn a_refused_rename_gives_way_only_to_a_later_name() {
+    use super::super::workspace_model_sync::ModelUpdate;
+
+    for (later_name, asked) in [(None, true), (Some("Release watch"), false)] {
+        let (mut app, source, _, pane) = channel_move_fixture();
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let scope = Scope::Channel(source);
+        let renamed = Pane {
+            user_title: Some("Build watch".into()),
+            ..pane.clone()
+        };
+        let mut later = renamed.clone();
+        match later_name {
+            Some(name) => later.user_title = Some(name.into()),
+            None => later.width_fraction = 0.31,
+        }
+        let operation = uuid::Uuid::new_v4();
+        let waiting = (
+            uuid::Uuid::new_v4(),
+            scope.clone(),
+            Change::Update {
+                before: renamed.clone(),
+                pane: later,
+            },
+        );
+        app.shared_views.pending = vec![
+            (
+                operation,
+                scope.clone(),
+                Change::Update {
+                    before: pane.clone(),
+                    pane: renamed,
+                },
+            ),
+            waiting.clone(),
+        ];
+        drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+            scope,
+            operation,
+            error: "fixture refusal".into(),
+        }));
+        assert_eq!(app.status, None);
+        assert_eq!(app.shared_views.pending.last(), Some(&waiting));
+        let again = rx.try_recv().ok().map(|edit| match edit {
+            ModelEdit::ChangeView {
+                change: Change::Update { pane, .. },
+                ..
+            } => (pane.user_title, pane.width_fraction),
+            edit => panic!("expected a rename, not {edit:?}"),
+        });
+        assert_eq!(
+            again,
+            asked.then(|| (Some("Build watch".into()), pane.width_fraction))
+        );
+    }
+}

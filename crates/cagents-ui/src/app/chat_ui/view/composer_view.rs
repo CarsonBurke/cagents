@@ -18,9 +18,15 @@ fn transfer_row<'a>(
         .into()
 }
 
+/// Said of a setting that nothing has told of a chat, whose agent isn't there
+/// to ask.
+const UNHEARD: &str = "Shown after your next message";
+/// Said of such a setting while the chat's agent is coming.
+const UNHEARD_YET: &str = "Shown once this chat is connected";
 /// Said of the account of a chat that nobody tied to it.
 const MOVES_WHEN_OUT: &str =
     "If this account runs out, your next message moves to one with usage left.";
+const STAYS_WHEN_OUT: &str = "Pinned to this account. The chat stays on it, even when it runs out.";
 
 /// The footer's controls for the conversation's account and agent, each absent
 /// where it is hidden or there is nothing to choose.
@@ -124,6 +130,9 @@ impl Runtime {
                 && !self.snapshot.stopping()
                 && self.stop_on_return.is_none()
             {
+                // The agent takes what is queued too, so one way to send is
+                // offered, until a mode chosen for the next turn has it wait.
+                true if self.queue_goes_now() => &[PromptMode::Steer],
                 // A message taken back from the queue goes back the way it
                 // was queued unless the other chord says otherwise.
                 true if self.resend == Some(PromptMode::Queue) => {
@@ -135,6 +144,20 @@ impl Runtime {
         } else {
             &[PromptMode::Send]
         }
+    }
+
+    /// Whether a message can be sent as `mode`: one of those offered, or
+    /// queued by the keyboard while the agent takes the queue at once.
+    pub(in crate::app::chat_ui) fn can_submit(&self, mode: PromptMode) -> bool {
+        self.submit_modes().contains(&mode) || mode == PromptMode::Queue && self.queue_goes_now()
+    }
+
+    /// Whether the agent takes even what is queued for when it's done: it has
+    /// said all it will until the commands it left running end.
+    pub(super) fn queue_goes_now(&self) -> bool {
+        self.snapshot.waits_on_background_work()
+            && self.snapshot.capabilities.steer
+            && self.permission_mode_from_next_turn().is_none()
     }
 
     /// The control that stops the turn.
@@ -818,18 +841,29 @@ impl Runtime {
                     // Until the fork points are listed, the ones shown are the
                     // last listing's, and nothing forks while that is asked.
                     let enabled = self.can_fork(transitioning, waiting_for_workspace);
+                    let part = |lines| {
+                        crate::ui_controls::popover_part(
+                            widget::column::with_children(lines).spacing(step::GAP_S),
+                            PICKER_INSET,
+                        )
+                    };
+                    let mut parts: Vec<Element<'_, Message>> = Vec::new();
                     let mut choices: Vec<Element<'_, Message>> = Vec::new();
                     let codex = self.session.launch.provider == Provider::Codex;
-                    choices.push(design::heading("Fork chat").into());
+                    choices
+                        .push(crate::ui_controls::among_rows(design::heading("Fork chat")).into());
                     if waiting_for_workspace {
-                        choices.push(design::caption(WAITING_FOR_WORKSPACE).into());
+                        choices.push(
+                            crate::ui_controls::among_rows(design::caption(WAITING_FOR_WORKSPACE))
+                                .into(),
+                        );
                     }
                     choices.push(
-                        design::caption(if codex {
+                        crate::ui_controls::among_rows(design::caption(if codex {
                             "Start a new chat after a completed turn, or copy the whole chat."
                         } else {
                             "Start a new chat before a prompt, then edit or resend its draft."
-                        })
+                        }))
                         .into(),
                     );
                     let mut fork_rows: Vec<Element<'_, Message>> =
@@ -876,28 +910,19 @@ impl Runtime {
                         ));
                     }
                     if !fork_rows.is_empty() {
-                        let list = crate::interaction::overflow_fade_y(
-                            widget::scrollable(crate::ui_controls::listbox::listbox(
+                        parts.push(part(std::mem::take(&mut choices)));
+                        parts.push(crate::ui_controls::popover_list(
+                            crate::ui_controls::listbox::listbox(
                                 crate::ui_controls::pointer_moves_focus(
-                                    widget::column::with_children(fork_rows)
-                                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                                    widget::column::with_children(fork_rows),
                                 ),
                                 card_option_id(target.card, "chat-fork-options"),
                                 "Fork points",
-                            ))
-                            .id(card_control_id(target.card, "chat-fork-rows"))
-                            .direction(iced::widget::scrollable::Direction::Vertical(
-                                design::scrollbar(),
-                            ))
-                            .class(cosmic::style::iced::Scrollable::Minimal)
-                            .height(Length::Shrink),
-                            design::floating_fill,
-                        );
-                        choices.push(
-                            widget::container(list)
-                                .max_height(COMPOSER_MENU_CEILING)
-                                .into(),
-                        );
+                            ),
+                            card_control_id(target.card, "chat-fork-rows"),
+                            COMPOSER_MENU_CEILING,
+                            PICKER_INSET,
+                        ));
                     }
                     if snapshot.branch_points.is_empty() && self.goes_by_returning() {
                         // Only the agent can list them, and opening this starts
@@ -908,9 +933,9 @@ impl Runtime {
                             Some((_, IdleResumeAction::Command(Command::ListBranches)))
                         );
                         choices.push(
-                            design::caption(format!(
+                            crate::ui_controls::among_rows(design::caption(format!(
                                 "Showing where to fork starts {provider} again, as a message would."
-                            ))
+                            )))
                             .into(),
                         );
                         choices.push(
@@ -930,16 +955,20 @@ impl Runtime {
                             .on_press(action(Action::BranchPicker(target, false)))
                             .into(),
                     );
-                    widget::column::with_children(choices)
+                    parts.push(part(choices));
+                    widget::column::with_children(parts)
                         .spacing(step::GAP_S)
                         .into()
                 } else {
                     self.composer_menu_view(transitioning, waiting_for_workspace)
                 };
-            widget::container(content)
-                .id(card_control_id(target.card, COMPOSER_MENU))
-                .width(COMPOSER_MENU_WIDTH)
-                .into()
+            widget::container(crate::ui_controls::popover_parts(
+                content,
+                COMPOSER_MENU_WIDTH,
+                PICKER_INSET,
+            ))
+            .id(card_control_id(target.card, COMPOSER_MENU))
+            .into()
         });
         Some((anchor.into(), popup))
     }
@@ -1119,18 +1148,15 @@ impl Runtime {
         }
         let empty = rows.is_empty();
         // The rows scroll beneath the search field inside the popover.
-        let list = crate::interaction::overflow_fade_y(
-            widget::scrollable(crate::ui_controls::listbox::listbox(
-                crate::ui_controls::pointer_moves_focus(
-                    widget::column::with_children(rows)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                ),
+        let list = crate::ui_controls::popover_list(
+            crate::ui_controls::listbox::listbox(
+                crate::ui_controls::pointer_moves_focus(widget::column::with_children(rows)),
                 card_option_id(target.card, COMPOSER_OPTIONS),
                 "Actions, commands and skills",
-            ))
-            .id(card_control_id(target.card, COMPOSER_ROWS))
-            .height(Length::Shrink),
-            design::floating_fill,
+            ),
+            card_control_id(target.card, COMPOSER_ROWS),
+            COMPOSER_MENU_CEILING,
+            PICKER_INSET,
         );
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         if searchable {
@@ -1147,7 +1173,7 @@ impl Runtime {
             // the search names the marked row to a screen reader.
             .combobox(card_option_id(target.card, COMPOSER_OPTIONS), marked)
             .on_submit(move |_| action(Action::ComposerActionsSubmit(target)));
-            content.push(crate::interaction::focused_key(search, move |event| {
+            let search = crate::interaction::focused_key(search, move |event| {
                 let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
                     return None;
                 };
@@ -1156,24 +1182,21 @@ impl Runtime {
                     MenuKey::Up => Some(action(Action::ComposerActionsStep(target, true))),
                     _ => None,
                 }
-            }));
+            });
+            content.push(crate::ui_controls::popover_part(search, PICKER_INSET));
         }
         if empty {
-            content.push(
+            content.push(crate::ui_controls::popover_part(
                 widget::container(
                     design::caption("Nothing matches")
                         .class(cosmic::theme::Text::Custom(design::muted_text)),
                 )
                 // On the search field's text column.
-                .padding([space::XS, design::list::label_offset()])
-                .into(),
-            );
+                .padding([space::XS, design::list::label_offset()]),
+                PICKER_INSET,
+            ));
         } else {
-            content.push(
-                widget::container(list)
-                    .max_height(COMPOSER_MENU_CEILING)
-                    .into(),
-            );
+            content.push(list);
         }
         widget::column::with_children(content)
             .spacing(space::XS)
@@ -1210,8 +1233,9 @@ impl Runtime {
             controls.account = Some(self.account_picker(accounts, transitioning, shortcuts, fit));
         }
         let draft = self.is_draft();
+        let listed = snapshot.capabilities.model_selection && !snapshot.models.is_empty();
         if (status_bar.model || self.model_picker.is_some())
-            && ((snapshot.capabilities.model_selection && !snapshot.models.is_empty()) || draft)
+            && (listed || draft || self.settings_unheard())
         {
             let own = offers
                 .iter()
@@ -1219,16 +1243,26 @@ impl Runtime {
             let default_effort = own
                 .and_then(|offer| offer.catalog)
                 .and_then(|catalog| catalog.default_effort(self.shown_model().id));
-            let label = footer_model_label(
-                snapshot,
-                self.shown_model(),
-                draft,
-                self.session.launch.provider,
-                fit,
-                own.and_then(|offer| advertised_default(offer.models, offer.catalog)),
-                default_effort,
-            );
-            controls.model = Some(if transitioning {
+            let unheard = self.model_unheard();
+            let label = if unheard {
+                Cow::Borrowed("Model")
+            } else {
+                footer_model_label(
+                    snapshot,
+                    self.shown_model(),
+                    draft,
+                    self.session.launch.provider,
+                    fit,
+                    own.and_then(|offer| advertised_default(offer.models, offer.catalog)),
+                    default_effort,
+                )
+            };
+            controls.model = Some(if unheard && (transitioning || !listed) {
+                crate::interaction::tooltip_above(
+                    footer_cell(crate::ui_controls::FadeText::caption(label)),
+                    if transitioning { UNHEARD_YET } else { UNHEARD },
+                )
+            } else if transitioning || !(listed || draft) {
                 // Named as the picker names it, so it doesn't change for the
                 // moment this takes.
                 if fit == FooterFit::Tight {
@@ -1278,6 +1312,7 @@ impl Runtime {
                 }
                 None => None,
             };
+            let unheard = known.is_none() && self.settings_unheard();
             let next = self.permission_mode_from_next_turn();
             let (label, name) = if must_choose {
                 (
@@ -1308,7 +1343,12 @@ impl Runtime {
                 let label = known.unwrap_or(Cow::Borrowed("Permissions"));
                 (label, name)
             };
-            controls.permissions = Some(if transitioning {
+            controls.permissions = Some(if transitioning && unheard {
+                crate::interaction::tooltip_above(
+                    footer_cell(crate::ui_controls::FadeText::caption(label)),
+                    UNHEARD_YET,
+                )
+            } else if transitioning {
                 footer_cell(crate::ui_controls::FadeText::caption(label))
             } else {
                 let open = self.permission_picker;
@@ -1342,6 +1382,9 @@ impl Runtime {
                 );
                 if let Some(keeps) = self.turn_keeps_mode() {
                     tooltip = tooltip.note(keeps);
+                }
+                if unheard {
+                    tooltip = tooltip.note(UNHEARD);
                 }
                 // A narrower pane has no room for it, and the menu offers the
                 // same.
@@ -1571,6 +1614,14 @@ impl Runtime {
             (None, None) if !self.is_draft() => tip.note(MOVES_WHEN_OUT),
             _ => tip,
         };
+        // A move to an account the reader picked keeps the chat there.
+        let tip = match (accounts.leaves, accounts.held) {
+            (Some(_), Some(HeldBy::Conversation)) => {
+                tip.note("The chat then stays on this account, even when it runs out.")
+            }
+            (None, Some(HeldBy::Conversation)) if !self.is_draft() => tip.note(STAYS_WHEN_OUT),
+            _ => tip,
+        };
         let anchor = crate::interaction::menu_tooltip_above(anchor, usage(tip), open);
         let choices = open.then(|| {
             // Past a handful, the accounts are quicker named than found: a
@@ -1585,6 +1636,13 @@ impl Runtime {
                 .filter(|query| !query.trim().is_empty())
                 .and(found.first())
                 .map(|(_, choice)| action(Action::ChooseAccount(target, choice.id.clone())));
+            let part = |rows| {
+                crate::ui_controls::popover_part(
+                    widget::column::with_children(rows).spacing(space::XXS),
+                    PICKER_INSET,
+                )
+            };
+            let mut parts: Vec<Element<'a, Message>> = Vec::new();
             let mut rows: Vec<Element<'a, Message>> = Vec::with_capacity(found.len() + 3);
             if let Some(query) = query {
                 rows.push(
@@ -1699,32 +1757,25 @@ impl Runtime {
             if query.is_some() {
                 // Beside a search, the list can be long enough to scroll; the
                 // field above it and Manage below stay in place.
-                rows.push(
-                    widget::container(crate::interaction::overflow_fade_y(
-                        widget::scrollable(crate::interaction::type_to_search(
-                            crate::ui_controls::pointer_moves_focus(
-                                widget::column::with_children(listed.collect::<Vec<_>>())
-                                    .spacing(space::XXS)
-                                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                            ),
-                            move |text| {
-                                action(Action::SearchType(
-                                    target,
-                                    super::super::SearchPicker::Account,
-                                    text,
-                                ))
-                            },
-                        ))
-                        .id(card_control_id(target.card, super::super::ACCOUNT_LIST))
-                        .direction(iced::widget::scrollable::Direction::Vertical(
-                            design::scrollbar(),
-                        ))
-                        .height(Length::Shrink),
-                        design::floating_fill,
-                    ))
-                    .max_height(design::MODEL_POPUP_CEILING)
-                    .into(),
-                );
+                parts.push(part(std::mem::take(&mut rows)));
+                parts.push(crate::ui_controls::popover_list(
+                    crate::interaction::type_to_search(
+                        crate::ui_controls::pointer_moves_focus(
+                            widget::column::with_children(listed.collect::<Vec<_>>())
+                                .spacing(space::XXS),
+                        ),
+                        move |text| {
+                            action(Action::SearchType(
+                                target,
+                                super::super::SearchPicker::Account,
+                                text,
+                            ))
+                        },
+                    ),
+                    card_control_id(target.card, super::super::ACCOUNT_LIST),
+                    design::MODEL_POPUP_CEILING,
+                    PICKER_INSET,
+                ));
             } else {
                 rows.extend(listed);
             }
@@ -1753,18 +1804,21 @@ impl Runtime {
                     .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
                     .into(),
             );
-            let rows = widget::column::with_children(rows)
-                .spacing(space::XXS)
-                .width(design::MODEL_POPUP_WIDTH);
+            parts.push(part(rows));
+            let rows = crate::ui_controls::popover_parts(
+                widget::column::with_children(parts).spacing(space::XXS),
+                design::MODEL_POPUP_WIDTH,
+                PICKER_INSET,
+            );
             // Beside a search the pointer moves the keyboard only within the
             // scrolling list, never out of the search field above it.
             if query.is_some() {
-                rows.into()
+                rows
             } else {
                 crate::ui_controls::pointer_moves_focus(rows)
             }
         });
-        crate::ui_controls::popover(
+        crate::ui_controls::scrolling_popover(
             anchor,
             choices,
             widget::popover::Position::Top,
@@ -1822,7 +1876,12 @@ impl Runtime {
             tip
         };
         // As the account picker's, the name says the choice at every width.
-        let name = format!("Choose a model, now {label}");
+        let name = if self.model_unheard() {
+            tooltip = tooltip.note(UNHEARD);
+            "Choose a model".to_owned()
+        } else {
+            format!("Choose a model, now {label}")
+        };
         if !self.is_draft()
             && let Some(choice) = staged_model_choice(&self.snapshot, self.chosen_model())
         {
@@ -1858,7 +1917,7 @@ impl Runtime {
         .padding(CONTROL_PADDING)
         .on_press(action(Action::ModelPicker(target, !open)));
         let anchor = crate::interaction::menu_tooltip_above(anchor, tooltip, open);
-        crate::ui_controls::popover(
+        crate::ui_controls::scrolling_popover(
             anchor,
             self.model_search(offers, default_footer),
             widget::popover::Position::Top,
@@ -1916,15 +1975,19 @@ impl Runtime {
             draft,
             (
                 provider,
-                self.shown_model()
-                    .model(&self.snapshot)
-                    .map(|model| model.id.as_str())
-                    .or(self.shown_model().id),
+                (!self.model_unheard())
+                    .then(|| self.shown_model())
+                    .and_then(|shown| {
+                        let listed = shown.model(&self.snapshot);
+                        listed.map(|model| model.id.as_str()).or(shown.id)
+                    }),
             ),
             query,
             browsing,
         );
         let searching = !query.trim().is_empty();
+        let part =
+            |content: Element<'a, Message>| crate::ui_controls::popover_part(content, PICKER_INSET);
         let mut pane = Vec::new();
         if draft {
             let heading = if searching {
@@ -1954,12 +2017,12 @@ impl Runtime {
                     ))
                     .into(),
             );
-            pane.push(
+            pane.push(part(
                 widget::row::with_children(bar)
                     .align_y(Alignment::Center)
                     .spacing(space::XS)
                     .into(),
-            );
+            ));
         }
         pane.push(models);
         let mut settings: Vec<Element<'a, Message>> = Vec::new();
@@ -1973,19 +2036,16 @@ impl Runtime {
             && !model.reasoning.is_empty()
         {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
-            settings.push(
+            settings.push(part(
                 widget::container(design::popover_section_label("Reasoning effort"))
-                    .padding(design::with_vertical_rail(iced::Padding::from([
-                        0.0,
-                        design::POPOVER_ROW_INSET_X,
-                    ])))
+                    .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
-            );
+            ));
             settings.push(reasoning_control(
                 self.target,
                 model,
                 default_effort,
-                self.shown_model().reasoning,
+                (!self.effort_unheard()).then_some(self.shown_model().reasoning),
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
@@ -2003,7 +2063,7 @@ impl Runtime {
                 crate::chat::FastModeState::Cooldown => "Fast mode · cooling down",
                 _ => "Fast mode",
             };
-            settings.push(crate::interaction::tooltip(
+            settings.push(part(crate::interaction::tooltip(
                 widget::container(
                     crate::ui_controls::field::toggle(enabled)
                         .label(label.to_owned())
@@ -2014,15 +2074,12 @@ impl Runtime {
                             action(Action::Command(target, Command::SetFastMode { enabled }))
                         })),
                 )
-                .padding(design::with_vertical_rail(iced::Padding::from([
-                    space::XXS,
-                    design::POPOVER_ROW_INSET_X,
-                ]))),
+                .padding([space::XXS, design::POPOVER_ROW_INSET_X]),
                 fast_mode_tooltip(mode),
-            ));
+            )));
         }
         if !settings.is_empty() {
-            pane.push(design::horizontal_rule());
+            pane.push(part(design::horizontal_rule()));
             pane.push(
                 widget::column::with_children(settings)
                     .spacing(space::S)
@@ -2031,22 +2088,22 @@ impl Runtime {
             );
         }
         if own && let Some(footer) = default_footer {
-            pane.push(design::horizontal_rule());
-            pane.push(footer.view(self.target));
+            pane.push(part(design::horizontal_rule()));
+            pane.push(part(footer.view(self.target)));
         }
-        let content: Element<'a, Message> = widget::column::with_children(pane)
-            .spacing(space::S)
+        Some(crate::ui_controls::popover_parts(
+            widget::column::with_children(pane).spacing(space::S),
             // The width is stated rather than left to the content:
             // without it the panel spanned the pane and the list
             // became a wall of slugs, and a panel that hugged its
             // widest row would change width with every keystroke.
-            .width(if draft {
+            if draft {
                 design::MODEL_POPUP_WIDTH + MODEL_RAIL_TILE
             } else {
                 design::MODEL_POPUP_WIDTH
-            })
-            .into();
-        Some(widget::container(content).padding(space::XXS).into())
+            },
+            PICKER_INSET,
+        ))
     }
 }
 

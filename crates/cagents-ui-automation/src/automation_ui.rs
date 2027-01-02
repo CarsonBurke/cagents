@@ -153,6 +153,9 @@ pub struct TargetChoice {
     pub project: String,
     /// What tells the directory from the project's others.
     pub label: String,
+    /// Whether that is the project's main checkout, or a folder that is the
+    /// whole project: where its bots work unless someone chose otherwise.
+    pub main: bool,
     pub target: Target,
     /// The account each provider's new work in this directory uses: the
     /// project's own choice, or else the application default. It is what an
@@ -182,6 +185,9 @@ pub struct AccountChoice {
     /// Whether the person chose it for new chats, which work that names no
     /// account then starts on.
     pub new_chats: bool,
+    /// What it has left, in the words a chat's account menu uses, where that
+    /// is known.
+    pub left: Option<String>,
 }
 
 pub use crate::launch_form::{ModelChoice, ModelSource, Models};
@@ -277,9 +283,11 @@ pub enum Action {
     DiscardDraft(u64),
     Save,
     Field(Field, String),
-    /// Chooses the agent its runs use, as an index into the providers, and the
-    /// account it works on; see [`Draft::agent_choices`].
-    Agent(usize, DraftAccount),
+    /// Chooses the agent its runs use, as an index into the providers.
+    Agent(usize),
+    /// Chooses which of that agent's accounts they use; see
+    /// [`Draft::account_choices`].
+    Account(DraftAccount),
     Model(ModelChoice),
     Effort(Option<String>),
     /// Chooses whose events start it and where it runs, from
@@ -861,14 +869,25 @@ struct Confirmation {
 }
 
 /// The account a draft's runs use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DraftAccount {
     /// Each run is routed as it starts, as new chats are.
+    #[default]
     Auto,
     /// One of the draft's accounts, by its index there.
     Listed(usize),
     /// The saved one, which is no longer listed. Nothing replaces it unasked.
     Gone,
+}
+
+/// What is chosen for one agent, as it is kept while another is.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct AgentSettings {
+    account: DraftAccount,
+    unlisted_account: Option<AccountId>,
+    account_chosen: bool,
+    launch: ModelSelection,
+    permission: String,
 }
 
 #[derive(PartialEq, Eq)]
@@ -953,9 +972,6 @@ pub struct Draft {
     /// any change in its spelling as a material edit, so the same zone typed
     /// in another case saves this string unchanged.
     loaded_timezone: Option<String>,
-    /// Zones suggested for the typed timezone, or `None` once it resolves;
-    /// recomputed when the timezone changes rather than on every redraw.
-    timezone_matches: Option<Vec<&'static str>>,
     time: String,
     minute: String,
     cron: String,
@@ -972,6 +988,12 @@ pub struct Draft {
     /// Whether that was picked for it here or before, rather than only saved
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
+    /// What was chosen for the agents it had before, by their index, so that
+    /// going back to one before saving finds that again.
+    left_agents: BTreeMap<usize, AgentSettings>,
+    /// What the agent it has came with, where nobody chose or saved that for
+    /// it: the defaults of a new draft, or what the agent before had too.
+    came_with: Option<AgentSettings>,
     /// Where it ran when its trigger was last changed from one that watches
     /// projects, so that changing it back keeps what it watched.
     left_watching: Option<Option<Place>>,
@@ -985,7 +1007,9 @@ pub struct Draft {
     kept_checkout: Option<usize>,
     /// Whether its runs work there while every project's events start it.
     in_kept_checkout: bool,
-    /// The checkout it was saved with, where that is no longer listed.
+    /// The checkout it was saved with, which the form goes on offering.
+    loaded_checkout: Option<usize>,
+    /// The same, where that is no longer listed.
     gone_checkout: Option<usize>,
     pinned: bool,
     extra_triggers: Vec<When>,
@@ -1057,10 +1081,8 @@ impl Draft {
             name: String::new(),
             launch: ModelSelection::default(),
             permission: String::new(),
-            timezone: crate::automations::schedule::system_timezone()
-                .unwrap_or_else(|| "UTC".into()),
+            timezone: own_timezone(),
             loaded_timezone: None,
-            timezone_matches: None,
             time: clock_time(9, 0),
             minute: "0".into(),
             cron: "0 9 * * 1-5".into(),
@@ -1073,11 +1095,14 @@ impl Draft {
             account: DraftAccount::Auto,
             unlisted_account: None,
             account_chosen: false,
+            left_agents: BTreeMap::new(),
+            came_with: Some(AgentSettings::default()),
             left_watching: None,
             target: (!targets.is_empty()).then_some(0),
             project_agnostic: targets.is_empty(),
             kept_checkout: None,
             in_kept_checkout: false,
+            loaded_checkout: None,
             gone_checkout: None,
             pinned: false,
             extra_triggers: Vec::new(),
@@ -1111,7 +1136,6 @@ impl Draft {
             value.blocked = automation.blocked.is_some();
             value.fill(&automation.definition);
         }
-        value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
     }
@@ -1119,6 +1143,8 @@ impl Draft {
     /// Shows `definition` in the draft's fields.
     fn fill(&mut self, definition: &Definition) {
         self.surface = definition.agent.surface;
+        self.left_agents.clear();
+        self.came_with = None;
         self.name = definition.name.clone();
         self.launch = ModelSelection::saved(
             definition.agent.model.as_deref(),
@@ -1206,12 +1232,14 @@ impl Draft {
             self.targets.push(TargetChoice {
                 project,
                 label,
+                main: false,
                 target: definition.agent.target.clone(),
                 defaults,
                 own,
                 may_leave,
             });
         }
+        self.loaded_checkout = self.target;
         self.in_kept_checkout = definition.when.scope() == Some(PromptScope::Everywhere)
             && !definition.bot.project_agnostic;
         self.kept_checkout = self.target.filter(|_| self.in_kept_checkout);
@@ -1405,6 +1433,20 @@ impl Draft {
             .collect()
     }
 
+    /// The checkouts to choose from in that project, which are one when there
+    /// is nothing to choose: its main one, and the one this was saved in. In
+    /// a project without a main one, all.
+    fn checkout_choices(&self) -> Vec<usize> {
+        let mut choices = self.project_targets();
+        if choices.iter().any(|index| self.targets[*index].main) {
+            choices.retain(|index| {
+                self.targets[*index].main
+                    || [self.target, self.loaded_checkout].contains(&Some(*index))
+            });
+        }
+        choices
+    }
+
     /// Whether events of projects start it, so that whose do is to be chosen.
     fn watches(&self) -> bool {
         self.answers_prompts() || self.runs_on_merges() || self.stewards()
@@ -1534,9 +1576,14 @@ impl Draft {
             // Offered only where something is watched.
             Place::KeptCheckout => {}
             Place::Project(index) => {
-                // The project it is already in keeps the worktree chosen.
+                // The project it is already in keeps the worktree chosen, and
+                // the one it was saved in has its own again.
                 if !self.project_targets().contains(&index) {
                     self.target = Some(index);
+                    let own = self
+                        .loaded_checkout
+                        .filter(|own| self.project_targets().contains(own));
+                    self.target = own.or(self.target);
                 }
                 if watches {
                     self.scope = PromptScope::Project;
@@ -1873,13 +1920,101 @@ impl Draft {
             || self.changes_devices()
     }
 
-    /// Suggestions for the typed timezone; none once it names a zone.
-    fn refresh_timezone_matches(&mut self) {
-        let query = self.timezone.trim();
-        self.timezone_matches = jiff::tz::db()
-            .get(query)
-            .is_err()
-            .then(|| timezone_matches(query, 6));
+    /// The timezones to choose from, which are one when there is nothing to
+    /// choose: this computer's, then any other that this was saved with or is
+    /// set to and that keeps another clock.
+    fn timezone_choices(&self) -> Vec<String> {
+        let mut choices = vec![own_timezone()];
+        for zone in [self.loaded_timezone.as_deref(), Some(&self.timezone)] {
+            let Some(zone) = zone.filter(|zone| !same_clock(zone, &choices[0])) else {
+                continue;
+            };
+            if !choices.iter().any(|choice| choice == zone) {
+                choices.push(zone.to_owned());
+            }
+        }
+        choices
+    }
+
+    /// What is chosen for the agent it has.
+    fn agent_settings(&self) -> AgentSettings {
+        AgentSettings {
+            account: self.account,
+            unlisted_account: self.unlisted_account.clone(),
+            account_chosen: self.account_chosen,
+            launch: self.launch.clone(),
+            permission: self.permission.clone(),
+        }
+    }
+
+    /// Gives it the agent at `index` with those `settings`.
+    fn set_agent(&mut self, index: usize, settings: AgentSettings) {
+        self.provider = index;
+        self.account = settings.account;
+        self.unlisted_account = settings.unlisted_account;
+        self.account_chosen = settings.account_chosen;
+        self.launch = settings.launch;
+        self.permission = settings.permission;
+    }
+
+    /// Sets aside what is chosen for the agent it has, before another takes
+    /// its place, unless nothing was: only what it came with.
+    fn leave_agent(&mut self) -> AgentSettings {
+        let left = self.agent_settings();
+        if self.came_with.take().as_ref() != Some(&left) {
+            self.left_agents.insert(self.provider, left.clone());
+        }
+        left
+    }
+
+    /// Someone picks the agent at `index`. What was chosen for it here before
+    /// comes back. Another starts on Auto, and keeps the model, effort and
+    /// permissions of the last one where it has the same.
+    fn choose_agent(&mut self, index: usize, models: &Models) {
+        if index == self.provider {
+            return;
+        }
+        let before = provider(self.provider);
+        let left = self.leave_agent();
+        if let Some(settings) = self.left_agents.remove(&index) {
+            self.set_agent(index, settings);
+            return;
+        }
+        self.set_agent(index, AgentSettings::default());
+        let agent = provider(index);
+        if !left.launch.custom
+            && let Some(model) = left.launch.listed(self.models(models))
+        {
+            self.launch = ModelSelection::default().resumed(
+                model.id.clone(),
+                false,
+                left.launch
+                    .effort
+                    .filter(|effort| model.reasoning.contains(effort)),
+            );
+        }
+        if let Some(mode) = optional(&left.permission) {
+            // Each agent has its own names for them, and one name may mean
+            // another thing to another agent. What people see says which.
+            let label = permission_label(before, Some(&mode));
+            self.permission = crate::chat::permission_mode::unattended_modes(agent)
+                .into_iter()
+                .find(|offered| permission_label(agent, Some(offered)) == label)
+                .unwrap_or_default();
+        }
+        self.came_with = Some(self.agent_settings());
+    }
+
+    /// Whether the agent it has can be given `account`, which belongs to one.
+    fn offers_account(&self, account: DraftAccount) -> bool {
+        match account {
+            DraftAccount::Auto => true,
+            DraftAccount::Listed(listed) => self
+                .accounts
+                .get(listed)
+                .is_some_and(|account| account.provider == provider(self.provider)),
+            DraftAccount::Gone => false,
+        }
     }
 
     /// Someone picks `account` here, even the one it already has.
@@ -1982,27 +2117,20 @@ impl Draft {
         }
     }
 
-    /// The accounts offered, by what each is called beside its agent's icon:
-    /// for each agent, cagents' choice first, then each of its own.
-    fn agent_choices(
-        &self,
-        turned_off: &BTreeSet<Provider>,
-    ) -> Vec<(String, (usize, DraftAccount))> {
-        let mut choices = Vec::new();
-        for index in self.offered_providers(turned_off) {
-            let provider = provider(index);
-            choices.push((AUTO.to_owned(), (index, DraftAccount::Auto)));
-            choices.extend(
-                self.accounts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, account)| account.provider == provider)
-                    .map(|(account, choice)| {
-                        (choice.label.clone(), (index, DraftAccount::Listed(account)))
-                    }),
-            );
-        }
-        choices
+    /// The accounts of its agent to choose from, cagents' choice first. None
+    /// where there is nothing to choose: it has one account at most, and isn't
+    /// kept to it.
+    fn account_choices(&self) -> Option<Vec<DraftAccount>> {
+        let accounts = (0..self.accounts.len())
+            .map(DraftAccount::Listed)
+            .filter(|account| self.offers_account(*account));
+        let choices: Vec<_> = std::iter::once(DraftAccount::Auto)
+            .chain(accounts)
+            .collect();
+        let was_kept = self.baseline.as_ref().is_some_and(|baseline| {
+            baseline.provider == self.provider && baseline.account != DraftAccount::Auto
+        });
+        (choices.len() > 2 || was_kept || self.account != DraftAccount::Auto).then_some(choices)
     }
 
     /// Validates the shell-command trigger fields as entered.
@@ -2063,9 +2191,8 @@ impl Draft {
         self.launch.choose(choice, models);
     }
 
-    /// The schedule as entered, with a timezone the database knows. The daemon
-    /// checks the same again when saving.
-    fn schedule(&self) -> Result<Schedule, String> {
+    /// How often and when it runs, as entered.
+    fn pattern(&self) -> Result<SchedulePattern, String> {
         let time =
             || parse_time(&self.time).ok_or("Enter a time, such as 9:30 or 21:30".to_owned());
         let pattern = match self.schedule {
@@ -2099,6 +2226,13 @@ impl Draft {
             },
         };
         pattern.expression()?;
+        Ok(pattern)
+    }
+
+    /// The schedule as entered, with a timezone the database knows. The daemon
+    /// checks the same again when saving.
+    fn schedule(&self) -> Result<Schedule, String> {
+        let pattern = self.pattern()?;
         let typed = self.timezone.trim();
         // The daemon resolves the zone the same way, ignoring case; the saved
         // name is the database's own spelling of it, except that the saved
@@ -2106,7 +2240,7 @@ impl Draft {
         // not a material edit.
         let zone = jiff::tz::db()
             .get(typed)
-            .map_err(|_| format!("Choose a timezone from the list; {typed:?} is not one"))?;
+            .map_err(|_| format!("This computer doesn’t know the timezone {typed:?}"))?;
         let timezone = match &self.loaded_timezone {
             Some(loaded) if loaded.trim().eq_ignore_ascii_case(typed) => loaded.clone(),
             _ => zone.iana_name().unwrap_or(typed).into(),
@@ -2840,6 +2974,11 @@ impl State {
     pub fn summaries(&self) -> &[Summary] {
         &self.rows
     }
+
+    /// Revision advanced whenever [`Self::summaries`] is mutably modified.
+    pub fn summaries_revision(&self) -> u64 {
+        self.rows.revision()
+    }
     pub fn selected_automation(&self) -> Option<&Automation> {
         self.selected.as_ref()
     }
@@ -3350,7 +3489,11 @@ impl State {
                 .draft
                 .as_ref()
                 .is_some_and(|draft| *index <= draft.reuse_times().len()),
-            Action::Agent(index, _) => self.draft.is_some() && *index < AUTOMATION_PROVIDERS.len(),
+            Action::Agent(index) => self.draft.is_some() && *index < AUTOMATION_PROVIDERS.len(),
+            Action::Account(account) => self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.offers_account(*account)),
             Action::Target(index) => self
                 .draft
                 .as_ref()
@@ -5539,11 +5682,11 @@ impl State {
                     }
                     // A run that waits says what holds it.
                     self.requested_run = Some(firing.id);
-                    self.notice = Some(match &firing.diagnostic {
-                        Some(diagnostic) if firing.waits_for().is_some() => {
-                            format!("Run requested. {diagnostic}")
+                    self.notice = Some(match firing.note() {
+                        Some(why) if firing.waits_for().is_some() => {
+                            format!("Run requested. {why}")
                         }
-                        _ => format!("Run requested: {}", firing.state_label()),
+                        _ => format!("Run requested: {}", cagents_ui_kit::bot::run_label(&firing)),
                     });
                     if let Some(current) = self
                         .history
@@ -5985,33 +6128,18 @@ impl State {
                         // It stays typed while it is cleared for another.
                         draft.launch.custom = true;
                     }
-                    if matches!(field, Field::Timezone) {
-                        draft.refresh_timezone_matches();
-                    }
                 }
             }
-            Action::Agent(index, account) if index < AUTOMATION_PROVIDERS.len() => {
+            Action::Agent(index) if index < AUTOMATION_PROVIDERS.len() => {
                 if let Some(draft) = &mut self.draft {
-                    if draft.provider != index {
-                        draft.provider = index;
-                        // Model IDs, effort names and permissions belong to
-                        // one provider.
-                        draft.choose_account(DraftAccount::Auto);
-                        draft.launch = ModelSelection::default();
-                        draft.permission.clear();
-                    }
-                    // An account belongs to one provider.
-                    let offered = match account {
-                        DraftAccount::Auto => true,
-                        DraftAccount::Listed(listed) => draft
-                            .accounts
-                            .get(listed)
-                            .is_some_and(|account| account.provider == provider(index)),
-                        DraftAccount::Gone => false,
-                    };
-                    if offered {
-                        draft.choose_account(account);
-                    }
+                    draft.choose_agent(index, &self.models);
+                }
+            }
+            Action::Account(account) => {
+                if let Some(draft) = &mut self.draft
+                    && draft.offers_account(account)
+                {
+                    draft.choose_account(account);
                 }
             }
             Action::Model(choice) => {
@@ -6492,6 +6620,7 @@ impl State {
                 Some(draft.view(
                     &self.models,
                     &self.commands,
+                    &self.accounts,
                     &self.turned_off,
                     self.steward_queue,
                     calendar,
@@ -6616,7 +6745,6 @@ impl State {
                     ))
                     .id(widget::Id::new(id))
                     .direction(vertical())
-                    .class(cosmic::style::iced::Scrollable::Minimal)
                     .height(Length::Fill)
                     .width(Length::Fill),
                 ),
@@ -6637,7 +6765,6 @@ impl State {
                         crate::interaction::overflow_fade_y(
                             widget::scrollable(page::column(refusal, width, space::S, 0.0))
                                 .direction(vertical())
-                                .class(cosmic::style::iced::Scrollable::Minimal)
                                 .width(Length::Fill),
                             crate::design::base,
                         )

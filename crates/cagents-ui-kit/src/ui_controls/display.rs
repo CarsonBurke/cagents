@@ -2,7 +2,7 @@
 //! and the frame around a review comment.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use cosmic::{
     Element, Theme,
@@ -405,18 +405,7 @@ pub fn time_caption<'a, Message: 'a>(
     )
 }
 
-/// The home folder `~` names in this window: the device's, as it reported
-/// it, in a window working on another device, and otherwise this computer's.
-///
-/// `None` while it is unknown. A device window never falls back to this
-/// computer's home, which names a folder on another machine.
-pub fn home_folder() -> Option<&'static Path> {
-    if crate::device::is_remote() {
-        crate::device::home().map(PathBuf::as_path)
-    } else {
-        cagents::chat::step_title::local_home()
-    }
-}
+pub use crate::device::home_folder;
 
 /// A path as a person would write it, with the home directory as `~`.
 ///

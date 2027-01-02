@@ -25,6 +25,46 @@ pub(super) struct StageAfterSave {
     next: Option<(ActiveWorktreeKey, ReviewScope, ReviewFile)>,
 }
 
+/// A file to stage or unstage once Git can.
+pub(super) struct HeldStage {
+    card: CardId,
+    stage: bool,
+    at: StageAfterSave,
+}
+
+impl HeldStage {
+    pub(super) fn key(&self) -> &ActiveWorktreeKey {
+        &self.at.key
+    }
+
+    /// Whether it stages the file, rather than unstages it.
+    pub(super) fn stages(&self) -> bool {
+        self.stage
+    }
+
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        self.at.key == other.at.key && self.at.selection.path == other.at.selection.path
+    }
+}
+
+/// A comparison to open in a pane, as a row of Source control names it.
+#[derive(Debug, Clone)]
+pub(super) enum Comparison {
+    Working {
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        area: ChangeArea,
+        opener: Option<CardId>,
+    },
+    Committed {
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        basis: DiffBasis,
+        opener: Option<CardId>,
+    },
+}
+
 /// What the list a diff's header steps through holds, for its tooltip.
 fn review_scope_words(scope: &ReviewScope) -> &'static str {
     match scope {
@@ -275,42 +315,42 @@ fn comparison_identity(
     })
 }
 
-/// Why a comparison of the file `name` didn't open beside its editor, and what
-/// to do about it. `blocker` is what keeps the editor from being put away, for
-/// a comparison that needs a pane of its own.
-fn comparison_refused(
+/// What a comparison of the file `name` waits for before it can open beside or
+/// in place of its editor, if `refusal` ends by itself. `blocker` is what keeps
+/// the editor from being put away, for a comparison that needs a pane of its
+/// own.
+fn comparison_waits_for(
     name: &str,
     refusal: DiffBasisRefusal,
     blocker: Option<RetainedEditorBlocker>,
-) -> String {
-    let saving = || format!("{name} is saving. Open this comparison again when the save finishes");
-    match refusal {
-        DiffBasisRefusal::Saving => saving(),
-        DiffBasisRefusal::Refreshing => format!(
-            "The Git status of {name} is refreshing. Open this comparison again in a moment"
-        ),
-        DiffBasisRefusal::NotListed => format!(
-            "The pane editing {name} is waiting for its Git status. Open this comparison again in a moment"
-        ),
-        // Neither can sit beside the buffer, so what holds the buffer open is
-        // what to settle; a clean pane is routed normally.
-        DiffBasisRefusal::NoComparisons | DiffBasisRefusal::Renamed => match blocker {
-            Some(RetainedEditorBlocker::Saving) => saving(),
-            Some(RetainedEditorBlocker::Recovery) => {
-                format!("Choose Retry file recovery for {name}, then open this comparison again")
-            }
-            Some(RetainedEditorBlocker::Durability) => {
-                format!(
-                    "The last save of {name} isn't confirmed. Retry it or reload the file, then open this comparison again"
-                )
-            }
-            Some(RetainedEditorBlocker::PendingWork) => {
-                format!("{name} is loading. Open this comparison again when it finishes")
-            }
-            Some(RetainedEditorBlocker::UnsavedEdits) | None => {
-                format!("Save or discard your changes to {name} to open this comparison")
-            }
+) -> Option<String> {
+    let when = match refusal {
+        DiffBasisRefusal::Saving => "is saved",
+        // Its Git status is still being read.
+        DiffBasisRefusal::Refreshing | DiffBasisRefusal::NotListed => "is up to date",
+        DiffBasisRefusal::NoComparisons | DiffBasisRefusal::Renamed => match blocker? {
+            RetainedEditorBlocker::Saving => "is saved",
+            RetainedEditorBlocker::PendingWork => "has loaded",
+            _ => return None,
         },
+    };
+    Some(format!("The comparison will open once {name} {when}."))
+}
+
+/// Why a comparison of the file `name` can't take the place of its editor, and
+/// what to do about it: neither can sit beside the buffer, so what holds the
+/// buffer open is what to settle. A clean pane is routed normally.
+fn comparison_refused(name: &str, blocker: Option<RetainedEditorBlocker>) -> String {
+    match blocker {
+        Some(RetainedEditorBlocker::Recovery) => {
+            format!("Choose Retry file recovery for {name}, then open this comparison again")
+        }
+        Some(RetainedEditorBlocker::Durability) => {
+            format!(
+                "The last save of {name} isn't confirmed. Retry it or reload the file, then open this comparison again"
+            )
+        }
+        _ => format!("Save or discard your changes to {name} to open this comparison"),
     }
 }
 
@@ -595,15 +635,19 @@ impl Cagents {
         basis: DiffBasis,
         opener: Option<CardId>,
     ) -> (Task<Message>, Option<CardId>) {
-        // A pane derives a committed comparison's rename source only from a
-        // committed selection, so a rename cannot be shown beside an open
-        // buffer.
-        let in_place = old_path.is_none();
+        let comparison = Comparison::Committed {
+            key: key.clone(),
+            path: path.clone(),
+            old_path: old_path.clone(),
+            basis: basis.clone(),
+            opener,
+        };
         self.open_diff_card(
+            comparison,
             key,
             path.clone(),
             basis.clone(),
-            in_place,
+            sits_beside_editor(old_path.as_ref()),
             opener,
             move |card| RepositoryAction::OpenCommittedFile {
                 card,
@@ -622,6 +666,82 @@ impl Cagents {
         opener: Option<CardId>,
     ) -> Task<Message> {
         self.open_working_comparison(key, path, area, opener).0
+    }
+
+    /// Opens `comparison`, and says in which pane unless it is refused or
+    /// waits.
+    pub(super) fn open_comparison(
+        &mut self,
+        comparison: Comparison,
+    ) -> (Task<Message>, Option<CardId>) {
+        match comparison {
+            Comparison::Working {
+                key,
+                path,
+                area,
+                opener,
+            } => self.open_working_comparison(key, path, area, opener),
+            Comparison::Committed {
+                key,
+                path,
+                old_path,
+                basis,
+                opener,
+            } => self.open_committed_comparison(key, path, old_path, basis, opener),
+        }
+    }
+
+    /// Whether `comparison` still waits for the editor of its file.
+    pub(super) fn comparison_waits(&self, comparison: &Comparison) -> bool {
+        let (key, path, basis, in_place, opener) = match comparison {
+            Comparison::Working {
+                key,
+                path,
+                area,
+                opener,
+            } => {
+                let Some((_, basis)) = self
+                    .source_control_model(key)
+                    .and_then(|source| source.working_diff_target(path, *area))
+                else {
+                    return false;
+                };
+                (key, path, basis, true, opener)
+            }
+            Comparison::Committed {
+                key,
+                path,
+                old_path,
+                basis,
+                opener,
+            } => {
+                let beside = sits_beside_editor(old_path.as_ref());
+                (key, path, basis.clone(), beside, opener)
+            }
+        };
+        self.repository_editing(&key.canonical_path, path.as_path(), *opener)
+            .is_some_and(|card| {
+                self.comparison_refusal(card, &basis, in_place)
+                    .is_some_and(|refusal| {
+                        comparison_waits_for("", refusal, self.retained_editor_blocker(card))
+                            .is_some()
+                    })
+            })
+    }
+
+    /// Why the pane `card`, which edits a file, can't show its comparison
+    /// with `basis` now. `in_place` says whether it could beside the buffer.
+    fn comparison_refusal(
+        &self,
+        card: CardId,
+        basis: &DiffBasis,
+        in_place: bool,
+    ) -> Option<DiffBasisRefusal> {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Repository(runtime)) if in_place => runtime.diff_basis_refusal(basis),
+            Some(CardRuntime::Repository(runtime)) => Some(runtime.renamed_comparison_refusal()),
+            _ => Some(DiffBasisRefusal::NoComparisons),
+        }
     }
 
     /// [`Self::open_working_change`], and the pane it opens in unless it is
@@ -671,10 +791,21 @@ impl Cagents {
                 Some(card),
             );
         }
-        let (task, card) =
-            self.open_diff_card(key, path, basis.clone(), true, opener, move |card| {
-                RepositoryAction::OpenWorkingDiff { card, file, basis }
-            });
+        let comparison = Comparison::Working {
+            key: key.clone(),
+            path: path.clone(),
+            area,
+            opener,
+        };
+        let (task, card) = self.open_diff_card(
+            comparison,
+            key,
+            path,
+            basis.clone(),
+            true,
+            opener,
+            move |card| RepositoryAction::OpenWorkingDiff { card, file, basis },
+        );
         if let Some(CardRuntime::Repository(runtime)) =
             card.and_then(|card| self.cards.get_mut(&card))
         {
@@ -1482,23 +1613,29 @@ impl Cagents {
         selection: PathSelection,
         next: Option<(ActiveWorktreeKey, ReviewScope, ReviewFile)>,
     ) -> Task<Message> {
-        let selection = vec![selection];
-        // A commit or pull that has started since refuses it, and the file
-        // stays where it was, on screen.
-        let accepted = self
-            .source_control_model(&key)
-            .is_some_and(SourceControlModel::accepts_index_changes);
-        if !accepted {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                if stage {
-                    "The file wasn’t staged: its changes were loading or Git was busy. Try again."
-                } else {
-                    "The file wasn’t unstaged: its changes were loading or Git was busy. Try again."
-                },
-            ));
+        // Behind a commit or a pull that has started since it waits, and the
+        // file stays where it was, on screen.
+        if self.index_change_waits(&key) {
+            let name = selection.path.as_path().file_name().map_or_else(
+                || selection.path.to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let change = if stage { "staged" } else { "unstaged" };
+            self.hold_press(
+                held_press::Press::Stage(HeldStage {
+                    card,
+                    stage,
+                    at: StageAfterSave {
+                        key,
+                        selection,
+                        next,
+                    },
+                }),
+                format!("{name} will be {change} once Git is free."),
+            );
             return Task::none();
         }
+        let selection = vec![selection];
         // For the last file, and for one whose successor can't be opened.
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
             runtime.keep_comparison();
@@ -1540,13 +1677,48 @@ impl Cagents {
         if !landed {
             return Task::none();
         }
+        self.stage_held(HeldStage {
+            card,
+            stage: true,
+            at: StageAfterSave {
+                key,
+                selection,
+                next,
+            },
+        })
+    }
+
+    /// Stages or unstages a file that waited, and goes on to the next one if
+    /// its pane still shows it.
+    pub(super) fn stage_held(&mut self, held: HeldStage) -> Task<Message> {
+        let HeldStage {
+            card,
+            stage,
+            at:
+                StageAfterSave {
+                    key,
+                    selection,
+                    next,
+                },
+        } = held;
         // What was typed since, or a file opened since, stays on screen.
         let next = next.filter(|_| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
                 if !runtime.blocks_navigation()
-                    && runtime.subject_selection(true).as_ref() == Some(&selection))
+                    && runtime.subject_selection(stage).as_ref() == Some(&selection))
         });
-        self.stage_and_advance(card, true, key, selection, next)
+        self.stage_and_advance(card, stage, key, selection, next)
+    }
+
+    /// Whether staging in `key`'s worktree has to wait for the Git command
+    /// running there. Behind most it queues instead.
+    pub(super) fn index_change_waits(&self, key: &ActiveWorktreeKey) -> bool {
+        self.source_control_mutations
+            .get(&key.canonical_path)
+            .is_some_and(|running| !running.kind.queues_index_changes())
+            || self
+                .source_control_model(key)
+                .is_some_and(|source| !source.accepts_index_changes())
     }
 
     fn open_review_file(
@@ -1628,11 +1800,14 @@ impl Cagents {
     /// opening a second, stale copy of that file. It switches to `basis` in
     /// place when it can (`in_place` says whether its own comparison would be
     /// faithful), as its toolbar would, comparing the live buffer. Otherwise
-    /// the notice says why the comparison did not open. Any other comparison
+    /// `comparison`, which this opens, waits if the editor is only busy, or the
+    /// notice says why it did not open. Any other comparison
     /// opens where [`Self::repository_panel_destination`] places a row opened
     /// from `opener`: beside it, never in a browser further along the strip.
+    #[allow(clippy::too_many_arguments)]
     fn open_diff_card(
         &mut self,
+        comparison: Comparison,
         key: ActiveWorktreeKey,
         path: RepoPath,
         basis: DiffBasis,
@@ -1647,16 +1822,7 @@ impl Cagents {
         crate::ui_trace::opening("comparison shown");
         if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path(), opener) {
             let focus = self.focus_pane_for(card, opener);
-            let refusal = match self.cards.get(&card) {
-                Some(CardRuntime::Repository(runtime)) if in_place => {
-                    runtime.diff_basis_refusal(&basis)
-                }
-                Some(CardRuntime::Repository(runtime)) => {
-                    Some(runtime.renamed_comparison_refusal())
-                }
-                _ => Some(DiffBasisRefusal::NoComparisons),
-            };
-            let Some(refusal) = refusal else {
+            let Some(refusal) = self.comparison_refusal(card, &basis, in_place) else {
                 self.note_comparison_opener(card, path.as_path(), &basis, opener);
                 let show = Message::Repository(RepositoryAction::ApplyDiffBasis { card, basis });
                 return (
@@ -1668,10 +1834,22 @@ impl Cagents {
                 || path.to_string(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                comparison_refused(&name, refusal, self.retained_editor_blocker(card)),
-            ));
+            let blocker = self.retained_editor_blocker(card);
+            if let Some(waits) = comparison_waits_for(&name, refusal, blocker) {
+                let focused = self.workspace.focused();
+                self.hold_press(
+                    held_press::Press::Compare {
+                        comparison,
+                        focused,
+                    },
+                    waits,
+                );
+            } else {
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    comparison_refused(&name, blocker),
+                ));
+            }
             return (focus, None);
         }
         let (card, prepare) =
@@ -1732,6 +1910,13 @@ impl Cagents {
     }
 }
 
+/// Whether a committed comparison of a file that was at `old_path` before can
+/// be shown beside its open buffer. A pane derives the source of a rename only
+/// from a committed selection, so one can't.
+fn sits_beside_editor(old_path: Option<&RepoPath>) -> bool {
+    old_path.is_none()
+}
+
 /// The commit whose own changes `basis` compares, if it is of one.
 fn commit_of(basis: &DiffBasis) -> Option<&Oid> {
     match basis {
@@ -1788,15 +1973,21 @@ mod tests {
     /// editor open: there is nothing to save or discard in one that is loading
     /// or warning about its last save.
     #[test]
-    fn a_refused_comparison_names_what_to_settle() {
-        use DiffBasisRefusal::{NoComparisons, NotListed, Renamed, Saving};
+    fn a_comparison_waits_for_its_editor_or_names_what_to_settle() {
+        use DiffBasisRefusal::{NoComparisons, NotListed, Refreshing, Renamed, Saving};
         use RetainedEditorBlocker as Blocker;
-        let said = |refusal, blocker| comparison_refused("notes.md", refusal, blocker);
-        let saving = "notes.md is saving. Open this comparison again when the save finishes";
-        assert_eq!(said(Saving, Some(Blocker::Saving)), saving);
+        let waits = |refusal, blocker| comparison_waits_for("notes.md", refusal, blocker);
+        let saved = "The comparison will open once notes.md is saved.";
+        let loaded = "The comparison will open once notes.md has loaded.";
+        let read = "The comparison will open once notes.md is up to date.";
+        assert_eq!(waits(Saving, Some(Blocker::Saving)).unwrap(), saved);
+        for refusal in [Refreshing, NotListed] {
+            assert_eq!(waits(refusal, Some(Blocker::UnsavedEdits)).unwrap(), read);
+        }
         for refusal in [Renamed, NoComparisons] {
+            assert_eq!(waits(refusal, Some(Blocker::Saving)).unwrap(), saved);
+            assert_eq!(waits(refusal, Some(Blocker::PendingWork)).unwrap(), loaded);
             for (blocker, expected) in [
-                (Blocker::Saving, saving),
                 (
                     Blocker::UnsavedEdits,
                     "Save or discard your changes to notes.md to open this comparison",
@@ -1809,18 +2000,11 @@ mod tests {
                     Blocker::Durability,
                     "The last save of notes.md isn't confirmed. Retry it or reload the file, then open this comparison again",
                 ),
-                (
-                    Blocker::PendingWork,
-                    "notes.md is loading. Open this comparison again when it finishes",
-                ),
             ] {
-                assert_eq!(said(refusal, Some(blocker)), expected);
+                assert_eq!(waits(refusal, Some(blocker)), None);
+                assert_eq!(comparison_refused("notes.md", Some(blocker)), expected);
             }
         }
-        assert_eq!(
-            said(NotListed, Some(Blocker::UnsavedEdits)),
-            "The pane editing notes.md is waiting for its Git status. Open this comparison again in a moment"
-        );
     }
     use crate::repository::{LocalRefRecord, RemoteHead, RemoteRefRecord, WorkingFiles};
 

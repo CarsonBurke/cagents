@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{
     account::{
-        Account, AccountId, Identity,
+        Account, AccountId, Identity, handoff,
         registry::Choosable,
         routing::{CapacityScore, Hold, Reach, Selected},
     },
@@ -56,10 +56,13 @@ use crate::{
         runtime,
     },
     host::{
-        chat::{Availability, StartMode, recorded_agent_for_resume, trust::names_settings},
+        chat::{
+            Availability, LeftSettings, StartMode, last_settings_left, recorded_agent_for_resume,
+            trust::names_settings,
+        },
         model::{
-            Cause, EndedTurn, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid,
-            WaitPhase, WaitsFor,
+            AgentSettings, Cause, ConversationTraces, EndedTurn, HeldRun, KeptSettings as Kept,
+            LimitWait, Moved, Registry, Unsaid, WaitPhase, WaitsFor,
         },
         parting,
         state::LinedUp,
@@ -1914,6 +1917,7 @@ fn carry(
                 | After::Waits
                 | After::Slot
                 | After::Holds
+                | After::WentOn
         )
     {
         // Nothing else has what they did once the move has ended, and another
@@ -2531,7 +2535,12 @@ impl<'a> Attempt<'a> {
                     .filter(|entry| {
                         !failed.contains(&entry.id())
                             && self
-                                .closed_to(source, std::slice::from_ref(entry), &found_closed)
+                                .closed_to(
+                                    source,
+                                    std::slice::from_ref(entry),
+                                    &found_closed,
+                                    false,
+                                )
                                 .is_empty()
                     })
                     .zip(on);
@@ -2544,8 +2553,8 @@ impl<'a> Attempt<'a> {
                 .filter(|_| !stays)
                 .map(|current| accounts.others(provider, &current.id(), &reach))
                 .unwrap_or_default();
-            let closed: &Vec<_> =
-                closed.get_or_insert_with(|| self.closed_to(source, &others, &found_closed));
+            let closed: &Vec<_> = closed
+                .get_or_insert_with(|| self.closed_to(source, &others, &found_closed, removed));
             others.retain(|other| !closed.contains(&other.id()));
             // One under an account cagents doesn't know has nothing to move
             // away from, and one that lost its connection nowhere to go.
@@ -2760,12 +2769,14 @@ impl<'a> Attempt<'a> {
 
     /// Those of `others` that the conversation's saved history can't go to,
     /// with those `found` so by moving it. Moving it to one is refused each
-    /// time, so it waits as if they weren't there.
+    /// time, so it waits as if they weren't there. `removed` says that the
+    /// account it has was.
     fn closed_to(
         &self,
         source: &chat::Session,
         others: &[Account],
         found: &BTreeSet<AccountId>,
+        removed: bool,
     ) -> Vec<AccountId> {
         others
             .iter()
@@ -2773,7 +2784,7 @@ impl<'a> Attempt<'a> {
                 if found.contains(&other.id()) {
                     return true;
                 }
-                let reason = history_stays(source, other);
+                let reason = history_stays(source, other, removed);
                 if let Some(reason) = &reason {
                     tracing::info!(chat = %self.chat, %reason, "a limited conversation can't go on under another account");
                 }
@@ -3009,10 +3020,15 @@ impl<'a> Attempt<'a> {
                 let account = choice.account.id();
                 // One whose history still can't be read after so many attempts
                 // may never be. The others, or its own account, are left.
-                if history_refused(source, &choice.account)
+                let removed = original.is_none();
+                // Nor may this go on by itself where someone else did.
+                let went_on =
+                    || removed && !self.begin.pressed && went_on_under(source, &choice.account);
+                if history_refused(source, &choice.account, removed)
+                    || went_on()
                     || picked.is_none()
                         && self.is_last_attempt()
-                        && !can_stage(source, &choice.account)
+                        && !can_stage(source, &choice.account, removed)
                 {
                     tracing::info!(%chat, "a limited conversation's history can't go to another account");
                     return Outcome {
@@ -3322,6 +3338,7 @@ impl<'a> Attempt<'a> {
     ) -> Result<chat::Session, Box<Outcome>> {
         let chat = self.chat;
         self.still_stopped(&source.launch)?;
+        self.still_stopped_elsewhere(source, &replacement)?;
         // Someone can have chosen less for it outside cagents while it waited.
         if narrowed_meanwhile(self.host, source, kept) {
             return Err(Outcome::after(After::Look).into());
@@ -4120,7 +4137,7 @@ fn room_elsewhere(host: &SharedHost, agent: &Agent) -> Result<bool, String> {
         session,
         &current.id(),
         (model.as_deref(), effort.as_deref()),
-        |other| history_stays(session, other).is_some(),
+        |other| history_stays(session, other, false).is_some(),
     )
 }
 
@@ -4385,7 +4402,7 @@ fn carry_picked(
                 Err("This chat is paused and couldn't be opened again. Resume it, then try again.".into())
             }
             // Someone went on with it, or it was put away.
-            After::Over => Ok(withdrawn),
+            After::Over | After::WentOn => Ok(withdrawn),
             // Only an automation's run waits for a slot, and this is none. Nor
             // does what the person chose give way to what they lined up.
             After::Look | After::Refused | After::Stays | After::Slot | After::Holds => {
@@ -4449,7 +4466,7 @@ fn picked(
         return Err(WORKS_AGAIN.into());
     }
     stays_for(host, chat, &handle, left)?;
-    if let Some(reason) = history_stays(&session, &other) {
+    if let Some(reason) = history_stays(&session, &other, false) {
         return Err(format!("{reason}."));
     }
     let refused = refused_before_it_began(failure.as_deref());
@@ -4508,31 +4525,55 @@ fn unsaved(session: &chat::Session, handle: &runtime::Handle, refused: bool) -> 
 }
 
 /// Why the saved history of `source` can't go on under `account`, where trying
-/// again wouldn't change that.
-fn history_stays(source: &chat::Session, account: &Account) -> Option<String> {
+/// again wouldn't change that. `removed` says that the account it has was.
+fn history_stays(source: &chat::Session, account: &Account, removed: bool) -> Option<String> {
     let mut replacement = source.account_successor();
     account.bind_launch(&mut replacement.launch.recipe).ok()?;
-    crate::account::handoff::stays(source, &replacement)
+    if removed {
+        handoff::stays_removed(source, &replacement)
+    } else {
+        handoff::stays(source, &replacement)
+    }
 }
 
 /// Whether a move of `source` to `account` that was just refused always will
 /// be, for what either account has of its history.
-fn history_refused(source: &chat::Session, account: &Account) -> bool {
+fn history_refused(source: &chat::Session, account: &Account, removed: bool) -> bool {
     let mut replacement = source.account_successor();
     account
         .bind_launch(&mut replacement.launch.recipe)
         .is_ok_and(|()| {
-            crate::account::handoff::stays(source, &replacement).is_some()
-                || crate::account::handoff::diverged(source, &replacement)
+            if removed {
+                handoff::stays_removed(source, &replacement).is_some()
+                    || handoff::diverged_removed(source, &replacement)
+            } else {
+                handoff::stays(source, &replacement).is_some()
+                    || handoff::diverged(source, &replacement)
+            }
         })
 }
 
-/// Whether the history of `source` can be made ready for `account` now.
-fn can_stage(source: &chat::Session, account: &Account) -> bool {
+/// Whether the conversation of `source`, whose account was removed, went on
+/// under `account` from a copy it has.
+fn went_on_under(source: &chat::Session, account: &Account) -> bool {
     let mut replacement = source.account_successor();
     account
         .bind_launch(&mut replacement.launch.recipe)
-        .is_ok_and(|()| crate::account::handoff::stage(source, &replacement).is_ok())
+        .is_ok_and(|()| handoff::went_on_elsewhere(source, &replacement))
+}
+
+/// Whether the history of `source` can be made ready for `account` now.
+fn can_stage(source: &chat::Session, account: &Account, removed: bool) -> bool {
+    let mut replacement = source.account_successor();
+    account
+        .bind_launch(&mut replacement.launch.recipe)
+        .is_ok_and(|()| {
+            if removed {
+                handoff::stage_removed(source, &replacement).is_ok()
+            } else {
+                handoff::stage(source, &replacement).is_ok()
+            }
+        })
 }
 
 /// Refuses the person's move of `chat` where it would end or lose work, and
@@ -5541,6 +5582,11 @@ fn place(host: &SharedHost, chat: TerminalId) -> Option<Place> {
     Some(place)
 }
 
+/// What the conversation of `session` is called where its mode is kept.
+pub(super) fn conversation(host: &SharedHost, session: &chat::Session) -> String {
+    place(host, session.id).map_or_else(|| conversation_of(session), |place| place.name)
+}
+
 /// The name of the [place](place) of `chat`, for a look at every open
 /// conversation: it leaves out how the next process is started, which is all a
 /// launch says, with its environment.
@@ -6142,6 +6188,195 @@ pub(in crate::host) fn chosen_mode(
             let launched = starts_in(&session.launch.recipe, provider);
             agent_mode.filter(|mode| allows_less(provider, mode, &launched))
         })
+}
+
+/// The settings a conversation that no process has goes on with. What leaves
+/// any doubt is left out, since a wrong one is worse than none.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::host) struct GoesOnWith {
+    pub(in crate::host) mode: Option<String>,
+    pub(in crate::host) model: Option<super::transcript::LastModel>,
+}
+
+/// The settings the conversation of `session`, which has no process, goes on
+/// with from the next message, for whoever only reads it. They are found as
+/// that process would be given them. This changes nothing, and waits for
+/// nothing. The caller holds neither the host nor the registry.
+pub(in crate::host) fn goes_on_with(host: &SharedHost, session: &chat::Session) -> GoesOnWith {
+    let launch = &session.launch;
+    let Some(id) = launch.session_id.as_deref() else {
+        return GoesOnWith::default();
+    };
+    let traces = match host.services().execution_registry() {
+        Some(_) => with_registry(host, |registry| {
+            registry.traces_of_conversation(launch.provider, id, &host.proof().boot_id)
+        }),
+        None => Ok(ConversationTraces::default()),
+    };
+    let traces = match traces {
+        Ok(traces) => traces,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read what is saved of a conversation's settings");
+            return GoesOnWith::default();
+        }
+    };
+    let agent = match &traces.agents[..] {
+        [] => None,
+        [first, others @ ..] if others.iter().all(|other| other == first) => Some(first.clone()),
+        _ => return GoesOnWith::default(),
+    };
+    let left = match &traces.last {
+        Some(helper) => last_settings_left(host, launch, helper),
+        None => Ok(None),
+    };
+    // Each chat that has it starts with what its own last process left.
+    let left = match traces.panes {
+        0 | 1 => left.map_err(|_| Untold),
+        _ => Err(Untold),
+    };
+    let mode_left = match &left {
+        Ok(left) => Ok(left.as_ref().and_then(|left| left.mode.clone())),
+        Err(Untold) => Err(Untold),
+    };
+    GoesOnWith {
+        mode: mode_to_go_on_in(
+            host,
+            session,
+            &traces.chats,
+            agent.as_ref().and_then(|agent| agent.mode.as_deref()),
+            mode_left,
+        ),
+        model: model_to_go_on_with(launch, agent, left),
+    }
+}
+
+/// The last process may still run, or nobody knows how it ended.
+struct Untold;
+
+/// The model of [`goes_on_with`]. Claude Code goes by what it is started with,
+/// whichever answered last, and a Codex thread has its own.
+fn model_to_go_on_with(
+    launch: &chat::Launch,
+    agent: Option<AgentSettings>,
+    left: Result<Option<LeftSettings>, Untold>,
+) -> Option<super::transcript::LastModel> {
+    if launch.provider != Provider::Claude {
+        return super::transcript::last_model(launch);
+    }
+    let option = |flag| {
+        let named = chat::fresh::claude_option(&launch.recipe.arguments, flag);
+        named.map(str::to_owned)
+    };
+    // An agent's own replace both options of its launch, also where it was put
+    // back to the defaults, which it has as none.
+    let started = match agent {
+        Some(agent) => (agent.model, agent.effort),
+        None => (option("--model"), option("--effort")),
+    };
+    let (model, effort) = match left.ok()? {
+        Some(left) => (left.model.or(started.0), left.effort.unwrap_or(started.1)),
+        None => started,
+    };
+    Some(super::transcript::LastModel {
+        // The list has it by this name.
+        id: model.unwrap_or_else(|| "default".into()),
+        reasoning: effort,
+    })
+}
+
+/// The permission mode of [`goes_on_with`]: what was [chosen](chosen_mode) in
+/// cagents, unless what the provider recorded since allows less, and else the
+/// one the last process `left` or the launch names. The conversation is shown
+/// in `chats`, and its agent had `agent_mode`.
+fn mode_to_go_on_in(
+    host: &SharedHost,
+    session: &chat::Session,
+    chats: &[TerminalId],
+    agent_mode: Option<&str>,
+    left: Result<Option<String>, Untold>,
+) -> Option<String> {
+    let launch = &session.launch;
+    let provider = launch.provider;
+    let id = launch.session_id.as_deref()?;
+    if !changes_modes(provider) || host.execution().opens_as_defined(Some(id)) {
+        return None;
+    }
+    let modes = host.services().owed_modes();
+    let same = |one: &str, other: &str| same_mode(provider, one, other);
+    let within = |mode| super::super::chat::mode_within_limits(host, session, launch, mode);
+
+    let kept = [id.to_owned()]
+        .into_iter()
+        .chain(chats.iter().map(ToString::to_string))
+        .find_map(|name| Some((modes.kept(&name)?, name)));
+    if let Some((most, _)) = kept.as_ref().filter(|(_, name)| modes.is_most(name)) {
+        // It can have less than that, which only its record tells.
+        let recorded = chat::protocol::recorded_mode(launch, 0)?.mode?;
+        return allows_no_more(provider, most, &recorded).then_some(recorded);
+    }
+    let chosen = kept
+        .map(|(mode, _)| mode)
+        .or_else(|| chosen_mode(host, session, agent_mode.map(str::to_owned)))
+        .map(within)
+        .or_else(|| started_elsewhere(host, session, launch));
+    if let Some(chosen) = chosen {
+        if let Some(recorded) = chat::protocol::recorded_mode(launch, modes.known(id)) {
+            let mode = recorded.mode.as_deref().unwrap_or("readOnly");
+            if !allows_no_more(provider, mode, &chosen) {
+                return recorded.mode;
+            }
+        }
+        // One that ended with less can have been given that since.
+        let outlasts =
+            |left: String| same(&left, &chosen) || allows_no_more(provider, &left, &chosen);
+        let left = left.ok().flatten();
+        return left.is_none_or(outlasts).then_some(chosen);
+    }
+    let left = left.ok()?;
+
+    let launched = match starts_in(&launch.recipe, provider) {
+        PermissionPreview::Known(launched) => launched,
+        _ => None,
+    };
+    let goes_on_in = match provider {
+        // A thread keeps its own settings, whatever it was started with.
+        Provider::Codex => super::transcript::last_mode(launch),
+        Provider::Antigravity => {
+            let saved = chat::protocol::recorded_mode(launch, 0).and_then(|saved| saved.mode);
+            antigravity_goes_on_in(saved, left, launched)
+        }
+        // It starts as the last process ended, and else as it was launched.
+        // What the last message was sent in can be another, and nothing says
+        // whether the person chose that.
+        _ => left.or_else(|| {
+            let launched = launched?;
+            let sent = super::transcript::last_mode(launch);
+            sent.is_none_or(|sent| same(&sent, &launched))
+                .then_some(launched)
+        }),
+    }?;
+    agent_mode
+        .is_none_or(|agent| same(agent, &goes_on_in))
+        .then(|| within(goes_on_in))
+}
+
+/// The mode an Antigravity conversation that nobody chose one for in cagents
+/// goes on in. It was `saved` at its last change, a process that was paused had
+/// the one it `left`, and the next is `launched` in that or what allows less.
+/// The person can have chosen more in the conversation, which isn't told here.
+fn antigravity_goes_on_in(
+    saved: Option<String>,
+    left: Option<String>,
+    launched: Option<String>,
+) -> Option<String> {
+    let provider = Provider::Antigravity;
+    match (saved, left) {
+        (Some(saved), Some(left)) => same_mode(provider, &saved, &left).then_some(saved),
+        (Some(saved), None) => launched
+            .is_none_or(|launched| allows_no_more(provider, &launched, &saved))
+            .then_some(saved),
+        (None, left) => left.or(launched),
+    }
 }
 
 /// Whether nobody is known to have chosen the mode the conversation of
@@ -7397,8 +7632,7 @@ pub(super) fn owe_chosen_mode(
         return Ok(());
     };
     let mode = super::super::chat::mode_within_limits(host, session, &session.launch, mode);
-    let conversation =
-        place(host, session.id).map_or_else(|| conversation_of(session), |place| place.name);
+    let conversation = conversation(host, session);
     let modes = host.services().owed_modes();
     // What they choose from here on comes after this.
     let _held = modes

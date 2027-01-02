@@ -19,14 +19,13 @@ use crate::interaction::Watch;
 ///
 /// Four values, not an ad-hoc number per call site. Everything a reader sees
 /// as "related" sits at `GAP_XS`, "part of the same block" at `GAP_S`, "a
-/// block of its own" at `GAP_M`, and "a different exchange" at `GAP_L`. That
-/// progression is what makes structure legible without drawing a box around
-/// every group.
+/// block of its own" at `GAP_M`, and "a message" at `GAP_L`. That progression
+/// is what makes structure legible without drawing a box around every group.
 pub(super) const GAP_XS: f32 = space::XS;
 pub(super) const GAP_S: f32 = space::S;
 pub(super) const GAP_M: f32 = space::M;
 pub(super) const GAP_L: f32 = design::GRID_UNIT * 7.0;
-/// What an open row leaves beneath its detail: as much as an answer does, so
+/// What an open row leaves beneath its detail: as much as a message does, so
 /// the copy and time that show there stay within the row's own card.
 pub(super) const DETAIL_FOOT: f32 = GAP_L;
 
@@ -175,19 +174,6 @@ pub(super) fn expanded_row_container<'a>(
             }
         }))
         .into()
-}
-
-/// Whether `content` is a `"Context compacted"` boundary notice rather than
-/// an ordinary tool or delivery row.
-pub(super) fn is_compaction_notice(content: &ItemContent) -> bool {
-    matches!(
-        content,
-        ItemContent::Delivery {
-            kind: chat::DeliveryKind::Notice,
-            summary,
-            ..
-        } if summary.trim() == "Context compacted"
-    )
 }
 
 /// The rail a turn's steps hang from, and the space between it and them.
@@ -1398,10 +1384,10 @@ impl Runtime {
         })
     }
 
-    /// Renders a `"Context compacted"` notice as a structural horizontal-rule
-    /// boundary divider rather than as another tool row. If the provider
-    /// attached a compaction summary body, clicking the centred label discloses
-    /// it in the standard expanded-row surface.
+    /// Renders the [notice of a compaction](chat::COMPACTED_NOTICE) as a
+    /// structural horizontal-rule boundary divider rather than as another tool
+    /// row. If the provider attached a compaction summary body, clicking the
+    /// centred label discloses it in the standard expanded-row surface.
     pub(super) fn compaction_divider_view(
         &self,
         item: &chat::Item,
@@ -1413,7 +1399,7 @@ impl Runtime {
             ItemContent::Delivery { body, .. } if !body.trim().is_empty()
         );
         let open = has_body && self.row_expanded(item);
-        let label = design::description("Context compacted")
+        let label = design::description(chat::COMPACTED_NOTICE)
             .width(Length::Shrink)
             .wrapping(iced::widget::text::Wrapping::None)
             .class(cosmic::theme::Text::Custom(design::timeline_text));
@@ -1468,7 +1454,6 @@ impl Runtime {
                         Some(Self::OUTPUT_HEIGHT),
                     ),
                     self.message_copy(item),
-                    Alignment::Start,
                     self.row_copy_note_shown(item),
                 ))
                 .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(DETAIL_FOOT))
@@ -1623,7 +1608,7 @@ impl Runtime {
         settings: markdown::Settings,
         status: Option<disclosure::Status>,
     ) -> Element<'static, Message> {
-        if is_compaction_notice(&item.content) {
+        if chat::is_compacted_notice(&item.content) {
             return self.compaction_divider_view(item, cached, settings);
         }
         // Where the turn was stopped: a marker with nothing to disclose and
@@ -1647,7 +1632,6 @@ impl Runtime {
                 widget::container(super::view::message_actions(
                     self.step_detail(item, cached, settings),
                     self.message_copy(item),
-                    Alignment::Start,
                     self.row_copy_note_shown(item),
                 ))
                 .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(DETAIL_FOOT))

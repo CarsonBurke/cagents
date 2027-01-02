@@ -766,10 +766,7 @@ impl Cagents {
             } => {
                 let Some(repository) = self.repository_load.github_availability.get(&project_id).and_then(GitHubAvailability::repository_key).cloned()
                 else {
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        self.github_missing(project_id),
-                    ));
+                    self.status = Some(self.github_missing_notice(project_id));
                     return ControlFlow::Break(Task::none());
                 };
                 let head = pull_request_head(

@@ -17,6 +17,10 @@
 # `agy` that keeps it in a file is signed out until `agy acp --login` signs
 # it in there.
 #
+# `acp/AGENT/sign-in-address` names who is signed in to `agy`, from version
+# 1.5.28, and to Muse, and `acp/opencode/services` what OpenCode is signed in to,
+# one to a line.
+#
 # `acp/AGENT/no-allowance` refuses every prompt as a login with no usage
 # allowance, and `acp/agy/hang-probe` makes the account probe's session
 # never answer, as one that times out. `acp/AGENT/background-seconds` holds

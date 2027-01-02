@@ -1141,7 +1141,8 @@ impl Cagents {
         let mut controls = vec![reconnect.into()];
         if entry.show_relaunch {
             let plan = relaunch_plan;
-            let sign_in = crate::account::login::is_sign_in(&entry.source.launch);
+            let sign_in = crate::account::login::is_sign_in(&entry.source.launch)
+                || crate::github_sign_in::signs_in(&entry.source.launch);
             let install = crate::account::install::installs(&entry.source.launch).is_some();
             let clone = crate::clone_recipe::folder(&entry.source.launch).is_some();
             let label = match plan {

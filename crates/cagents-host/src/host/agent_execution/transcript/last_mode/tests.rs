@@ -188,6 +188,34 @@ fn a_codex_turn_since_counts_only_where_it_allowed_less() {
     assert_eq!(codex_last(&[turn("on-request", "read-only")]), None);
 }
 
+fn named(id: &str, reasoning: Option<&str>) -> Option<LastModel> {
+    Some(LastModel {
+        id: id.into(),
+        reasoning: reasoning.map(str::to_owned),
+    })
+}
+
+#[test]
+fn a_codex_threads_last_settings_or_turn_name_its_model() {
+    let model = |lines: &[Value]| codex_model(&mut end(&text(lines), LOOKS_BACK), CHAT);
+    let sets = |id, model: &str, effort: Value| {
+        thread(id, json!({"model": model, "reasoning_effort": effort}))
+    };
+    let turn = json!({"type": "turn_context", "payload": {"model": "turned", "effort": "high"}});
+    let set = sets(CHAT, "set", json!("low"));
+    assert_eq!(
+        model(&[set.clone(), turn.clone()]),
+        named("turned", Some("high"))
+    );
+    assert_eq!(model(&[turn.clone(), set]), named("set", Some("low")));
+    let aside = sets(OTHER, "aside", json!("low"));
+    assert_eq!(
+        model(&[sets(CHAT, "set", Value::Null), aside.clone()]),
+        named("set", None)
+    );
+    assert_eq!(model(&[aside]), None);
+}
+
 /// A sandbox cagents would name in their place could allow what they forbid.
 #[test]
 fn codex_permissions_that_no_mode_stands_for_name_none() {

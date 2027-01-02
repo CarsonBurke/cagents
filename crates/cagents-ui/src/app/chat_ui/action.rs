@@ -185,6 +185,9 @@ pub enum Action {
     /// a terminal can take its place.
     ReturnedLocally(Target, Result<(), ReturnRefused>),
     Wake(Target, Wake),
+    /// A coalesced burst of conversation wakes gathered within one pacing
+    /// interval, applied in order under a single update projection and postlude.
+    Wakes(Vec<(Target, Wake)>),
     /// The reader of an unconnected chat's saved conversation opened, or
     /// could not.
     SavedViewOpened(Target, Ready),
@@ -1009,6 +1012,14 @@ impl Action {
     pub(in crate::app) fn local_scope(&self) -> Option<LocalScope> {
         match self {
             Self::Wake(_, Wake::AccountUsage) => None,
+            Self::Wakes(wakes)
+                if wakes
+                    .iter()
+                    .any(|(_, wake)| matches!(wake, Wake::AccountUsage)) =>
+            {
+                None
+            }
+            Self::Wakes(_) => Some(LocalScope::Visible),
             Self::Wake(target, _)
             | Self::SavedViewOpened(target, _)
             | Self::PageWaited(target)
@@ -1152,6 +1163,7 @@ impl Action {
             Self::RetryChatCloseAcknowledgements(..) => "RetryChatCloseAcknowledgements",
             Self::ReturnedLocally(..) => "ReturnedLocally",
             Self::Wake(..) => "Wake",
+            Self::Wakes(..) => "Wakes",
             Self::OpeningName(..) => "OpeningName",
             Self::RetryOpeningName(..) => "RetryOpeningName",
             Self::MuseTitles(..) => "MuseTitles",
@@ -1751,6 +1763,7 @@ impl Action {
             | Self::RetryChatCloseAcknowledgements(..)
             | Self::ReturnedLocally(..)
             | Self::Wake(..)
+            | Self::Wakes(..)
             | Self::SavedViewOpened(..)
             | Self::PageWaited(..)
             | Self::OpeningName(..)

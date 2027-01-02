@@ -1,6 +1,6 @@
 [package]
 name = "cagents-cli"
-version = "0.2.27"
+version = "0.2.29"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"

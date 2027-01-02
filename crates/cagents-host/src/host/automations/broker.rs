@@ -898,15 +898,15 @@ fn dispatch_run(
         .is_some();
     if person_used {
         use crate::agent_execution::Start;
-        return match agent_execution::start(host, &accepted) {
-            Ok(Start::Queued { .. }) if trigger.answers_prompts() => {
-                Err(agent_execution::CONVERSATION_BUSY.into())
+        return match agent_execution::start_automation(host, &accepted) {
+            Ok((Start::Queued { .. }, _)) if trigger.answers_prompts() => {
+                Err(crate::automations::CHAT_AT_WORK.into())
             }
-            Ok(Start::Queued { .. }) => registry
+            Ok((Start::Queued { .. }, why)) => registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .unsent_run_says(accepted.run.id, agent_execution::CONVERSATION_BUSY),
-            Ok(Start::Sent { .. }) => Ok(()),
+                .unsent_run_says(accepted.run.id, why),
+            Ok((Start::Sent { .. }, _)) => Ok(()),
             Err(error) => {
                 // One it ended says so itself, and one it left is tried again.
                 let left = registry
@@ -3119,25 +3119,27 @@ impl Handle {
             accepted.agent = moved;
         }
         let accepted = self.on_account_with_room(host, firing, accepted)?;
-        Ok(Some(match agent_execution::start(host, &accepted) {
-            Ok(crate::agent_execution::Start::Queued { .. }) => {
-                self.0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .unsent_firing_says(firing.id, agent_execution::CONVERSATION_BUSY)?;
-                Unsent {
-                    retry: instant + Unsent::BUSY,
-                    ..next
+        Ok(Some(
+            match agent_execution::start_automation(host, &accepted) {
+                Ok((crate::agent_execution::Start::Queued { .. }, why)) => {
+                    self.0
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .unsent_firing_says(firing.id, why)?;
+                    Unsent {
+                        retry: instant + Unsent::BUSY,
+                        ..next
+                    }
                 }
-            }
-            // What went wrong is with the run, which is found unsent or
-            // ended at the next look.
-            Ok(crate::agent_execution::Start::Sent { .. }) | Err(_) => Unsent {
-                starting: true,
-                ..next
+                // What went wrong is with the run, which is found unsent or
+                // ended at the next look.
+                Ok((crate::agent_execution::Start::Sent { .. }, _)) | Err(_) => Unsent {
+                    starting: true,
+                    ..next
+                },
             },
-        }))
+        ))
     }
 
     /// `unsent` as it is to be tried again: what kept it from starting may be

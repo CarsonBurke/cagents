@@ -269,5 +269,39 @@ mod tests {
         assert_eq!(channel.ordinal, before.channels[0].ordinal);
         assert_eq!(after.navigation_orders, before.navigation_orders);
         assert_eq!(registry.unnamed_channels().unwrap(), vec![main]);
+
+        // The line cagents heads another chat's message with, which earlier
+        // versions took for a title, names a channel only for a person.
+        drop(registry);
+        for (title, source, named) in [
+            (
+                "[cagents message from session c50f9174]",
+                ChannelTitleSource::Prompt,
+                false,
+            ),
+            (
+                "[cagents message from session c50f9174]",
+                ChannelTitleSource::Manual,
+                true,
+            ),
+            (
+                "[cagents UI] Fix the tabs",
+                ChannelTitleSource::Prompt,
+                true,
+            ),
+        ] {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE channels SET title = ?1, title_source = ?2",
+                rusqlite::params![title, source as i64],
+            )
+            .unwrap();
+            drop(db);
+            let registry = super::super::Registry::at(&path).unwrap();
+            let shown = if named { title } else { "" };
+            assert_eq!(registry.model().unwrap().channels[0].title, shown);
+            let unnamed = registry.unnamed_channels().unwrap();
+            assert_eq!(unnamed.is_empty(), named, "{title}");
+        }
     }
 }

@@ -200,6 +200,9 @@ impl Cagents {
                 .channel_names
                 .get(&target)
                 .is_none_or(|known| known.retitles(&card.title, session.launch.provider, &name))
+                // An agent's pane is saved as its label, which is not what its
+                // conversation is called.
+                || self.managed_agent_title(card) == Some(card.title.as_str())
         });
         retitles && self.apply_reported_title(target.card, name.0)
     }
@@ -3989,24 +3992,25 @@ impl Cagents {
         &mut self,
         action: Action,
     ) -> (Task<Message>, Option<Projection>) {
+        if let Action::Wakes(wakes) = action {
+            return self.update_chat_wakes(wakes);
+        }
         let Some(scope) = action.local_scope() else {
             return (self.handle_chat_ui(action), None);
         };
-        let card = scope.card(self).cloned();
         let before = ProjectionInputs::capture(self, scope);
         let task = self.handle_chat_ui(action);
         let outdated = matches!(scope, LocalScope::Card(card) if self.chat_row_outdated(card));
-        let projection = before.projection(
-            &ProjectionInputs::capture(self, scope),
-            card.as_ref(),
-            scope.card(self),
-        );
+        let projection = before.projection(&ProjectionInputs::capture(self, scope), scope);
         let projection = if outdated {
             let is_chat = scope
                 .card(self)
                 .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
             if is_chat {
-                projection.widen(Projection::SidebarStatus)
+                projection.widen(Projection::SidebarStatus(match scope {
+                    LocalScope::Card(card) => SidebarStatusScope::Card(card),
+                    LocalScope::Visible => SidebarStatusScope::All,
+                }))
             } else {
                 Projection::Full
             }
@@ -4014,6 +4018,72 @@ impl Cagents {
             projection
         };
         (task, Some(projection))
+    }
+
+    /// Applies a coalesced burst of wakes in arrival order and widens their
+    /// projections so the update runs its projection and postlude once for the
+    /// whole burst.
+    fn update_chat_wakes(
+        &mut self,
+        wakes: Vec<(Target, Wake)>,
+    ) -> (Task<Message>, Option<Projection>) {
+        if wakes.is_empty() {
+            return (Task::none(), Some(Projection::Unchanged));
+        }
+        let any_composer_affecting = wakes.iter().any(|(_, wake)| {
+            !matches!(
+                wake,
+                Wake::Observed
+                    | Wake::Activity
+                    | Wake::Schedule
+                    | Wake::AgentAddresses
+                    | Wake::HiddenBodyGrew
+            )
+        });
+        if any_composer_affecting {
+            self.settle_composer_notes();
+        }
+        let mut tasks = Vec::new();
+        let mut merged = Some(Projection::Unchanged);
+        for (target, wake) in wakes {
+            if matches!(wake, Wake::AccountUsage) {
+                tasks.push(self.handle_chat_ui_inner(Action::Wake(target, wake)));
+                merged = None;
+                continue;
+            }
+            let scope = LocalScope::Card(target.card);
+            let before = ProjectionInputs::capture(self, scope);
+            let task = self.handle_chat_ui_inner(Action::Wake(target, wake));
+            tasks.push(task);
+            if let Some(current) = merged {
+                let outdated = self.chat_row_outdated(target.card);
+                let mut wake_projection =
+                    before.projection(&ProjectionInputs::capture(self, scope), scope);
+                if outdated {
+                    let is_chat = scope
+                        .card(self)
+                        .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
+                    wake_projection = if is_chat {
+                        wake_projection.widen(Projection::SidebarStatus(SidebarStatusScope::Card(
+                            target.card,
+                        )))
+                    } else {
+                        Projection::Full
+                    };
+                }
+                merged = Some(current.widen(wake_projection));
+            }
+        }
+        if any_composer_affecting {
+            self.reconcile_shown_chats();
+            self.settle_composer_notes();
+        }
+        self.return_kept_messages();
+        self.unfold_emptied_queues();
+        if self.page_boxes.awaits_starts() {
+            tasks.push(self.settle_page_boxes());
+        }
+        (Task::batch(tasks), merged)
     }
 
     pub(super) fn current_completed_queue_target(
