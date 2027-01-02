@@ -260,6 +260,11 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     if source.agent_seen == Some(false) {
         return None;
     }
+    // Its chat names what OpenCode says as the stream does, and its database
+    // names it otherwise, so nothing could be found by that name.
+    if source.launch.provider == Provider::OpenCode {
+        return None;
+    }
     let rollouts = host.rollouts();
     let query = Query {
         session: id.to_string(),

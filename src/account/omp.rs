@@ -419,7 +419,9 @@ mod reader {
     use rusqlite::{Connection, types::ValueRef};
 
     use super::{Brokered, Row, accounts};
-    use crate::read_only_database::{exists_side, open};
+    #[cfg(feature = "host")]
+    use crate::read_only_database::exists_side;
+    use crate::read_only_database::open;
 
     /// The table cagents reads, and the only one.
     const TABLE: &str = "usage_history";

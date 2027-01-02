@@ -32,6 +32,7 @@ pub fn data_root(launch: &LaunchRecipe, home: &Path) -> PathBuf {
 pub fn database(launch: &LaunchRecipe) -> Option<PathBuf> {
     let root = Provider::OpenCode.session_root(launch)?;
     let named = launch.environment.get("OPENCODE_DB");
+    let named = named.filter(|name| !name.is_empty());
     Some(root.join(named.map_or("opencode.db", String::as_str)))
 }
 

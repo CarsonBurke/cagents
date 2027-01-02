@@ -84,7 +84,8 @@ impl Saved {
     }
 
     /// The messages before the oldest one read, the newest first, and whether
-    /// there are more before those.
+    /// there are more before those. Only what is shown of one leaves the
+    /// database: OpenCode keeps whole files beside what the person asked.
     fn messages(&self) -> rusqlite::Result<(Vec<Message>, bool)> {
         let (time, id) = self
             .oldest
@@ -94,7 +95,13 @@ impl Saved {
         let mut messages = self
             .connection
             .prepare_cached(
-                "SELECT time_created, id, data FROM message
+                "SELECT time_created, id, CASE WHEN json_valid(data) THEN json_object(
+                   'role', json_extract(data, '$.role'),
+                   'finish', json_extract(data, '$.finish'),
+                   'time', json_extract(data, '$.time'),
+                   'error', json_extract(data, '$.error'),
+                   'summary', json(iif(json_type(data, '$.summary') = 'true', 'true', 'false'))
+                 ) ELSE 'null' END FROM message
                  WHERE session_id = ?1 AND (time_created, id) < (?2, ?3)
                  AND (?4 IS NULL OR id < ?4 OR (?5 AND id = ?4))
                  ORDER BY time_created DESC, id DESC LIMIT ?6",
@@ -226,7 +233,8 @@ fn show(message: &Message, parts: &[(String, Value)]) -> Vec<Item> {
                 thinking: false,
                 phase,
             }),
-            Some("file") => image(data),
+            Some("file") => image(data).or_else(|| attached(data)),
+            Some("subtask") => subtask(data),
             Some("tool") => tool(data),
             _ => None,
         };
@@ -279,6 +287,30 @@ fn image(part: &Value) -> Option<ItemContent> {
         description: if name.is_empty() { "Image" } else { name }.to_owned(),
         reference: None,
         steered: false,
+    })
+}
+
+/// A file the person added, by its name.
+fn attached(part: &Value) -> Option<ItemContent> {
+    let url = part["url"].as_str().filter(|url| !url.starts_with("data:"));
+    let name = part["filename"].as_str().filter(|name| !name.is_empty());
+    said(name.or(url)?.to_owned())
+}
+
+/// A command the person gave, which another agent carries out.
+fn subtask(part: &Value) -> Option<ItemContent> {
+    let given = |field: &str| part[field].as_str().filter(|text| !text.is_empty());
+    let command = given("command").map(|command| format!("/{command}"));
+    let description = given("description").map(str::to_owned);
+    let words: Vec<String> = command.into_iter().chain(description).collect();
+    said(words.join(" "))
+}
+
+fn said(text: String) -> Option<ItemContent> {
+    (!text.is_empty()).then_some(ItemContent::Text {
+        text,
+        thinking: false,
+        phase: Phase::Final,
     })
 }
 
@@ -436,7 +468,7 @@ mod tests {
         }
     }
 
-    fn said(items: &[Item]) -> Vec<&str> {
+    fn words(items: &[Item]) -> Vec<&str> {
         items
             .iter()
             .map(|item| match &item.content {
@@ -457,12 +489,13 @@ mod tests {
         message(
             &database,
             1,
-            json!({"role": "user", "time": {"created": 10}}),
+            json!({"role": "user", "time": {"created": 10}, "summary": {"diffs": []}}),
             &[
                 text("Fix the parser"),
                 json!({"type": "text", "synthetic": true, "text": "Called the Read tool"}),
                 json!({"type": "file", "mime": "image/png", "filename": "shot.png", "url": "data:image/png;base64,AA=="}),
                 json!({"type": "file", "mime": "text/plain", "filename": "notes.txt", "url": "file:///notes.txt"}),
+                json!({"type": "subtask", "command": "review", "description": "Look it over", "prompt": "Long"}),
             ],
         );
         message(
@@ -515,6 +548,8 @@ mod tests {
         let [
             asked,
             shot,
+            notes,
+            command,
             looking,
             ran,
             missed,
@@ -530,13 +565,26 @@ mod tests {
         };
         assert_eq!(asked.id, "opencode:prt_0001_0");
         assert_eq!((asked.role, asked.at), (Role::User, Some(10)));
-        assert_eq!(said(std::slice::from_ref(asked)), ["Fix the parser"]);
+        assert_eq!(words(std::slice::from_ref(asked)), ["Fix the parser"]);
         assert!(
             matches!(&shot.content, ItemContent::Image { description, .. } if description == "shot.png")
+        );
+        assert_eq!(words(std::slice::from_ref(notes)), ["notes.txt"]);
+        assert_eq!(
+            words(std::slice::from_ref(command)),
+            ["/review Look it over"]
         );
         assert!(
             matches!(&looking.content, ItemContent::Text { text, phase: Phase::Commentary, .. } if text == "Looking")
         );
+        // A message that isn't JSON doesn't hide the others.
+        database
+            .execute(
+                "INSERT INTO message VALUES ('msg_0000', ?1, 5, 'not JSON')",
+                [SESSION],
+            )
+            .unwrap();
+        assert_eq!(saved.newest().unwrap().0.len(), items.len());
         assert_eq!((ran.started_at, ran.at), (Some(30), Some(40)));
         assert!(
             matches!(&ran.content, ItemContent::Command { command, exit_code: Some(2), status: ToolStatus::Failed, output, .. }
@@ -572,9 +620,9 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(said(std::slice::from_ref(fix)), ["Fix"]);
+        assert_eq!(words(std::slice::from_ref(fix)), ["Fix"]);
         assert_eq!(failed.role, Role::System);
-        assert_eq!(said(std::slice::from_ref(failed)), ["Overloaded"]);
+        assert_eq!(words(std::slice::from_ref(failed)), ["Overloaded"]);
         assert!(crate::chat::is_compacted_notice(&compacted.content));
         assert!(
             matches!(&compacted.content, ItemContent::Delivery { body, .. } if body == "We fixed it")
@@ -596,7 +644,7 @@ mod tests {
             assert!(more);
             let (earlier, more) = saved.earlier().unwrap();
             assert!(!more);
-            [said(&earlier), said(&newest)]
+            [words(&earlier), words(&newest)]
                 .concat()
                 .into_iter()
                 .map(str::to_owned)
