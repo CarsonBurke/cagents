@@ -61,8 +61,8 @@ const MENU_CHECK_GAP: f32 = space::S;
 const PROVIDER_ICON_SIZE: f32 = design::LEADING_ICON_SIZE as f32;
 /// What an option's icon takes before its words.
 const PROVIDER_ICON_ROOM: f32 = PROVIDER_ICON_SIZE + space::S;
-/// The least between an option and the name of whose it is.
-const PROVIDER_NAME_GAP: f32 = space::L;
+/// The least between an option and the note after it.
+const NOTE_GAP: f32 = space::L;
 
 /// A single-choice select control styled in the shell's design system.
 pub struct Select<'a, S, Message>
@@ -74,6 +74,7 @@ where
     name: Option<Cow<'a, str>>,
     options: Cow<'a, [S]>,
     providers: Vec<Provider>,
+    notes: Vec<String>,
     selected: Option<usize>,
     on_select: Box<dyn Fn(usize) -> Message + 'static>,
     placeholder: Option<Cow<'a, str>>,
@@ -101,6 +102,7 @@ where
         name: None,
         options: options.into(),
         providers: Vec::new(),
+        notes: Vec::new(),
         selected,
         on_select: Box::new(on_select),
         placeholder: None,
@@ -165,33 +167,36 @@ where
         self
     }
 
-    /// Whose each option is, in their order: its icon goes before the option,
-    /// and assistive technology reads its name there. The menu names each at
-    /// the first of its options, so options of one provider belong together.
+    /// The provider each option stands for, in their order, whose icon goes
+    /// before it. The option's own words name it.
     pub fn providers(mut self, providers: Vec<Provider>) -> Self {
         debug_assert_eq!(providers.len(), self.options.len());
         self.providers = providers;
         self
     }
 
-    /// The option at `index` as assistive technology reads it.
+    /// What the menu says of each option at the end of its row, in their
+    /// order, such as what an account has left: nothing where it is empty.
+    pub fn notes(mut self, notes: Vec<String>) -> Self {
+        debug_assert_eq!(notes.len(), self.options.len());
+        self.notes = notes;
+        self
+    }
+
+    /// The option at `index` as assistive technology reads it in the menu.
     fn spoken(&self, index: usize) -> Option<Cow<'_, str>> {
         let option = self.options.get(index)?.as_ref();
-        Some(match self.providers.get(index) {
-            Some(provider) => format!("{}, {option}", provider.label()).into(),
-            None => option.into(),
+        Some(match self.notes.get(index) {
+            Some(note) if !note.is_empty() => format!("{option}, {note}").into(),
+            _ => option.into(),
         })
     }
 }
 
-/// The provider named at the option at `index`: whose it is, where the one
-/// before is another's.
-fn named_provider(providers: &[Provider], index: usize) -> Option<Provider> {
-    let provider = *providers.get(index)?;
-    let before = index
-        .checked_sub(1)
-        .and_then(|before| providers.get(before));
-    (before != Some(&provider)).then_some(provider)
+/// What a row with `room` for words leaves the note after an option as wide as
+/// `option`. Where both don't fit, the option keeps half the row.
+fn note_room(room: f32, option: f32) -> f32 {
+    (room - NOTE_GAP - option.min(room / 2.0)).max(0.0)
 }
 
 /// Draws `provider`'s icon at `x`, centred on `y`.
@@ -242,10 +247,10 @@ pub(crate) struct State {
     /// The placeholder's width, while it shows.
     placeholder_width: f32,
     max_option_width: f32,
-    /// Whose the options are, and the width of the name the menu ends each
-    /// row with, or zero for one that has none.
-    providers: Vec<Provider>,
-    provider_widths: Vec<f32>,
+    /// What the menu ends each row with, and its width: zero for a row that
+    /// has none.
+    notes: Vec<String>,
+    note_widths: Vec<f32>,
     text_size: f32,
     /// The typography the widths were measured in.
     typography: u64,
@@ -271,11 +276,12 @@ impl State {
         self.measured_widths = measure(true);
         self.regular_widths = measure(false);
         self.max_option_width = self.measured_widths.iter().copied().fold(0.0, f32::max);
-        self.provider_widths = (0..self.providers.len())
-            .map(|index| {
-                named_provider(&self.providers, index).map_or(0.0, |provider| {
-                    measure_label(provider.label(), text_size, false)
-                })
+        self.note_widths = self
+            .notes
+            .iter()
+            .map(|note| match note.as_str() {
+                "" => 0.0,
+                note => measure_label(note, text_size, false),
             })
             .collect();
         self.text_size = text_size;
@@ -286,9 +292,9 @@ impl State {
     fn max_row_width(&self) -> f32 {
         self.measured_widths
             .iter()
-            .zip(&self.provider_widths)
-            .filter(|(_, provider)| **provider > 0.0)
-            .map(|(option, provider)| option + PROVIDER_NAME_GAP + provider)
+            .zip(&self.note_widths)
+            .filter(|(_, note)| **note > 0.0)
+            .map(|(option, note)| option + NOTE_GAP + note)
             .fold(self.max_option_width, f32::max)
     }
 
@@ -316,8 +322,8 @@ impl Default for State {
             regular_widths: Vec::new(),
             placeholder_width: 0.0,
             max_option_width: 0.0,
-            providers: Vec::new(),
-            provider_widths: Vec::new(),
+            notes: Vec::new(),
+            note_widths: Vec::new(),
             text_size: 0.0,
             typography: design::typography_epoch(),
             menu: Rectangle::default(),
@@ -446,7 +452,7 @@ where
             .iter()
             .map(String::as_str)
             .ne(self.options.iter().map(AsRef::as_ref))
-            || state.providers != self.providers;
+            || state.notes != self.notes;
         let metrics_changed = !state.measured_at(self.text_size);
         if options_changed || state.selected != self.selected || metrics_changed {
             // An option whose words changed is still the one at its place, as
@@ -467,7 +473,7 @@ where
                     .iter()
                     .map(|item| item.as_ref().to_owned())
                     .collect();
-                state.providers.clone_from(&self.providers);
+                state.notes.clone_from(&self.notes);
                 state.measure(self.text_size);
             }
             state.selected = self.selected;
@@ -499,7 +505,7 @@ where
                 .iter()
                 .map(|item| item.as_ref().to_owned())
                 .collect();
-            state.providers.clone_from(&self.providers);
+            state.notes.clone_from(&self.notes);
             state.measure(self.text_size);
         }
         state.placeholder_width = self
@@ -863,6 +869,7 @@ where
             state,
             options: &self.options,
             providers: &self.providers,
+            notes: &self.notes,
             selected: self.selected,
             on_select: self.on_select.as_ref(),
             trigger,
@@ -883,9 +890,9 @@ where
         let mut node = Node::new(Role::ComboBox);
         let value = self
             .selected
-            .and_then(|i| self.spoken(i))
-            .or_else(|| self.placeholder.as_deref().map(Cow::Borrowed));
-        let value = value.as_deref();
+            .and_then(|i| self.options.get(i))
+            .map(AsRef::as_ref)
+            .or(self.placeholder.as_deref());
         if let Some(value) = value {
             node.set_value(value);
         }
@@ -965,6 +972,7 @@ struct MenuOverlay<'a, S, Message> {
     state: &'a mut State,
     options: &'a [S],
     providers: &'a [Provider],
+    notes: &'a [String],
     selected: Option<usize>,
     on_select: &'a dyn Fn(usize) -> Message,
     trigger: Rectangle,
@@ -1419,36 +1427,38 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     text_x += PROVIDER_ICON_ROOM;
                 }
                 let mut text_width = (check_x - MENU_CHECK_GAP - text_x).max(0.0);
-                if let Some(provider) = named_provider(self.providers, index) {
-                    let width = self
-                        .state
-                        .provider_widths
-                        .get(index)
-                        .copied()
-                        .unwrap_or(0.0);
-                    let name_x = (check_x - MENU_CHECK_GAP - width).max(text_x);
-                    let slot = Rectangle {
-                        x: name_x,
-                        width: text_x + text_width - name_x,
-                        ..row
-                    };
-                    if let Some(slot) = slot.intersection(&inner) {
-                        super::fade_text::fill_faded(
-                            renderer,
-                            self.label(provider.label(), false),
-                            Point::new(name_x, row.center_y()),
-                            design::muted_color(theme),
-                            slot,
-                            width,
-                        );
-                    }
-                    text_width = (name_x - PROVIDER_NAME_GAP - text_x).max(0.0);
-                }
                 let widths = if is_selected {
                     &self.state.measured_widths
                 } else {
                     &self.state.regular_widths
                 };
+                let option_width = widths.get(index).copied().unwrap_or(0.0);
+                let note_width = self.state.note_widths.get(index).copied();
+                if let Some((note, width)) = self
+                    .notes
+                    .get(index)
+                    .zip(note_width)
+                    .filter(|(_, width)| *width > 0.0)
+                {
+                    let shown = note_room(text_width, option_width).min(width);
+                    let note_x = text_x + text_width - shown;
+                    let slot = Rectangle {
+                        x: note_x,
+                        width: shown,
+                        ..row
+                    };
+                    if let Some(slot) = slot.intersection(&inner) {
+                        super::fade_text::fill_faded(
+                            renderer,
+                            self.label(note, false),
+                            Point::new(note_x, row.center_y()),
+                            design::muted_color(theme),
+                            slot,
+                            width,
+                        );
+                    }
+                    text_width = (note_x - NOTE_GAP - text_x).max(0.0);
+                }
                 let slot = Rectangle {
                     x: text_x,
                     width: text_width,
@@ -1463,7 +1473,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     Point::new(text_x, row.center_y()),
                     on,
                     slot,
-                    widths.get(index).copied().unwrap_or(0.0),
+                    option_width,
                 );
             }
         });
@@ -1621,37 +1631,30 @@ mod tests {
             announced(themes(Some(1))),
             (Some("Dark".into()), Some("Dark".into()))
         );
-        // An icon says whose an option is, so its name is read with it.
-        let accounts = select(&["Auto", "Auto"][..], Some(1), |index| index)
-            .providers(vec![Provider::Claude, Provider::Codex])
-            .name("Account");
+        // What the menu says beside an option isn't part of the choice, and is
+        // read with the option there.
+        let accounts = || {
+            select(&["Auto", "Work"][..], Some(1), |index| index)
+                .notes(vec![String::new(), "43% left".into()])
+                .name("Account")
+        };
+        assert_eq!(accounts().spoken(0).as_deref(), Some("Auto"));
+        assert_eq!(accounts().spoken(1).as_deref(), Some("Work, 43% left"));
         assert_eq!(
-            announced(accounts),
-            (
-                Some("Account".into()),
-                Some(format!("{}, Auto", Provider::Codex.label()))
-            )
+            announced(accounts()),
+            (Some("Account".into()), Some("Work".into()))
         );
     }
 
-    /// Two providers' first options can be worded alike, so the menu says
-    /// whose each is and makes room for it.
+    /// A menu is as wide as its icons, options and notes need.
     #[test]
-    fn a_menu_names_each_provider_once() {
-        let providers = [Provider::Claude, Provider::Claude, Provider::Codex];
-        let named: Vec<_> = (0..4)
-            .map(|index| named_provider(&providers, index))
-            .collect();
-        assert_eq!(
-            named,
-            [Some(Provider::Claude), None, Some(Provider::Codex), None]
-        );
-
+    fn a_menu_makes_room_for_its_notes() {
         let renderer = headless_renderer();
-        let menu_width = |providers: Vec<Provider>| {
+        let menu_width = |notes: [&str; 3]| {
             let mut element: Element<'_, usize> =
-                select(&["Auto", "Work", "Auto"][..], Some(0), |index| index)
-                    .providers(providers)
+                select(&["Auto", "Work", "Home"][..], Some(0), |index| index)
+                    .providers(vec![Provider::Claude; 3])
+                    .notes(notes.map(str::to_owned).to_vec())
                     .into();
             let mut tree = Tree::new(element.as_widget());
             let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
@@ -1662,11 +1665,6 @@ mod tests {
             );
             let state = tree.state.downcast_mut::<State>();
             state.open(3, Some(0));
-            let named = state
-                .provider_widths
-                .iter()
-                .map(|width| *width > 0.0)
-                .collect::<Vec<_>>();
             let mut overlay = element
                 .as_widget_mut()
                 .overlay(
@@ -1677,18 +1675,23 @@ mod tests {
                     Vector::ZERO,
                 )
                 .expect("the menu is open");
-            let width = overlay
+            overlay
                 .as_overlay_mut()
                 .layout(&renderer, viewport.size())
                 .size()
-                .width;
-            (named, width)
+                .width
         };
-        let (named, width) = menu_width(providers.to_vec());
-        assert_eq!(named, [true, false, true]);
-        let auto = measure_label("Auto", design::text_body(), true);
-        let codex = measure_label(Provider::Codex.label(), design::text_body(), false);
-        assert!(width >= PROVIDER_ICON_ROOM + auto + PROVIDER_NAME_GAP + codex);
+        let note = "Weekly: 43% left";
+        let plain = menu_width(["", "", ""]);
+        let noted = menu_width(["", note, ""]);
+        let work = measure_label("Work", design::text_body(), true);
+        let words = measure_label(note, design::text_body(), false);
+        // Given less room than that, the option stays readable.
+        assert_eq!(note_room(300.0, 100.0), 200.0 - NOTE_GAP);
+        assert_eq!(note_room(300.0, 280.0), 150.0 - NOTE_GAP);
+        assert_eq!(note_room(10.0, 280.0), 0.0);
+        assert!(noted > plain);
+        assert!(noted >= PROVIDER_ICON_ROOM + work + NOTE_GAP + words);
     }
 
     /// A figure in an option moves while the menu is open.

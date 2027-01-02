@@ -102,6 +102,7 @@ impl Cagents {
         &self,
         archived: bool,
     ) -> Vec<crate::automation_ui::AccountChoice> {
+        let usage = self.account_ui.choices(self.settings.account_usage_display);
         let mut choices: Vec<_> = self
             .account_ui
             .accounts
@@ -120,6 +121,7 @@ impl Cagents {
                 id: state.id.clone(),
                 new_chats: !self.account_ui.registry.automatic(state.account.provider)
                     && self.account_ui.registry.is_default(&state.account),
+                left: usage.left(state.account.provider, &state.id),
             })
             .collect();
         // Each provider's stay together, in the order the providers came.
@@ -155,6 +157,7 @@ impl Cagents {
                 provider: Provider::Omp,
                 id: omp.id(),
                 new_chats: false,
+                left: None,
             });
         }
         choices

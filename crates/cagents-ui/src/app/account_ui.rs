@@ -4512,6 +4512,21 @@ impl Choices {
                 .collect(),
         )
     }
+
+    /// The usage its account menu states of one account, without its plan. The
+    /// shorter limit is named only where it is what stops work.
+    fn left(&self, provider: Provider, id: &AccountId) -> Option<String> {
+        let choices = self.0.get(&provider)?;
+        let account = choices.accounts.iter().find(|account| account.id == *id)?;
+        let shorter = account.shorter.as_ref().filter(|shorter| shorter.warns);
+        let left: Vec<_> = account
+            .left
+            .as_deref()
+            .into_iter()
+            .chain(shorter.map(|shorter| shorter.text.as_str()))
+            .collect();
+        (!left.is_empty()).then(|| left.join(" · "))
+    }
 }
 
 /// One provider's accounts as a conversation's account picker offers them,
@@ -4546,7 +4561,10 @@ pub(super) struct ResetCountdown {
 struct Choice {
     id: AccountId,
     label: String,
+    /// Its plan, and then what is `left`.
     detail: String,
+    /// Its usage in words, where that is known, with its age if that is old.
+    left: Option<String>,
     /// The shorter limit on the same models as the leading window, shown
     /// beside `detail` without a ring of its own.
     shorter: Option<ShorterSummary>,
@@ -4664,25 +4682,27 @@ impl ProviderChoices {
                 }
                 _ => [None; 2],
             };
-            match (snapshot, window.zip(usage.as_ref())) {
+            let left = match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
-                    detail.push("No usage available".into())
+                    Some("No usage available".into())
                 }
-                _ if out.is_some() => detail.extend(out),
+                _ if out.is_some() => out,
                 // Rows of different accounts may lead with different
                 // windows, so each names its own.
-                (_, Some((window, figure))) => detail.push(format!(
+                (_, Some((window, figure))) => Some(format!(
                     "{}: {}",
                     account::summary_label(window),
                     figure.text
                 )),
-                _ if refilled => detail.push("Refilled".into()),
+                _ if refilled => Some("Refilled".into()),
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
-                    detail.push("Signed out".into())
+                    Some("Signed out".into())
                 }
-                _ => detail.extend(off_plan.map(|snapshot| snapshot.off_plan_label().to_owned())),
-            }
-            detail.extend(age);
+                _ => off_plan.map(|snapshot| snapshot.off_plan_label().to_owned()),
+            };
+            let left: Vec<_> = left.into_iter().chain(age).collect();
+            let left = (!left.is_empty()).then(|| left.join(" · "));
+            detail.extend(left.clone());
             let third_party_gauge = (provider == Provider::Antigravity
                 && snapshot.is_some_and(|snapshot| {
                     snapshot.windows.iter().any(account::is_special_allowance)
@@ -4701,6 +4721,7 @@ impl ProviderChoices {
                 id: account.id.clone(),
                 label: state.display_name(account),
                 detail: detail.join(" · "),
+                left,
                 shorter,
                 resets_in,
                 usage_fraction,

@@ -900,17 +900,20 @@ impl Cagents {
             .set_syntax_theme(self.settings.syntax_theme());
     }
 
-    /// Names the accounts in an open pane as they are now, at the end of an
-    /// update that may have changed them: nothing else reads the pane again
-    /// when one is found or says who it is signed in as.
+    /// Names the accounts in an open pane, and what each has left, as they are
+    /// now, at the end of an update that may have changed them: nothing else
+    /// reads the pane again when one is found or says who it is signed in as.
     pub(super) fn sync_automation_accounts(&mut self) {
-        let revision = self.account_ui.revision();
-        if self.automation_accounts != revision
+        let shown = Some((
+            self.account_ui.revision(),
+            self.settings.account_usage_display,
+        ));
+        if self.automation_accounts != shown
             // The bot inspector names a bot's account too.
             && (self.utility_card(&CardKind::Automations).is_some()
                 || self.focused_bot_id().is_some())
         {
-            self.automation_accounts = revision;
+            self.automation_accounts = shown;
             self.refresh_automation_labels();
         }
     }
