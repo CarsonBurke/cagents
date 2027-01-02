@@ -884,13 +884,6 @@ impl Cagents {
         let submit = std::mem::take(&mut dialog.submit_when_loaded);
         let project = match result {
             Ok(project) => project,
-            // An older device still creates worktrees, with less to choose.
-            Err(Unanswered::Outdated(notice)) => {
-                let (project_id, draft) = (dialog.project_id, dialog.draft.clone());
-                dialog.cancel();
-                self.dialogs.worktree = None;
-                return self.open_outdated_device_worktrees(project_id, &draft, notice);
-            }
             Err(error) => {
                 return dialog.show_error(WorktreeInputError::general(error.to_string()));
             }

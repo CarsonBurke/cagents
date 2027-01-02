@@ -120,13 +120,13 @@ impl Cagents {
                     );
                 }
                 // The rest of project management reads this computer's
-                // Git; a device's is in Device files. A repository pane's
+                // Git; a device's is in the sidebar. A repository pane's
                 // actions pass, since the pane works on the device's files,
                 // and so does the worktree dialog, which asks the device.
                 Message::ProjectUi(_) => {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "Manage a device's projects and worktrees from the device menu",
+                        "Manage a device's projects and worktrees from the sidebar",
                     ));
                     return ControlFlow::Break(Task::none());
                 }
@@ -394,16 +394,7 @@ impl Cagents {
                 {
                     projection = Projection::Unchanged;
                 }
-                let writes_commit = matches!(
-                    action,
-                    device_ui::Action::CommitMessage(_) | device_ui::Action::Loaded { .. }
-                );
-                let task = self.update_device(action);
-                if writes_commit {
-                    Task::batch([task, self.save_unsent_text_soon()])
-                } else {
-                    task
-                }
+                self.update_device(action)
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),

@@ -263,10 +263,6 @@ pub enum Action {
     },
     Open,
     OpenAt(PathBuf),
-    OpenIn {
-        path: Option<PathBuf>,
-        panel: Panel,
-    },
     Configure,
     ConfigName(String),
     ConfigHost(String),
@@ -274,7 +270,6 @@ pub enum Action {
     ConfigSave,
     ConfigSaved(Result<(), String>),
     Close,
-    Panel(Panel),
     /// Opens a file of the listed folder, by its name there, with this
     /// computer's app.
     OpenListedInSystemApp(PathBuf),
@@ -286,12 +281,9 @@ pub enum Action {
         offset: f32,
         height: f32,
     },
-    Git(GitOperation),
-    Pathspec(String),
     WorktreeName(String),
     WorktreeBranch(String),
     CreateWorktreeFromBranch,
-    CommitMessage(String),
     OpenProject,
     /// Opens the dialog as a chooser for a project folder on the device,
     /// which is what Open repository means in a device window.
@@ -492,26 +484,6 @@ pub enum OpenFailure {
     },
     Other(String),
 }
-#[derive(
-    Default, Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum Panel {
-    #[default]
-    Files,
-    Changes,
-    Worktrees,
-}
-
-impl Panel {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Files => "Files",
-            Self::Changes => "Changes",
-            Self::Worktrees => "Worktrees",
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct FileList {
     /// Where the list is scrolled, and how tall its view is.

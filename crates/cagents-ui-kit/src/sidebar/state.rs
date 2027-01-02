@@ -2490,7 +2490,19 @@ impl SidebarState {
             .collect()
     }
 
-    /// Puts back the commit messages a window saved, as it starts.
+    /// Whether nothing is begun for the next commit of the checkout at
+    /// `path`: no message, not even Git's own, and no commit to amend.
+    pub fn commit_is_blank(&self, path: &Path) -> bool {
+        let draft = self
+            .active_worktree
+            .as_ref()
+            .filter(|key| key.canonical_path == path)
+            .map(|_| &self.commit_draft)
+            .or_else(|| self.parked_commit_drafts.get(path));
+        draft.is_none_or(|draft| draft.message.is_empty() && !draft.amend)
+    }
+
+    /// Puts back the commit messages a window saved.
     pub fn restore_unsent_commits(&mut self, unsent: BTreeMap<PathBuf, UnsentCommit>) {
         for (path, unsent) in unsent {
             self.commit_generation = self.commit_generation.wrapping_add(1);
