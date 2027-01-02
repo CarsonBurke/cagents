@@ -47,7 +47,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -1167,6 +1167,8 @@ struct Inner {
     updated: Condvar,
     scanner: Signal,
     project_generation: AtomicU64,
+    /// The settings changed since the scanner last read them.
+    settings_changed: AtomicBool,
     forge: Signal,
     /// Wakes the publisher when the board may have changed.
     publisher: Signal,
@@ -1602,6 +1604,12 @@ impl Handle {
         self.0.scanner.notify();
     }
 
+    /// The settings file changed here, so it isn't left until its next look.
+    pub(super) fn settings_changed(&self) {
+        self.0.settings_changed.store(true, Ordering::Release);
+        self.0.scanner.notify();
+    }
+
     /// Asks GitHub about merging a pull request, or merges it. Only a request
     /// of the person, or of an agent with Full approvals, reaches this.
     pub(super) fn merging(
@@ -1780,6 +1788,7 @@ impl Handle {
             updated: Condvar::new(),
             scanner: Signal::default(),
             project_generation: AtomicU64::new(1),
+            settings_changed: AtomicBool::new(false),
             forge: Signal::default(),
             publisher: Signal::default(),
             publication: Mutex::new(Publication::default()),
@@ -3056,9 +3065,10 @@ impl Scanner {
                 self.project_retry = None;
             }
         }
-        if self
-            .settings_checked
-            .is_none_or(|checked| checked.elapsed() >= SETTINGS_REFRESH)
+        if handle.0.settings_changed.swap(false, Ordering::AcqRel)
+            || self
+                .settings_checked
+                .is_none_or(|checked| checked.elapsed() >= SETTINGS_REFRESH)
         {
             self.settings_checked = Some(now);
             let days = self

@@ -41,6 +41,7 @@ mod agents;
 mod automations;
 mod candidates;
 mod chats;
+mod daemon_settings;
 mod device;
 mod project_trust;
 mod terminals;
@@ -523,6 +524,9 @@ fn dispatch(
         }
         Some(crate::device_service::worktree_cleanup::Request::CAPABILITY) => {
             worktree_cleanup::answer(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::daemon_settings::Request::CAPABILITY) => {
+            daemon_settings::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {

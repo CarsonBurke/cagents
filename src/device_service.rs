@@ -47,6 +47,7 @@ impl ReadRefusal {
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 pub mod copy_edits;
+pub mod daemon_settings;
 pub mod editor;
 pub mod editor_save;
 pub mod file_download;
