@@ -67,8 +67,8 @@ struct Offer {
     need: Need,
     /// Why this computer cannot send its cagents there, when it cannot.
     blocked: Option<String>,
-    /// Whether a retry should replace this window. An intervening successful
-    /// open clears the retry while allowing the update to report its result.
+    /// Whether a retry should replace this window. A successful open while the
+    /// update runs clears the retry, and the update still reports its result.
     retry_replace: Option<bool>,
 }
 
@@ -279,14 +279,21 @@ struct Subject<'a> {
 }
 
 impl Cagents {
+    /// `device` could be opened, so the strip no longer says what it lacks. An
+    /// update still under way keeps the strip, to say how it ends, and opens
+    /// nothing more.
     pub(super) fn device_window_opened(&mut self, device: &str) {
-        if let Some(offer) = self
-            .device_update_ui
-            .offer
-            .as_mut()
-            .filter(|offer| offer.device == device)
-        {
-            offer.retry_replace = None;
+        let updating = self.device_update_running() == Some(device);
+        let state = &mut self.device_update_ui;
+        if let Some(offer) = state.offer.as_mut().filter(|offer| offer.device == device) {
+            if updating {
+                offer.retry_replace = None;
+                return;
+            }
+            state.offer = None;
+        }
+        if !updating && state.run.as_ref().is_some_and(|run| run.device == device) {
+            state.run = None;
         }
     }
 

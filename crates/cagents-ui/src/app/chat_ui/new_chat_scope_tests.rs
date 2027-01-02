@@ -840,6 +840,24 @@ fn a_chat_on_its_way_to_a_device_can_be_kept_here() {
     )));
     assert!(chat_runtime(&app, card).placing.is_none());
 
+    // Opening a device's window for a placed draft also clears any stale
+    // update offer for that device.
+    drop(
+        app.update_device_update(crate::app::device_update_ui::Action::Offer {
+            device: "build".into(),
+            need: crate::app::device_update_ui::Need::Install,
+            blocked: None,
+            replace: false,
+        }),
+    );
+    assert!(app.device_update_banner().is_some());
+    drop(app.handle_chat_ui(Action::DeviceWindowOpened(
+        target,
+        "build".into(),
+        DeviceWindow(Ok("build".into())),
+    )));
+    assert!(app.device_update_banner().is_none());
+
     // Once it is offered, the window's answer settles it.
     let sent = offer(&mut app, target);
     drop(app.handle_chat_ui(Action::KeepChatHere(target)));
