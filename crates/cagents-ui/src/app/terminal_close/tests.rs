@@ -35,6 +35,7 @@ fn routing_intent(probe_only: bool, saved: Option<TerminalSession>) -> CloseInte
         unreadable: Vec::new(),
         leave: Vec::new(),
         lingering: Vec::new(),
+        running: Vec::new(),
         abandon_exited: false,
         allow_active: false,
         unconfirmed: false,
@@ -58,8 +59,8 @@ fn close_asks_for_proof_only_after_the_daemon_declines_the_saved_identity() {
         CloseOutcome::Closed
     ));
     assert!(matches!(
-        close_or_prove_gone(&saved, || CloseOutcome::Active, no_proof),
-        CloseOutcome::Active
+        close_or_prove_gone(&saved, || CloseOutcome::Active(Vec::new()), no_proof),
+        CloseOutcome::Active(_)
     ));
     assert!(matches!(
         close_or_prove_gone(&saved, || CloseOutcome::Unreachable("x".into()), no_proof),
@@ -909,7 +910,7 @@ fn a_window_knows_a_devices_answer_about_its_running_agent() {
 fn a_pane_kept_for_its_running_agent_asks_as_a_working_agent_does() {
     assert!(matches!(
         super::kept_or_active(kept_for_its_agent(), false),
-        CloseOutcome::Active
+        CloseOutcome::Active(_)
     ));
     assert!(matches!(
         super::kept_or_active(kept_for_its_agent(), true),
@@ -1135,6 +1136,71 @@ fn queued_terminal(app: &mut Cagents, like: CardId) -> CardId {
     Arc::make_mut(&mut app.durable).cards.push(state);
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     card
+}
+
+/// A question that closes several terminals names what runs in all of them,
+/// and says nothing runs only where that was read.
+#[test]
+fn closing_several_terminals_lists_what_runs_in_them() {
+    let terminals = [(); 3].map(|()| TerminalId::new());
+    let runs = |index: usize, programs: &[&str]| Running {
+        terminal: terminals[index],
+        programs: programs.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    let says = |terminals: &[TerminalId], read: &[Running]| {
+        running_note(terminals, false, read).map(|(said, _)| said)
+    };
+    let read = [runs(0, &["npm run dev"]), runs(1, &["vim"]), runs(2, &[])];
+    for (closed, read, said) in [
+        (
+            &terminals[..1],
+            &read[..],
+            "npm run dev is still running in the terminal.",
+        ),
+        (
+            &terminals[..],
+            &read[..],
+            "npm run dev and vim are still running in the terminals.",
+        ),
+        (
+            &terminals[1..],
+            &read[..],
+            "vim is still running in one of the terminals.",
+        ),
+        (
+            &terminals[2..],
+            &read[..],
+            "Nothing is running in the terminal.",
+        ),
+        (
+            &terminals[..],
+            &read[2..],
+            "Anything running in the terminals stops.",
+        ),
+    ] {
+        assert_eq!(says(closed, read).as_deref(), Some(said));
+    }
+    assert_eq!(says(&[], &read), None);
+    // Beside an agent's own terminal, which the question names itself.
+    let (said, _) = running_note(&terminals[2..], true, &read).unwrap();
+    assert_eq!(said, "Nothing is running in the other terminal.");
+}
+
+/// The answer to a question since closed isn't taken for the open one's.
+#[test]
+fn what_an_earlier_question_read_is_left_out() {
+    let (mut app, card) = restored_ended_terminal();
+    drop(app.read_terminals_running([card]));
+    let earlier = app.terminal_close_state.running_read;
+    drop(app.read_terminals_running([card]));
+    let running = Running {
+        terminal: terminal_source(&app, card).id,
+        programs: vec!["vim".into()],
+    };
+    app.terminals_running(earlier, vec![running.clone()]);
+    assert!(app.terminal_close_state.running.is_empty());
+    app.terminals_running(earlier + 1, vec![running.clone()]);
+    assert_eq!(app.terminal_close_state.running, [running]);
 }
 
 /// Queued panes show that their close is being checked, so one that is
@@ -1431,7 +1497,7 @@ fn a_terminal_close_that_may_ask_keeps_its_pane_until_the_daemon_answers() {
         terminal: intent.terminal,
         proof: intent.proof,
         generation: intent.generation,
-        outcome: Box::new(CloseOutcome::Active),
+        outcome: Box::new(CloseOutcome::Active(Vec::new())),
     }));
     assert!(in_sight(&app, card));
     assert!(app.terminal_close_dialog_visible(), "it asks");
@@ -1963,7 +2029,7 @@ fn a_confirmed_active_close_comes_back_only_when_its_terminal_changed() {
             terminal: intent.terminal,
             proof: intent.proof,
             generation: intent.generation,
-            outcome: Box::new(CloseOutcome::Active),
+            outcome: Box::new(CloseOutcome::Active(Vec::new())),
         }));
         assert!(app.terminal_close_dialog_visible(), "it asks");
 
@@ -2720,7 +2786,7 @@ fn completed_close_confirmation_cancel_allows_a_fresh_explicit_retry() {
         card,
         session: Box::new(source.clone()),
         allow_active: true,
-        result: Ok(Box::new(CompletedCloseOutcome::Active(proof))),
+        result: Ok(Box::new(CompletedCloseOutcome::Active(proof, Vec::new()))),
     }));
     assert!(app.terminal_close_dialog_visible());
     assert!(app.pane_close_owned(card));
@@ -2769,7 +2835,7 @@ fn cancelling_one_close_acquires_the_next_before_a_delayed_retry() {
         terminal: intent.terminal,
         proof: intent.proof,
         generation: intent.generation,
-        outcome: Box::new(CloseOutcome::Active),
+        outcome: Box::new(CloseOutcome::Active(Vec::new())),
     }));
     assert!(app.terminal_close_dialog_visible());
     drop(app.update(Message::CancelTerminalClose));
@@ -2887,7 +2953,10 @@ fn completed_terminal_with_live_conversation_uses_fenced_close_confirmation() {
             card,
             session: Box::new(source.clone()),
             allow_active: true,
-            result: Ok(Box::new(CompletedCloseOutcome::Active(proof.clone()))),
+            result: Ok(Box::new(CompletedCloseOutcome::Active(
+                proof.clone(),
+                Vec::new(),
+            ))),
         });
         // A routine question opens on its answer, so Enter closes the pane.
         assert_eq!(
@@ -2968,7 +3037,7 @@ fn close_dialog_over_a_popup_restores_the_readers_keyboard_nav() {
         card,
         session: Box::new(source),
         allow_active: true,
-        result: Ok(Box::new(CompletedCloseOutcome::Active(proof))),
+        result: Ok(Box::new(CompletedCloseOutcome::Active(proof, Vec::new()))),
     });
     assert!(app.terminal_close_dialog().is_some());
     assert!(
@@ -3012,7 +3081,7 @@ fn completed_confirmation_cannot_close_a_relaunched_card() {
         card,
         session: Box::new(source),
         allow_active: true,
-        result: Ok(Box::new(CompletedCloseOutcome::Active(proof))),
+        result: Ok(Box::new(CompletedCloseOutcome::Active(proof, Vec::new()))),
     });
     let _ = app.update(Message::ConfirmTerminalClose);
     let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
@@ -3073,8 +3142,13 @@ fn an_invisible_pending_close_does_not_block_the_whole_workspace() {
     let intent = app.terminal_close_state.intent.as_ref().unwrap();
     let (terminal, proof, generation) = (intent.terminal, intent.proof.clone(), intent.generation);
     app.core.set_keyboard_nav(false);
-    let _dialog =
-        app.terminal_close_finished(card, terminal, proof, generation, CloseOutcome::Active);
+    let _dialog = app.terminal_close_finished(
+        card,
+        terminal,
+        proof,
+        generation,
+        CloseOutcome::Active(Vec::new()),
+    );
     assert!(app.modal_is_open());
     assert!(app.dialog().is_some());
     let _cancel = app.cancel_terminal_close();
@@ -3559,12 +3633,32 @@ fn a_close_that_another_users_process_outlives_says_it_cannot_be_stopped() {
     };
     let detail = format_unconfirmed_exited_detail("", &[process(true)]);
     assert!(detail.contains("run as another user"), "{detail}");
-    assert!(
-        detail.contains("- sudo (PID 4242): sudo journalctl -f"),
-        "{detail}"
-    );
+    assert!(detail.contains("- sudo (PID 4242)\n"), "{detail}");
     let detail = format_unconfirmed_exited_detail("", &[process(false)]);
     assert!(!detail.contains("another user"), "{detail}");
+}
+
+#[test]
+fn a_process_left_running_is_named_without_its_whole_command() {
+    use crate::terminal::ipc::{LostProcess, ProcessStart};
+
+    for (name, command, said) in [
+        ("MainThread", "node server.js s3cret", "node server.js"),
+        ("node", "/usr/bin/node server.js s3cret", "node server.js"),
+        ("MainThread", "/opt/my tools/app s3cret", "MainThread"),
+        ("app", "/opt/my tools/app s3cret", "app"),
+    ] {
+        let process = LostProcess {
+            process: ProcessStart {
+                pid: 4242,
+                start: 100,
+            },
+            name: name.into(),
+            command: command.into(),
+            proved: false,
+        };
+        assert_eq!(lost_process_name(&process).as_deref(), Some(said));
+    }
 }
 
 #[test]
@@ -3648,12 +3742,8 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
         dialog_ui::Question::LeaveTerminalProcessesRunning
     );
     assert_eq!(intent.title(), "Close pane and leave 2 processes running?");
-    assert!(intent.body().contains("sleep (PID 4242): sleep 60"));
-    assert!(
-        intent
-            .body()
-            .contains("worker (PID 4243): python3 worker.py")
-    );
+    assert!(intent.body().contains("- sleep (PID 4242)\n"));
+    assert!(intent.body().contains("- worker (PID 4243)\n"));
     assert!(
         !intent.body().contains("can't reach this terminal"),
         "daemon answered; must not misreport unreachable"
@@ -3700,6 +3790,7 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
         pending: true,
         active: false,
         detail: None,
+        running: Vec::new(),
         unreadable: Vec::new(),
         leave: Vec::new(),
         lingering: Vec::new(),
@@ -3732,7 +3823,7 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     assert!(intent.abandon_exited);
     assert!(!intent.unconfirmed);
     assert_eq!(intent.title(), "Close pane and leave sleep running?");
-    assert!(intent.body().contains("sleep (PID 4242): sleep 60"));
+    assert!(intent.body().contains("- sleep (PID 4242)\n"));
 
     // 3. Failure paths after clicking "Close anyway" (Active, refused, Stale)
     // must reset abandon_exited and keep the pane honestly instead of
@@ -3751,6 +3842,7 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
                 pending: true,
                 active: false,
                 detail: None,
+                running: Vec::new(),
                 unreadable: Vec::new(),
                 leave: Vec::new(),
                 lingering: lingering.clone(),
@@ -3783,7 +3875,13 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     Arc::make_mut(&mut app.durable).cards.push(state);
     // 3a. Active resets abandon_exited so confirming "Close" won't loop back to AbandonExitedTerminal.
     make_abandoning(&mut app, card, &session, 1);
-    drop(app.terminal_close_finished(card, session.id, proof.clone(), 1, CloseOutcome::Active));
+    drop(app.terminal_close_finished(
+        card,
+        session.id,
+        proof.clone(),
+        1,
+        CloseOutcome::Active(Vec::new()),
+    ));
     let intent = app.terminal_close_state.intent.as_ref().unwrap();
     assert!(!intent.abandon_exited);
     assert!(intent.lingering.is_empty());
@@ -3932,6 +4030,47 @@ fn kept_terminal_report_right_aligns_dismiss_at_dialog_edge() {
     );
 }
 
+/// The question names what closing stops, and says no less than before when
+/// that isn't known.
+#[test]
+fn closing_a_terminal_names_what_runs_in_it() {
+    for (running, says) in [
+        (
+            &["npm run dev"][..],
+            "npm run dev is still running in this terminal. Closing stops it.",
+        ),
+        (
+            &["npm run dev", "vim"],
+            "npm run dev and vim are still running in this terminal. Closing stops them.",
+        ),
+        (
+            &["sleep", "sleep"],
+            "2 × sleep are still running in this terminal. Closing stops them.",
+        ),
+        (&[], "Closing stops what is still running in this terminal."),
+    ] {
+        let (mut app, card) = retry_close_fixture();
+        drop(app.begin_card_close(card));
+        let intent = app.terminal_close_state.intent.clone().unwrap();
+        drop(app.terminal_close_finished(
+            card,
+            intent.terminal,
+            intent.proof,
+            intent.generation,
+            CloseOutcome::Active(running.iter().map(|name| (*name).to_owned()).collect()),
+        ));
+        let texts = crate::app::chat_ui::tests::texts(
+            app.terminal_close_dialog().unwrap(),
+            iced::Size::new(900.0, 980.0),
+        );
+        assert!(texts.iter().any(|text| text == says), "{texts:?}");
+    }
+    assert_eq!(
+        super::stops_running(&["claude".into()], true).unwrap(),
+        "claude is still running in this terminal. Closing stops it, and anything the chat it belongs to still runs."
+    );
+}
+
 #[test]
 fn active_terminal_close_copy_branches_for_standalone_shell_vs_chat_terminal() {
     let (mut app, card) = retry_close_fixture();
@@ -3946,7 +4085,7 @@ fn active_terminal_close_copy_branches_for_standalone_shell_vs_chat_terminal() {
         intent.terminal,
         intent.proof,
         intent.generation,
-        CloseOutcome::Active,
+        CloseOutcome::Active(Vec::new()),
     ));
     let standalone = app
         .terminal_close_state
@@ -3975,7 +4114,7 @@ fn active_terminal_close_copy_branches_for_standalone_shell_vs_chat_terminal() {
         intent.terminal,
         intent.proof,
         intent.generation,
-        CloseOutcome::Active,
+        CloseOutcome::Active(Vec::new()),
     ));
     let agent = app
         .terminal_close_state

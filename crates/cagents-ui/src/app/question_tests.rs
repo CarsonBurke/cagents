@@ -602,7 +602,9 @@ fn open(question: Question) -> Opened {
         Question::SwitchWorkingChat => switch_working_chat(),
         Question::StopSendingFirstMessage => stop_first_message(),
         Question::DiscardUnsentMessage => discard_unsent_message(),
-        Question::CloseActiveTerminal => terminal_close(terminal_close::CloseOutcome::Active),
+        Question::CloseActiveTerminal => {
+            terminal_close(terminal_close::CloseOutcome::Active(Vec::new()))
+        }
         Question::LeaveTerminalProcessesRunning => terminal_close(
             terminal_close::CloseOutcome::Kept(daemon_recovery::KeptPane {
                 reason: "ssh-agent is still running.".into(),

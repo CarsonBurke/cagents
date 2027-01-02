@@ -6,7 +6,7 @@ use crate::terminal::{
     typing::{TypedInput, TypingReply},
 };
 pub(super) use crate::terminal_ipc::named::EndCodexForChat;
-use crate::terminal_ipc::named::EndCodexForChatReply;
+use crate::terminal_ipc::named::{EndCodexForChatReply, TerminalsRunning, TerminalsRunningReply};
 
 pub(super) fn recover(
     host: &SharedHost,
@@ -95,6 +95,52 @@ pub(super) fn end_codex_for_chat(
         EndCodexForChatReply { resume_hint },
         Vec::new(),
     )
+}
+
+/// How long the terminals asked about may take, in all, to say what they run.
+const RUNNING_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Of each terminal this client may close, what closing it would stop.
+pub(super) fn running(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let TerminalsRunning { terminals } = payload(frame)?;
+    let asked: Vec<_> = {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        ensure_open(host, None)?;
+        let admitted = terminals.into_iter().filter(|&terminal_id| {
+            let close = ClientRequest::ShutdownTerminal { terminal_id };
+            admit_shared_request(host, client_id, &close).is_ok()
+        });
+        let admitted: Vec<_> = admitted.collect();
+        let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        admitted
+            .into_iter()
+            .filter_map(|terminal| {
+                let handle = state.terminals.get(&terminal)?.handle.clone();
+                Some((terminal, handle))
+            })
+            .collect()
+    };
+    let deadline = Instant::now() + RUNNING_PATIENCE;
+    // Asking can take a while too, of a terminal that is just ending.
+    let asked: Vec<_> = asked
+        .into_iter()
+        .take_while(|_| Instant::now() < deadline)
+        .filter_map(|(terminal, handle)| Some((terminal, handle.ask_running_programs()?)))
+        .collect();
+    let running = asked
+        .into_iter()
+        .filter_map(|(terminal, answer)| {
+            let programs = answer(deadline)?;
+            Some(crate::terminal::running::Running { terminal, programs })
+        })
+        .collect();
+    reply::<TerminalsRunning>(frame, proof, TerminalsRunningReply(running), Vec::new())
 }
 
 pub(super) fn prepare_transcript(
