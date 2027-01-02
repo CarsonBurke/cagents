@@ -1148,12 +1148,13 @@ fn a_bot_whose_last_run_failed_says_so_in_its_row() {
     assert!(!paused.failed);
 }
 
-/// Usage, a slot, the model and the network come back by themselves.
+/// Usage, a slot, the model, the network and the bot's chat come back by
+/// themselves.
 #[test]
 fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
     use crate::automations::{
-        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION, AWAITING_RETRY,
-        AWAITING_SIGN_IN, AWAITING_USAGE,
+        AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CHAT, AWAITING_COMMAND,
+        AWAITING_CONNECTION, AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE,
     };
     let mut row = automation().summary(Some(FiringState::Accepted));
     row.enabled = true;
@@ -1163,6 +1164,8 @@ fn a_bot_is_marked_only_for_a_wait_the_person_can_end() {
         AWAITING_CAPACITY,
         AWAITING_CONNECTION,
         AWAITING_RETRY,
+        AWAITING_CHAT,
+        AWAITING_COMMAND,
     ] {
         row.waiting = Some(waiting.into());
         assert_eq!(super::bot_warning(&row), None, "{waiting}");

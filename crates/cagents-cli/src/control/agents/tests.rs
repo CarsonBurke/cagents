@@ -3719,12 +3719,12 @@ fn a_run_names_what_to_run_next() {
             "hint: `cagents transcript 1a2b3c4d` reads its chat"
         );
     }
-    // An Omp conversation cannot be read back, so none is suggested.
+    // What can't be read back isn't suggested.
     assert!(
         run_steps(
             "cagents",
             "1a2b3c4d",
-            &started(Provider::Omp),
+            &started(Provider::Vibe),
             State::Failed
         )
         .is_empty()

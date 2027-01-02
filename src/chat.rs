@@ -802,8 +802,7 @@ pub const ACP_MAX_IMAGE_BYTES: u64 = 16 * MIB;
 
 /// A provider's [`Event::Status`] detail while its turn waits only on
 /// commands the agent left running in the background, having said all it
-/// will until they finish. The turn is still open, and a message sent now
-/// waits for it.
+/// will until they finish. The turn is still open.
 pub const WAITING_ON_BACKGROUND_WORK: &str = "Waiting on background work";
 
 /// Inline tool images are spooled to private files before entering a snapshot.
@@ -1070,16 +1069,22 @@ impl Session {
         }
     }
 
+    /// Whether `self` and `other` name the exact same allocation, daemon
+    /// epoch, account/recipe, paired terminal, and Codex listener so native
+    /// continuity learned on `other` may be imported onto `self`.
+    pub fn same_continuity_identity(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.proof == other.proof
+            && self.launch.provider == other.launch.provider
+            && self.launch.recipe == other.launch.recipe
+            && self.terminal == other.terminal
+            && self.owned_codex_listener == other.owned_codex_listener
+    }
+
     /// Runtime projections may learn provider identity/capability, but may
     /// never borrow it from another allocation, account or daemon epoch.
     pub fn learn_native_continuity_from(&mut self, observed: &Self) {
-        if self.id == observed.id
-            && self.proof == observed.proof
-            && self.launch.provider == observed.launch.provider
-            && self.launch.recipe == observed.launch.recipe
-            && self.terminal == observed.terminal
-            && self.owned_codex_listener == observed.owned_codex_listener
-        {
+        if self.same_continuity_identity(observed) {
             self.learn_native_continuity(&observed.native_continuity);
         }
     }

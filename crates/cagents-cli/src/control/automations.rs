@@ -869,7 +869,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                 let mut detail = run
                     .skip
                     .as_ref()
-                    .filter(|_| !run.awaited_answer())
+                    .filter(|_| run.skipped_as().is_none())
                     .map_or("", |skip| skip.why().trim_end_matches('.'))
                     .to_owned();
                 if let Some(note) = run.note() {
@@ -1071,8 +1071,11 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
     }
     lines.extend(firing.describe_account(ToString::to_string));
     lines.extend(firing.unlisted().map(recorded));
-    // One skipped for a run that asked something says so in its diagnostic.
-    let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+    // Its diagnostic can say better what it was skipped for.
+    let skip = firing
+        .skip
+        .as_ref()
+        .filter(|_| firing.skipped_as().is_none());
     lines.extend(skip.map(|skip| skip.why().to_owned()));
     lines.extend(firing.note().map(recorded));
     if firing.release_pending && !firing.awaits_subagents() {
@@ -1108,7 +1111,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
         .map_or(detail.definition.agent.provider, |agent| {
             agent.spec.provider
         });
-    let readable_chat = provider != cagents::agent::Provider::Omp
+    let readable_chat = provider.conversation_can_be_read()
         && detail
             .agent
             .as_ref()
@@ -1178,8 +1181,11 @@ fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     if firing.waits_for().is_some() {
         lines.extend(firing.note().map(recorded));
     } else if !firing.state.is_active() {
-        // One skipped for a run that asked something says so in its diagnostic.
-        let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+        // Its diagnostic can say better what it was skipped for.
+        let skip = firing
+            .skip
+            .as_ref()
+            .filter(|_| firing.skipped_as().is_none());
         lines.extend(skip.map(|skip| skip.why().to_owned()));
         lines.extend(firing.note().map(recorded));
     }
@@ -3388,22 +3394,22 @@ mod tests {
         );
         assert!(!unstarted.contains("transcript"), "{unstarted}");
 
-        let mut omp_detail = test_detail(
+        let mut unreadable = test_detail(
             Firing {
                 state: FiringState::Failed,
                 ..base
             },
             None,
         );
-        omp_detail.definition.agent.provider = cagents::agent::Provider::Omp;
-        let omp = detail_human(&omp_detail, 600_000);
+        unreadable.definition.agent.provider = cagents::agent::Provider::Vibe;
+        let unreadable = detail_human(&unreadable, 600_000);
         assert!(
-            omp.ends_with(&format!(
+            unreadable.ends_with(&format!(
                 "\nhint: `cagents agent status {agent_id}` shows its latest status"
             )),
-            "{omp}"
+            "{unreadable}"
         );
-        assert!(!omp.contains("transcript"), "{omp}");
+        assert!(!unreadable.contains("transcript"), "{unreadable}");
     }
 
     /// `automation show` is read before `enable --confirm`.

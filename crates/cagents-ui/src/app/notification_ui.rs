@@ -226,7 +226,7 @@ pub(super) struct State {
     last_active: HashMap<TerminalId, u64>,
     /// The chats off screen that could not start or send their message, and
     /// why.
-    refused_starts: BTreeMap<CardId, crate::chat::unfinished::Fact>,
+    pub(super) refused_starts: BTreeMap<CardId, crate::chat::unfinished::Fact>,
     preview_generation: u64,
     presence: Arc<Mutex<Presence>>,
     pending: Arc<Mutex<Pending>>,

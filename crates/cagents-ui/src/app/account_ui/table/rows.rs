@@ -474,9 +474,12 @@ pub(super) fn withheld_key_tip(state: &State, account: &AccountState) -> Option<
     };
     // Approving the key brings back none of the others.
     let or_approve = if !shell.approval_unread && shell.withheld == ["ANTHROPIC_API_KEY"] {
-        ", or run claude in a terminal and approve the key there"
+        format!(
+            ", or run claude in {} and approve the key there",
+            crate::device::a_terminal()
+        )
     } else {
-        ""
+        String::new()
     };
     Some(format!(
         "{names} set where cagents was started, but new chats go without {them} and use this account's own sign-in.{approve} To use {them}, add {them} to {file}{or_approve}."
@@ -1275,7 +1278,8 @@ pub(super) fn account_cell<'a>(
             .as_ref()
             .and_then(|identity| identity.disputed_by.as_deref())
             .map(|other| state.display_address(other));
-        match (email == row_name, disputed) {
+        // A name that tells two logins of one address apart ends with it.
+        match (row_name.ends_with(&*email), disputed) {
             (true, None) => {}
             (true, Some(other)) => subtitle.push(format!("Also recorded as {other}")),
             (false, None) => subtitle.push(email.into_owned()),
@@ -1305,7 +1309,10 @@ pub(super) fn account_cell<'a>(
     let origin = if account.account.is_system() {
         let own = format!("{}'s own login", probe::cli_name(account.account.provider));
         // An unnamed system login is already named for where it lives.
-        (row_name != own).then_some(own)
+        match account.services_beyond(&row_name) {
+            Some(services) => Some(format!("{own}, signed in to {services}")),
+            None => (row_name != own).then_some(own),
+        }
     } else {
         account
             .account
@@ -1473,7 +1480,7 @@ pub(super) fn archived_row<'a>(
     }
     if let Some(email) = account.email(&state.registry) {
         let email = state.display_address(email);
-        if email != name {
+        if !name.ends_with(&*email) {
             details.push(email.into_owned());
         }
     }

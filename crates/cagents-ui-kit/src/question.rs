@@ -63,7 +63,7 @@ macro_rules! questions {
 }
 
 questions! {
-    /// Closing a chat that may still be working; its conversation stays in
+    /// Ending a chat that may still be working; its conversation stays in
     /// history.
     StopWorkingChat,
     /// Switching a chat to its terminal, or an agent's terminal to chat,

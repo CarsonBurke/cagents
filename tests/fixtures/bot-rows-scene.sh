@@ -4,7 +4,8 @@
 # invented.
 #
 #   Release watch     its chat left a command running, and its next run waits
-#                     for that, since a person changed a setting of the chat
+#                     for that, since a person allowed the chat something that
+#                     lasts as long as its process
 #   Nightly review    its run asks a question (waiting-automation-scene.sh)
 #   Dependency check  its run waits for an agent slot, of which the scene
 #                     leaves none
@@ -78,7 +79,7 @@ until_run() { # run ID, what to say of it, jq filter that holds once it is so
 }
 
 mkdir -p "${frames%/*}" "${limit%/*}"
-trap 'rm -f -- "$definition"' EXIT
+trap 'rm -f -- "$definition" "$frames"' EXIT
 evidence cli project open "$project" >/dev/null
 
 sed 's/Build the workspace/Wait for 200 machines on 1.4.0/g; s/cargo build --workspace/scripts\/wait-for-machines 200/
@@ -90,12 +91,24 @@ until_run "$first" "the first run ended" '(.run.state // .firing.state) | ascii_
 rm -f -- "$frames"
 evidence drive click 'Release watch' >/dev/null
 evidence drive wait 'So far 41 machines' --timeout 30 >/dev/null
-evidence drive click 'Choose permissions, now Ask before edits' >/dev/null
-evidence drive click 'Auto-accept edits' >/dev/null
-evidence drive wait 'Choose permissions, now Auto-accept edits' --timeout 15 >/dev/null
-evidence drive key Escape >/dev/null
+jq -cn '
+    {type:"control_request",request_id:"request-@TURN@",request:{subtype:"can_use_tool",
+     tool_name:"Bash",tool_use_id:"tool-@TURN@",input:{command:"scripts/machines --older-than 1.4.0"},
+     permission_suggestions:[{type:"addRules",behavior:"allow",destination:"localSettings",
+        rules:[{toolName:"Bash",ruleContent:"scripts/machines:*"}]}]}},
+    {"_answered":true},
+    {type:"assistant",uuid:"said-@TURN@",message:{id:"said-@TURN@",role:"assistant",
+     content:[{type:"text",text:"Most of them are in the east region."}]}}' >"$frames"
+evidence drive type 'Which machines are still behind?' >/dev/null
+evidence drive key Return >/dev/null
+evidence drive wait 'Other ways to allow' --timeout 30 >/dev/null
+evidence drive click 'Other ways to allow' >/dev/null
+evidence drive wait 'Allow in this chat' --timeout 15 >/dev/null
+evidence drive click 'Allow in this chat' >/dev/null
+evidence drive wait 'Most of them are in the east region.' --timeout 30 >/dev/null
+rm -f -- "$frames"
 until_run "$(run "$watch" "$revision")" "the next run waits" \
-    '.firing.diagnostic // "" | startswith("Trying again")'
+    '.firing.diagnostic // "" | test("its chat is still (busy|running a command)")'
 
 "$here/waiting-automation-scene.sh"
 

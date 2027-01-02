@@ -1469,6 +1469,115 @@ fn texts_within(mut element: Element<'_, Action>, width: f32) -> Vec<(String, f3
     texts.0
 }
 
+/// Sixty comments, as many as are read of a conversation, each by another
+/// person and no two beside each other of one height.
+pub(super) fn uneven_comments() -> Vec<crate::github::ActivityEntry> {
+    (0..60)
+        .map(|index| crate::github::ActivityEntry {
+            by: Some(format!("Person {index}")),
+            at: format!("2026-10-14T10:{index:02}:00Z"),
+            what: crate::github::Happened::Commented {
+                id: format!("IC_{index}"),
+                body: format!("{}\n\n", "More of it. ".repeat(20)).repeat(1 + index * 7 % 12),
+                url: format!("https://github.com/o/r/pull/1#issuecomment-{index}"),
+                hidden: false,
+            },
+        })
+        .collect()
+}
+
+/// Asserts that every one of [`uneven_comments`] is on the page `view` shows at
+/// a width, and stays where it is on it, while `scroll` goes to the last ones
+/// and back up and while it is made narrower and wide again.
+pub(super) fn assert_comments_hold_their_place<'a>(
+    view: impl Fn(f32) -> Element<'a, Action>,
+    scroll: &widget::Id,
+) {
+    use cosmic::iced::advanced::{
+        clipboard, mouse, renderer,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, window};
+
+    /// How far down the page each comment is, and how far it is scrolled.
+    #[derive(Default)]
+    struct Places(Vec<(String, f32)>, f32);
+    impl Operation for Places {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
+            if text.starts_with("Person ") {
+                self.0.push((text.to_owned(), bounds.y));
+            }
+        }
+        fn scrollable(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: Rectangle,
+            _: Rectangle,
+            translation: cosmic::iced::Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            self.1 = self.1.max(translation.y);
+        }
+    }
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let theme = cosmic::Theme::dark();
+    let mut cache = Some(Cache::default());
+    let mut places_at = |offset: f32, width: f32| {
+        let size = Size::new(width, 600.0);
+        let mut ui = UserInterface::build(view(width), size, cache.take().unwrap(), &mut renderer);
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to::<()>(
+                scroll.clone(),
+                operation::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(offset),
+                },
+            ),
+        );
+        // What is drawn can ask for another layout, as the window does.
+        for _ in 0..3 {
+            let _ = ui.update(
+                &[Event::Window(
+                    window::Event::RedrawRequested(Instant::now()),
+                )],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            ui.draw(
+                &mut renderer,
+                &theme,
+                &renderer::Style::default(),
+                mouse::Cursor::Unavailable,
+            );
+        }
+        let mut places = Places::default();
+        ui.operate(&renderer, &mut places);
+        cache = Some(ui.into_cache());
+        (places.0, places.1)
+    };
+    let (first, _) = places_at(0.0, 900.0);
+    assert_eq!(first.len(), 60, "every comment is on the page: {first:?}");
+    let end = first.last().unwrap().1;
+    for up in 0..=10 {
+        let offset = ((end - 600.0) * (1.0 - up as f32 / 10.0)).round();
+        assert_eq!(places_at(offset, 900.0), (first.clone(), offset));
+    }
+    let (narrow, _) = places_at(end / 2.0, 500.0);
+    assert!(
+        narrow.last().unwrap().1 > end,
+        "its text takes more lines when narrow: {narrow:?}"
+    );
+    assert_eq!(places_at(end / 2.0, 900.0).0, first, "wide again");
+}
+
 /// The review is refused once both the header and the speculative fetch
 /// have been sent. Neither answers until the window hangs up.
 #[test]

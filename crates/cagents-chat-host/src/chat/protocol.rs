@@ -1386,6 +1386,13 @@ pub trait Adapter: Send {
     fn observe(&mut self, _now: Instant) -> Option<Step> {
         None
     }
+    /// Whether [`observe`](Self::observe) now sends queued messages into the
+    /// running turn.
+    fn queue_goes_midturn(&self, _now: Instant) -> bool {
+        false
+    }
+    /// Keeps those messages in the queue for the reader instead.
+    fn hold_midturn_queue(&mut self) {}
     /// Exact inputs still known to be held, in the order they would run.
     /// `None` means this adapter has no verified recovery queue to report.
     fn recovery_queue(&self) -> Option<Vec<super::QueuedMessage>> {
@@ -1968,6 +1975,13 @@ pub fn create_claude_history_pages(
     ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     claude::create_history_pages(launch, ending).map_err(|error| error.to_string())
+}
+
+/// A reader of the pages of a conversation in Oh My Pi's session file.
+pub fn create_omp_history_pages(
+    launch: &Launch,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    omp::saved_history::create_history_pages(launch).map_err(|error| error.to_string())
 }
 
 /// How much of the end of a Claude transcript of `length` bytes to try before

@@ -409,7 +409,7 @@ pub(super) fn keyboard_groups<'a>(
     // in a conflict.
     let hidden: Vec<_> = SettingsField::SHORTCUTS
         .into_iter()
-        .filter(|field| !draft.offers_shortcut(*field))
+        .filter(|field| !draft.offers(*field))
         .filter_map(SettingsField::shortcut_action)
         .collect();
     let values: Vec<_> = draft
@@ -457,7 +457,7 @@ pub(super) fn keyboard_groups<'a>(
     }
     for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
         let mut rows: Vec<_> = SettingsField::shortcuts_in_display_order()
-            .filter(|field| shortcut_group(*field) == group && draft.offers_shortcut(*field))
+            .filter(|field| shortcut_group(*field) == group && draft.offers(*field))
             .filter_map(|field| {
                 let action = field.shortcut_action().expect("shortcut field");
                 if pressed_key.is_some()
@@ -538,8 +538,7 @@ fn former_shortcut_words(field: SettingsField) -> &'static str {
         SettingsField::ShortcutOpenProject => "new project add project",
         SettingsField::ShortcutPreviousWorkspace => "previous workspace",
         SettingsField::ShortcutNextWorkspace => "next workspace",
-        SettingsField::ShortcutOpenCandidates => "open candidates",
-        SettingsField::ShortcutOpenWorktrees => "open worktrees",
+        SettingsField::ShortcutOpenCandidates => "open candidates open worktrees second shortcut",
         _ => "",
     }
 }
@@ -581,7 +580,8 @@ pub(super) fn shortcut_row<'a>(
         .position(|candidate| *candidate == field)
         .expect("shortcut index");
     let chords = settings::parse_chords(value);
-    let default = workspace_widget::shortcut_chords(action, &KeyboardShortcuts::default());
+    let default =
+        workspace_widget::shortcut_chords(action, &KeyboardShortcuts::default().as_listed());
     let changed = value != default;
     let recording = match &keys.listening {
         Some(Listening::Shortcut(recording)) if recording.field == field => Some(recording),

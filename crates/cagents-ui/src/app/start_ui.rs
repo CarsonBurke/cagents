@@ -562,7 +562,10 @@ impl Cagents {
             widget::column::with_children(vec![
                 introduction(
                     "This window’s saved layout couldn’t be opened",
-                    "Your chats are still on this computer. You can open a project folder now, but this window won’t remember it.",
+                    format!(
+                        "Your chats are still on {}. You can open a project folder now, but this window won’t remember it.",
+                        crate::device::computer()
+                    ),
                 ),
                 button::primary("Reopen window")
                     .instead("Reopening…", reopening)

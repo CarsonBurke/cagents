@@ -102,7 +102,10 @@ mod file_ui;
 mod fixture_seed;
 mod folder_projects;
 mod git_ui;
+mod github_sign_in;
+mod group_question;
 mod held_key;
+mod held_press;
 mod history_ui;
 mod key_filter;
 mod keyboard_focus;
@@ -201,6 +204,7 @@ mod opening;
 mod operation_recovery_ui;
 mod overlay_stack;
 mod palette_ui;
+mod pane_actions;
 #[cfg(test)]
 mod pane_divider_tests;
 mod pane_follow;
@@ -476,6 +480,7 @@ pub struct Cagents {
     device_ui: device_ui::State,
     device_update_ui: device_update_ui::State,
     device_github: device_github::State,
+    github_sign_in: github_sign_in::State,
     phone_ui: phone_ui::State,
     /// What the workspace shows while no pane is open.
     start_ui: start_ui::State,
@@ -728,6 +733,8 @@ pub struct Cagents {
     pending_panel_open: Option<PendingPanelOpen>,
     /// Diff panes whose "Save and stage" is waiting on its save.
     stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
+    /// Presses waiting for what is in their way to end.
+    held_presses: held_press::State,
     /// When a diff's header last staged a file and went on to the next.
     review_advanced: Option<Instant>,
     /// Each pane's search of its worktree's files.
@@ -1881,6 +1888,7 @@ impl Application for Cagents {
             device_ui: device_ui::State::default(),
             device_update_ui: device_update_ui::State::default(),
             device_github: device_github::State::default(),
+            github_sign_in: github_sign_in::State::default(),
             phone_ui: phone_ui::State::default(),
             start_ui: start_ui::State::default(),
             account_ui: account_ui::State::installation().into(),
@@ -1947,6 +1955,7 @@ impl Application for Cagents {
             tab_moves_focus: false,
             pending_panel_open: None,
             stage_after_save: HashMap::new(),
+            held_presses: held_press::State::default(),
             review_advanced: None,
             file_searches: file_search::Searches::default(),
             deferred_navigation: VecDeque::new(),
@@ -2453,6 +2462,10 @@ impl Application for Cagents {
             },
         )
         .map(Message::Sidebar);
+        let sidebar =
+            crate::interaction::context_menu_of(sidebar, self.sidebar_state.pane_menu(), |card| {
+                self.pane_menu(card, pane_actions::MenuFrom::Sidebar)
+            });
         drop(sidebar_part);
         let sidebar = crate::input_trace::sidebar(crate::ui_trace::region("sidebar", sidebar));
         let workspace_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "workspace");
@@ -2759,6 +2772,46 @@ impl Application for Cagents {
         );
         let shares_projection =
             self.dispatching == 0 && self.shared_projection.shares_after(&message);
+        let hot_chat = if self.dispatching == 0 {
+            match &message {
+                Message::ChatUi(chat_ui::Action::Wake(
+                    _,
+                    crate::chat::client::Wake::Observed
+                    | crate::chat::client::Wake::AgentAddresses
+                    | crate::chat::client::Wake::HiddenBodyGrew,
+                )) => Some(HotChatMessage::QuietWake),
+                Message::ChatUi(chat_ui::Action::Composer(..)) => Some(HotChatMessage::Composer),
+                Message::ChatUi(chat_ui::Action::Wakes(wakes))
+                    if !wakes.is_empty()
+                        && wakes.iter().all(|(_, wake)| {
+                            matches!(
+                                wake,
+                                crate::chat::client::Wake::Observed
+                                    | crate::chat::client::Wake::AgentAddresses
+                                    | crate::chat::client::Wake::HiddenBodyGrew
+                            )
+                        }) =>
+                {
+                    Some(HotChatMessage::QuietWake)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let hot_snapshot = hot_chat.map(|kind| {
+            (
+                kind,
+                Arc::clone(&self.durable),
+                self.cards.len(),
+                self.workspace.focused(),
+                self.modal_is_open(),
+                self.account_ui.revision(),
+                sidebar::SharedRevisioned::revision(&self.sidebar_model.projects),
+                chat_ui::label_inputs_revision(),
+                self.pull_request_memory.global_revision(),
+            )
+        });
         let places_page = (self.dispatching == 0 && !moves_only_camera)
             .then(|| self.places_page_if_owed())
             .flatten();
@@ -2766,6 +2819,99 @@ impl Application for Cagents {
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        let hot_unchanged = hot_snapshot.and_then(
+            |(
+                kind,
+                durable_before,
+                cards_len_before,
+                focused_before,
+                modal_before,
+                accounts_rev_before,
+                projects_rev_before,
+                label_revs_before,
+                memory_rev_before,
+            )| {
+                let unchanged = self.dispatching == 0
+                    && self.owed_projection.as_ref().is_some_and(|owed| {
+                        owed.projection == Projection::Unchanged
+                            && !owed.save_view
+                            && !owed.model_update
+                            && !owed.reconcile_row_selection
+                    })
+                    && Arc::ptr_eq(&durable_before, &self.durable)
+                    && cards_len_before == self.cards.len()
+                    && focused_before == self.workspace.focused()
+                    && strip == self.workspace_view_generation
+                    && modal_before == self.modal_is_open()
+                    && self.status.is_none()
+                    && self.notices.entries.is_empty()
+                    && accounts_rev_before == self.account_ui.revision()
+                    && projects_rev_before
+                        == sidebar::SharedRevisioned::revision(&self.sidebar_model.projects)
+                    && !self.attention_scope_changed
+                    && !self.update_tail_may_close_or_commit()
+                    && self.terminal_close_state.hidden.is_empty()
+                    && !channel_cleanup_paused
+                    && self.shows_one_device()
+                    && self.refresh_ui.labels_lapse_at.is_none()
+                    && self
+                        .refresh_ui
+                        .labels_cards_cache
+                        .as_ref()
+                        .is_some_and(|cached| {
+                            cached.durable_ptr == Arc::as_ptr(&self.durable) as usize
+                                && cached.cards_len == self.cards.len()
+                                && (cached.tooled, cached.inspected, cached.chat_runtime)
+                                    == label_revs_before
+                                && cached.memory == memory_rev_before
+                        })
+                    && label_revs_before == chat_ui::label_inputs_revision()
+                    && memory_rev_before == self.pull_request_memory.global_revision()
+                    && self.chat_ui.is_idle_for_hot_update()
+                    && self.notification_ui.refused_starts.is_empty()
+                    && self.dialogs.transient_work_close.is_none()
+                    && self.dialogs.awaited_close.is_none()
+                    && self.window_exit.window_close_save.is_none()
+                    && self.input_focus.keyboard_owed.is_none()
+                    && self.input_focus.commit_box.is_none()
+                    && self.input_focus.held_edit.is_none()
+                    && self.deferred_navigation.is_empty()
+                    && !self.notice_row.has_stops()
+                    && !self.notice_row.is_attended()
+                    && !self.slots_ui.replaced
+                    && !self.succession.has_pending_reveal()
+                    && !self.update_ui.review_deferred
+                    && !self.carried.has_owed_looks()
+                    && self.decision_inbox.titled == self.sidebar_state.decisions().pending;
+                unchanged.then_some(kind)
+            },
+        );
+        if let Some(hot_kind) = hot_unchanged {
+            let task = self.finish_update(
+                task,
+                UpdateEntry {
+                    channel_cleanup_paused,
+                    notice_control,
+                    shares_projection,
+                    timed: _workspace_timing.is_some(),
+                    settled_projection,
+                    hot_unchanged: Some(hot_kind),
+                    #[cfg(any(test, feature = "development"))]
+                    oracle_message,
+                },
+            );
+            self.attention_scope_changed = enclosing_scope_changed;
+            if hot_kind == HotChatMessage::Composer {
+                self.carry_changes();
+            }
+            #[cfg(target_os = "macos")]
+            macos_window::reconcile_after_update(self.quit_readiness());
+            key_filter::publish(self.key_interest());
+            if key_arrived {
+                key_filter::received();
+            }
+            return task;
+        }
         if self.dispatching == 0 && !moves_only_camera && self.note_refused_starts() {
             self.owe_projection(OwedProjection::full());
         }
@@ -2843,6 +2989,7 @@ impl Application for Cagents {
                 shares_projection,
                 timed: _workspace_timing.is_some(),
                 settled_projection,
+                hot_unchanged: None,
                 #[cfg(any(test, feature = "development"))]
                 oracle_message,
             },

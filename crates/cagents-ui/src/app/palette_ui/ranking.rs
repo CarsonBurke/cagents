@@ -287,6 +287,9 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         Message::Sidebar(SidebarAction::DeleteChannel { .. }) => {
             &["delete", "remove channel", "delete channel"]
         }
+        Message::Sidebar(SidebarAction::NewBot { .. }) => {
+            &["bot", "create bot", "automation", "schedule"]
+        }
         Message::NewBrowser => &["browser", "new browser", "web page", "system browser"],
         #[cfg(target_os = "linux")]
         Message::BrowserImport(browser_import_ui::Action::Open) => &[

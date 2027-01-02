@@ -4581,9 +4581,10 @@ fn pull_choice<'a>(
     let Some(target) = source.upstream.as_ref() else {
         // It was being published, to a name the remote already has.
         return refused.then(|| {
-            caption(
-                "Publish it under another name, or merge or rebase onto those commits in a terminal first.".to_owned(),
-            )
+            caption(format!(
+                "Publish it under another name, or merge or rebase onto those commits in {} first.",
+                crate::device::a_terminal()
+            ))
             .into()
         });
     };
@@ -4704,6 +4705,7 @@ fn replace_upstream<'a>(
             ));
         crate::command_text::command_row(command, copy.into(), design::base)
     };
+    let terminal = crate::device::a_terminal();
     let elsewhere = || {
         format!(
             "{destination} also has {} from elsewhere.",
@@ -4732,13 +4734,13 @@ fn replace_upstream<'a>(
     let Some((seen, command)) = commands else {
         let advice = if new > 0 {
             format!(
-                "{} Bring {} over to {name} in a terminal before you replace {destination} with it.",
+                "{} Bring {} over to {name} in {terminal} before you replace {destination} with it.",
                 elsewhere(),
                 them(new)
             )
         } else {
             format!(
-                "{} Replacing {destination} in a terminal deletes {}, whoever made {}.",
+                "{} Replacing {destination} in {terminal} deletes {}, whoever made {}.",
                 dropped(),
                 them(replaced),
                 them(replaced)
@@ -4749,7 +4751,7 @@ fn replace_upstream<'a>(
     match others {
         _ if new == 0 => column
             .push(caption(format!(
-                "{} In a terminal, this deletes {}, whoever made {}:",
+                "{} In {terminal}, this deletes {}, whoever made {}:",
                 dropped(),
                 them(replaced),
                 them(replaced)
@@ -4757,13 +4759,13 @@ fn replace_upstream<'a>(
             .push(command_row(command, "panel.replace.copy")),
         Some(others) if others.missing.is_empty() && others.noted => column
             .push(caption(format!(
-                "{name} dropped {} of {destination} and has commits marked as copies of the rest. Check those first: a marked copy can lack changes. In a terminal, this replaces them all:",
+                "{name} dropped {} of {destination} and has commits marked as copies of the rest. Check those first: a marked copy can lack changes. In {terminal}, this replaces them all:",
                 digest::commits(replaced)
             )))
             .push(command_row(command, "panel.replace.copy")),
         Some(others) if others.missing.is_empty() => column
             .push(caption(format!(
-                "{name} dropped {} of {destination} and has the changes of the rest. In a terminal, this replaces them all:",
+                "{name} dropped {} of {destination} and has the changes of the rest. In {terminal}, this replaces them all:",
                 digest::commits(replaced)
             )))
             .push(command_row(command, "panel.replace.copy")),
@@ -4781,7 +4783,7 @@ fn replace_upstream<'a>(
             };
             column
                 .push(caption(format!(
-                    "{destination} also has {} from elsewhere. In a terminal, this copies {} to {name}, then replaces {destination}:",
+                    "{destination} also has {} from elsewhere. In {terminal}, this copies {} to {name}, then replaces {destination}:",
                     digest::commits(count),
                     them(count)
                 )))
@@ -4794,7 +4796,7 @@ fn replace_upstream<'a>(
         // can tell whether what the list shows was brought over.
         None => column
             .push(caption(format!(
-                "{} In a terminal, this lists what {name} doesn’t have:",
+                "{} In {terminal}, this lists what {name} doesn’t have:",
                 elsewhere()
             )))
             .push(command_row(

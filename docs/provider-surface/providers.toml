@@ -56,10 +56,6 @@ acp = ["omp", "acp"]
 checked = "18.2.9"
 
 [[omp.gaps]]
-what = "Reading a chat back, though its session file is plain JSON lines"
-where = "crates/cagents-host/src/host/agent_execution/transcript.rs"
-
-[[omp.gaps]]
 what = "Stopping one subagent over RPC"
 where = "crates/cagents-chat-host/src/chat/protocol/omp/adapter.rs, StopSubagent"
 
@@ -73,10 +69,6 @@ acp = ["opencode", "acp"]
 # Else it fetches its plugins first, for which there is no network.
 environment = { OPENCODE_DISABLE_DEFAULT_PLUGINS = "1", OPENCODE_DISABLE_AUTOUPDATE = "1" }
 checked = "1.17.13"
-
-[[opencode.gaps]]
-what = "Reading a chat back, though its database has it"
-where = "crates/cagents-host/src/host/agent_execution/transcript.rs"
 
 [[opencode.gaps]]
 what = "An account's limits"

@@ -284,6 +284,9 @@ impl Cagents {
                 _ => None,
             })
             .collect();
+        if failed.is_empty() {
+            return Task::none();
+        }
         let mut tasks = Vec::new();
         for (target, now) in failed {
             let enabled = self.chat_auth_resume_enabled(target);
@@ -535,6 +538,17 @@ pub(super) fn view(
         // What a check found says what to do next.
         // A chat on its way to another account needs no sign-in now.
         if !going && verification.is_none() {
+            let update = needs_update.then(|| {
+                let then = if draft {
+                    "send your message"
+                } else {
+                    "start a new chat"
+                };
+                format!(
+                    "Run agy update in {}, then sign in and {then}. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked.",
+                    crate::device::a_terminal()
+                )
+            });
             let caption = if unread {
                 if draft {
                     "The account couldn't be checked. Send your message to try it."
@@ -543,10 +557,8 @@ pub(super) fn view(
                 } else {
                     "The account couldn't be checked. Start a new chat to try it."
                 }
-            } else if needs_update && draft {
-                "Run agy update in a terminal, then sign in and send your message. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked."
-            } else if needs_update {
-                "Run agy update in a terminal, then sign in and start a new chat. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked."
+            } else if let Some(update) = &update {
+                update.as_str()
             } else if draft && runtime.has_unsent_draft() {
                 "Sign in, then send your message again. It is still in the message box."
             } else if draft {

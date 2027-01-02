@@ -2998,6 +2998,7 @@ fn a_probe_answer_updates_the_account_and_a_failure_keeps_its_figures() {
                 organization: None,
                 plan: None,
                 disputed_by: None,
+                sign_in_name: None,
             }),
             snapshot: Box::new(older),
         },
@@ -6926,6 +6927,7 @@ fn a_verified_sign_in_joins_the_accounts_with_its_figures() {
         organization: None,
         plan: Some("max".into()),
         disputed_by: None,
+        sign_in_name: None,
     };
     app.account_ui.logins[0].phase = LoginPhase::Settling;
     let _ = app.update(Message::AccountUi(Action::LoginSettled {
@@ -8032,6 +8034,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
         organization: None,
         plan: None,
         disputed_by: None,
+        sign_in_name: None,
     });
     let mut usage = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
     usage.windows = [("session", 0.35), ("weekly", 0.55)]

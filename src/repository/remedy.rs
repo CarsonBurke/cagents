@@ -147,7 +147,10 @@ fn lock_file(line: &str) -> Option<String> {
 
 fn unidentified(line: &str) -> Option<String> {
     line.contains("auto-detect").then(|| {
-        "Git doesn’t know whose name to put on commits. In a terminal, run git config --global user.name \"Your Name\" and git config --global user.email you@example.com with your own, then try again.".to_owned()
+        format!(
+            "Git doesn’t know whose name to put on commits. In {}, run git config --global user.name \"Your Name\" and git config --global user.email you@example.com with your own, then try again.",
+            crate::device::a_terminal()
+        )
     })
 }
 
@@ -157,13 +160,23 @@ fn unauthorized(line: &str) -> Option<String> {
         .or_else(|| line.strip_prefix("fatal: could not read Password for '"))?;
     let (address, _) = asked.split_once("': ")?;
     let how = if is_github(address) {
-        "In a terminal, run gh auth login and let it sign Git in"
+        sign_git_in()
     } else {
-        "Save one with a Git credential helper"
+        format!(
+            "Save one with a Git credential helper on {}",
+            crate::device::computer()
+        )
     };
     Some(format!(
         "Git has no saved sign-in for {address}, and can’t ask for one here. {how}, then try again."
     ))
+}
+
+fn sign_git_in() -> String {
+    format!(
+        "In {}, run gh auth login and let it sign Git in",
+        crate::device::a_terminal()
+    )
 }
 
 fn is_github(address: &str) -> bool {
@@ -177,9 +190,12 @@ fn refused_access(line: &str, lines: &[String]) -> Option<String> {
     if let Some(rest) = line.strip_prefix("fatal: Authentication failed for '") {
         let address = rest.strip_suffix('\'')?;
         let how = if is_github(address) {
-            "In a terminal, run gh auth login and let it sign Git in"
+            sign_git_in()
         } else {
-            "Save a new one with your Git credential helper"
+            format!(
+                "Save a new one with the Git credential helper on {}",
+                crate::device::computer()
+            )
         };
         return Some(format!(
             "{address} didn’t accept the sign-in Git has saved. {how}, then try again."
@@ -216,10 +232,11 @@ fn unreachable(lines: &[String]) -> Option<String> {
         (pair[1] == "fatal: Could not read from remote repository.").then_some(&pair[0])
     })?;
     if said.contains("Permission denied (publickey") {
-        return Some(
-            "The remote didn’t accept an SSH key from here. If yours has a passphrase, unlock it with ssh-add in a terminal; otherwise add a key to your account there. Then try again."
-                .to_owned(),
-        );
+        return Some(format!(
+            "The remote didn’t accept an SSH key from {}. If yours has a passphrase, unlock it with ssh-add in {}; otherwise add a key to your account on the remote. Then try again.",
+            crate::device::computer(),
+            crate::device::a_terminal()
+        ));
     }
     if said.strip_prefix("ERROR: ").is_some_and(denies_permission) {
         return Some(NOT_ALLOWED.to_owned());
@@ -236,12 +253,16 @@ fn unreachable(lines: &[String]) -> Option<String> {
     let changed = lines
         .iter()
         .any(|line| line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"));
+    let terminal = crate::device::a_terminal();
     Some(if changed {
-        "The remote’s host key isn’t the one SSH knows, so it refused to connect. Check with whoever runs the remote that the key was changed on purpose, then remove the old one with ssh-keygen -R and its host name in a terminal."
+        format!(
+            "The remote’s host key isn’t the one SSH knows, so it refused to connect. Check with whoever runs the remote that the key was changed on purpose, then remove the old one with ssh-keygen -R and its host name in {terminal}."
+        )
     } else {
-        "SSH doesn’t know the remote’s host key yet. Connect to it once with ssh in a terminal to check and accept the key, then try again."
-    }
-    .to_owned())
+        format!(
+            "SSH doesn’t know the remote’s host key yet. Connect to it once with ssh in {terminal} to check and accept the key, then try again."
+        )
+    })
 }
 
 fn unsigned(lines: &[String]) -> Option<String> {
@@ -254,7 +275,8 @@ fn unsigned(lines: &[String]) -> Option<String> {
         .map(|why| format!(" ({why})"))
         .unwrap_or_default();
     Some(format!(
-        "Git couldn’t sign the commit{why}. Sign something with the key in a terminal, to unlock it or see what’s wrong with it, then try again."
+        "Git couldn’t sign the commit{why}. Sign something with the key in {}, to unlock it or see what’s wrong with it, then try again.",
+        crate::device::a_terminal()
     ))
 }
 

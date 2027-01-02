@@ -277,10 +277,7 @@ impl Cagents {
                 probe::cli_name(account.account.provider)
             ));
         }
-        if account.account.is_system()
-            && (account.email(&self.account_ui.registry).is_some()
-                || self.account_ui.registry.label(&account.account).is_some())
-        {
+        if account.account.is_system() && account.is_named(&self.account_ui.registry) {
             return Some(format!(
                 "{}'s own login",
                 probe::cli_name(account.account.provider)
@@ -424,14 +421,10 @@ impl Cagents {
             .count()
             > 1;
         // The header is where the card names its login: by the name the
-        // reader gave it, else its address or short name without repeating the
-        // provider heading above it. A lone system account with neither is
-        // just the provider.
-        if several
-            || !account.account.is_system()
-            || account.email(&state.registry).is_some()
-            || state.registry.label(&account.account).is_some()
-        {
+        // reader gave it, else its address, services or short name without
+        // repeating the provider heading above it. A lone system account with
+        // none of its own is just the provider.
+        if several || !account.account.is_system() || account.is_named(&state.registry) {
             title.push(crate::ui_controls::FadeText::caption(state.short_name(account)).into());
         }
         let mut identity: Vec<Element<'a, Message>> = vec![

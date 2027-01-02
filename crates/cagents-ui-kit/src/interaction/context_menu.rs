@@ -109,6 +109,12 @@ pub(super) struct MenuSurface<'a, Message> {
     footprint: layout::Node,
 }
 
+/// Notes that the menu of `tree` is closed: an action or a press outside closes
+/// the native one without a word, and one thought open is built on every view.
+pub(super) fn note_closed(tree: &mut Tree) {
+    tree.state.downcast_mut::<MenuItems>().open = false;
+}
+
 impl<Message: Clone + 'static> MenuSurface<'_, Message> {
     fn build_menu(&mut self) {
         if let Some(builder) = &self.builder {

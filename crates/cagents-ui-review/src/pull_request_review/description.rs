@@ -842,6 +842,21 @@ mod tests {
     }
 
     #[test]
+    fn a_long_conversation_holds_its_place_as_it_is_scrolled() {
+        let mut state = opened();
+        state.describe_now("Reads it once.");
+        state.show_activity_now(crate::github::PullRequestActivity {
+            entries: super::super::tests::uneven_comments(),
+            ..super::super::activity::tests::nothing_said()
+        });
+        let scroll = state.description.as_ref().unwrap().scroll.clone();
+        super::super::tests::assert_comments_hold_their_place(
+            |width| state.description_page(width, Answering::default()),
+            &scroll,
+        );
+    }
+
+    #[test]
     fn a_description_with_html_says_what_it_lacks_and_leads_to_it() {
         let mut state = opened();
         let github = |state: &State| {

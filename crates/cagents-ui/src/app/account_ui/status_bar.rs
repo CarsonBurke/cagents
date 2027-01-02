@@ -1186,15 +1186,11 @@ impl Cagents {
     /// What the bar calls `account`, with its agent's name where its own
     /// does not begin with it. The one login of an agent that says nothing
     /// of who it is goes by the agent alone.
-    fn bar_name(&self, account: &AccountState) -> (Option<&'static str>, String) {
+    pub(super) fn bar_name(&self, account: &AccountState) -> (Option<&'static str>, String) {
         let state = &self.account_ui;
         let agent = account.name();
         let alone = !self.provider_has_several_accounts(account.account.provider);
-        if alone
-            && account.account.is_system()
-            && account.email(&state.registry).is_none()
-            && state.registry.label(&account.account).is_none()
-        {
+        if alone && account.account.is_system() && !account.is_named(&state.registry) {
             return (None, agent.to_owned());
         }
         let name = state.short_name(account);
@@ -1376,11 +1372,16 @@ impl Cagents {
 
     /// Everything an account's figures say: each limit it reports by name,
     /// with what is left of it and when it resets.
-    fn account_tip(&self, account: &AccountState, now: Millis) -> RichTip<'static> {
+    pub(super) fn account_tip(&self, account: &AccountState, now: Millis) -> RichTip<'static> {
         let title = self.agent_and_name(account);
-        match account_gauge(account, now, self.settings.account_usage_display) {
+        let services = account.services_beyond(&title);
+        let tip = match account_gauge(account, now, self.settings.account_usage_display) {
             Some(gauge) => gauge.detail(RichTip::new(title)),
             None => chip(account, &title, now, self.settings.account_usage_display).tooltip,
+        };
+        match services {
+            Some(services) => tip.note(format!("Signed in to {services}")),
+            None => tip,
         }
     }
 

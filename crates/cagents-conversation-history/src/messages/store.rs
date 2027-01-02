@@ -42,6 +42,9 @@ const AROUND: usize = 2_048;
 const BUSY: Duration = Duration::from_secs(5);
 /// Messages looked through between two looks at the clock.
 const TICK: usize = 64;
+/// How long after the index of words was last written anew it is again, in
+/// times what that took, while there are transcripts left to read.
+const REWRITE_PACE: u32 = 20;
 
 /// Why the store can't be used.
 #[derive(Debug)]
@@ -137,6 +140,9 @@ pub(super) struct Store {
     /// Whether FTS5 delete tombstones still need a full optimize pass before
     /// the batch finishes or the store closes.
     fts_unmerged: bool,
+    /// When the index was last optimized for [`Self::wipe_read`], and how
+    /// long that took.
+    optimized: Option<(Instant, Duration)>,
 }
 
 impl Drop for Store {
@@ -266,7 +272,28 @@ impl Store {
         tx.commit()?;
         self.unwiped |= replaced;
         self.fts_unmerged |= replaced;
+        if stretch.ended {
+            self.wipe_read()?;
+        }
         Ok(())
+    }
+
+    /// Has what a transcript no longer says overwritten once it was read to
+    /// its end, since reading the ones after it can take minutes.
+    ///
+    /// The messages themselves are overwritten each time, which costs as
+    /// little as they are long. Their trigrams in the index only go with the whole
+    /// index written anew, so after a first time that is spread out: many
+    /// transcripts can be rewritten at once, as when they are copied to
+    /// another disk.
+    fn wipe_read(&mut self) -> Result<(), Trouble> {
+        if self
+            .optimized
+            .is_some_and(|(at, took)| at.elapsed() < took * REWRITE_PACE)
+        {
+            return self.truncate_wal();
+        }
+        self.wipe_rest()
     }
 
     /// Forgets what was said in the transcripts at `paths`.
@@ -334,6 +361,7 @@ impl Store {
     /// next call.
     pub(super) fn wipe_rest(&mut self) -> Result<(), Trouble> {
         if self.fts_unmerged {
+            let began = Instant::now();
             let tx = self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -345,7 +373,12 @@ impl Store {
             tx.commit()?;
             self.fts_unmerged = false;
             self.unwiped = true;
+            self.optimized = Some((Instant::now(), began.elapsed()));
         }
+        self.truncate_wal()
+    }
+
+    fn truncate_wal(&mut self) -> Result<(), Trouble> {
         if self.unwiped {
             self.unwiped = self
                 .db
@@ -404,6 +437,7 @@ fn open(path: &Path) -> Result<Option<Store>, Trouble> {
         db,
         unwiped: true,
         fts_unmerged,
+        optimized: None,
     }))
 }
 

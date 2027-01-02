@@ -68,7 +68,8 @@ are listed there too, if there are any.
   project or disturbing existing chats and terminals. Selecting a worktree
   restores its panes; selecting it again does not create another terminal.
 - To list worktrees under their projects as well, turn on **Settings →
-  Experimental → Worktrees in the sidebar**.
+  Experimental → Worktrees in the sidebar**. **Settings → Projects → Sidebar**
+  then has how they are listed.
 - **Open folder** also accepts folders without Git. Click a project's row to
   open [its page](#open-a-projects-page), and the arrow at the row's end to
   fold or unfold what is under it. A repository's main checkout is also in the
@@ -162,9 +163,9 @@ What the project forbids still holds where the agent has a way to be told, and c
   showing **Files** to pick one from. **New editor** is also in
   the command palette, and on a worktree with nothing open.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
-  terminals launch a separate process, chats start a separate
-  chat, and browser and repository panes open at the same location.
-  Clones never share the original process or chat.
+  terminals launch a separate process, and browser and repository panes open at
+  the same location. On a chat it is **New chat like this one**: an empty chat
+  with the same agent in the same folder. **Fork chat** copies what was said.
 - A pull request pane's tab says where it is: the pull request or issue you are
   reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
@@ -288,9 +289,7 @@ use cagents on that device or ask an agent.
   checkout cannot be deleted, nor one locked with `git worktree lock`; a lock
   that an interrupted creation left behind is cleared for you. The dialog names
   any [candidate](#candidates) filed from the worktree that is still open.
-  Pending editor saves must finish first. **Delete worktree** in another
-  computer's own worktree tools asks in the same dialog, so its repository has
-  to be open as a project.
+  Pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -429,7 +428,7 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. **New worktree** and **New browser** are there, and
+  nothing now is left out. **New worktree**, **New browser** and **New bot** are there, and
   for the pane in front **Copy path**, **Close other panes** and **Fork chat**,
   as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
@@ -1914,6 +1913,11 @@ run it missed in the last 15 minutes and skips older ones. An automation has one
 run at a time; one that comes due meanwhile is skipped. A time that a clock change
 leaves out is skipped, and one it repeats runs once.
 
+A scheduled run that waits to start isn't given up for a later one. Times that come
+due meanwhile are skipped, and the history says that the waiting run does their work:
+scheduled runs are all told the same. What the other triggers found, such as a merge or
+a command's output, is kept until the bot has room for it.
+
 You get a notification on this computer when a scheduled run is skipped, or fails
 before its agent starts, at most one a day for each automation. It opens the
 automation, whose history says why, and where **Run now** makes up for it. A run
@@ -1969,11 +1973,19 @@ what for:
 
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
-1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
-busy with other work starts once it is free, and one that was refused before it was
-given an agent starts once it can. If one waits for a minute, you get a
+1, 5 and 15 minutes, and fails if none of those works. One that was refused before it
+was given an agent starts once it can, and if it waits for a minute, you get a
 notification. A run that never could start, such as one whose instructions are too
 long, fails and pauses the automation.
+
+A run that goes on in [the chat of the last one](#keep-one-chat-across-runs) may have to
+wait for that, however long it takes. It is looked at again every minute, and its page
+says more:
+
+- **Waiting for its chat**: the agent is at work there, waits for your answer or has
+  messages of yours queued.
+- **Waiting for a command in its chat**: nothing but a command that the agent left
+  running in the background keeps the run. Stop the command to start the run sooner.
 
 If the automation's folder or account is gone, the run fails without a new agent or
 channel, and the automation pauses until you fix it. After a folder was moved or
@@ -2043,13 +2055,24 @@ leave out from now on. The chat stays the automation's, and the next run knows w
 you said. A run that comes due while the agent works on your message, waits for your
 answer or has messages of yours queued starts once that is done.
 
-What you set in the chat is for your own messages. Before each run, cagents opens
-the agent again with the permissions and model the automation was saved with, so
-neither a wider permission mode nor an **Always allow** you gave for the session
-carries over to a run nobody is watching. Rules you saved to the project's or your
-own settings apply to every chat there, and so to runs too. If those permissions can't
-be confirmed, nothing is sent. Afterwards the chat keeps the automation's settings
-until you change them again.
+What you set in the chat is for your own messages. Each run has the permissions and
+model the automation was saved with, so neither a wider permission mode nor an
+**Always allow** you gave for the session carries over to a run nobody is watching.
+Rules you saved to the project's or your own settings apply to every chat there, and so
+to runs too. If those permissions can't be confirmed, nothing is sent. Afterwards the
+chat keeps the automation's settings until you change them again.
+
+If all you did in a Claude Code chat was write, or change the model or the permission
+mode, the run changes that back and starts at once, also while a command that the agent
+left running goes on. Otherwise cagents opens the agent again first, which would end the
+command, so the run waits for that instead. That is so after you:
+
+- allowed something for the session, or approved a plan
+- chose **YOLO**, or the automation itself runs with that and you chose
+  another mode
+- chose another mode, model, effort or speed where the automation itself plans
+- used a slash command
+- used the chat in any way, where the agent is Codex
 
 The chat becomes yours, and the next run starts a new one, when you:
 
@@ -3087,6 +3110,11 @@ works where the agent can read a message midway and waits for the turn to end
 otherwise, and `Ctrl+Shift+Enter` sends
 the other way. Claude Code reads messages midway from version 2.1.286; with an
 older one they wait and are sent together when the turn ends.
+
+When Antigravity has nothing left to do but wait for a command it runs in the
+background, it takes every message at once, also what you queued for when it's done.
+The command keeps running. If you've changed its permissions for the next turn, what
+you queued waits for that turn.
 
 From Claude Code 2.1.354, a message sent this way doesn't wait for one long shell
 command either: after a few seconds the command goes on in the background, Claude

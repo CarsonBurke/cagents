@@ -3229,8 +3229,8 @@ such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
 is its last entry; the message names the hash to append. A Rust test checks
 the same, but this answers in seconds and runs on every pull request.
 
-The four named-tree reconciliation contracts share their cases between the root
-UI target and a focused workspace package. For edits confined to vendored
+The four named-tree reconciliation contracts share their cases between a test of
+`cagents-ui-kit` and a focused workspace package. For edits confined to vendored
 iced-core tree reconciliation, run the focused package first:
 
 ```sh
@@ -3249,7 +3249,7 @@ uninhabited renderer. Retain validation through the UI's concrete renderer when
 changing the tree contract or UI integration:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts iced_tree_reconciliation::
+scripts/cargo-gate test --locked -p cagents-ui-kit --test iced_tree_reconciliation
 ```
 
 The vendored cosmic-text `wrapped_ellipsis` and `richtext_layout` regressions run
@@ -4679,8 +4679,8 @@ removes them too, so copy what you need first.
 - The root owns `HOME`, the XDG directories, `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, and
   offline providers come before every real one on `PATH`. That is no network sandbox.
 - Terminals and their holders do register transient scopes with the real systemd user
-  manager, as an installed cagents does: `src/daemon/process_scope.rs` and
-  `src/upgrade.rs` connect to `/run/user/UID/systemd/private`. `stop` finds this root's
+  manager, as an installed cagents does: `crates/cagents-daemon-process/src/process_scope`
+  and `src/upgrade.rs` connect to `/run/user/UID/systemd/private`. `stop` finds this root's
   scopes by their processes' private `HOME` or `XDG_RUNTIME_DIR`, fails if one of them
   survives, and never stops another.
 - The desktop holds one of the host's native slots (`/var/tmp/cagents-fw16-native.lock`,

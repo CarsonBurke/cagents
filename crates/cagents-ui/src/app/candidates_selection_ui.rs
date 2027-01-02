@@ -8,6 +8,7 @@
 use super::*;
 use crate::candidates::{Candidate, CandidateId};
 use crate::model::WorktreeId;
+use group_question::Fate;
 
 #[derive(Debug, Default)]
 pub(super) struct State {
@@ -17,7 +18,7 @@ pub(super) struct State {
     /// candidates, with what the person confirmed of each.
     pub(super) confirmed: HashMap<CandidateId, (Listed, worktree_deletion::Consent)>,
     /// The worktrees a confirmed dismissal keeps, and why, by the candidate
-    /// dismissed: another candidate in one stays open, or the person left
+    /// dismissed: what its dialog said keeps it, or that the person left
     /// although it wouldn't be deleted then.
     kept: HashMap<CandidateId, (WorktreeId, String)>,
 }
@@ -60,7 +61,10 @@ pub enum Action {
     CheckAgain,
     /// Go on without the worktrees still being checked.
     StopChecking,
-    Confirm,
+    /// Go ahead, deleting these, the worktrees the question listed as going.
+    /// It takes them from the list as it was drawn, so that what cleared or
+    /// came up since can't add one or drop one unsaid.
+    Confirm(Vec<WorktreeId>),
     Dismiss,
 }
 
@@ -80,6 +84,8 @@ pub(super) struct Dismissal {
     delete_worktrees: bool,
     /// Whether the daemon was asked what deleting them would lose.
     checked: bool,
+    /// Whether the last Confirm was of a list that no longer held.
+    changed: bool,
     /// Ends the checks of its worktrees with the dialog.
     _checks: Vec<iced::task::Handle>,
 }
@@ -105,6 +111,14 @@ impl Dismissal {
             .filter_map(|member| member.worktree.as_ref())
             .filter(move |(_, worktree, _)| seen.insert(*worktree))
             .map(|(project, worktree, path)| (*project, *worktree, path.as_path()))
+    }
+
+    /// The worktrees that go, or may, by `fates`.
+    fn going(&self, fates: &HashMap<WorktreeId, Fate>) -> Vec<(WorktreeId, &Path)> {
+        self.worktrees()
+            .filter(|(_, worktree, _)| fates.get(worktree).is_some_and(Fate::may_go))
+            .map(|(_, worktree, path)| (worktree, path))
+            .collect()
     }
 }
 
@@ -161,6 +175,7 @@ impl Cagents {
             members,
             delete_worktrees: false,
             checked: false,
+            changed: false,
             _checks: Vec::new(),
         };
         self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
@@ -174,34 +189,37 @@ impl Cagents {
             .map(|(project, worktree)| (project.id, worktree.id))
     }
 
-    /// The dialog's worktrees, without those another open candidate keeps.
-    /// Such a one stays while the rest go, as dismissing its own candidate
-    /// can't free it.
-    fn going<'a>(
-        &'a self,
-        dialog: &'a Dismissal,
-    ) -> impl Iterator<Item = (ProjectId, WorktreeId, &'a Path)> {
+    /// What becomes of each of the dialog's worktrees. One that stays doesn't
+    /// hold the others, nor its candidate's dismissal. What keeps one can clear
+    /// or come up in the background, as an editor saves, so it is read live, as
+    /// Confirm does.
+    fn dismissal_fates(&self, dialog: &Dismissal) -> HashMap<WorktreeId, Fate> {
+        if !dialog.delete_worktrees {
+            return HashMap::new();
+        }
+        let fate = |project, worktree| match self.group_deletion_blocker(project, worktree) {
+            Some(blocker) => Fate::Stays(blocker),
+            None if self.worktree_deletion_consent(worktree).is_none() => Fate::Checking,
+            None => Fate::Goes,
+        };
         dialog
             .worktrees()
-            .filter(move |(_, worktree, _)| self.worktree_kept(*worktree).is_none())
+            .map(|(project, worktree, _)| (worktree, fate(project, worktree)))
+            .collect()
     }
 
     /// Where the open dismissal question takes the keyboard: its action, or
-    /// Cancel while a worktree to delete can't go, or would lose something or
-    /// close a terminal.
+    /// Cancel where the list changed under the last answer or as a review kept
+    /// a worktree, or one to delete would lose something or close a terminal.
     pub(super) fn candidates_dismissal_focus(&self) -> Option<widget::Id> {
         let dialog = match self.candidates_selection_ui.dialog.as_ref()? {
             Dialog::Dismissal(dialog) => dialog,
             Dialog::Deletion(deletion) => return Some(self.candidates_deletion_focus(deletion)),
         };
-        let ready = !dialog.delete_worktrees
-            || self.dismissal_blockers(dialog).is_empty()
-                && self.group_deletion_expected(
-                    &self
-                        .going(dialog)
-                        .map(|(_, worktree, path)| (worktree, path))
-                        .collect::<Vec<_>>(),
-                );
+        let going = dialog.going(&self.dismissal_fates(dialog));
+        let refused = dialog.delete_worktrees
+            && self.worktree_deletion_refused(dialog.worktrees().map(|(_, id, _)| id));
+        let ready = !dialog.changed && !refused && self.group_deletion_expected(&going);
         Some(dialog_ui::Question::DismissCandidates.initial_focus_if(
             ready,
             close_focus_id(),
@@ -214,19 +232,6 @@ impl Cagents {
             .map_or_else(Task::none, |focus| {
                 iced::widget::operation::focus(focus).map(cosmic::Action::App)
             })
-    }
-
-    /// Why each worktree to delete can't go yet, as the sidebar says it.
-    fn dismissal_blockers(&self, dialog: &Dismissal) -> HashMap<WorktreeId, String> {
-        if !dialog.delete_worktrees {
-            return HashMap::new();
-        }
-        self.going(dialog)
-            .filter_map(|(project, worktree, _)| {
-                self.group_deletion_blocker(project, worktree)
-                    .map(|blocker| (worktree, blocker))
-            })
-            .collect()
     }
 
     fn check_dismissal(&mut self, dialog: &mut Dismissal) -> Task<Message> {
@@ -245,13 +250,16 @@ impl Cagents {
         check
     }
 
-    /// Whether a worktree's review is still due or refused, so there is
-    /// nothing to confirm.
-    fn dismissal_waits(&self, dialog: &Dismissal) -> bool {
-        dialog.delete_worktrees
-            && self
-                .going(dialog)
-                .any(|(_, worktree, _)| self.worktree_deletion_consent(worktree).is_none())
+    /// Confirms the open question as it reads now.
+    #[cfg(test)]
+    pub(super) fn confirm_candidates_selection(&mut self) -> Task<Message> {
+        let going = match &self.candidates_selection_ui.dialog {
+            Some(Dialog::Dismissal(dialog)) => dialog.going(&self.dismissal_fates(dialog)),
+            Some(Dialog::Deletion(deletion)) => self.going_candidates_worktrees(deletion),
+            None => Vec::new(),
+        };
+        let going = going.into_iter().map(|(worktree, _)| worktree).collect();
+        self.update_candidates_selection(Action::Confirm(going))
     }
 
     pub(super) fn update_candidates_selection(&mut self, action: Action) -> Task<Message> {
@@ -262,6 +270,7 @@ impl Cagents {
             }
             None => return Task::none(),
         };
+        dialog.changed = false;
         match action {
             Action::Dismiss => self.focus_after_dialog(),
             Action::DeleteWorktrees(delete) => {
@@ -286,10 +295,12 @@ impl Cagents {
                 self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
                 Task::batch([focus.map(cosmic::Action::App), check])
             }
-            Action::Confirm => {
-                // Any blocker holds the whole group, so the confirmation
-                // never carries out a subset the person did not choose.
-                if self.dismissal_waits(&dialog) || !self.dismissal_blockers(&dialog).is_empty() {
+            Action::Confirm(listed) => {
+                let fates = self.dismissal_fates(&dialog);
+                let going = dialog.going(&fates);
+                let same = going.iter().map(|(id, _)| id).eq(&listed);
+                if !same || fates.values().any(|fate| *fate == Fate::Checking) {
+                    dialog.changed = !same;
                     self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
                     return self.focus_candidates_dismissal();
                 }
@@ -297,30 +308,27 @@ impl Cagents {
                 // up for a candidate later is not deleted with it. Each
                 // confirmation speaks only for its own candidates, so a batch
                 // still running keeps what its dialog confirmed.
-                let delete_worktrees =
-                    dialog.delete_worktrees && self.going(&dialog).next().is_some();
+                let delete_worktrees = !listed.is_empty();
                 for member in &dialog.members {
-                    let kept = member
-                        .worktree
-                        .as_ref()
+                    let worktree = member.worktree.as_ref();
+                    let kept = worktree
                         .filter(|_| delete_worktrees)
-                        .and_then(|(_, worktree, _)| {
-                            let reason = self.worktree_kept(*worktree)?;
-                            Some((*worktree, reason.to_owned()))
+                        .and_then(|(_, id, _)| match fates.get(id)? {
+                            Fate::Stays(why) => Some((*id, why.clone())),
+                            Fate::Checking | Fate::Goes => None,
                         });
                     let all = &mut self.candidates_selection_ui.kept;
                     match kept {
                         Some(kept) => all.insert(member.id, kept),
                         None => all.remove(&member.id),
                     };
-                    let confirmed = member
-                        .worktree
-                        .clone()
-                        .filter(|_| dialog.delete_worktrees)
-                        .and_then(|worktree| {
-                            let consent = self.worktree_deletion_consent(worktree.1)?;
-                            Some((worktree, consent))
-                        });
+                    let confirmed =
+                        worktree
+                            .filter(|(_, id, _)| listed.contains(id))
+                            .and_then(|worktree| {
+                                let consent = self.worktree_deletion_consent(worktree.1)?;
+                                Some((worktree.clone(), consent))
+                            });
                     let all = &mut self.candidates_selection_ui.confirmed;
                     match confirmed {
                         Some(confirmed) => all.insert(member.id, confirmed),
@@ -425,93 +433,66 @@ impl Cagents {
         };
         let count = dialog.members.len();
         let deletable = dialog.worktrees().count();
-        let going_worktrees: Vec<(WorktreeId, &Path)> = if dialog.delete_worktrees {
-            self.going(dialog)
-                .map(|(_, worktree, path)| (worktree, path))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let fates = self.dismissal_fates(dialog);
+        let checking = fates.values().any(|fate| *fate == Fate::Checking);
+        let going_worktrees = dialog.going(&fates);
         let going = going_worktrees.len();
-        let checking = dialog.delete_worktrees
-            && self
-                .worktree_deletion_checking(going_worktrees.iter().map(|(worktree, _)| *worktree));
-        // Blockers clear in the background, as a deletion finishes or an
-        // editor saves, so they are read live; Confirm reads them again.
-        let blockers = self.dismissal_blockers(dialog);
+        let stays = fates.len() - going;
         let closing = self.closing_terminals(&going_worktrees);
         let loses = |worktree: &WorktreeId| {
             self.project_ui.deletion_loses(*worktree) || closing.contains(worktree)
         };
         // Keep order steady while checks arrive; once every review is in, sort
-        // blocked and warning-bearing rows first so they are in view without
-        // scrolling, matching `candidates_deletion`.
+        // those that lose something first, so they are in view without
+        // scrolling.
         let mut order: Vec<usize> = (0..dialog.members.len()).collect();
         if dialog.delete_worktrees && !checking {
-            order.sort_by_key(|&index| {
-                let Some((_, worktree, _)) = &dialog.members[index].worktree else {
-                    return 2u8;
-                };
-                if blockers.contains_key(worktree) {
-                    0
-                } else if self.worktree_kept(*worktree).is_some() {
-                    2
-                } else if loses(worktree) {
-                    0
-                } else {
-                    1
+            order.sort_by_cached_key(|&index| {
+                let worktree = dialog.members[index].worktree.as_ref().map(|(_, id, _)| id);
+                match worktree.filter(|id| fates.get(id).is_some_and(Fate::may_go)) {
+                    Some(id) => u8::from(!loses(id)),
+                    None => 2,
                 }
             });
         }
-        let members = widget::column::with_children(
-            order
-                .into_iter()
-                .map(|index| {
-                    let member = &dialog.members[index];
-                    // Its worktree matters once it is to go too.
-                    let worktree = member
-                        .worktree
-                        .as_ref()
-                        .filter(|_| dialog.delete_worktrees)
-                        .map(|(_, worktree, path)| (*worktree, path.as_path()));
-                    let blocker =
-                        worktree.and_then(|(worktree, _)| blockers.get(&worktree).cloned());
-                    let stays = worktree
-                        .filter(|_| blocker.is_none())
-                        .and_then(|(worktree, _)| self.worktree_kept(worktree));
-                    match stays {
-                        Some(reason) => project_ui::staying_member_view(
-                            &member.title,
-                            &member.detail,
-                            format!("Its worktree stays. {reason}"),
-                        ),
-                        None => {
-                            self.group_member_view(&member.title, &member.detail, blocker, worktree)
-                        }
-                    }
-                })
-                .collect::<Vec<_>>(),
-        )
+        let members = widget::column::with_children(order.into_iter().map(|index| {
+            let member = &dialog.members[index];
+            // Its worktree matters once it is to go too.
+            let worktree = (member.worktree.as_ref())
+                .filter(|_| dialog.delete_worktrees)
+                .map(|(_, worktree, path)| (*worktree, path.as_path()));
+            match worktree.and_then(|(worktree, _)| fates.get(&worktree)) {
+                Some(Fate::Stays(why)) => project_ui::staying_member_view(
+                    &member.title,
+                    &member.detail,
+                    format!("Its worktree stays. {why}"),
+                ),
+                _ => self.group_member_view(&member.title, &member.detail, worktree),
+            }
+        }))
         .spacing(space::S);
         let mut rows: Vec<Element<'_, Message>> =
             vec![design::title(format!("Dismiss {}?", candidates(count))).into()];
-        if !blockers.is_empty() {
-            rows.push(super::notice_body(if blockers.len() == 1 {
-                "One of these worktrees can't be deleted yet. Resolve it, or dismiss without deleting worktrees.".to_owned()
-            } else {
-                format!(
-                    "{} of these worktrees can't be deleted yet. Resolve them, or dismiss without deleting worktrees.",
-                    blockers.len()
-                )
-            }));
+        if dialog.changed {
+            rows.push(super::notice_body(group_question::CHANGED));
         }
         rows.push(dialog_ui::scrolled_region(members, 240.0));
-        let refused = dialog.delete_worktrees
-            && self.worktree_deletion_refused(dialog.worktrees().map(|(_, worktree, _)| worktree));
-        if refused {
-            rows.push(project_ui::check_again_control(
-                Message::CandidatesSelection(Action::CheckAgain),
-            ));
+        if dialog.delete_worktrees && !checking {
+            let again = self
+                .worktree_deletion_refused(dialog.worktrees().map(|(_, worktree, _)| worktree))
+                .then(|| {
+                    project_ui::check_again_control(Message::CandidatesSelection(
+                        Action::CheckAgain,
+                    ))
+                });
+            if stays > 0 {
+                let said = super::notice_body(format!("{} won't be deleted.", worktrees(stays)));
+                rows.push(
+                    crate::ui_controls::labeled_controls(said, again)
+                        .label_gap(space::S)
+                        .into(),
+                );
+            }
         }
         rows.push(super::notice_detail(
             "Each closes and keeps its timeline. Its branch stays.",
@@ -538,8 +519,7 @@ impl Cagents {
                     .on_toggle(|on| Message::CandidatesSelection(Action::DeleteWorktrees(on)))
                     .into(),
             );
-            // What a deletion would lose says nothing while it cannot run.
-            if going > 0 && blockers.is_empty() {
+            if going > 0 {
                 let losing = going_worktrees
                     .iter()
                     .filter(|(worktree, _)| loses(worktree))
@@ -557,11 +537,11 @@ impl Cagents {
                 .on_press(Message::CandidatesSelection(Action::Dismiss)),
             crate::ui_controls::button::destructive(confirm)
                 .id(focus_id())
-                .on_press_maybe(
-                    (blockers.is_empty() && !self.dismissal_waits(dialog))
-                        .then_some(Message::CandidatesSelection(Action::Confirm)),
-                )
-                .focus_stop(blockers.is_empty() && checking),
+                .on_press_maybe((!checking).then(|| {
+                    let listed = going_worktrees.iter().map(|(id, _)| *id).collect();
+                    Message::CandidatesSelection(Action::Confirm(listed))
+                }))
+                .focus_stop(checking),
         );
         Some(dialog_ui::confirmation_surface(
             dialog_ui::Question::DismissCandidates,

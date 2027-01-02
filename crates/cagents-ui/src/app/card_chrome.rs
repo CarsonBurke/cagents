@@ -1764,17 +1764,20 @@ impl Cagents {
             Some(CardKind::Terminal(session))
                 if crate::account::install::installs(&session.launch).is_some()
         );
+        if !already_ended && self.card_signs_in_to_github(card) {
+            self.github_sign_in_ended(card);
+        }
         let ended_unasked = !already_ended && !intentional;
         if self.card_clones(card) {
             if ended_unasked {
                 self.clone_ended(card);
             }
         } else if ended_unasked && !installs && (exit_code != 0 || signal.is_some()) {
-            match self.card_signs_in_to(card) {
+            match self.card_signs_in_service(card) {
                 // In view, it says so itself, with the way to start it over.
                 Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}
-                Some(provider) => {
-                    self.status = Some(terminal_notices::sign_in_notice(card, provider));
+                Some(service) => {
+                    self.status = Some(terminal_notices::sign_in_notice(card, service));
                 }
                 None => {
                     let pane = self.terminal_notice_pane(card);

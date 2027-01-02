@@ -39,6 +39,7 @@ mod antigravity;
 mod json_lines;
 mod last_mode;
 mod muse;
+mod opencode;
 
 pub(super) use last_mode::last_mode;
 pub(in crate::host) use last_mode::{LastModel, last_model};
@@ -257,6 +258,11 @@ fn locate_current(
 pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     let source = source(host, id, true, None).ok()?;
     if source.agent_seen == Some(false) {
+        return None;
+    }
+    // Its chat names what OpenCode says as the stream does, and its database
+    // names it otherwise, so nothing could be found by that name.
+    if source.launch.provider == Provider::OpenCode {
         return None;
     }
     let rollouts = host.rollouts();
@@ -1338,15 +1344,20 @@ fn saved_path(launch: &Launch) -> Result<PathBuf, String> {
         // An archived thread keeps its rollout outside the dated tree.
         Provider::Codex => crate::agent::codex_rollout(&root, id)
             .or_else(|error| crate::agent::codex_archived_rollout(&root, id).map_err(|_| error)),
-        Provider::Omp => Err("Reading an Omp conversation is not supported yet".into()),
-        Provider::Antigravity | Provider::Muse => {
-            Err("This provider's history is read from its event log".into())
+        Provider::Antigravity | Provider::Muse | Provider::Omp | Provider::OpenCode => {
+            Err("This provider's history isn't read from one file".into())
         }
-        provider => Err(format!(
-            "Reading a {} conversation is not supported yet",
-            provider.label()
-        )),
+        Provider::Vibe => Err(unreadable(launch.provider)),
     }
+}
+
+/// Why a conversation of `provider` is not read back; see
+/// [`Provider::conversation_can_be_read`].
+fn unreadable(provider: Provider) -> String {
+    format!(
+        "cagents can't read {} conversations back yet",
+        provider.label()
+    )
 }
 
 impl Source {
@@ -1511,11 +1522,14 @@ impl Source {
 
     /// Reads a Claude conversation from its end, indexing more of it only
     /// when `read` needs what came before. The last read has all of it.
-    fn read_claude<T>(&self, read: impl Fn(&mut Claude) -> Result<T, String>) -> Result<T, String> {
+    fn read_claude<T>(
+        &self,
+        read: impl Fn(&mut SavedPages) -> Result<T, String>,
+    ) -> Result<T, String> {
         let length = std::fs::metadata(self.path()?).map_or(0, |metadata| metadata.len());
         for bytes in chat::protocol::claude_history_endings(length) {
             let ending = chat::protocol::create_claude_history_pages(&self.launch, Some(bytes))
-                .and_then(Claude::new)
+                .and_then(SavedPages::new)
                 .and_then(|mut history| read(&mut history));
             match ending {
                 Ok(found) => return Ok(found),
@@ -1523,7 +1537,7 @@ impl Source {
                 Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
             }
         }
-        read(&mut Claude::new(
+        read(&mut SavedPages::new(
             chat::protocol::create_claude_history_pages(&self.launch, None)?,
         )?)
     }
@@ -1553,10 +1567,7 @@ impl Source {
         match provider {
             Provider::Antigravity => antigravity::open(&root, id),
             Provider::Muse => crate::agent::muse::open_session_log(&root, id),
-            _ => Err(format!(
-                "Reading a {} conversation is not supported yet",
-                provider.label()
-            )),
+            provider => Err(unreadable(provider)),
         }
     }
 
@@ -1575,12 +1586,7 @@ impl Source {
                 Provider::Muse => json_lines::Decoder::Muse(muse::Decoder::new(
                     self.launch.session_id.as_deref().unwrap_or_default(),
                 )),
-                provider => {
-                    return Err(format!(
-                        "Reading a {} conversation is not supported yet",
-                        provider.label()
-                    ));
-                }
+                provider => return Err(unreadable(provider)),
             };
             let mut history = json_lines::Log::new(file, &metadata, decoder)?;
             let found = read(&mut history);
@@ -1639,6 +1645,16 @@ impl Source {
         }
         if matches!(self.launch.provider, Provider::Antigravity | Provider::Muse) {
             return self.read_acp(read);
+        }
+        if self.launch.provider == Provider::Omp {
+            let pages = chat::protocol::create_omp_history_pages(&self.launch)?;
+            let at = crate::agent::unflushed_history_path(&self.launch)
+                .and_then(|path| modified_unix_ms(&std::fs::metadata(path).ok()?));
+            return Ok((at, read(&mut SavedPages::new(pages)?)?));
+        }
+        if self.launch.provider == Provider::OpenCode {
+            let mut saved = opencode::Saved::open(&self.launch)?;
+            return Ok((saved.active_at(), read(&mut saved)?));
         }
         let rollout = Rollout::open(&self.path()?)?;
         let at = modified_unix_ms(rollout.metadata());
@@ -2154,12 +2170,11 @@ impl History for Whole {
     }
 }
 
-/// Claude's read-only history reader: the same one a window uses to show a
-/// conversation whose provider is gone. It opens the exact transcript and
-/// never starts Claude.
-struct Claude(Box<dyn chat::protocol::Adapter>);
+/// A read-only history reader that shows a conversation as its chat does. It
+/// opens the exact transcript and never starts the provider.
+struct SavedPages(Box<dyn chat::protocol::Adapter>);
 
-impl Claude {
+impl SavedPages {
     fn new(
         (spec, adapter): (
             chat::protocol::ProcessSpec,
@@ -2167,14 +2182,14 @@ impl Claude {
         ),
     ) -> Result<Self, String> {
         if !matches!(spec.transport, chat::protocol::TransportSpec::History) {
-            return Err("Claude history cannot be read without starting Claude".into());
+            return Err("This history cannot be read without starting its agent".into());
         }
         Ok(Self(adapter))
     }
 
     fn page(step: chat::protocol::Step) -> Result<HistoryPage, String> {
         if !step.writes.is_empty() {
-            return Err("Reading Claude history attempted a provider write".into());
+            return Err("Reading saved history attempted a provider write".into());
         }
         let mut page = None;
         for event in step.events {
@@ -2192,7 +2207,7 @@ impl Claude {
     }
 }
 
-impl History for Claude {
+impl History for SavedPages {
     fn newest(&mut self) -> Result<HistoryPage, String> {
         Self::page(self.0.initialize()?)
     }
@@ -2453,6 +2468,56 @@ mod tests {
         }
         std::fs::write(source.path().unwrap(), saved).unwrap();
         source
+    }
+
+    #[test]
+    fn an_oh_my_pi_conversation_is_read_from_its_session_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mut source = long_claude(root.path(), 0);
+        source.launch.provider = Provider::Omp;
+        let id = source.launch.session_id.clone().unwrap();
+        let recipe = &mut source.launch.recipe;
+        recipe
+            .environment
+            .insert("HOME".into(), root.path().to_string_lossy().into_owned());
+        let folder = root.path().join(".omp/agent/sessions/project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let message = |id: &str, parent: Option<&str>, role: &str, text: &str| {
+            serde_json::json!({"type":"message","id":id,"parentId":parent,
+                "timestamp":"2027-01-01T00:00:00.000Z",
+                "message":{"role":role,"timestamp":1,"content":text}})
+        };
+        let lines = [
+            serde_json::json!({"type":"session","id":id}),
+            message("a", None, "user", "Look"),
+            message("b", Some("a"), "assistant", "Found it"),
+        ];
+        std::fs::write(
+            folder.join(format!("2027-01-01T00-00-00-000Z_{id}.jsonl")),
+            lines.map(|line| format!("{line}\n")).concat(),
+        )
+        .unwrap();
+        let (saved, (entries, _)) = source
+            .page(&Rollouts::default(), &query(None), |_| None)
+            .unwrap();
+        assert!(saved.is_some());
+        let said: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match &entry.content {
+                Content::User(text) | Content::Assistant { text, .. } => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, ["Look", "Found it"]);
+
+        source.launch.provider = Provider::Vibe;
+        let refused = source
+            .page(&Rollouts::default(), &query(None), |_| None)
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            "cagents can't read Mistral Vibe conversations back yet"
+        );
     }
 
     /// A chat is told only what is new where its provider's own record has the
@@ -4291,13 +4356,13 @@ mod tests {
             let titled = measure("from the end, and its title", &|| {
                 let history =
                     chat::protocol::create_claude_history_page(&source.launch, ending).unwrap();
-                page(&mut Claude::new(history).unwrap(), &query, |_| None).unwrap()
+                page(&mut SavedPages::new(history).unwrap(), &query, |_| None).unwrap()
             });
             assert_eq!(end, titled);
         }
         let whole = measure("whole file", &|| {
             let history = chat::protocol::create_history(&source.launch).unwrap();
-            page(&mut Claude::new(history).unwrap(), &query, |_| None).unwrap()
+            page(&mut SavedPages::new(history).unwrap(), &query, |_| None).unwrap()
         });
         assert_eq!(end, whole);
     }

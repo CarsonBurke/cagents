@@ -1171,8 +1171,9 @@ impl Account {
 ///
 /// Records - the shared cache, a device's probe reply - keep every field.
 /// The daemon's binary wire keeps the fields it has always carried, in their
-/// order, so that adding [`Self::disputed_by`] did not change its protocol:
-/// what the wire's readers need of a dispute, they are told as a conflict.
+/// order, so that adding [`Self::disputed_by`] and [`Self::sign_in_name`]
+/// did not change its protocol: what the wire's readers need of a dispute,
+/// they are told as a conflict, and of a name, as [`Self::named`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Identity {
     pub email: Option<String>,
@@ -1192,6 +1193,68 @@ pub struct Identity {
     /// than vouch for either. Only the system account's default home can have
     /// a second record.
     pub disputed_by: Option<String>,
+    /// What the provider's own client calls the login, where its account
+    /// check reports no [`Self::email`]: Antigravity's, Muse's and OpenCode's.
+    ///
+    /// It names the account for the reader and settles nothing else. It is
+    /// kept apart from [`Self::email`] because every comparison of logins
+    /// goes by that: which accounts are duplicates, whether a home changed
+    /// hands, and where work and resets may go. An older cagents reading
+    /// the same record passes over this field, and compares as before.
+    pub sign_in_name: Option<SignInName>,
+}
+
+/// What a provider's client names a login by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInName {
+    /// The address of who signed in.
+    Address(String),
+    /// The services signed in to, as the provider lists them, where it runs on
+    /// logins to others and has none of its own. Never empty.
+    Services(Vec<String>),
+}
+
+impl SignInName {
+    pub fn address(&self) -> Option<&str> {
+        match self {
+            Self::Address(address) => Some(address),
+            Self::Services(_) => None,
+        }
+    }
+
+    /// Every service signed in to, as the reader knows them, in the order of
+    /// their names. Empty for a login with an address.
+    pub fn services(&self) -> Vec<String> {
+        let Self::Services(services) = self else {
+            return Vec::new();
+        };
+        let mut services: Vec<_> = services
+            .iter()
+            .map(|service| match service.split_once("://") {
+                // One that an organization runs is known by its address.
+                Some((_, address)) => address.trim_end_matches('/').to_owned(),
+                None if service.contains(char::is_uppercase) => service.clone(),
+                // A bare ID, which has no name there.
+                None => omp::service_label(service),
+            })
+            .collect();
+        services.sort_by_cached_key(|service| service.to_lowercase());
+        services.dedup();
+        services
+    }
+
+    /// The services in the space a name has: "Anthropic, OpenAI +2".
+    pub fn short_services(&self) -> Option<String> {
+        const NAMED: usize = 2;
+        let services = self.services();
+        let (named, rest) = services.split_at(services.len().min(NAMED));
+        let name = named.join(", ");
+        match rest.len() {
+            _ if named.is_empty() => None,
+            0 => Some(name),
+            more => Some(format!("{name} +{more}")),
+        }
+    }
 }
 
 /// [`Identity`] as a record keeps it.
@@ -1203,6 +1266,10 @@ struct IdentityRecord {
     plan: Option<String>,
     #[serde(default)]
     disputed_by: Option<String>,
+    #[serde(default)]
+    sign_in_address: Option<String>,
+    #[serde(default)]
+    sign_in_services: Vec<String>,
 }
 
 /// [`IdentityRecord`], written.
@@ -1214,6 +1281,10 @@ struct IdentityRecordRef<'a> {
     plan: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disputed_by: Option<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in_address: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    sign_in_services: &'a [String],
 }
 
 /// [`Identity`] as the binary wire carries it.
@@ -1243,6 +1314,11 @@ impl Serialize for Identity {
                 organization,
                 plan,
                 disputed_by: self.disputed_by.as_ref(),
+                sign_in_address: self.sign_in_name.as_ref().and_then(SignInName::address),
+                sign_in_services: match &self.sign_in_name {
+                    Some(SignInName::Services(services)) => services,
+                    _ => &[],
+                },
             }
             .serialize(serializer)
         } else {
@@ -1265,6 +1341,10 @@ impl<'de> Deserialize<'de> for Identity {
                 organization: record.organization,
                 plan: record.plan,
                 disputed_by: record.disputed_by,
+                sign_in_name: record.sign_in_address.map(SignInName::Address).or_else(|| {
+                    (!record.sign_in_services.is_empty())
+                        .then_some(SignInName::Services(record.sign_in_services))
+                }),
             })
         } else {
             let wire = IdentityWire::deserialize(deserializer)?;
@@ -1273,12 +1353,39 @@ impl<'de> Deserialize<'de> for Identity {
                 organization: wire.organization,
                 plan: wire.plan,
                 disputed_by: None,
+                sign_in_name: None,
             })
         }
     }
 }
 
 impl Identity {
+    /// The address this login goes by: the one its CLI reports, or else the
+    /// one in [`Self::sign_in_name`].
+    pub fn address(&self) -> Option<&str> {
+        self.email
+            .as_deref()
+            .or_else(|| self.sign_in_name.as_ref()?.address())
+    }
+
+    /// The services that name this login where no address does; see
+    /// [`SignInName::short_services`].
+    pub fn short_services(&self) -> Option<String> {
+        self.sign_in_name
+            .as_ref()
+            .filter(|_| self.email.is_none())?
+            .short_services()
+    }
+
+    /// This login as a report gives it to people, whose `email` is
+    /// [`Self::address`]. Not for comparing logins.
+    pub fn named(mut self) -> Self {
+        if let Some(SignInName::Address(address)) = self.sign_in_name.take() {
+            self.email.get_or_insert(address);
+        }
+        self
+    }
+
     /// Whether `self` and `other` are the same provider login seen through
     /// two homes, which is what makes a second home for it redundant.
     ///
@@ -1308,6 +1415,42 @@ impl Identity {
             (Some(mine), Some(theirs)) => mine.trim() == theirs.trim(),
             _ => true,
         }
+    }
+}
+
+/// What tells `account` from the others in `sharing`: the accounts in the
+/// list that no one named and that go by one address, itself included, in the
+/// order they were added.
+///
+/// Only Antigravity's need it. Two homes on one Claude or Codex login are
+/// reported as such, and neither goes on being used as an account of its own.
+/// Antigravity's address only names an account, so both stay usable and the
+/// reader has to choose between them. A linked account is
+/// told apart by its folder instead.
+pub fn shared_address_hint<'a>(
+    account: &Account,
+    sharing: impl IntoIterator<Item = &'a Account>,
+) -> Option<String> {
+    if account.provider != Provider::Antigravity {
+        return None;
+    }
+    let (mut others, mut alike, mut position) = (0, 0, None);
+    for other in sharing {
+        let same = other.id() == account.id();
+        others += usize::from(!same);
+        if matches!(other.home, AccountHome::Managed { .. }) {
+            alike += 1;
+            if same {
+                position = Some(alike);
+            }
+        }
+    }
+    if account.is_system() {
+        (others > 0).then(|| "Own login".to_owned())
+    } else {
+        position
+            .filter(|_| alike > 1)
+            .map(|number| format!("Account {number}"))
     }
 }
 
@@ -3531,6 +3674,7 @@ mod tests {
             organization: organization.map(str::to_owned),
             plan: None,
             disputed_by: None,
+            sign_in_name: None,
         };
         let work = identity(Some("Me@Example.com"), Some("Acme"));
         assert!(work.same_login(&identity(Some("me@example.com "), Some("Acme"))));
@@ -3563,6 +3707,7 @@ mod tests {
             organization: None,
             plan: Some("max".into()),
             disputed_by: Some("other@example.com".into()),
+            sign_in_name: None,
         };
         let before = Before {
             email: disputed.email.clone(),
@@ -3594,6 +3739,126 @@ mod tests {
             serde_json::from_value::<Identity>(serde_json::json!({})).unwrap(),
             Identity::default()
         );
+    }
+
+    /// An address that only names a login goes wherever an identity is recorded,
+    /// past a release that doesn't know of it, and settles nothing.
+    #[test]
+    fn a_sign_in_address_names_a_login_and_never_compares_as_one() {
+        let named = Identity {
+            sign_in_name: Some(SignInName::Address("me@example.test".into())),
+            plan: Some("pro".into()),
+            ..Identity::default()
+        };
+        assert_eq!(named.address(), Some("me@example.test"));
+        assert!(!named.same_login(&named) && !named.claims_same_login(&named));
+        assert!(!resets::may_act_for(Some(&named), Some(&named)));
+        let record = serde_json::to_value(&named).unwrap();
+        assert_eq!(
+            record,
+            serde_json::json!({
+                "email": null, "organization": null, "plan": "pro",
+                "sign_in_address": "me@example.test",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<Identity>(record.clone()).unwrap(),
+            named
+        );
+        /// An identity as earlier releases read and write it.
+        #[derive(Serialize, Deserialize)]
+        struct Before {
+            email: Option<String>,
+            organization: Option<String>,
+            plan: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            disputed_by: Option<String>,
+        }
+        let before = serde_json::from_value::<Before>(record).unwrap();
+        assert_eq!(before.email, None);
+        let rewritten =
+            serde_json::from_value::<Identity>(serde_json::to_value(before).unwrap()).unwrap();
+        assert_eq!(rewritten.address(), None);
+        assert_eq!(rewritten.plan.as_deref(), Some("pro"));
+
+        // The binary wire has no place for it, so a report folds it in.
+        let sent = |identity: &Identity| {
+            postcard::from_bytes::<Identity>(&postcard::to_allocvec(identity).unwrap()).unwrap()
+        };
+        assert_eq!(sent(&named).address(), None);
+        let told = sent(&named.clone().named());
+        assert_eq!(told.email.as_deref(), Some("me@example.test"));
+        // The address a CLI reports is the better one.
+        let reported = Identity {
+            email: Some("reported@example.test".into()),
+            ..named
+        };
+        assert_eq!(reported.address(), Some("reported@example.test"));
+        assert_eq!(
+            reported.named().email.as_deref(),
+            Some("reported@example.test")
+        );
+    }
+
+    #[test]
+    fn a_login_to_services_is_named_by_them() {
+        let signed_in_to = |services: &[&str]| Identity {
+            sign_in_name: Some(SignInName::Services(
+                services.iter().map(|id| (*id).to_owned()).collect(),
+            )),
+            ..Identity::default()
+        };
+        let name = |services: &[&str]| signed_in_to(services).short_services();
+        assert_eq!(name(&["openai"]).as_deref(), Some("OpenAI"));
+        assert_eq!(
+            name(&["Z.AI Coding-Plan", "https://ai.example.test/"]).as_deref(),
+            Some("ai.example.test, Z.AI Coding-Plan")
+        );
+        assert_eq!(
+            name(&["openai", "anthropic"]).as_deref(),
+            Some("Anthropic, OpenAI")
+        );
+        let many = ["xai", "openai", "google", "gemini", "anthropic"];
+        assert_eq!(name(&many).as_deref(), Some("Anthropic, Google +2"));
+
+        let login = signed_in_to(&many);
+        assert_eq!(login.address(), None);
+        assert!(!login.same_login(&login));
+        let record = serde_json::to_value(&login).unwrap();
+        assert_eq!(record["sign_in_services"], serde_json::json!(many));
+        assert!(record.get("sign_in_address").is_none());
+        assert_eq!(serde_json::from_value::<Identity>(record).unwrap(), login);
+        // A report has nowhere but its account's label for them.
+        assert_eq!(login.named(), Identity::default());
+    }
+
+    #[test]
+    fn antigravity_accounts_on_one_address_are_told_apart() {
+        let own = Account::system(Provider::Antigravity);
+        let managed = [1, 2].map(|key| {
+            let key = uuid::Uuid::from_u128(key);
+            Account::managed(Provider::Antigravity, key, format!("/homes/{key}").into())
+        });
+        let linked = Account::linked(
+            Provider::Antigravity,
+            uuid::Uuid::from_u128(3),
+            "/work/.gemini".into(),
+        );
+        let hint = |account: &Account, sharing: &[&Account]| {
+            shared_address_hint(account, sharing.iter().copied())
+        };
+        let [first, second] = &managed;
+        assert_eq!(hint(&own, &[&own]), None);
+        assert_eq!(hint(first, &[first]), None);
+        // The CLI's own login says so, which leaves a single other alone.
+        assert_eq!(hint(&own, &[&own, first]).as_deref(), Some("Own login"));
+        assert_eq!(hint(first, &[&own, first]), None);
+        let all = [&own, first, &linked, second];
+        assert_eq!(hint(first, &all).as_deref(), Some("Account 1"));
+        assert_eq!(hint(second, &all).as_deref(), Some("Account 2"));
+        assert_eq!(hint(&linked, &all), None);
+        let claude = Account::system(Provider::Claude);
+        assert_eq!(hint(&claude, &[&claude, &claude]), None);
     }
 
     #[test]

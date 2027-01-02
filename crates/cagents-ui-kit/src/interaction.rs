@@ -40,7 +40,7 @@ pub(crate) use raised::Raised;
 pub(crate) use raised::closed_beneath_front;
 pub use raised::dismissing_backdrop;
 mod menu_beneath;
-pub use menu_beneath::context_menu_beneath;
+pub use menu_beneath::{MenuSubject, context_menu_beneath, context_menu_of, names_menu};
 mod more_below;
 pub use more_below::{more_below, more_below_until_read};
 mod list_navigation;

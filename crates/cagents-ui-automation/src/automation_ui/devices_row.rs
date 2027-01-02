@@ -364,7 +364,7 @@ impl DevicesRow {
 
 /// The device this window is on, and so the bots in it, unless that is this
 /// computer.
-fn host() -> Option<&'static str> {
+pub(super) fn host() -> Option<&'static str> {
     crate::device::selected().map(|device| device.name.as_str())
 }
 

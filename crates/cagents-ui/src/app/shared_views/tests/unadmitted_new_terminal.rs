@@ -747,6 +747,26 @@ fn a_new_terminal_starts_once_its_fence_lifts() {
     assert!(window.app.shared_views.attached.contains(&card));
 }
 
+/// Closed before its view has accepted it, a new terminal waits to close: it
+/// can't be removed until then, and has started nothing.
+#[test]
+fn a_new_terminal_closed_before_its_view_accepts_it_waits() {
+    let mut window = window();
+    drain(&window.rx);
+    let card = new_terminal(&mut window);
+    drop(window.app.reconcile_shared_views());
+    assert!(!window.app.terminal_start_in_flight(card));
+    drop(window.app.update(Message::CloseCard(card)));
+    assert!(window.app.close_held(card));
+    assert!(window.app.presses_held());
+    assert_open(&window, card);
+
+    admit_insert(&mut window, card);
+    assert!(!window.app.terminal_insert_unanswered(card));
+    assert!(window.app.close_held(card), "its start is under way now");
+    assert!(window.app.terminal_start_in_flight(card));
+}
+
 #[test]
 fn a_late_terminal_insert_receipt_keeps_its_one_start_for_the_writable_observer() {
     let mut window = window();

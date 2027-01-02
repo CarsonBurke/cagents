@@ -463,6 +463,8 @@ pub enum Message {
     /// A chat's close that its shared views held up is due to be made again,
     /// after the count of times it was.
     CloseChatAgain(CardId, usize),
+    /// A press that waits is due, or called off.
+    HeldPress(held_press::Action),
     SaveAndCloseRepository(CardId),
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),
@@ -854,6 +856,9 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    /// Puts right what keeps this project from GitHub: signs its CLI in, or
+    /// opens the page to get one.
+    SetUpGitHub(ProjectId),
     /// Reads GitHub again for the open dialog, which can't create without it.
     PullRequestReadAgain,
     PullRequestDictate,

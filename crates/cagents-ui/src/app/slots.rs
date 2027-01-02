@@ -41,7 +41,7 @@ pub(super) struct State {
     pub(super) ready: bool,
     /// Whether a slot's pane gave way to another that shows the same session,
     /// which the strip and the saved view have yet to show; see [`Cagents::replace_slot_pane`].
-    replaced: bool,
+    pub(super) replaced: bool,
     /// How far the strip was scrolled when the window was saved, for the
     /// first strip shown.
     pub(super) saved_offset: Option<f32>,

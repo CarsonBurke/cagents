@@ -2183,8 +2183,10 @@ fn dirty_repository_app() -> (Cagents, CardId) {
 /// Turns on the experiment that lists checkouts in the sidebar, leaving the
 /// modes the test gave the sidebar as they are.
 pub(super) fn offer_sidebar_checkouts(app: &mut Cagents) {
+    let mode = app.settings.sidebar_worktrees;
     app.settings
         .set_experiment(settings::Experiment::SidebarCheckouts, true);
+    app.settings.sidebar_worktrees = mode;
     app.sidebar_state.withhold_checkouts(false);
 }
 
@@ -3370,6 +3372,45 @@ fn leaving_the_settings_pane_commits_its_pending_drafts() {
         settings::load(&path).unwrap().terminal_font_family,
         "Fira Code"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn choosing_a_search_engine_replaces_the_address_being_written() {
+    let engine = SettingsField::BrowserSearchEngine;
+    let address = SettingsField::BrowserSearchUrl;
+    let mut app = context_inspector_test_app(false);
+    let stock = app.settings.browser_search_url.clone();
+    assert!(!app.settings_ui.draft.offers(address));
+    drop(app.update(Message::SettingsChanged {
+        field: engine,
+        value: "Custom".into(),
+    }));
+    assert!(app.settings_ui.draft.offers(address));
+    assert_eq!(app.settings.browser_search_url, stock);
+
+    // Reading the settings again leaves the field where it is.
+    app.refresh_settings_draft();
+    assert!(app.settings_ui.draft.offers(address));
+
+    // One refused, one waiting to be saved: the engine ends both.
+    drop(app.apply_setting_input(address, "nowhere".into()));
+    assert!(app.settings_ui.invalid.contains_key(&address));
+    drop(app.update(Message::SettingsDraftChanged {
+        field: address,
+        value: "https://example.com/?q={query}".into(),
+    }));
+    drop(app.update(Message::SettingsChanged {
+        field: engine,
+        value: "Google".into(),
+    }));
+    assert_eq!(
+        app.settings.browser_search_url,
+        "https://www.google.com/search?q={query}"
+    );
+    assert!(app.settings_ui.pending.is_empty());
+    assert!(app.settings_ui.invalid.is_empty());
+    assert!(!app.settings_ui.draft.offers(address));
 }
 
 #[test]
@@ -6304,11 +6345,13 @@ fn a_pull_request_form_that_cannot_create_says_why_and_reads_github_again() {
         let retry = |words: &[String]| words.iter().any(|text| text == "Try again");
         assert!(!retry(&words(&app)));
 
-        let signed_out = GitHubAvailability::Unauthenticated;
-        let why = signed_out.label();
+        let failed = GitHubAvailability::Failed {
+            detail: "offline".into(),
+        };
+        let why = failed.label();
         app.repository_load
             .github_availability
-            .insert(project, signed_out);
+            .insert(project, failed);
         assert!(!app.pull_request_submission_allowed());
         let shown = words(&app);
         assert!(shown.iter().any(|text| text == why), "{shown:?}");
@@ -7558,31 +7601,42 @@ fn pull_request_recovery_survives_cancelling_an_unrelated_worktree_dialog() {
 #[test]
 fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out_of_its_border() {
     use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use cosmic::iced::advanced::{
+        Layout, layout, mouse,
+        widget::{Id, Operation, Tree},
+    };
     use iced_accessibility::accesskit::Role;
 
-    fn rules(
-        node: &layout::Node,
-        tree: Option<&Tree>,
-        origin: iced::Point,
-        out: &mut Vec<iced::Rectangle>,
-    ) {
-        let bounds = node.bounds() + iced::Vector::new(origin.x, origin.y);
-        if let Some(kept) = tree.and_then(cagents_ui_kit::retained_subtree::cached_layout_node) {
-            rules(
-                kept,
-                tree.and_then(|t| t.children.first()),
-                bounds.position(),
-                out,
-            );
-            return;
-        }
-        if node.children().is_empty() && bounds.height == design::BORDER_WIDTH {
+    fn rules(layout: Layout<'_>, out: &mut Vec<iced::Rectangle>) {
+        let bounds = layout.bounds();
+        if layout.children().next().is_none() && bounds.height == design::BORDER_WIDTH {
             out.push(bounds);
         }
-        for (index, child) in node.children().iter().enumerate() {
-            let child_tree = tree.and_then(|t| t.children.get(index));
-            rules(child, child_tree, bounds.position(), out);
+        for child in layout.children() {
+            rules(child, out);
+        }
+    }
+
+    /// The [`rules`] inside retained subtrees, such as the header's and the
+    /// status bar's, which the window's layout has only the bounds of.
+    #[derive(Default)]
+    struct KeptRules(Vec<iced::Rectangle>);
+
+    impl Operation for KeptRules {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn custom(
+            &mut self,
+            _: Option<&Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if let Some(cagents_ui_kit::retained_subtree::KeptLayout(node)) = state.downcast_ref() {
+                let offset = bounds.position() - node.bounds().position();
+                rules(Layout::with_offset(offset, node), &mut self.0);
+            }
         }
     }
 
@@ -7619,8 +7673,12 @@ fn surfaces_rules_and_scrollbars_reach_a_free_right_edge_while_controls_keep_out
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
         );
-        let mut found = Vec::new();
-        rules(&node, Some(&tree), iced::Point::ORIGIN, &mut found);
+        let mut kept = KeptRules::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut kept);
+        let mut found = kept.0;
+        rules(Layout::new(&node), &mut found);
         // Every rule that runs toward the edge reaches it, rather than
         // stopping where the resize border begins: the header rule of the
         // rightmost surface and the status bar rule, at least.
@@ -11686,7 +11744,8 @@ mod repository_clone_navigation {
                         message @ (Message::Repository(_)
                         | Message::FileSearch(..)
                         | Message::BranchUi(_)
-                        | Message::CommitUi(_)),
+                        | Message::CommitUi(_)
+                        | Message::HeldPress(_)),
                     )) = action
                     {
                         pending.push_back(app.update(message));
@@ -13699,7 +13758,8 @@ mod repository_clone_navigation {
                     while let Some(action) = stream.next().await {
                         if let iced::runtime::Action::Output(cosmic::Action::App(
                             message @ (Message::Repository(_)
-                            | Message::SourceControlMutated { .. }),
+                            | Message::SourceControlMutated { .. }
+                            | Message::HeldPress(_)),
                         )) = action
                         {
                             pending.push_back(app.update(message));
@@ -13793,6 +13853,37 @@ mod repository_clone_navigation {
             "the saved edits are what is staged"
         );
         assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Behind a commit begun while the file saved, it is staged once that
+        // ends.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        app.review_advanced = None;
+        let save = app.update(Message::ReviewFinishFile { card });
+        app.begin_mutation(&key, MutationKind::Commit, None)
+            .unwrap();
+        finish(&mut app, save).await;
+        assert!(!runtime(&app, card).is_dirty());
+        assert!(git(&["diff", "--name-only"]).contains("other.txt"));
+        assert!(app.presses_held());
+        assert_eq!(
+            app.notice_row_says()
+                .map(|(words, actions, _)| (words, actions)),
+            Some((
+                "other.txt will be staged once Git is free.".to_owned(),
+                vec!["Don't stage".to_owned()]
+            ))
+        );
+        app.source_control_mutations.remove(&key.canonical_path);
+        read(&mut app);
+        let ended = app.settle_held_presses();
+        finish(&mut app, ended).await;
+        assert!(!app.presses_held());
+        assert!(!git(&["diff", "--name-only"]).contains("other.txt"));
 
         // Nothing is staged before its comparison is on screen.
         read(&mut app);
@@ -14864,7 +14955,7 @@ mod repository_clone_navigation {
             key.clone(),
             RepoPath::parse("current.txt").unwrap(),
             Some(RepoPath::parse("previous.txt").unwrap()),
-            basis,
+            basis.clone(),
             app.panel_opener(),
         );
         settle(&mut app, task).await;
@@ -14883,6 +14974,47 @@ mod repository_clone_navigation {
             app.notice_row_says().map(|(words, ..)| words).as_deref(),
             Some("Save or discard your changes to current.txt to open this comparison")
         );
+
+        // One that only waits for the save opens by itself after it, unless
+        // the person has gone elsewhere.
+        let renamed = |app: &mut Cagents| {
+            app.open_committed_file(
+                key.clone(),
+                RepoPath::parse("current.txt").unwrap(),
+                Some(RepoPath::parse("previous.txt").unwrap()),
+                basis.clone(),
+                app.panel_opener(),
+            )
+        };
+        let save = Message::Repository(RepositoryAction::Save {
+            card: first,
+            overwrite: false,
+        });
+        for leaves in [true, false] {
+            if leaves {
+                assert!(runtime(&app, first).is_dirty());
+            } else {
+                edit(&mut app, first);
+            }
+            let saving = app.update(save.clone());
+            drop(renamed(&mut app));
+            assert!(app.holds_a_press());
+            assert_eq!(
+                app.status.as_ref().unwrap().message,
+                "The comparison will open once current.txt is saved."
+            );
+            if leaves {
+                // A press on another pane waits for the save too, but a pane
+                // that opens takes the front.
+                drop(app.workspace.focus(second));
+                drop(app.settle_held_presses());
+            }
+            assert_eq!(app.holds_a_press(), !leaves);
+            settle(&mut app, saving).await;
+            assert!(!runtime(&app, first).is_saving());
+            assert!(!app.holds_a_press());
+            assert_eq!(runtime(&app, first).shows_diff(), !leaves);
+        }
         assert_eq!(app.repository_browsers(&fixture.root).count(), 2);
     }
 
@@ -18487,14 +18619,9 @@ fn a_commit_message_that_is_not_committed_is_saved_with_the_window() {
     );
     assert!(app.navigation_save.is_some(), "typing alone saves it");
     app.navigation_save = None;
-    drop(app.update(Message::Device(device_ui::Action::CommitMessage(
-        "Tune the kernel".into(),
-    ))));
-    assert!(app.navigation_save.is_some());
     assert_eq!(app.window_close_transient_blocker(), None);
     let saved = app.persistent_workspace().unsent_text.clone();
     assert_eq!(saved.commits[&key.canonical_path].message, "Fix startup");
-    assert_eq!(saved.device_commits[0].message, "Tune the kernel");
 
     let mut back = context_inspector_test_app(false);
     let key = install_panel(&mut back);
@@ -19985,6 +20112,40 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     assert_eq!(app.settings.sidebar_worktrees, Hidden);
 }
 
+/// Turning worktrees on in Settings shows them, with nothing else to choose:
+/// where no one has shown them yet, and where the sidebar's own button hid
+/// them while the experiment stayed on.
+#[test]
+fn turning_sidebar_worktrees_on_in_settings_shows_them() {
+    use settings::SidebarWorktrees::*;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let experiment = SettingsField::Experiment(settings::Experiment::SidebarCheckouts);
+    let project = ProjectId::new();
+    assert_eq!(app.settings.sidebar_worktrees, Hidden);
+
+    drop(app.apply_setting_input(experiment, "true".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Grouped);
+    assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Grouped);
+
+    drop(app.apply_setting_input(SettingsField::SidebarWorktrees, "expanded".into()));
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
+    assert_eq!(app.sidebar_state.worktree_display(project), Hidden);
+    drop(app.apply_setting_input(experiment, "true".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Expanded);
+    assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Expanded);
+
+    drop(app.apply_setting_input(experiment, "false".into()));
+    assert_eq!(app.sidebar_state.worktree_display(project), Hidden);
+    app.save_settings_now().unwrap();
+    assert_eq!(
+        settings::load(&path).unwrap().sidebar_worktrees,
+        Expanded,
+        "off keeps how they show for the next time"
+    );
+}
+
 /// Both shortcuts, the palette and the title bar's button lead
 /// to one pane of the window, which the palette also finds by the names its
 /// earlier views had.
@@ -20303,6 +20464,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_ui: device_ui::State::default(),
         device_update_ui: device_update_ui::State::default(),
         device_github: device_github::State::default(),
+        github_sign_in: github_sign_in::State::default(),
         phone_ui: phone_ui::State::default(),
         start_ui: start_ui::State::seen(),
         account_ui: account_ui::Accounts::default(),
@@ -20343,6 +20505,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         tab_moves_focus: false,
         pending_panel_open: None,
         stage_after_save: HashMap::new(),
+        held_presses: held_press::State::default(),
         review_advanced: None,
         file_searches: file_search::Searches::default(),
         deferred_navigation: VecDeque::new(),

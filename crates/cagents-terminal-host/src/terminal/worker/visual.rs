@@ -122,7 +122,6 @@ pub(crate) struct VisualResources {
     previous: Option<Arc<RenderSnapshot>>,
     previous_rows: Vec<PreviousRowMeta>,
     previous_palette: Option<[GhosttyRgb; 256]>,
-    published_rows_match_colors: bool,
     published_minimum_contrast: TerminalMinimumContrast,
     /// Reused across every cell of every capture. Ghostty appends the cluster
     /// to a caller-provided `String`; owning one keeps the per-cell cost at a
@@ -146,7 +145,6 @@ impl VisualResources {
             previous: None,
             previous_rows: Vec::new(),
             previous_palette: None,
-            published_rows_match_colors: false,
             published_minimum_contrast: TerminalMinimumContrast::default(),
             grapheme_scratch: String::new(),
             hyperlink_scratch: vec![0; 4096],
@@ -195,14 +193,23 @@ impl VisualResources {
         let foreground = own_rgb(colors.foreground);
         let background = own_rgb(colors.background);
         let contrast_changed = self.published_minimum_contrast != minimum_contrast;
+        // Ghostty reports no damage for other default colors, nor for what
+        // leaves reverse video, though every row was resolved with them.
+        let colors_changed = self.previous.as_ref().is_some_and(|previous| {
+            previous.foreground != foreground || previous.background != background
+        }) || self
+            .previous_palette
+            .as_ref()
+            .is_some_and(|previous| *previous != colors.palette);
         let rebuild_all = force
             || contrast_changed
+            || colors_changed
             || damage == Dirty::Full
             || self
                 .previous
                 .as_ref()
                 .is_none_or(|previous| previous.columns != columns || previous.rows != rows);
-        should_publish |= contrast_changed;
+        should_publish |= contrast_changed || colors_changed;
 
         let row_count = usize::from(rows);
         let (mut lines, mut next_rows_meta) = if rebuild_all {
@@ -225,12 +232,9 @@ impl VisualResources {
         let previous_rows = &self.previous_rows;
         let can_reuse_raw_unstyled = !force
             && !contrast_changed
-            && self.published_rows_match_colors
+            && !colors_changed
             && previous_same_dims.is_some_and(|previous| {
-                previous.foreground == foreground
-                    && previous.background == background
-                    && previous.scroll.alternate_screen == scroll.alternate_screen
-                    && self.previous_palette.as_ref() == Some(&colors.palette)
+                previous.scroll.alternate_screen == scroll.alternate_screen
                     && previous_rows.len() == previous.lines.len()
             });
 
@@ -544,15 +548,6 @@ impl VisualResources {
             lines: Arc::from(lines),
             detached: false,
         });
-        // A change to the default colors can publish without replacing every
-        // row. Those retained rows still carry their old resolved colors.
-        self.published_rows_match_colors = rebuild_all
-            || (self.published_rows_match_colors
-                && self.published_minimum_contrast == minimum_contrast
-                && self.previous_palette.as_ref() == Some(&colors.palette)
-                && self.previous.as_ref().is_some_and(|previous| {
-                    previous.foreground == foreground && previous.background == background
-                }));
         self.published_minimum_contrast = minimum_contrast;
         self.previous = Some(Arc::clone(&owned));
         self.previous_rows = next_rows_meta;
@@ -565,8 +560,7 @@ impl VisualResources {
         base: &RenderSnapshot,
         minimum_contrast: TerminalMinimumContrast,
     ) -> bool {
-        self.published_rows_match_colors
-            && self.published_minimum_contrast == minimum_contrast
+        self.published_minimum_contrast == minimum_contrast
             && self
                 .previous
                 .as_deref()
@@ -1681,8 +1675,9 @@ mod tests {
         );
         assert!(!Arc::ptr_eq(&shared.lines[2], &reverse.lines[1]));
 
+        // Every row takes the colors of before, not only the one written to.
         terminal.vt_write(b"\x1b[?5l\x1b[4;1Hchanged");
-        let mixed = visual
+        let restored = visual
             .capture(
                 &terminal,
                 3,
@@ -1692,15 +1687,15 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert!(!visual.can_reuse_published_rows(&mixed, TerminalMinimumContrast::default()));
+        assert!(visual.can_reuse_published_rows(&restored, TerminalMinimumContrast::default()));
         let shared = ViewportCache::default()
             .capture(
                 &terminal,
-                &mixed,
+                &restored,
                 offset,
                 4,
                 false,
-                visual.can_reuse_published_rows(&mixed, TerminalMinimumContrast::default()),
+                visual.can_reuse_published_rows(&restored, TerminalMinimumContrast::default()),
                 TerminalMinimumContrast::default(),
             )
             .unwrap();
@@ -1708,7 +1703,7 @@ mod tests {
             shared,
             capture_viewport(
                 &terminal,
-                &mixed,
+                &restored,
                 offset,
                 4,
                 TerminalMinimumContrast::default()
@@ -2628,6 +2623,95 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(*third, *expected);
+    }
+
+    /// Rows kept from one capture to the next are what a capture that kept none
+    /// would show, whatever the colors, size or screen did in between.
+    #[test]
+    fn captured_rows_kept_across_palette_size_and_screen_changes_match_a_fresh_capture() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 24,
+            rows: 6,
+            max_scrollback: 1024 * 1024,
+        })
+        .unwrap();
+        let (r, g, b) = (200, 200, 200);
+        terminal
+            .set_default_fg_color(Some(GhosttyRgb { r, g, b }))
+            .unwrap();
+        let (r, g, b) = (10, 10, 10);
+        terminal
+            .set_default_bg_color(Some(GhosttyRgb { r, g, b }))
+            .unwrap();
+        let mut visual = VisualResources::new().unwrap();
+        let mut generation = 0;
+        let mut compare = |terminal: &Terminal<'static>, after: &str| {
+            generation += 1;
+            let minimum_contrast = TerminalMinimumContrast::default();
+            let kept = visual
+                .capture(terminal, generation, false, None, minimum_contrast)
+                .unwrap()
+                .unwrap_or_else(|| panic!("nothing to show after {after}"));
+            let fresh = VisualResources::new()
+                .unwrap()
+                .capture(terminal, generation, true, None, minimum_contrast)
+                .unwrap()
+                .unwrap();
+            assert_eq!(*kept, *fresh, "after {after}");
+        };
+        let content = "plain\r\n\x1b[31mred\x1b[0m and \x1b[38;5;200mpink\x1b[0m\r\n\
+                       \x1b[44m\x1b[K\x1b[0m\r\nwide 漢 e\u{301}\r\n\
+                       \x1b]8;;https://example.test/\x1b\\link\x1b]8;;\x1b\\\r\nlast";
+        terminal.vt_write(content.as_bytes());
+        compare(&terminal, "the first lines");
+
+        // Each change is captured by itself and, the second time, together
+        // with the rows moving up, which is when they are looked for elsewhere.
+        for (scroll, moved) in [("", ""), ("\r\nplain\r\n\x1b[31mred\x1b[0m", ", moved up")] {
+            for (change, name) in [
+                (
+                    "\x1b]4;1;#00bb00;4;#00bbbb;200;#123456\x07",
+                    "another palette",
+                ),
+                ("\x1b]104\x07", "the palette back"),
+                (
+                    "\x1b]10;#eeeeee\x07\x1b]11;#222222\x07",
+                    "other default colors",
+                ),
+                ("\x1b]110\x07\x1b]111\x07", "the default colors back"),
+                ("\x1b[?5h", "reversed colors"),
+                ("\x1b[?5l", "the colors as they were"),
+            ] {
+                terminal.vt_write(format!("{change}{scroll}").as_bytes());
+                compare(&terminal, &format!("{name}{moved}"));
+                // Rows kept through that still serve the next capture.
+                terminal.vt_write(b"\r\nplain");
+                compare(&terminal, &format!("a line after {name}{moved}"));
+            }
+        }
+
+        terminal.vt_write(format!("\r\n{content}").as_bytes());
+        compare(&terminal, "the lines again");
+        for (columns, rows) in [(10, 6), (24, 6), (24, 3), (24, 9), (40, 6), (24, 6)] {
+            terminal.resize(columns, rows, 8, 16).unwrap();
+            compare(&terminal, &format!("a resize to {columns}x{rows}"));
+            terminal.vt_write(b"\r\nplain");
+            compare(&terminal, &format!("a line at {columns}x{rows}"));
+        }
+
+        // The same words on both screens, in other places and colors.
+        for (change, name) in [
+            ("\x1b[?1049h\x1b[2J\x1b[H", "the alternate screen"),
+            (content, "the lines on the alternate screen"),
+            ("\x1b]4;1;#00bb00;4;#00bbbb\x07", "a palette change there"),
+            ("\x1b[2;1H\x1b[Mplain", "a deleted line there"),
+            ("\x1b[?1049l", "the main screen again"),
+            ("\x1b[?1049h", "the alternate screen again"),
+            ("\x1b[?1049l\r\nplain", "a line on the main screen"),
+        ] {
+            terminal.vt_write(change.as_bytes());
+            compare(&terminal, name);
+        }
     }
 
     #[test]

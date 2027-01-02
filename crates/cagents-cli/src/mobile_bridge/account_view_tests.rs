@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use cagents::{
-    account::{Identity, UsageSnapshot, UsageWindow, WindowKind},
+    account::{Identity, SignInName, UsageSnapshot, UsageWindow, WindowKind},
     agent::Provider,
 };
 
@@ -106,6 +106,96 @@ fn accounts_are_called_what_the_desktop_calls_them() {
         names(&registry, &entries),
         ["a@example.com", "Work 1", "Work 2"]
     );
+}
+
+/// Antigravity's account check reports no address, and its CLI names one.
+#[test]
+fn antigravity_accounts_are_called_by_their_sign_ins_address() {
+    let mut registry = Registry::default();
+    let accounts: Vec<_> = std::iter::once(Account::system(Provider::Antigravity))
+        .chain((1..=2).map(|key| {
+            let key = uuid::Uuid::from_u128(key);
+            let account = cagents::account::registry::Registered {
+                key,
+                provider: Provider::Antigravity,
+                linked_home: None,
+                label: None,
+                email: None,
+                organization: None,
+                added_at: 1,
+            };
+            registry.register(account, &[]).unwrap();
+            let home = PathBuf::from(format!("/homes/{key}"));
+            Account::managed(Provider::Antigravity, key, home)
+        }))
+        .collect();
+    let named = |address: &str, status| {
+        let mut entry = signed_in(address, None);
+        let identity = entry.identity.as_mut().unwrap();
+        identity.sign_in_name = identity.email.take().map(SignInName::Address);
+        entry.snapshot.status = status;
+        entry
+    };
+    let entries = BTreeMap::from([
+        (accounts[0].id(), named("own@example.test", UsageStatus::Ok)),
+        // Signed out, it is still the account it was.
+        (
+            accounts[1].id(),
+            named("work@example.test", UsageStatus::NeedsLogin),
+        ),
+    ]);
+    let names = |registry: &Registry, entries: &BTreeMap<AccountId, Entry>| {
+        AccountView {
+            registry,
+            entries,
+            now: NOW,
+        }
+        .names(&accounts)
+    };
+    assert_eq!(
+        names(&registry, &entries),
+        [
+            "own@example.test",
+            "work@example.test",
+            "Antigravity account"
+        ]
+    );
+    let shared = accounts
+        .iter()
+        .map(|account| (account.id(), named("me@example.test", UsageStatus::Ok)))
+        .collect();
+    assert_eq!(
+        names(&registry, &shared),
+        [
+            "Own login · me@example.test",
+            "Account 1 · me@example.test",
+            "Account 2 · me@example.test"
+        ]
+    );
+    registry.set_label(&accounts[2], Some("Work".into()));
+    assert_eq!(
+        names(&registry, &shared),
+        ["Own login · me@example.test", "me@example.test", "Work"]
+    );
+}
+
+#[test]
+fn an_opencode_account_is_called_by_what_it_signs_in_to() {
+    let registry = Registry::default();
+    let account = Account::system(Provider::OpenCode);
+    let mut entry = signed_in("", None);
+    *entry.identity.as_mut().unwrap() = Identity {
+        sign_in_name: Some(SignInName::Services(
+            ["openai", "anthropic", "xai"].map(str::to_owned).into(),
+        )),
+        ..Identity::default()
+    };
+    let view = AccountView {
+        registry: &registry,
+        entries: &BTreeMap::from([(account.id(), entry)]),
+        now: NOW,
+    };
+    assert_eq!(view.names(&[account]), ["OpenCode (Anthropic, OpenAI +1)"]);
 }
 
 #[test]
