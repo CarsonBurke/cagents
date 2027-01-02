@@ -2397,9 +2397,10 @@ request's page, in a worktree's menu in the sidebar, or with
 **Steward**, which leaves merging to you, or **Steward and merge**. The phone app
 has **Steward** on the page of a branch or pull request. Marking
 starts nothing by itself: an automation does. Turn on the built-in
-[PR merger](#built-in-automations), which the menu of an item that nothing takes also
-leads to. Or write one of your own: choose **The steward queue has items** as its
-**Trigger** and turn it on.
+[PR merger](#built-in-automations), or write one of your own: choose **The steward
+queue has items** as its **Trigger** and turn it on. Until one takes a project's work,
+its menus offer **Set up PR merger** in place of the two, and the sidebar and the
+phone offer neither.
 
 If several are on, one for the item's own project takes it before one for every
 project, and otherwise the one you have had the longest. Hovering over an item that

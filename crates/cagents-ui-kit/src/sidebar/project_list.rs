@@ -165,7 +165,7 @@ pub(super) struct SidebarProjectsProps {
     drawn_followed_card: Option<CardId>,
     device: Option<String>,
     beside_start_page: bool,
-    steward_queue: bool,
+    stewarded: Taken,
     /// What became of opening a first project. `Ready` once there is one: a
     /// project shows its own state.
     first_project: SidebarDataState,
@@ -240,7 +240,7 @@ impl SidebarProjectsProps {
             drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
             beside_start_page: model.beside_start_page,
-            steward_queue: model.steward_queue,
+            stewarded: model.stewarded.clone(),
             first_project: if model.has_project_rows() {
                 SidebarDataState::Ready
             } else {
@@ -277,7 +277,8 @@ impl SidebarProjectsProps {
             selected_undeletable: 0,
             known_pull_request: false,
             unborn: false,
-            steward: self.steward_queue,
+            stewarded: Some(&self.stewarded),
+            steward: false,
             pull_requests: None,
             fold: None,
             between: (false, false),
@@ -3282,12 +3283,13 @@ fn found_rows(
     let build_props = Rc::clone(&props);
     let build_members = Rc::clone(&members);
     let column = crate::ui_controls::culled_column(keys, move |at| {
+        let project = &build_props.projects.projects[project];
         MemberViews {
-            project: &build_props.projects.projects[project],
+            project,
             nav: &build_props.nav,
             menus: ProjectMenus {
                 selected_undeletable,
-                ..build_props.project_menus()
+                ..build_props.project_menus().of(project)
             },
             selection,
             drawn_followed_card: build_props.drawn_followed_card,

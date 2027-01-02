@@ -10272,6 +10272,7 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
                 selected_undeletable,
                 known_pull_request: false,
                 unborn: false,
+                stewarded: None,
                 steward: true,
                 pull_requests: None,
                 fold: None,
@@ -10518,6 +10519,16 @@ fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
         offered(worktree, true, true, false, 2).is_empty(),
         "several"
     );
+
+    let taken = Taken::Projects(vec!["/src/taken".into()]);
+    let menus = ProjectMenus {
+        stewarded: Some(&taken),
+        ..ProjectMenus::default()
+    };
+    let mut listed = project();
+    assert!(!menus.of(&listed).steward, "no bot takes its work");
+    listed.repository = "/src/taken".into();
+    assert!(menus.of(&listed).steward);
 }
 
 #[test]
@@ -10672,6 +10683,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 selected_undeletable: 0,
                 known_pull_request: false,
                 unborn: false,
+                stewarded: None,
                 steward: false,
                 pull_requests: None,
                 fold: None,
@@ -13841,7 +13853,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     device: None,
                     beside_start_page: false,
                     awaiting_device: false,
-                    steward_queue: false,
+                    stewarded: Taken::NOTHING,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {

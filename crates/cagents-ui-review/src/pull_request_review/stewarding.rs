@@ -80,6 +80,14 @@ impl State {
         Some(item)
     }
 
+    /// Whether a bot takes this project's work. The item names no project where
+    /// its branch is a fork's.
+    pub(super) fn steward_takes(&self, queue: &Queue) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| queue.taken.includes(&target.worktree))
+    }
+
     /// The queue with its entry of this pull request.
     fn stewarded(&self) -> Option<(&Queue, &Entry)> {
         let queue = self.steward.as_deref()?;
@@ -117,14 +125,20 @@ impl State {
             .target
             .as_ref()
             .is_some_and(|target| target.pull_request.state.0 == "OPEN");
-        let mut choices = steward_ui::choices(self.steward.as_deref()?, &self.queue_item()?);
+        let queue = self.steward.as_deref()?;
+        let mut choices =
+            steward_ui::choices_if(queue, &self.queue_item()?, self.steward_takes(queue));
         if !open {
             // A merged or closed pull request can still be inspected or taken
-            // off the queue, never queued for stewarding anew.
+            // off the queue, never queued for stewarding anew, which setting up
+            // a bot is for.
             choices.retain(|choice| {
                 !matches!(
                     choice.command,
-                    Some(steward_ui::Command::Ask(Request::Mark { .. }))
+                    Some(
+                        steward_ui::Command::Ask(Request::Mark { .. })
+                            | steward_ui::Command::OpenPrMerger
+                    )
                 )
             });
             if let Some(first) = choices.first_mut() {
@@ -161,7 +175,7 @@ impl State {
 mod tests {
     use super::{super::test_support, *};
     use crate::{
-        candidates::steward::{Mode, State as Stage},
+        candidates::steward::{Mode, State as Stage, Taken},
         github::{GitHubActor, GitHubHeadRepository},
         steward_ui::Command,
         work::ItemKey,
@@ -206,6 +220,7 @@ mod tests {
                 },
                 Stage::Queued,
             )],
+            ..Default::default()
         }))
     }
 
@@ -246,7 +261,12 @@ mod tests {
         let mut state = reviewing();
         let item = state.queue_item().unwrap();
         let entry = |stage| steward_ui::test_support::entry(item.clone(), stage);
-        let queue = |entries| Some(Arc::new(Queue { entries }));
+        let queue = |entries| {
+            Some(Arc::new(Queue {
+                entries,
+                ..Default::default()
+            }))
+        };
         let mark = |mode| {
             Command::Ask(Request::Mark {
                 items: vec![item.clone()],
@@ -306,8 +326,14 @@ mod tests {
             for has_agent in [true, false] {
                 let mut entry = steward_ui::test_support::entry(item.clone(), Stage::Done);
                 entry.agent = has_agent.then(crate::model::AgentId::new);
+                let taken = if has_agent {
+                    Taken::Everywhere
+                } else {
+                    Taken::NOTHING
+                };
                 state.set_steward(Some(Arc::new(Queue {
                     entries: vec![entry],
+                    taken,
                 })));
                 assert!(state.offers_stewarding());
                 assert!(state.steward_note().is_some());
@@ -326,7 +352,7 @@ mod tests {
                 assert!(
                     !texts
                         .iter()
-                        .any(|text| text == "Steward" || text == "Steward and merge"),
+                        .any(|text| text.starts_with("Steward") || text == "Set up PR merger"),
                     "{closed_state} (has_agent={has_agent}): {texts:?}"
                 );
             }
@@ -357,6 +383,31 @@ mod tests {
             assert!(state.queue_item().unwrap().project.as_os_str().is_empty());
             assert!(state.stewarded().is_none());
             assert!(state.steward_note().is_none());
+        }
+    }
+
+    #[test]
+    fn a_forks_pull_request_is_stewarded_where_a_bot_takes_its_projects_work() {
+        for (taken, marks) in [
+            (Taken::Projects(vec!["/repo/.git".into()]), true),
+            (Taken::Projects(vec!["/other/.git".into()]), false),
+        ] {
+            let mut state = reviewing_branch("/repo/.git", Some("fork"), Some("r"), "feat");
+            state.set_steward(Some(Arc::new(Queue {
+                taken,
+                ..Default::default()
+            })));
+            let texts =
+                crate::pull_request_review::tests::element_texts(state.more_choices(false, false));
+            assert_eq!(texts.iter().any(|text| text == "Steward"), marks);
+            assert_eq!(texts.iter().any(|text| text == "Set up PR merger"), !marks);
+            assert_eq!(
+                matches!(
+                    state.steward_toggle(),
+                    Some(Command::Ask(Request::Mark { .. }))
+                ),
+                marks
+            );
         }
     }
 

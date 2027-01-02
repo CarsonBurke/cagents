@@ -11,7 +11,7 @@ use crate::{
     automations::{Automation, Firing, FiringState, PromptScope, TriggerId, When},
     candidates::{
         items::ItemRef,
-        steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taker, name, same_work},
+        steward::{Entry, MAX_AT_ONCE, Mode, Queue, State, Taken, Taker, name, same_work},
     },
     model::TerminalId,
 };
@@ -147,6 +147,23 @@ pub(crate) fn taker<'a>(stewards: &'a [Steward], project: &std::path::Path) -> O
                 steward.trigger,
             )
         })
+}
+
+/// The projects for whose work [`taker`] finds one of `stewards`.
+fn taken(stewards: &[Steward]) -> Taken {
+    if stewards
+        .iter()
+        .any(|steward| steward.scope == PromptScope::Everywhere)
+    {
+        return Taken::Everywhere;
+    }
+    let mut projects: Vec<_> = stewards
+        .iter()
+        .map(|steward| steward.repository.clone())
+        .collect();
+    projects.sort_unstable();
+    projects.dedup();
+    Taken::Projects(projects)
 }
 
 /// An item that waits for a run.
@@ -569,7 +586,10 @@ impl Registry {
                 entry
             })
             .collect();
-        Ok(Queue { entries })
+        Ok(Queue {
+            entries,
+            taken: taken(&stewards),
+        })
     }
 
     /// Every automation that works through the queue now, or would but for an

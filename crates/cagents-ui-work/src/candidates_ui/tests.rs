@@ -3886,6 +3886,7 @@ fn a_row_says_what_became_of_the_problems_sent_back_to_its_agent() {
         let mut state = row(&item);
         state.set_steward(Some(Arc::new(Queue {
             entries: vec![entry(ItemRef::of(&item), stage)],
+            ..Default::default()
         })));
         state
     };
@@ -4502,6 +4503,7 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
             entry(ItemRef::of(&items[1]), Stage::Queued),
             entry(ItemRef::of(&items[0]), Stage::Queued),
         ],
+        ..Default::default()
     };
     state.set_steward(Some(Arc::new(queue)));
     let said = "Queued 2 in the steward queue";
@@ -4532,6 +4534,7 @@ fn a_row_to_be_merged_says_that_no_pull_request_was_found_for_it() {
         let mut state = viewing(board, Vec::new());
         state.set_steward(Some(Arc::new(Queue {
             entries: vec![done],
+            ..Default::default()
         })));
         row_name(&state)
     };
@@ -4618,6 +4621,7 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
             marked(&items[1], steward::Mode::Soft, steward::State::Running),
             marked(&items[0], steward::Mode::Merge, steward::State::Queued),
         ],
+        ..Default::default()
     };
     state.steward_answered(rows, asked, &queue);
     assert_eq!(picked(&state), ["Second"]);
@@ -4655,6 +4659,7 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
     let ids = vec![waiting.id];
     state.set_steward(Some(Arc::new(Queue {
         entries: vec![waiting],
+        ..Default::default()
     })));
     assert_eq!(asked(&mut state), Some(Request::Remove { ids }));
     state.update(Action::SelectAll);
@@ -4672,6 +4677,7 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
     let rows: Vec<_> = items.iter().map(CardRef::of).collect();
     let queue = Queue {
         entries: vec![taken],
+        ..Default::default()
     };
     state.steward_answered(&rows, &request, &queue);
     assert_eq!(picked(&state), ["First"]);
@@ -4680,6 +4686,7 @@ fn s_marks_for_stewarding_and_takes_the_mark_back() {
     state.update(Action::ClearSelection);
     state.set_steward(Some(Arc::new(Queue {
         entries: vec![entry(ItemRef::of(&items[0]), Stage::Running)],
+        ..Default::default()
     })));
     assert_eq!(asked(&mut state), None);
 }
@@ -5007,6 +5014,7 @@ fn what_was_left_in_the_main_checkout_is_listed() {
     assert!(state.item_to_steward(&state.rows[0]).is_none());
     state.set_steward(Some(Arc::new(steward::Queue {
         entries: Vec::new(),
+        ..Default::default()
     })));
     assert_eq!(
         menu(&state, Folders::default()).concat(),

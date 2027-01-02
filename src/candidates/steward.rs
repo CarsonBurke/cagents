@@ -178,6 +178,36 @@ pub enum Request {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Queue {
     pub entries: Vec<Entry>,
+    /// The projects whose work is taken. A daemon from before this doesn't
+    /// say, and may take any.
+    #[serde(default, skip_serializing_if = "Taken::is_everywhere")]
+    pub taken: Taken,
+}
+
+/// The projects whose work a bot takes off the queue.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Taken {
+    #[default]
+    Everywhere,
+    /// By their keys; none of them while no bot takes any.
+    Projects(Vec<PathBuf>),
+}
+
+impl Taken {
+    /// Nothing is taken anywhere.
+    pub const NOTHING: Self = Self::Projects(Vec::new());
+
+    fn is_everywhere(&self) -> bool {
+        *self == Self::Everywhere
+    }
+
+    pub fn includes(&self, project: &Path) -> bool {
+        match self {
+            Self::Everywhere => true,
+            Self::Projects(projects) => projects.iter().any(|own| own == project),
+        }
+    }
 }
 
 impl Queue {
