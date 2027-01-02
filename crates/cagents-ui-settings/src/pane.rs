@@ -642,9 +642,10 @@ fn side_by_side_detail(workspace_width: f32) -> String {
 /// again", or off without waiting for it to be asked.
 fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting<'a, Action> {
     let (detail, keywords) = match kind {
-        settings::Confirmation::StopWorkingChat => {
-            ("", "confirm closing a working chat working_chats stop")
-        }
+        settings::Confirmation::StopWorkingChat => (
+            "",
+            "confirm closing a working chat working_chats close stop",
+        ),
         settings::Confirmation::CloseActiveTerminal => (
             "",
             "confirm closing active processes active_processes terminal",

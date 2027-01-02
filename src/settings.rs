@@ -971,7 +971,7 @@ impl From<EditorSyntaxTheme> for SyntaxTheme {
 /// files are not listed, so they always ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Confirmation {
-    /// Closing a chat that may still be working; its conversation stays in
+    /// Ending a chat that may still be working; its conversation stays in
     /// history.
     StopWorkingChat,
     /// Closing a terminal whose processes are still running.
