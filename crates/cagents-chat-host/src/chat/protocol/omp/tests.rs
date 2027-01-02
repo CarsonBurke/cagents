@@ -9280,11 +9280,16 @@ fn a_saved_conversation_says_which_replies_failed_for_good() {
     assert_eq!(pages.len(), 2);
     let items = pages.concat();
     let said: Vec<_> = items.iter().map(said).collect();
-    let mut expected: Vec<String> = ["Ask 1", "Made-up failure", "Ask 3", "Reply 5"]
-        .map(str::to_owned)
-        .to_vec();
+    let mut expected: Vec<String> = [
+        "Ask 1",
+        "Provider request failed: Made-up failure",
+        "Ask 3",
+        "Reply 5",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     expected.extend((6..=103).map(|at| format!("Ask {at}")));
-    expected.push("The last failure".into());
+    expected.push("Provider request failed: The last failure".into());
     assert_eq!(said, expected);
     assert_eq!((items[1].role, items[1].at), (Role::System, Some(2)));
 }
