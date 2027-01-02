@@ -94,9 +94,21 @@ class TimelineTest {
         // It stays once the person goes on, and a lone step leaves it out too.
         assertEquals(shown + "Prompt", conversation(*work, user("Go on")).map { it::class.simpleName })
         assertEquals(listOf("Step", "Prose"), timeline(rows(run("a"), last), over = true).map { it::class.simpleName })
+        // So it does once a helper's report sets the agent to work after a stop.
+        val stop = Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, summary = "You stopped this turn"))
+        val report = Item(id(), Role.User, ItemBody.Delivery(DeliveryKind.Report, from = "helper", body = "Done"))
+        assertEquals(TimelineRow.Prose(last), group(*work, stop, report, run("c"))[2])
         // At work, or answered, it is one of the steps.
         assertEquals(listOf("Prompt", "Steps"), group(*work).map { it::class.simpleName })
         assertEquals(4, (timeline(rows(*work, said("Fixed.")), over = true)[1] as TimelineRow.Steps).steps.size)
+        // Only what came after the last edit was the last of it.
+        val edited = edit("a.kt")
+        val led = thought("The cache key is wrong")
+        for (steps in listOf(arrayOf(led, edited), arrayOf(run("a"), led, edited))) {
+            assertEquals(timeline(rows(*steps)), timeline(rows(*steps), over = true))
+        }
+        val after = timeline(rows(run("a"), led, edited, last), over = true)
+        assertEquals(listOf("Steps", "Edits", "Prose"), after.map { it::class.simpleName })
     }
 
     @Test

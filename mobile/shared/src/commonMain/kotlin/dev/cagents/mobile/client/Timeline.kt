@@ -459,6 +459,8 @@ fun timeline(rows: List<TranscriptRow>, planShown: Boolean = false, over: Boolea
 private class GroupBuilder(private val out: MutableList<TimelineRow>) {
     private val steps = ArrayList<Item>()
     private val edits = ArrayList<Item>()
+    /** How many of [steps] came before the last of [edits]. */
+    private var beforeEdit = 0
     private val prose = ArrayList<TimelineRow>()
     /** Whether the group has said something: a step after that starts the next one. Thoughts and images don't count. */
     private var spoke = false
@@ -484,7 +486,12 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
                 if (spoke) close()
                 for (thought in led) steps += thought
                 span(item)
-                if (isCardedEdit(body)) edits += item else steps += item
+                if (isCardedEdit(body)) {
+                    edits += item
+                    beforeEdit = steps.size
+                } else {
+                    steps += item
+                }
             }
             // A thought among steps is one of them; after prose, it is prose.
             isThought(item) && (steps.isNotEmpty() || edits.isNotEmpty()) && prose.isEmpty() -> {
@@ -515,14 +522,15 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
     }
 
     /**
-     * Ends the group. Where its turn is [over] without an answer, as when the
-     * person stopped it, the thought it ended on follows its steps instead of
-     * folding with them, as the desktop's `keep_last_thoughts` has it: it is
-     * the last the agent made of its work.
+     * Ends the group. Where its turn is [over] or was stopped without an
+     * answer, the thought it ended on follows its steps instead of folding
+     * with them, as the desktop's `keep_last_thoughts` has it: it is the last
+     * the agent made of its work.
      */
     fun close(over: Boolean = false) {
-        if (over && prose.all { it.isNotice } && steps.none { stepStatus(it.body).isAtWork }) {
-            val last = steps.takeLastWhile(::isThought)
+        val ended = over || prose.any { it is TimelineRow.Prose && it.item.stopNotice != null }
+        if (ended && prose.all { it.isNotice } && steps.none { stepStatus(it.body).isAtWork }) {
+            val last = steps.drop(beforeEdit).takeLastWhile(::isThought)
             repeat(last.size) { steps.removeAt(steps.lastIndex) }
             prose.addAll(0, last.map { TimelineRow.Prose(it) })
         }
@@ -548,6 +556,7 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
         out += prose
         steps.clear()
         edits.clear()
+        beforeEdit = 0
         prose.clear()
         spoke = false
         startedAt = null
