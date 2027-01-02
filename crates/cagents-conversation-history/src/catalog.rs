@@ -2343,4 +2343,80 @@ mod tests {
         assert_eq!(recovered_entries.len(), 1);
         assert!(recovered_entries.contains_key(Path::new("/trim/transcript-0099.jsonl")));
     }
+
+    /// Another connection may be between creating the file and writing its
+    /// tables, or hold a lock: its file is neither refused nor removed.
+    #[test]
+    fn sqlite_catalog_in_use_by_another_connection_is_never_replaced() {
+        use std::os::unix::fs::MetadataExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("in-use");
+        let save = |name: &str| {
+            let row = (
+                PathBuf::from(name),
+                Entry {
+                    version: FileVersion {
+                        inode: 1,
+                        len: 1,
+                        modified: (1, 0),
+                        changed: (1, 0),
+                    },
+                    scan: Arc::new(Scan::default()),
+                },
+            );
+            sqlite_store::save_waiting(
+                &path,
+                &[row],
+                &[],
+                CACHE_LIMIT,
+                STORE_LIMIT,
+                STORE_LIMIT,
+                std::time::Duration::from_millis(20),
+            )
+        };
+        let inode = || std::fs::metadata(&path).unwrap().ino();
+
+        // Created, and nothing written to it yet.
+        std::fs::write(&path, b"").unwrap();
+        let created = inode();
+        save("first").unwrap();
+        assert_eq!(inode(), created);
+
+        // Its first page is written, its tables and version are not.
+        std::fs::remove_file(&path).unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;")
+            .unwrap();
+        let count = || -> i64 {
+            other
+                .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        let created = inode();
+        save("first").unwrap();
+        assert_eq!(inode(), created);
+        assert_eq!(count(), 1);
+
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(save("second").is_err());
+        assert_eq!(inode(), created);
+        other.execute_batch("COMMIT").unwrap();
+        save("second").unwrap();
+        assert_eq!(inode(), created);
+        assert_eq!(count(), 2);
+
+        // A format this version doesn't know is still made again.
+        other
+            .pragma_update(None, "user_version", sqlite_store::SQLITE_FORMAT + 1)
+            .unwrap();
+        drop(other);
+        save("third").unwrap();
+        let replaced = rusqlite::Connection::open(&path).unwrap();
+        let paths: Vec<u8> = replaced
+            .query_row("SELECT path FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(paths, b"third");
+    }
 }
