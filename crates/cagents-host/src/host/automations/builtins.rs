@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
+    agent::Provider,
     agent_execution::{HostedSession, Origin},
     automations::{
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
@@ -28,6 +29,7 @@ use crate::{
         state::{DeliberateClose, SharedHost},
     },
     model::{AgentId, TerminalId},
+    new_agents::Defaults,
     upgrade::handoff::CloseReason,
 };
 
@@ -39,11 +41,28 @@ const LEGACY_FILE: &str = "permission-review.sqlite3";
 /// Adds each built-in not added before, once a project is open, and brings
 /// unedited ones up to date. True once there is nothing left to add.
 pub(super) fn seed(host: &SharedHost) -> bool {
-    seed_from(host, legacy_path().as_deref())
+    let provider: &dyn Fn() -> Provider = if cfg!(test) {
+        // Not by what the computer that runs the tests has.
+        &|| Provider::Codex
+    } else {
+        &provider_here
+    };
+    seed_from(host, legacy_path().as_deref(), provider)
 }
 
-/// [`seed`], carrying over the Permission reviewer's file at `legacy`.
-fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
+/// The provider a built-in is added on, by what the person uses here. Settings
+/// that can't be read leave it to what is installed.
+fn provider_here() -> Provider {
+    let settings = crate::instance::settings_path()
+        .and_then(|path| crate::settings::load(path).ok())
+        .unwrap_or_default();
+    let computer = crate::device_service::computer(&settings);
+    Defaults::elsewhere(&settings).builtin_harness(|provider| computer.standing(provider))
+}
+
+/// [`seed`], carrying over the Permission reviewer's file at `legacy`. One that
+/// is added runs on what `provider` finds.
+fn seed_from(host: &SharedHost, legacy: Option<&Path>, provider: &dyn Fn() -> Provider) -> bool {
     let mut done = true;
     // Needs no open project: one that is on may answer at the first look.
     let ruled = agent_execution::registry(host).and_then(|registry| {
@@ -71,7 +90,7 @@ fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
         }
     }
     for key in builtin::KEYS {
-        match seed_one(host, key, legacy) {
+        match seed_one(host, key, legacy, provider) {
             Ok(added) => done &= added,
             Err(error) => {
                 done = false;
@@ -83,7 +102,12 @@ fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
 }
 
 /// True once the built-in `key` was added, now or before.
-fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<bool, String> {
+fn seed_one(
+    host: &SharedHost,
+    key: &str,
+    legacy_file: Option<&Path>,
+    provider: &dyn Fn() -> Provider,
+) -> Result<bool, String> {
     let registry = agent_execution::registry(host)?;
     let (added, existing, project, first_id_used) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -112,7 +136,11 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
         return Ok(false);
     };
     let target = service::project_target(project.repository);
-    let mut definition = builtin::default(key, target).ok_or("Unknown built-in automation")?;
+    // The reviewer from before it was a built-in, which may be on, ran on Codex.
+    let carried = key == PERMISSION_REVIEWER && legacy_file.is_some_and(Path::exists);
+    let provider = if carried { Provider::Codex } else { provider() };
+    let mut definition =
+        builtin::default_for(key, target, provider).ok_or("Unknown built-in automation")?;
     let kept = if key == PERMISSION_REVIEWER {
         legacy_file.map(read_legacy).unwrap_or_default()
     } else {

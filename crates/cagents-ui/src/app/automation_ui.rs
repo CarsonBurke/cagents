@@ -885,6 +885,9 @@ impl Cagents {
             .set_archived_accounts(self.automation_archived_account_choices());
         self.automation_ui
             .set_turned_off(self.account_ui.turned_off().collect());
+        let defaults = self.new_chat_defaults();
+        let provider = defaults.builtin_harness(|provider| self.account_ui.standing(provider));
+        self.automation_ui.set_builtin_provider(provider);
         let main_checkouts = self
             .automation_projects()
             .filter(|project| project.is_relocated())
