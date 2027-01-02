@@ -1165,6 +1165,8 @@ pub struct AppSettings {
     pub terminal_clipboard_write: bool,
     #[serde(default = "default_terminal_padding")]
     pub terminal_padding: f32,
+    /// Rows a notch of a mouse wheel scrolls before `terminal_scroll_speed`.
+    /// Settings changes the speed only; a value already here keeps applying.
     #[serde(default = "default_terminal_scroll_size")]
     pub terminal_scroll_size: usize,
     #[serde(default)]

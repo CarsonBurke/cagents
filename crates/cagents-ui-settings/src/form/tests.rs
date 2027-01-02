@@ -234,14 +234,9 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
     for (field, value, explanation) in [
         // Out of range and unparsable read the same: both say what fits.
         (
-            SettingsField::TerminalScrollSize,
-            "11",
-            "Lines per wheel step must be 1–10 lines.",
-        ),
-        (
-            SettingsField::TerminalScrollSize,
+            SettingsField::TerminalScrollSpeed,
             "lots",
-            "Lines per wheel step must be 1–10 lines.",
+            "Scroll speed must be 25%–400%.",
         ),
         (
             SettingsField::TerminalScrollbackMib,
@@ -481,7 +476,6 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
                 "NaN".into(),
             ]
         }
-        SettingsField::TerminalScrollSize => vec!["lots".into(), "0".into(), "11".into()],
         SettingsField::TerminalScrollSpeed => {
             vec![
                 "not a number".into(),
@@ -617,7 +611,6 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::UiScale,
         SettingsField::TerminalLineHeight,
         SettingsField::TerminalPadding,
-        SettingsField::TerminalScrollSize,
         SettingsField::TerminalScrollSpeed,
         SettingsField::TerminalScrollOnInput,
         SettingsField::TerminalClipboardWrite,
@@ -970,8 +963,12 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
     assert_eq!(loaded, saved, "saving again changes nothing");
     // Set only in the file, so no control of Settings reads them back.
     assert_eq!(
-        (saved.max_hot_cards, saved.hibernation_delay_ms),
-        (72, 12345)
+        (
+            saved.max_hot_cards,
+            saved.hibernation_delay_ms,
+            saved.terminal_scroll_size
+        ),
+        (72, 12345, 4)
     );
     let defaults = AppSettings::default();
     for (field, value) in [
@@ -981,7 +978,6 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
         (SettingsField::TerminalLineHeight, "1.4"),
         (SettingsField::TerminalScrollSpeed, "1.1"),
         (SettingsField::TerminalPadding, "5"),
-        (SettingsField::TerminalScrollSize, "4"),
         (SettingsField::TerminalCursorStyle, "block"),
         (SettingsField::TerminalTheme, "light"),
         (SettingsField::TerminalMinimumContrast, "high"),
