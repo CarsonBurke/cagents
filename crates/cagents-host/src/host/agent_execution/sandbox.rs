@@ -205,7 +205,7 @@ pub(in crate::host) fn stays_with_copy(
     if names_sandbox(&launch.recipe.arguments) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
-            "This chat runs in Antigravity's sandbox, and a copy of it wouldn't.",
+            "This chat runs in Antigravity’s sandbox, and a copy of it wouldn’t.",
             false,
         ));
     }
