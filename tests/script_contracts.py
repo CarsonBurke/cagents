@@ -1532,12 +1532,13 @@ def run(): return WORKERS
     def test_a_branchs_run_has_the_suites_that_uncommitted_changes_affect(self):
         repository = self.repository("uncommitted")
         passing = "import unittest\nunittest.main()\n"
-        names = ("one", "two", "three", "four", "guard")
+        names = ("one", "two", "three", "four", "scan", "guard")
         self.change(repository, "root", {**{f"tests/{name}.py": passing for name in names}, ".gitignore": "scripts/ignored\n",
                                          "scripts/a": "", "scripts/b": "", "scripts/c": ""})
         self.git(repository, "checkout", "-q", "-b", "topic")
         sources = {"one": ("scripts/a",), "two": ("scripts/b", "scripts/ignored"), "three": ("scripts/c",), "four": ("scripts/new",)}
-        jobs = (Job("group", tuple(Suite(name, f"tests/{name}.py", sources=paths) for name, paths in sources.items())),)
+        scan = Suite("scan", "tests/scan.py", scans=("scripts/logs/**", "src/**"))
+        jobs = (Job("group", (*(Suite(name, f"tests/{name}.py", sources=paths) for name, paths in sources.items()), scan)),)
         with unittest.mock.patch.multiple(contracts, JOBS=jobs, SOURCE_FIXTURES=("tests/guard.py",)), \
                 unittest.mock.patch.object(contracts, "run", return_value=0) as run:
             def selected():
@@ -1549,7 +1550,7 @@ def run(): return WORKERS
 
             # Before the first commit too, and whether or not it is staged.
             (repository / "scripts/a").write_text("edited")
-            self.assertEqual(selected(), (["one"], "1 of 4 suites test or read it (1 changed path)\n"))
+            self.assertEqual(selected(), (["one"], "1 of 5 suites test or read it (1 changed path)\n"))
             self.git(repository, "add", "scripts/a")
             self.assertEqual(selected()[0], ["one"])
             self.change(repository, "first", {})
@@ -1562,6 +1563,11 @@ def run(): return WORKERS
             (repository / "scripts/ignored").write_text("")
             (repository / "notes.txt").write_text("")
             self.assertEqual(selected()[0], ["four"])
+            # Nor does a log run every suite where one only looks through its directory.
+            for new in ("scripts/logs/out.txt", "src/new.rs"):
+                (repository / new).parent.mkdir()
+                (repository / new).write_text("")
+                self.assertEqual(selected()[0], ["four"] if new.endswith(".txt") else ["four", "scan"])
 
     def test_an_uncommitted_entry_is_what_a_branchs_run_goes_by(self):
         repository, script = self.repository("uncommitted entry"), contracts.RUNNER[0]

@@ -1203,6 +1203,11 @@ def redeclared(root, base, head="HEAD"):
     return frozenset(name for name, suite in after.items() if before.get(name) != suite)
 
 
+def known(suites, path):
+    """Whether a suite declares PATH, or none needs to."""
+    return matches(path, (*UNREAD, *UNTESTED)) or any(declares(suite, path) for suite in suites)
+
+
 def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.relative_to(ROOT).as_posix()),
            entries=None):
     """The jobs and suites a change affects, and why.
@@ -1225,7 +1230,7 @@ def select(jobs, changed, unselected=(*SOURCE_FIXTURES, *UNSCHEDULED, DURATIONS.
             continue
         if matches(path, RUNNER):
             return tuple(jobs), f"{path} runs the suites, so every suite runs"
-        if path not in unselected and not matches(path, (*UNREAD, *UNTESTED)) and not any(declares(suite, path) for suite in suites):
+        if path not in unselected and not known(suites, path):
             return tuple(jobs), f"no suite declares {path}, so every suite runs"
     selected = []
     for job in jobs:
@@ -1243,9 +1248,11 @@ def select_since(root, base, head="HEAD"):
     """`select` for what HEAD, or the checkout when it is None, changes since BASE, and those paths."""
     changed = changed_paths(root, base, head) if base else None
     if head is None and changed is not None:
-        # Any other new file may be a note or a log. What loads one has changed too.
+        # Any other new file may be a note or a log, in scripts/ too, where one that
+        # no suite declares would run every suite. What loads one has changed too.
+        suites = [suite for job in JOBS for suite in job.suites]
         changed = sorted({*changed, *(path for path in new_files(root)
-                                      if any(affects(suite, path) for job in JOBS for suite in job.suites))})
+                                      if known(suites, path) and any(affects(suite, path) for suite in suites))})
     entries = redeclared(root, base, head) if RUNNER[0] in (changed or ()) else None
     return *select(JOBS, changed, entries=entries), changed
 
