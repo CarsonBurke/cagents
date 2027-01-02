@@ -221,7 +221,7 @@ mod tests {
             title: "From the commit".into(),
             body: "Its message.".into(),
             draft: true,
-            retry_confirmation: None,
+            unanswered: None,
             candidate: None,
             edited: false,
             reading: None,

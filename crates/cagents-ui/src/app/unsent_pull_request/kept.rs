@@ -128,7 +128,7 @@ impl Cagents {
             title: kept.title,
             body: kept.body.into(),
             draft: kept.draft,
-            retry_confirmation: None,
+            unanswered: None,
             candidate: kept.candidate,
             edited: false,
             reading: None,

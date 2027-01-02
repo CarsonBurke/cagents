@@ -6132,7 +6132,7 @@ pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
         title: "Keep the authored title".into(),
         body: "A carefully authored description.\n\nWith details for reviewers.".into(),
         draft: true,
-        retry_confirmation: None,
+        unanswered: None,
         candidate: None,
         edited: false,
         reading: None,
@@ -6477,16 +6477,31 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
         let back = open(app, &blank);
         assert_eq!(back.title, "Fix startup");
         assert_eq!(back.body, blank.body);
-        assert_eq!(back.retry_confirmation, None);
+        assert_eq!(back.unanswered, None);
     }
 
-    // Cut off while GitHub is asked, it may exist: it asks before a second.
+    // Cut off while GitHub is asked, it may exist: it is looked for first.
     let dialog = app.dialogs.pull_request.clone().unwrap();
     drop(app.update(Message::SubmitPullRequest));
     let sent = app.durable.unsent_text.clone();
     assert!(sent.pull_requests[0].sent, "saved before gh runs");
-    restarted.restore_unsent_text(sent);
-    assert_eq!(open(&mut restarted, &blank).retry_confirmation, Some(false));
+    let unanswered = sent.pull_requests[0].unanswered.clone();
+    assert!(
+        unanswered
+            .as_ref()
+            .is_some_and(|sent| sent.sent_at.is_some())
+    );
+    restarted.restore_unsent_text(sent.clone());
+    assert_eq!(open(&mut restarted, &blank).unanswered, unanswered);
+    assert!(restarted.pull_request_submission_allowed());
+    // An older window doesn't say how it was sent.
+    let mut older = sent;
+    older.pull_requests[0].unanswered = None;
+    restarted.restore_unsent_text(older);
+    assert_eq!(
+        open(&mut restarted, &blank).unanswered,
+        Some(crate::github::UnansweredCreation::default())
+    );
 
     // Refused, it is only text again; created, it is gone.
     let refused = Err(PullRequestNotSent::Refused("rate limited".into()));
@@ -6502,7 +6517,7 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     };
     // Changed in a dialog opened again meanwhile, it stays, and no longer asks.
     drop(app.update(Message::SubmitPullRequest));
-    assert_eq!(open(&mut app, &blank).retry_confirmation, Some(false));
+    assert!(open(&mut app, &blank).unanswered.is_some());
     drop(app.update(Message::PullRequestTitleChanged("Follow up".into())));
     drop(app.update(pull_request_completion(&app, &dialog, created())));
     assert!(
@@ -6514,7 +6529,7 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     let url = Url::parse("https://github.com/owner/repo/pull/1").unwrap();
     drop(app.update(Message::OpenCreatedPullRequest(url)));
     assert_eq!(app.deferred_navigation.len(), 1, "its page does");
-    assert_eq!(changed.retry_confirmation, None);
+    assert_eq!(changed.unanswered, None);
     assert!(!app.unsent_text().pull_requests[0].sent);
     // Opened again and left as it was sent, it goes with its dialog.
     drop(app.update(Message::SubmitPullRequest));
@@ -6580,6 +6595,8 @@ fn a_pull_request_that_was_there_already_drops_only_text_it_says() {
     };
     authorize_pull_request_test(&mut app, &dialog);
     let mut existing = crate::github::fixture_pull_request(7);
+    existing.base_ref_name = dialog.base.clone();
+    existing.head_ref_name = dialog.head.clone();
     existing.title = dialog.title.clone();
     existing.body = Some(dialog.body.0.text().replace('\n', "\r\n"));
     let answer = |existing: Option<&crate::github::PullRequest>| {
@@ -6598,7 +6615,15 @@ fn a_pull_request_that_was_there_already_drops_only_text_it_says() {
     retitled.title = "Another title".into();
     let mut unread = existing.clone();
     unread.body = None;
-    for there in [Some(&other), Some(&retitled), Some(&unread), None] {
+    let mut elsewhere = existing.clone();
+    elsewhere.base_ref_name = "next".into();
+    for there in [
+        Some(&other),
+        Some(&retitled),
+        Some(&unread),
+        Some(&elsewhere),
+        None,
+    ] {
         app.dialogs.pull_request = Some(dialog.clone());
         drop(app.update(Message::SubmitPullRequest));
         drop(app.update(pull_request_completion(&app, &dialog, answer(there))));
@@ -6610,6 +6635,31 @@ fn a_pull_request_that_was_there_already_drops_only_text_it_says() {
         let said = &latest_notice(&app).message;
         assert!(said.starts_with("Your text is kept."), "{said}");
     }
+
+    // Merged since an earlier try made it: another one may be wanted.
+    let mut merged = existing.clone();
+    merged.state.0 = "MERGED".into();
+    app.dialogs.pull_request = Some(PullRequestDialog {
+        unanswered: Some(crate::github::UnansweredCreation::default()),
+        ..dialog.clone()
+    });
+    drop(app.update(Message::SubmitPullRequest));
+    assert!(app.unsent_text().pull_requests[0].sent);
+    drop(app.update(pull_request_completion(
+        &app,
+        &dialog,
+        Ok(PullRequestCreationOutcome::NotCreated {
+            failure: pull_request_test_failure(1),
+            existing: Some(Box::new(merged.clone())),
+        }),
+    )));
+    assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+    assert!(!app.unsent_text().pull_requests[0].sent);
+    let said = &latest_notice(&app).message;
+    assert!(
+        said.contains("which was merged since") && said.ends_with(merged.url.as_str()),
+        "{said}"
+    );
 
     // It says the same: it is what was sent before, and nothing is kept.
     drop(app.update(Message::SubmitPullRequest));
@@ -7399,7 +7449,7 @@ fn pull_request_failure_refocuses_the_form_when_nothing_covers_it() {
 }
 
 #[test]
-fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
+fn a_pull_request_that_may_exist_keeps_its_text_and_when_it_was_sent() {
     let mut app = context_inspector_test_app(false);
     let dialog = submitted_pull_request(&mut app);
 
@@ -7411,7 +7461,9 @@ fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
         }),
     ));
     let mut expected = dialog;
-    expected.retry_confirmation = Some(false);
+    let restored = app.dialogs.pull_request.as_ref().unwrap();
+    expected.unanswered = restored.unanswered.clone();
+    assert!(expected.unanswered.is_some());
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&expected));
 
     let revised_body = "Revised description after checking the remote".to_owned();
@@ -7423,14 +7475,23 @@ fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
             std::sync::Arc::new(revised_body.clone()),
         )),
     ));
-    let _ = app.update(Message::SubmitPullRequest);
     expected.body = revised_body.into();
     expected.edited = true;
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&expected));
 
-    let _ = app.update(Message::PullRequestRetryConfirmed(true));
+    // Nothing is asked of the person, and a second answer that says nothing
+    // of the first one leaves it as it was.
     let _ = app.update(Message::SubmitPullRequest);
     assert!(app.dialogs.pull_request.is_none());
+    let sent = &app.unsent_text().pull_requests[0];
+    assert!(sent.sent);
+    assert_eq!(sent.unanswered, expected.unanswered);
+    let _ = app.update(pull_request_completion(
+        &app,
+        &expected,
+        Err(PullRequestNotSent::Refused("rate limited".into())),
+    ));
+    assert_eq!(app.dialogs.pull_request.as_ref(), Some(&expected));
 }
 
 #[test]
@@ -8932,7 +8993,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         title: String::new(),
         body: String::new().into(),
         draft: false,
-        retry_confirmation: None,
+        unanswered: None,
         candidate: None,
         edited: false,
         reading: None,

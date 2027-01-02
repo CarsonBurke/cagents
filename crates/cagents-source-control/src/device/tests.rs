@@ -629,6 +629,7 @@ fn a_device_github_request_runs_under_a_deadline() {
             draft: false,
             labels: Vec::new(),
             reviewers: Vec::new(),
+            unanswered: None,
         },
     };
     assert!(DeadlineExecutor::for_request(&create).is_some());

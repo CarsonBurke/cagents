@@ -845,7 +845,7 @@ impl Cagents {
         if self.pull_request_waits_for_dictation() {
             return Task::none();
         }
-        let Some(dialog) = self.dialogs.pull_request.take() else {
+        let Some(mut dialog) = self.dialogs.pull_request.take() else {
             return Task::none();
         };
         self.pull_request_dictation_forget();
@@ -858,6 +858,7 @@ impl Cagents {
             draft: dialog.draft,
             labels: Vec::new(),
             reviewers: Vec::new(),
+            unanswered: dialog.unanswered.clone(),
         };
         if let Err(error) = request.validate() {
             // Kept, not discarded: the description is the longest thing
@@ -890,7 +891,8 @@ impl Cagents {
         } else {
             None
         };
-        self.pull_request_sending(&dialog);
+        let sending = dialog.sending();
+        self.pull_request_sending(&dialog, sending.clone());
         let push = dialog.push().cloned();
         let check = dialog.check();
         let publishes = push.is_some();
@@ -922,6 +924,9 @@ impl Cagents {
                     .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
             })
             .await;
+            if result.is_ok() {
+                dialog.unanswered = Some(sending);
+            }
             Message::PullRequestCreated {
                 dialog: Box::new(dialog),
                 submission,
@@ -1086,10 +1091,19 @@ impl PullRequestNotSent {
 
 /// What `gh` said when it created no pull request: what GitHub refused, with
 /// what to do about it. Exit status 4 is how it says it isn't signed in,
-/// which only signing in fixes.
-pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> TransientNotice {
+/// which only signing in fixes. `existing` is the pull request that is there
+/// already, where GitHub was asked for it.
+pub(super) fn not_created_notice(
+    failure: &crate::process::ProcessFailure,
+    existing: Option<&crate::github::PullRequest>,
+) -> TransientNotice {
     use crate::github::CreationRefusal;
-    if let Some(refusal) = CreationRefusal::of(failure) {
+    let refusal = CreationRefusal::of(failure).or_else(|| {
+        existing.map(|existing| CreationRefusal::AlreadyOpen {
+            url: Some(existing.url.clone()),
+        })
+    });
+    if let Some(refusal) = refusal {
         let message = match refusal {
             CreationRefusal::AlreadyOpen { url: Some(url) } => {
                 format!("Your text is kept. This branch already has an open pull request: {url}")
@@ -1127,12 +1141,38 @@ pub(super) fn signed_out(failure: &crate::process::ProcessFailure) -> bool {
     failure.exit_code == Some(4)
 }
 
+/// What is said of `existing`, which an earlier try made without GitHub's
+/// answer arriving, and which isn't what the dialog holds now. Its branch was
+/// `published` by this one.
+pub(super) fn created_before_notice(
+    published: Option<&str>,
+    failure: &crate::process::ProcessFailure,
+    existing: &crate::github::PullRequest,
+) -> TransientNotice {
+    let since = match existing.state.0.as_str() {
+        "MERGED" => ", which was merged since",
+        "CLOSED" => ", which was closed since",
+        _ => "",
+    };
+    let published =
+        published.map_or_else(String::new, |branch| format!("{branch} is on GitHub now. "));
+    TransientNotice::failure(
+        Raised::Asked,
+        format!(
+            "{published}What you wrote is kept. Your last try did create a pull request{since}. To create another one, press Create again. {}",
+            existing.url
+        ),
+        failure,
+    )
+}
+
 /// [`not_created_notice`] once `branch` was published for the pull request.
 /// GitHub can take a moment to find a branch it was just sent, and was asked
 /// for [`HEAD_WAITS`] by then.
 pub(super) fn published_not_created_notice(
     branch: &str,
     failure: &crate::process::ProcessFailure,
+    existing: Option<&crate::github::PullRequest>,
 ) -> TransientNotice {
     use crate::github::CreationRefusal;
     let notice = if CreationRefusal::of(failure) == Some(CreationRefusal::HeadMissing) {
@@ -1142,7 +1182,7 @@ pub(super) fn published_not_created_notice(
             failure,
         )
     } else {
-        not_created_notice(failure)
+        not_created_notice(failure, existing)
     };
     though_published(branch, notice)
 }
@@ -1211,9 +1251,30 @@ fn joined_creation(
     })
 }
 
-/// What a pull request whose creation may have reached GitHub says: check
-/// before creating it again, so it isn't created twice.
-pub(super) const PULL_REQUEST_OUTCOME_UNKNOWN: &str = "GitHub may or may not have created the pull request. Check GitHub before creating it again, so it isn't created twice.";
+/// What a pull request whose creation may have reached GitHub says, once
+/// GitHub couldn't be read to find out.
+pub(super) const PULL_REQUEST_OUTCOME_UNKNOWN: &str = "Couldn't find out whether GitHub created the pull request. What you wrote is kept. Try again when GitHub can be reached. cagents looks for it first, so there won't be two.";
+
+/// What is said of a pull request GitHub never answered for, and that couldn't
+/// be looked for because of `failure`. Its branch was `published` for it.
+pub(super) fn outcome_unknown_notice(
+    published: Option<&str>,
+    failure: &crate::process::ProcessFailure,
+) -> TransientNotice {
+    let unknown = if signed_out(failure) {
+        format!(
+            "Couldn't find out whether GitHub created the pull request. {} What you wrote is kept. Sign in, then try again. cagents looks for it first, so there won't be two.",
+            github_sign_in::guidance(&GitHubAvailability::Unauthenticated)
+        )
+    } else {
+        PULL_REQUEST_OUTCOME_UNKNOWN.to_owned()
+    };
+    let message = match published {
+        Some(branch) => format!("{branch} is on GitHub now. {unknown}"),
+        None => unknown,
+    };
+    TransientNotice::warning(Raised::Asked, message).with_cause(failure)
+}
 
 /// A pull request the dialog can't send as written: what to change, with the
 /// check that refused it beneath.
@@ -2031,7 +2092,7 @@ mod tests {
             failure.exit_code = Some(4);
             failure
         };
-        let signed_out = not_created_notice(&signed_out_failure());
+        let signed_out = not_created_notice(&signed_out_failure(), None);
         assert!(
             signed_out
                 .message
@@ -2039,13 +2100,24 @@ mod tests {
             "{}",
             signed_out.message
         );
+        let unread = outcome_unknown_notice(None, &signed_out_failure());
         assert!(
-            !not_created_notice(&crate::process::process_failure(
-                &crate::process::CommandSpec::new("gh"),
-                crate::process::ProcessFailureKind::Spawn,
-                "gh not found",
-                false,
-            ))
+            unread.message.contains(
+                "Not signed in to GitHub. What you wrote is kept. Sign in, then try again."
+            ),
+            "{}",
+            unread.message
+        );
+        assert!(
+            !not_created_notice(
+                &crate::process::process_failure(
+                    &crate::process::CommandSpec::new("gh"),
+                    crate::process::ProcessFailureKind::Spawn,
+                    "gh not found",
+                    false,
+                ),
+                None
+            )
             .message
             .contains("Not signed in")
         );
@@ -2063,7 +2135,7 @@ mod tests {
             ),
         ] {
             refused.stderr = stderr.into();
-            let notice = not_created_notice(&refused);
+            let notice = not_created_notice(&refused, None);
             assert!(notice.message.contains(says), "{}", notice.message);
             assert!(notice.details.is_some(), "gh's own words stay beneath");
         }

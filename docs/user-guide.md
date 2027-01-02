@@ -733,9 +733,10 @@ request wasn't created, cagents says so.
 ### If creating a pull request fails
 
 Your title, description, branches and draft setting are kept, so you can correct
-what is wrong and try again. If GitHub's answer was lost, check there, then tick
-**I checked GitHub; no pull request was created** to try again, so you don't open
-it twice.
+what is wrong and try again. If GitHub's answer was lost, cagents looks for the
+pull request and opens it, or says that there is none. If GitHub can't be read
+either, try again once it can: cagents looks for it first, so you don't open it
+twice.
 
 ## Pull request review
 

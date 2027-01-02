@@ -3551,15 +3551,10 @@ pub(super) mod tests {
             "nothing left to wait for"
         );
 
-        // GitHub may have it already, which is to be checked again.
+        // It can't be created any more by the time the last words are there.
         let mut app = describing();
-        app.dialogs
-            .pull_request
-            .as_mut()
-            .unwrap()
-            .retry_confirmation = Some(true);
         drop(app.update(Message::SubmitPullRequest));
-        drop(app.update(Message::PullRequestRetryConfirmed(false)));
+        app.dialogs.pull_request.as_mut().unwrap().base = String::new();
         hear(&mut app, final_text("Faster start."));
         hear(&mut app, stopped(SESSION));
         assert_eq!(description(&app).as_deref(), Some("Summary: Faster start."));

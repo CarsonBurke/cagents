@@ -2,13 +2,27 @@
 //! pull request exists, however the dialog or the window went.
 
 use super::*;
-use crate::github::PullRequest;
+use crate::github::{PullRequest, UnansweredCreation};
 use crate::model::UnsentPullRequest;
 use cosmic::app::Task;
 
 mod kept;
 
 impl PullRequestDialog {
+    /// How this is remembered while GitHub hasn't answered for it: as it was
+    /// first sent, if what became of that isn't known either.
+    pub(super) fn sending(&self) -> UnansweredCreation {
+        self.unanswered.clone().unwrap_or_else(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            UnansweredCreation {
+                sent_at: Some(now.as_secs()),
+                head: Some(self.head.clone()),
+            }
+        })
+    }
+
     /// Whether `unsent` was written for this dialog's checkout and branch.
     fn takes_back(&self, unsent: &UnsentPullRequest) -> bool {
         self.project_id == unsent.project
@@ -21,14 +35,15 @@ impl PullRequestDialog {
     fn is_as_sent(&self, other: &UnsentPullRequest) -> bool {
         let sent = UnsentPullRequest {
             candidate: other.candidate,
-            ..self.unsent(true)
+            sent: true,
+            ..self.unsent(other.unanswered.clone())
         };
         *other == sent
     }
 
     /// What the person wrote here. What was filled in from the branch, and
     /// that they left as it was, is empty: it is filled in anew next time.
-    fn unsent(&self, sent: bool) -> UnsentPullRequest {
+    fn unsent(&self, unanswered: Option<UnansweredCreation>) -> UnsentPullRequest {
         let filled = self.reading.as_ref().map(|state| &state.filled);
         let written = |field: &String, ours: Option<&String>| {
             if ours == Some(field) {
@@ -52,7 +67,8 @@ impl PullRequestDialog {
             },
             draft: self.draft,
             candidate: self.candidate,
-            sent,
+            sent: unanswered.is_some(),
+            unanswered,
         }
     }
 
@@ -67,16 +83,17 @@ impl PullRequestDialog {
                 && (unsent.draft || written(&unsent.base) || written(&unsent.head)))
     }
 
-    /// Whether `existing` says all that is written here, so nothing is lost
-    /// without it. GitHub may end lines and the text itself differently.
-    pub(super) fn is_said_by(&self, existing: &PullRequest) -> bool {
-        let same = |ours: &str, theirs: &str| {
-            let (ours, theirs) = (ours.trim_end(), theirs.trim_end());
-            ours.lines().eq(theirs.lines())
-        };
-        existing.title.trim() == self.title.trim()
-            && (existing.body.as_deref()).is_some_and(|body| same(&self.body.0.text(), body))
+    /// Whether GitHub makes no pull request of this while there is `existing`.
+    pub(super) fn is_blocked_by(&self, existing: &PullRequest) -> bool {
+        existing.state.0 == "OPEN" && existing.is_between(&self.head, &self.base)
     }
+
+    /// Whether `existing` is open and is all that is written here, so nothing
+    /// is lost without it.
+    pub(super) fn is_said_by(&self, existing: &PullRequest) -> bool {
+        self.is_blocked_by(existing) && existing.says(&self.title, &self.body.0.text())
+    }
+
     fn put_back(&mut self, unsent: UnsentPullRequest) {
         // A branch that wasn't known yet when it was written may be now.
         if !unsent.base.trim().is_empty() {
@@ -97,7 +114,7 @@ impl PullRequestDialog {
         self.body = unsent.body.into();
         self.draft = unsent.draft;
         self.candidate = unsent.candidate;
-        self.retry_confirmation = unsent.sent.then_some(false);
+        self.unanswered = (unsent.sent).then(|| unsent.unanswered.unwrap_or_default());
     }
 }
 
@@ -155,30 +172,33 @@ impl Cagents {
             return Task::none();
         };
         dialog.edited = true;
-        let sent = dialog.retry_confirmation.is_some();
         let dialog = dialog.clone();
-        let unsent = dialog.unsent(sent);
+        let unsent = dialog.unsent(dialog.unanswered.clone());
         self.forget_pull_request(&dialog);
-        // One that may exist asks to check GitHub first, whatever it says.
-        if sent || dialog.wrote(&unsent) {
+        // That one may exist is kept, whatever it says.
+        if unsent.sent || dialog.wrote(&unsent) {
             self.keep_pull_request(unsent);
         }
         self.save_unsent_text_soon()
     }
 
     /// Saves at once that `dialog` is being sent. If cagents goes before
-    /// GitHub answers, it comes back asking to check GitHub first.
-    pub(super) fn pull_request_sending(&mut self, dialog: &PullRequestDialog) {
+    /// GitHub answers, creating it again looks for it first.
+    pub(super) fn pull_request_sending(
+        &mut self,
+        dialog: &PullRequestDialog,
+        sending: UnansweredCreation,
+    ) {
         self.forget_pull_request(dialog);
-        self.keep_pull_request(dialog.unsent(true));
+        self.keep_pull_request(dialog.unsent(Some(sending)));
         self.persist();
     }
 
     /// Settles what is kept of `dialog` once its creation answers. Its text
     /// goes once a pull request says it, also from a dialog that was opened
     /// again meanwhile, unless more is being dictated into it. What the person
-    /// has written since stays, and asks to check GitHub first only while the
-    /// outcome is unknown. `dialog` learns the candidate it was opened again
+    /// has written since stays, and is looked for first only while the outcome
+    /// is unknown. `dialog` learns the candidate it was opened again
     /// from, which the pull request is of.
     pub(super) fn pull_request_answered(
         &mut self,
@@ -195,7 +215,7 @@ impl Cagents {
             _ => (false, false),
         };
         let open = self.dialogs.pull_request.as_ref();
-        let open = open.map(|open| open.unsent(true));
+        let open = open.map(|open| open.unsent(open.unanswered.clone()));
         if exists {
             // One closed again meanwhile is among those kept.
             dialog.candidate = dialog.candidate.or_else(|| {
@@ -218,22 +238,27 @@ impl Cagents {
                 }
             }
         }
-        let unknown = matches!(
-            result,
-            Ok(PullRequestCreationOutcome::OutcomeUnknown { .. })
-        );
+        match result {
+            Ok(PullRequestCreationOutcome::OutcomeUnknown { .. }) => {
+                dialog.unanswered = Some(dialog.sending());
+            }
+            Ok(_) => dialog.unanswered = None,
+            // Nothing was sent now, which says nothing of an earlier time.
+            Err(_) => {}
+        }
         for unsent in &mut self.dialogs.unsent_pull_requests {
             if dialog.takes_back(unsent) {
-                unsent.sent = unknown;
+                unsent.sent = dialog.unanswered.is_some();
+                unsent.unanswered = dialog.unanswered.clone();
             }
         }
         self.dialogs
             .unsent_pull_requests
             .retain(|unsent| unsent.sent || !dialog.takes_back(unsent) || dialog.wrote(unsent));
         if let Some(open) = &mut self.dialogs.pull_request
-            && dialog.takes_back(&open.unsent(unknown))
+            && dialog.takes_back(&open.unsent(None))
         {
-            open.retry_confirmation = unknown.then(|| open.retry_confirmation.unwrap_or(false));
+            open.unanswered = dialog.unanswered.clone();
         }
         Task::batch([closed, self.save_unsent_text_soon()])
     }

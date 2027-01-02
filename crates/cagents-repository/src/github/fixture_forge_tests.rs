@@ -633,3 +633,47 @@ fn the_fixture_forge_answers_for_issues() {
     assert_eq!(issue.entries.len(), 2);
     assert_eq!((page(true, ""), page(false, "")), (0, 1));
 }
+
+#[test]
+fn the_fixture_forge_loses_what_became_of_a_pull_request() {
+    let forge = forge();
+    let service = GitHubService::system(&forge.gh);
+    let request = |head: &str| CreatePullRequestRequest {
+        repository: GitHubRepoKey::new("github.com", None, "Fixture-Owner", "fixture-app").unwrap(),
+        base: "main".into(),
+        head: head.into(),
+        title: "Start faster".into(),
+        body: "One.\nTwo.\n".into(),
+        draft: false,
+        labels: Vec::new(),
+        reviewers: Vec::new(),
+        unanswered: None,
+    };
+    let create = |head: &str, lost: &str| {
+        std::fs::write(forge.seed.with_file_name("fixture-forge-create-lost"), lost).unwrap();
+        // A failed read here backs off no other test's.
+        polling::with_scope("fixture-create-lost", || {
+            service
+                .create(&request(head), &CancellationToken::new())
+                .unwrap()
+        })
+    };
+    let made = create("kept", "made\n");
+    assert!(
+        matches!(made, PullRequestCreationOutcome::Created { .. }),
+        "{made:?}"
+    );
+    let never = create("lost", "");
+    assert!(
+        matches!(
+            never,
+            PullRequestCreationOutcome::NotCreated { existing: None, .. }
+        ),
+        "{never:?}"
+    );
+    let unread = create("unread", "made unread");
+    assert!(
+        matches!(unread, PullRequestCreationOutcome::OutcomeUnknown { .. }),
+        "{unread:?}"
+    );
+}

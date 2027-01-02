@@ -309,8 +309,10 @@ impl DeadlineExecutor {
             | RepositoryRequest::Skip { .. } => {
                 (Duration::from_secs(110), Duration::from_secs(105))
             }
-            RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {
-                (Duration::from_secs(90), Duration::from_secs(60))
+            RepositoryRequest::GitHub { .. } => (Duration::from_secs(90), Duration::from_secs(60)),
+            // What is left finds out whether one GitHub didn't answer for was made.
+            RepositoryRequest::CreatePullRequest { .. } => {
+                (Duration::from_secs(110), Duration::from_secs(60))
             }
             RepositoryRequest::Fetch { .. } => (Duration::from_secs(110), Duration::from_secs(105)),
             // What is left settles what became of it, and takes it off the list.
