@@ -477,6 +477,13 @@ impl Cagents {
         {
             return None;
         }
+        // What a later edit still waiting changes too isn't lost.
+        let superseded = |field: fn(&Pane, &Pane) -> bool| {
+            self.shared_views.pending.iter().any(|(_, _, later)| {
+                matches!(later, Change::Update { before, pane } | Change::UpdateTerminalSource { before, pane, .. }
+                    if pane.id == change.pane_id() && field(before, pane))
+            })
+        };
         let said = match change {
             Change::Insert { pane, .. } | Change::InsertIfEmpty { pane }
                 if matches!(pane.kind, CardKind::Chat(_))
@@ -494,7 +501,8 @@ impl Cagents {
                 if before.user_title == pane.user_title {
                     let settings = matches!(pane.kind, CardKind::Chat(_))
                         && before.kind != pane.kind
-                        && !views::updates_source(before, pane);
+                        && !views::updates_source(before, pane)
+                        && !superseded(|a, b| a.kind != b.kind);
                     return settings.then(|| {
                         format!(
                             "The settings chosen for {} couldn't be saved. Choose them again.",
@@ -502,6 +510,9 @@ impl Cagents {
                                 .unwrap_or_else(|| "this chat".to_owned())
                         )
                     });
+                }
+                if superseded(|a, b| a.user_title != b.user_title) {
+                    return None;
                 }
                 let named = match before.shown_title().trim() {
                     "" => "This pane".to_owned(),
