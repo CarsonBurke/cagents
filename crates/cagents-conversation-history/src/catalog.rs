@@ -354,7 +354,9 @@ pub fn candidates(seeds: &[chat::Launch], cancel: &AtomicBool) -> Vec<Candidate>
         let (root, depth, file_name) = match provider {
             Provider::Claude => (root.join("projects"), 2, None),
             Provider::Codex => (root.join("sessions"), 4, None),
-            Provider::Omp => (root.join("sessions"), 3, None),
+            // A conversation's helpers keep theirs in a folder beside its
+            // own, one level further down.
+            Provider::Omp => (root.join("sessions"), 2, None),
             Provider::Muse => (root.join("sessions"), 5, Some("session.jsonl")),
             // Other ACP agents keep no transcript files this list reads.
             _ => continue,
@@ -861,6 +863,65 @@ mod tests {
                     .contains(&"bypassPermissions".into())
             );
         }
+    }
+
+    /// The agents a conversation started are part of it, as Claude's and
+    /// Codex's are, and no conversations of the reader's to go back to.
+    #[test]
+    fn an_oh_my_pi_conversations_helpers_are_not_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let account = crate::account::Account {
+            provider: Provider::Omp,
+            home: crate::account::AccountHome::Linked {
+                key: uuid::Uuid::new_v4(),
+                path: root.path().to_owned(),
+            },
+        };
+        let mut seed = chat::fresh_session(
+            Provider::Omp,
+            TerminalId::new(),
+            root.path().into(),
+            &account,
+        )
+        .unwrap();
+        seed.launch.recipe.environment.insert(
+            "PI_CODING_AGENT_DIR".into(),
+            root.path().to_string_lossy().into_owned(),
+        );
+        let (own, helper) = (
+            "f0e49307-af96-4edd-b23f-60b185fe4fea",
+            "22222222-2222-4222-8222-222222222222",
+        );
+        let project = Provider::Omp
+            .session_root(&seed.launch.recipe)
+            .unwrap()
+            .join("sessions/--shop--");
+        let transcript = project.join(format!("2026-12-01T10-00-00-000Z_{own}.jsonl"));
+        // The folder beside it that is named for it.
+        let helpers = transcript.with_extension("");
+        std::fs::create_dir_all(&helpers).unwrap();
+        for (path, id, asked) in [
+            (transcript, own, "Restore me"),
+            (helpers.join("0-Look.jsonl"), helper, "Look through src"),
+        ] {
+            let records = [
+                json!({"type":"session","id":id,"cwd":root.path()}),
+                json!({"type":"message","message":{"role":"user","content":asked}}),
+            ];
+            std::fs::write(
+                path,
+                records
+                    .iter()
+                    .map(|record| format!("{record}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+        }
+        let listed = discover(&[seed])
+            .into_iter()
+            .map(|(found, _)| found.title)
+            .collect::<Vec<_>>();
+        assert_eq!(listed, ["Restore me"]);
     }
 
     #[test]
