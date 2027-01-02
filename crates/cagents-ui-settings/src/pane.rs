@@ -857,6 +857,20 @@ fn reset_detail(device: Option<&str>, trust_unreadable: bool) -> Cow<'static, st
     }
 }
 
+/// What crediting cagents adds, and why it can't where Git is too old.
+fn credit_detail(outdated_git: Option<&str>, device: Option<&str>) -> Cow<'static, str> {
+    const ADDS: &str = "Adds a Co-authored-by line, from an agent’s next start.";
+    let Some(version) = outdated_git else {
+        return ADDS.into();
+    };
+    let (major, minor) = agent::coauthor::GIT;
+    format!(
+        "{ADDS} Needs Git {major}.{minor}, and {} has {version}.",
+        device.unwrap_or("this computer")
+    )
+    .into()
+}
+
 fn chosen_on(device: &str) -> String {
     format!("Chosen on {device}")
 }
@@ -1011,6 +1025,9 @@ pub struct SettingsContext<'a> {
     pub daemon_settings: DaemonSettings<'a>,
     /// Automatic finished-worktree deletion for this computer or the window's device.
     pub worktree_cleanup: WorktreeCleanup<'a>,
+    /// The version of Git on the computer the window works with, when it is
+    /// too old to credit cagents in commits.
+    pub outdated_git: Option<&'a str>,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
@@ -1597,7 +1614,7 @@ vec![settings_group("", "", fields),            settings_group(
                         context.daemon_settings.switch(
                             draft,
                             SettingsField::CreditCagentsInCommits,
-                            "Adds a Co-authored-by line, from an agent’s next start. Needs Git 2.54.",
+                            credit_detail(context.outdated_git, context.device),
                             |draft| draft.credit_cagents_in_commits,
                             "co-author coauthor attribution trailer git commit credit_cagents_in_commits",
                         ),
@@ -3504,15 +3521,21 @@ mod keyboard_table_tests {
 
     /// The focusable controls and the text runs of `group`.
     fn laid_out_group(group: Group<'_, Action>) -> Focusables {
+        let element = group.view("Accounts", "").unwrap();
+        found_in(element, iced::Size::new(700.0, 600.0))
+    }
+
+    /// The focusable controls and the text runs of `element` laid out within
+    /// `size`.
+    fn found_in(mut element: Element<'_, Action>, size: iced::Size) -> Focusables {
         use iced::advanced::{Layout, layout, widget::Tree};
 
-        let mut element = group.view("Accounts", "").unwrap();
         let renderer = ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(700.0, 600.0)),
+            &layout::Limits::new(iced::Size::ZERO, size),
         );
         let mut found = Focusables::default();
         element
@@ -3572,8 +3595,6 @@ mod keyboard_table_tests {
         conflict_layout: ConflictLayout,
         active_layout: Option<&[LayoutKey]>,
     ) -> Focusables {
-        use iced::advanced::{Layout, layout, widget::Tree};
-        let renderer = ui_controls::accessibility_probe::headless_renderer();
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let invalid = HashMap::new();
         let mut context = test_context(&invalid, DictationSettings::default());
@@ -3595,18 +3616,44 @@ mod keyboard_table_tests {
                 status: DeviceDaemonSettings::Outdated,
             };
         }
-        let mut element = settings_layout(category, &draft, query, &context, width);
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 2000.0)),
+        found_in(
+            settings_layout(category, &draft, query, &context, width),
+            iced::Size::new(width, 2000.0),
+        )
+    }
+
+    #[test]
+    fn crediting_cagents_mentions_git_only_where_it_is_too_old() {
+        let told = |outdated_git, device| {
+            let invalid = HashMap::new();
+            let context = SettingsContext {
+                outdated_git,
+                device,
+                ..test_context(&invalid, DictationSettings::default())
+            };
+            let draft = SettingsDraft::from_settings(&AppSettings::default());
+            let page = settings_layout(SettingsCategory::Projects, &draft, "", &context, 900.0);
+            found_in(page, iced::Size::new(900.0, 2000.0))
+                .1
+                .into_iter()
+                .map(|(text, _)| text)
+                .find(|text| text.contains("Co-authored-by"))
+                .expect("what crediting adds")
+        };
+        assert_eq!(
+            told(None, None),
+            "Adds a Co-authored-by line, from an agent’s next start."
         );
-        let mut found = Focusables::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
-        found
+        assert_eq!(
+            told(Some("2.43"), None),
+            "Adds a Co-authored-by line, from an agent’s next start. \
+             Needs Git 2.54, and this computer has 2.43."
+        );
+        assert_eq!(
+            told(Some("2.43"), Some("laptop")),
+            "Adds a Co-authored-by line, from an agent’s next start. \
+             Needs Git 2.54, and laptop has 2.43."
+        );
     }
 
     fn test_context<'a>(
@@ -3642,6 +3689,7 @@ mod keyboard_table_tests {
             worktree_cleanup: WorktreeCleanup::Here {
                 other_computers: OtherComputers::None,
             },
+            outdated_git: None,
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,

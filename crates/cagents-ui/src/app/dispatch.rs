@@ -3297,6 +3297,10 @@ impl Cagents {
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::DeviceWorktreeCleanup(action) => self.update_device_worktree_cleanup(action),
             Message::DeviceDaemonSettings(action) => self.update_device_daemon_settings(action),
+            Message::SettingsGitAsked(outdated) => {
+                self.settings_ui.outdated_git = outdated;
+                Task::none()
+            }
             Message::SettingsDraftChanged { field, value } => {
                 if SettingsField::SHORTCUTS.contains(&field) {
                     self.palette.stop_listening();
@@ -4566,6 +4570,7 @@ impl Cagents {
         );
         let device_daemon_settings =
             projection_stage!("device_daemon_settings", self.sync_device_daemon_settings());
+        let settings_git = self.sync_settings_git();
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -4603,6 +4608,7 @@ impl Cagents {
             held_presses,
             device_worktree_cleanup,
             device_daemon_settings,
+            settings_git,
         ])
     }
 }

@@ -17,7 +17,7 @@ pub struct Settings {
     pub send_problems_back: bool,
     pub resume_sessions_after_reboot: bool,
     /// The version of that computer's Git, where it's known to be too old to
-    /// credit cagents. `None` also where nothing has looked.
+    /// credit cagents. `None` also where that computer couldn't tell.
     pub outdated_git: Option<String>,
 }
 

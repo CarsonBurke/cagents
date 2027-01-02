@@ -47,6 +47,7 @@ fn only_the_person_reads_and_changes_the_daemons_settings() {
     let before = ask(Request::Read);
     assert_eq!(before.work_stale_after_days, kept.work_stale_after_days);
     assert!(!before.resume_sessions_after_reboot);
+    assert_eq!(before.outdated_git, crate::agent::coauthor::outdated_git());
     let after = ask(Request::Change(Change::ResumeSessionsAfterReboot(true)));
     assert!(after.resume_sessions_after_reboot);
     assert_eq!(ask(Request::Read), after);

@@ -109,13 +109,22 @@ fn supports_configured_hooks() -> bool {
     let Ok(output) = Command::new("git").arg("--version").output() else {
         return false;
     };
-    let version = String::from_utf8_lossy(&output.stdout);
-    let mut parts = version
-        .trim()
-        .trim_start_matches("git version ")
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0));
-    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (2, 54)
+    git_version(&String::from_utf8_lossy(&output.stdout)) >= Some(GIT)
+}
+
+#[test]
+fn reads_the_version_git_prints() {
+    for (printed, version) in [
+        ("git version 2.54.0\n", Some((2, 54))),
+        ("git version 2.39.5 (Apple Git-154)\n", Some((2, 39))),
+        ("git version 2.55-rc1\n", Some((2, 55))),
+        ("git version 2.47.1.windows.1\n", Some((2, 47))),
+        ("git version 3.0", Some((3, 0))),
+        ("git version next", None),
+        ("", None),
+    ] {
+        assert_eq!(git_version(printed), version, "{printed:?}");
+    }
 }
 
 #[test]

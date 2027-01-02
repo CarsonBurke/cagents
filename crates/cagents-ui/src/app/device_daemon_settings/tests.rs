@@ -395,3 +395,16 @@ fn a_reset_leaves_what_either_daemon_goes_by() {
     assert_eq!(asked(&app), None, "the device is asked nothing");
     assert!(shows(&app, "../there", "30"));
 }
+
+#[test]
+fn a_devices_window_tells_of_the_devices_git() {
+    let (mut app, _directory) = device_window();
+    drop(app.update(Message::SettingsGitAsked(Some("2.40".into()))));
+    assert_eq!(app.outdated_git(), None);
+    let mut there = there();
+    there.outdated_git = Some("2.43".into());
+    answered(&mut app, &there);
+    assert_eq!(app.outdated_git(), Some("2.43"));
+    app.settings_ui.device_daemon_settings = None;
+    assert_eq!(app.outdated_git(), Some("2.40"));
+}
