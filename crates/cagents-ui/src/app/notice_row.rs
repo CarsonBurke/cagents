@@ -174,6 +174,10 @@ impl State {
         self.attended
     }
 
+    pub(super) fn has_stops(&self) -> bool {
+        !self.stops.is_empty()
+    }
+
     /// The person asked for the conversation `id` to stop, so how that goes
     /// is theirs to hear.
     pub(super) fn ask_stop(&mut self, id: TerminalId) {
