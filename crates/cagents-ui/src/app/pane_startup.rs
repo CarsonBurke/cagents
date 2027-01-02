@@ -1294,12 +1294,18 @@ impl Cagents {
                     ));
                     return Task::none();
                 };
+                let draft_model = (reopening && session.is_unstarted())
+                    .then(|| cagents_ui_transcript::chat_ui::draft_choice::get(session))
+                    .flatten();
                 session.id = TerminalId::new();
                 session.launch.recipe = recipe;
                 session.launch.session_id = None;
                 // The source's draft model choice was its own; a clone
                 // follows the usual choice, as a new conversation does.
                 session.launch.draft_model = None;
+                if let Some(choice) = draft_model {
+                    cagents_ui_transcript::chat_ui::draft_choice::set(session, &choice);
+                }
                 session.proof = None;
                 session.terminal = None;
                 card.title = session.launch.provider.chat_title().into();

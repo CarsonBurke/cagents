@@ -379,3 +379,314 @@ fn the_confirmation_says_that_undo_brings_the_channel_back() {
     );
     assert!(undoable_closing_note(2).starts_with("This stops and closes 2 chats. "));
 }
+
+fn dialog_labels(app: &Cagents) -> Vec<String> {
+    let mut dialog = app
+        .channel_dialog_view()
+        .expect("delete channel confirmation dialog");
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    crate::app::tests::accessible_nodes(
+        &mut dialog,
+        &renderer,
+        iced::Size::new(900.0, 700.0),
+    )
+    .into_iter()
+    .flat_map(|node| {
+        [
+            node.node().label().map(str::to_owned),
+            node.node().value().map(str::to_owned),
+        ]
+        .into_iter()
+        .flatten()
+    })
+    .collect()
+}
+
+/// The confirmation dialog never promises Undo when `offer_channel_undo` or
+/// `deletion_to_undo` cannot offer it.
+#[test]
+fn confirmation_promises_no_undo_when_unsent_unsettled_or_empty_unnamed() {
+    // 1. A chat whose conversation has an unsettled background/refused close.
+    {
+        let mut fixture = fixture();
+        let session = match &fixture.app.card_state(fixture.second).unwrap().kind {
+            CardKind::Chat(session) => session.clone(),
+            _ => unreachable!(),
+        };
+        Arc::make_mut(&mut fixture.app.durable)
+            .stopping_chats
+            .push(crate::model::StoppingChat {
+                session,
+                card: fixture.second,
+                title: "second".into(),
+                close_receipt: None,
+                refused: Some("still running".into()),
+                dismissed: false,
+                stopped: false,
+                device: None,
+                kept_running: false,
+            });
+        assert!(!fixture.app.deletion_can_be_undone(fixture.channel));
+        drop(fixture.app.handle_channel_ui(Action::Delete(fixture.channel)));
+        let labels = dialog_labels(&fixture.app);
+        assert!(labels.iter().any(|text| text == &closing_note(1, 2, 0)));
+        assert!(!labels.iter().any(|text| text == &undoable_closing_note(2)));
+        drop(fixture.app.handle_channel_ui(Action::ConfirmDelete));
+        finish(&mut fixture.app, fixture.channel);
+        assert!(offered(&fixture.app).is_none());
+        assert!(fixture.app.channel_ui.undo.is_empty());
+    }
+
+    // 2. A chat with confirmed waiting queue entries kept on close.
+    {
+        let mut fixture = fixture();
+        let session = match &fixture.app.card_state(fixture.second).unwrap().kind {
+            CardKind::Chat(session) => session.clone(),
+            _ => unreachable!(),
+        };
+        let message = chat::QueuedMessage::new("queued-1".into(), "Queued work".into());
+        let key = crate::app::chat_ui::completed_queue_key(
+            session.id,
+            std::slice::from_ref(&message),
+        )
+        .unwrap();
+        Arc::make_mut(&mut fixture.app.durable)
+            .kept_chat_drafts
+            .insert(
+                fixture.second,
+                crate::model::KeptChatDraft {
+                    waiting: vec![message],
+                    confirmed_waiting: Some(Box::new(crate::model::ConfirmedQueueSource {
+                        confirmed_session: session.launch.session_id.clone(),
+                        source: session,
+                        account_scope: None,
+                        fingerprint: Some(key.1),
+                        direct_queue_ids: None,
+                    })),
+                    closed_at_unix_ms: unix_millis(),
+                    ..Default::default()
+                },
+            );
+        assert!(!fixture.app.deletion_can_be_undone(fixture.channel));
+        drop(fixture.app.handle_channel_ui(Action::Delete(fixture.channel)));
+        let labels = dialog_labels(&fixture.app);
+        assert!(labels.iter().any(|text| text == &closing_note(1, 2, 0)));
+        assert!(!labels.iter().any(|text| text == &undoable_closing_note(2)));
+        drop(fixture.app.handle_channel_ui(Action::ConfirmDelete));
+        finish(&mut fixture.app, fixture.channel);
+        assert!(offered(&fixture.app).is_none());
+        assert!(fixture.app.channel_ui.undo.is_empty());
+    }
+
+    // 3. An unnamed channel holding only an unused default chat.
+    {
+        let mut fixture = fixture();
+        let app = &mut fixture.app;
+        let project = app.sidebar_model.projects[0].id;
+        let unnamed = app
+            .create_channel(project, String::new(), Default::default(), None)
+            .unwrap();
+        app.settings.default_channel_pane = settings::DefaultPane::NativeChat;
+        drop(app.show_channel_with_default(
+            unnamed,
+            true,
+            TerminalStartIntent::Background,
+            DurableChange::Navigation,
+        ));
+        let default_card = app.workspace.focused().unwrap();
+        assert!(app.chat_is_unused_default(default_card));
+        assert!(!app.deletion_can_be_undone(unnamed));
+        drop(app.handle_channel_ui(Action::Delete(unnamed)));
+        let labels = dialog_labels(app);
+        assert!(labels.iter().any(|text| text == &closing_note(1, 1, 0)));
+        assert!(!labels.iter().any(|text| text == &undoable_closing_note(1)));
+    }
+}
+
+/// Undo cleans up temporary `recently_closed` entries (even for read-only
+/// history or aborted reopens) and migrates `user_titles` without leaving
+/// orphaned `CardId` keys.
+#[test]
+fn undo_cleans_up_recently_closed_and_migrates_user_titles() {
+    // Normal reopen, read_history reopen, and aborted reopen together.
+    let mut fixture = fixture();
+    let app = &mut fixture.app;
+    let file = shown_channel(app).cards[0];
+    app.chrome_ui.user_titles.insert(file, "Notes".into());
+    app.chrome_ui
+        .user_titles
+        .insert(fixture.first, "Custom chat".into());
+
+    let history_dir = tempfile::tempdir().unwrap();
+    let history_only =
+        live_chat_in(app, Provider::Claude, history_dir.path(), Some("history-only"));
+    app.chrome_ui
+        .user_titles
+        .insert(history_only, "History title".into());
+
+    let gone_dir = tempfile::tempdir().unwrap();
+    let aborted =
+        live_chat_in(app, Provider::Codex, gone_dir.path(), Some("aborted-codex"));
+    // Supply user_title from a peer view so it is not already in chrome_ui.user_titles.
+    let mut aborted_pane =
+        crate::workspace_model::views::Pane::from_card(app.card_state(aborted).unwrap(), None)
+            .unwrap();
+    aborted_pane.user_title = Some("Peer title".into());
+    app.workspace_model.views.push(crate::workspace_model::views::View {
+        scope: crate::workspace_model::views::Scope::Channel(fixture.channel),
+        revision: 1,
+        panes: vec![aborted_pane],
+        retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
+    });
+
+    delete(app, fixture.channel);
+    drop(history_dir);
+    drop(gone_dir);
+
+    undo(app);
+
+    let back = shown_channel(app).clone();
+    assert_eq!(back.cards.len(), 4);
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&back.cards[0]).map(String::as_str),
+        Some("Notes")
+    );
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&back.cards[1]).map(String::as_str),
+        Some("Custom chat")
+    );
+    let reopened_history = back
+        .cards
+        .iter()
+        .copied()
+        .find(|&card| conversation(app, card) == Some("history-only"))
+        .expect("read-history chat reopened");
+    assert_eq!(
+        app.chrome_ui.user_titles.get(&reopened_history).map(String::as_str),
+        Some("History title")
+    );
+    assert!(!app.chrome_ui.user_titles.contains_key(&file));
+    assert!(!app.chrome_ui.user_titles.contains_key(&fixture.first));
+    assert!(!app.chrome_ui.user_titles.contains_key(&history_only));
+    assert!(!app.chrome_ui.user_titles.contains_key(&aborted));
+    assert!(app.recently_closed.is_empty());
+}
+
+/// Non-default empty unstarted chats (with picked settings or a manual title)
+/// come back on Undo alongside other panes, while one whose kept draft was
+/// already reopened separately is not duplicated.
+#[test]
+fn undo_keeps_non_default_empty_unstarted_chats_and_skips_reopened_drafts() {
+    use cagents_ui_transcript::chat_ui::draft_choice;
+
+    // 1. Empty non-default unstarted chats with picked model / manual title.
+    {
+        let mut fixture = fixture();
+        let app = &mut fixture.app;
+        drop(app.observe_listed_models(
+            Provider::Claude,
+            vec![chat::Model {
+                id: "other-model".into(),
+                label: "other-model".into(),
+                reasoning: vec!["low".into()],
+            }],
+            None,
+        ));
+
+        drop(app.workspace.focus(fixture.second));
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::Launch(
+            chrome_ui::NewTab::Thread,
+        ))));
+        let picked = app.workspace.focused().unwrap();
+        assert_ne!(picked, fixture.first);
+        assert_ne!(picked, fixture.second);
+        let target = crate::app::chat_ui::tests::chat_runtime(app, picked).target;
+        drop(app.update(Message::ChatUi(crate::app::chat_ui::Action::DraftModel(
+            target,
+            Provider::Claude,
+            Some("other-model".into()),
+        ))));
+        drop(app.update(Message::ChatUi(crate::app::chat_ui::Action::Reasoning(
+            target,
+            "other-model".into(),
+            Some("low".into()),
+        ))));
+        app.chrome_ui.user_titles.insert(picked, "Plan".into());
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .iter_mut()
+            .find(|card| card.id == picked)
+            .unwrap()
+            .width_fraction = 0.55;
+
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::Launch(
+            chrome_ui::NewTab::Thread,
+        ))));
+        let named = app.workspace.focused().unwrap();
+        app.chrome_ui.user_titles.insert(named, "Scratch".into());
+
+        delete(app, fixture.channel);
+        assert!(app.kept_chat_entry(picked).is_none());
+        assert!(app.kept_chat_entry(named).is_none());
+
+        undo(app);
+
+        let back = shown_channel(app).clone();
+        assert_eq!(back.cards.len(), 5);
+        let reopened_picked = back.cards[3];
+        let reopened_named = back.cards[4];
+        let picked_session = match &app.card_state(reopened_picked).unwrap().kind {
+            CardKind::Chat(session) => session,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            draft_choice::get(picked_session),
+            Some((Some("other-model".into()), Some("low".into())))
+        );
+        assert_eq!(
+            app.card_state(reopened_picked).unwrap().width_fraction,
+            0.55
+        );
+        assert_eq!(
+            app.chrome_ui
+                .user_titles
+                .get(&reopened_picked)
+                .map(String::as_str),
+            Some("Plan")
+        );
+        assert_eq!(
+            app.chrome_ui
+                .user_titles
+                .get(&reopened_named)
+                .map(String::as_str),
+            Some("Scratch")
+        );
+        assert!(!app.chrome_ui.user_titles.contains_key(&picked));
+        assert!(!app.chrome_ui.user_titles.contains_key(&named));
+        assert!(app.recently_closed.is_empty());
+    }
+
+    // 2. An unstarted chat with unsent text that was already reopened via
+    // Resume chat before Undo is skipped rather than duplicated.
+    {
+        let mut fixture = fixture();
+        let app = &mut fixture.app;
+        drop(app.workspace.focus(fixture.second));
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::Launch(
+            chrome_ui::NewTab::Thread,
+        ))));
+        let draft = app.workspace.focused().unwrap();
+        write(app, draft, "Unsent draft");
+        delete(app, fixture.channel);
+        let entry = app.kept_chat_entry(draft).expect("draft was kept");
+        drop(app.reopen_kept_chat(entry));
+        assert!(app.kept_chat_entry(draft).is_none());
+
+        undo(app);
+
+        let back = shown_channel(app).clone();
+        assert_eq!(back.cards.len(), 3);
+        assert!(app.recently_closed.is_empty());
+    }
+}

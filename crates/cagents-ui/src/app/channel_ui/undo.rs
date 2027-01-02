@@ -31,6 +31,8 @@ struct DeletedPane {
     card: CardState,
     /// The person's own name for it.
     user_title: Option<String>,
+    /// Whether closing its channel kept unsent work for this pane.
+    had_kept_draft: bool,
 }
 
 impl Cagents {
@@ -86,6 +88,7 @@ impl Cagents {
             .any(|bot| bot.channel == Some(id));
         !holds_agent
             && !holds_bot
+            && (!channel.title.is_empty() || self.panes_to_bring_back(channel).next().is_some())
             && self
                 .panes_to_bring_back(channel)
                 .all(|card| self.pane_comes_back(card))
@@ -101,7 +104,8 @@ impl Cagents {
             channel.cards.contains(&card.id)
                 && card.existence.is_open()
                 && !card.kind.is_utility()
-                && !self.chat_is_unused_default(card.id)
+                && (!self.chat_is_unused_default(card.id)
+                    || self.chrome_ui.user_titles.contains_key(&card.id))
                 && !self.shared_views.defaults.contains_key(&card.id)
         })
     }
@@ -118,8 +122,12 @@ impl Cagents {
                         .is_some_and(|activity| {
                             activity.state == crate::agent::ActivityState::Idle
                         });
+                let unsettled = super::super::resume_ui::closed_chat(card)
+                    .is_some_and(|entry| self.unsent_unsettled(&entry));
                 heard_from
                     && (session.launch.session_id.is_some() || session.is_unstarted())
+                    && !unsettled
+                    && !self.reopen_pending(card.id)
                     && !self.chat_goes_on(card.id)
                     && !self.chat_start_pending(card.id)
                     && !self.chat_has_parked_runtime(card.id)
@@ -149,6 +157,7 @@ impl Cagents {
             .map(|card| DeletedPane {
                 user_title: self.resume_pane_user_title(card.id),
                 card: card.clone(),
+                had_kept_draft: false,
             })
             .collect();
         if panes.is_empty() && channel.title.is_empty() {
@@ -196,8 +205,16 @@ impl Cagents {
             .iter()
             .filter_map(|pane| super::super::resume_ui::closed_chat(&pane.card))
             .any(|entry| self.unsent_unsettled(&entry));
-        if removal != Removal::Here || unsettled {
+        if removal != Removal::Here
+            || unsettled
+            || (deleted.panes.is_empty() && deleted.channel.title.is_empty())
+        {
             return;
+        }
+        for pane in &mut deleted.panes {
+            if matches!(&pane.card.kind, CardKind::Chat(session) if session.is_unstarted()) {
+                pane.had_kept_draft = self.kept_chat_entry(pane.card.id).is_some();
+            }
         }
         let message = format!("Deleted {}", deleted.name);
         self.channel_ui.undo.insert(id, deleted);
@@ -285,26 +302,67 @@ impl Cagents {
             tasks.push(self.save_window_view_soon());
         }
         let mut front = None;
-        for DeletedPane { card, user_title } in panes {
-            let (closed, width) = (card.id, card.width_fraction);
+        for pane in panes {
+            let closed = pane.card.id;
             self.channel_ui.deleted_cards.remove(&closed);
-            if self.reopened_since_deletion(&card) {
+            if self.reopened_since_deletion(&pane) {
                 continue;
             }
-            if let Some(title) = user_title {
-                self.chrome_ui.user_titles.entry(closed).or_insert(title);
+            let DeletedPane {
+                card, user_title, ..
+            } = pane;
+            let width = card.width_fraction;
+            let had_user_title = self.chrome_ui.user_titles.contains_key(&closed);
+            if let Some(title) = &user_title {
+                self.chrome_ui
+                    .user_titles
+                    .entry(closed)
+                    .or_insert_with(|| title.clone());
             }
+            let existing_closed_count = self
+                .recently_closed
+                .iter()
+                .filter(|(c, _)| c.id == closed)
+                .count();
             // Closed in the old channel, which now resolves to the new one.
             self.log_closed_pane(card, Some(WorkspaceDestination::Channel(id)));
             let before = self.channel_cards(revived);
             tasks.push(self.reopen_closed_pane(closed));
+            if existing_closed_count == 0 {
+                self.recently_closed.retain(|(c, _)| c.id != closed);
+            } else if self
+                .recently_closed
+                .iter()
+                .filter(|(c, _)| c.id == closed)
+                .count()
+                > existing_closed_count
+                && let Some(pos) = self
+                    .recently_closed
+                    .iter()
+                    .rposition(|(c, _)| c.id == closed)
+            {
+                self.recently_closed.remove(pos);
+            }
             let Some(reopened) = self
                 .channel_cards(revived)
                 .into_iter()
                 .find(|card| !before.contains(card))
             else {
+                if !had_user_title {
+                    self.chrome_ui.user_titles.remove(&closed);
+                    self.chrome_ui.published_titles.remove(&closed);
+                }
                 continue;
             };
+            if let Some(title) = user_title
+                && !self.chrome_ui.user_titles.contains_key(&reopened)
+            {
+                self.chrome_ui.user_titles.insert(reopened, title.clone());
+                let _ = self.workspace.rename_card(reopened, title);
+                tasks.push(self.save_settings_task(false));
+            }
+            self.chrome_ui.user_titles.remove(&closed);
+            self.chrome_ui.published_titles.remove(&closed);
             // A chat reopened by itself opens at the width of a new pane.
             if let Some(state) = self.card_state_mut(reopened) {
                 state.width_fraction = width;
@@ -343,13 +401,13 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// Whether what `card` held has come back some other way since its channel
-    /// was deleted, or had nothing worth a pane: a chat that never began holds
-    /// only what it kept unsent.
-    fn reopened_since_deletion(&self, card: &CardState) -> bool {
-        match &card.kind {
+    /// Whether what `pane` held has come back some other way since its channel
+    /// was deleted: a chat that never began only counts as reopened when its
+    /// deletion kept unsent work that was already claimed separately.
+    fn reopened_since_deletion(&self, pane: &DeletedPane) -> bool {
+        match &pane.card.kind {
             CardKind::Chat(session) if session.is_unstarted() => {
-                self.kept_chat_entry(card.id).is_none()
+                pane.had_kept_draft && self.kept_chat_entry(pane.card.id).is_none()
             }
             CardKind::Chat(session) => {
                 // One still joining its channel is open already.
@@ -357,7 +415,7 @@ impl Cagents {
                     open.existence.is_open()
                         && matches!(&open.kind, CardKind::Chat(held)
                             if super::super::chat_ui::shares_conversation(held, session))
-                }) || self.conversation_open_elsewhere(card).is_some()
+                }) || self.conversation_open_elsewhere(&pane.card).is_some()
             }
             _ => false,
         }
