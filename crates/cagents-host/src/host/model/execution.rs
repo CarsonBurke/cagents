@@ -2802,11 +2802,13 @@ impl Registry {
         claim_agent_interaction_in(&self.db, id, run)
     }
 
-    /// Lets a person direct `agent`, whose process ran with `before`. Whether
-    /// that changed what the workspace or its automation has of its chat.
+    /// Lets a person who `did` this direct `agent`, whose process ran with
+    /// `before`. Whether that changed what the workspace or its automation has
+    /// of its chat.
     pub(in crate::host) fn claim_chat_interaction(
         &mut self,
         agent: &Agent,
+        did: super::Did,
         before: &super::RanWith,
         now_ms: u64,
     ) -> Result<bool, String> {
@@ -2826,7 +2828,7 @@ impl Registry {
             return Err("The conversation changed before taking interactive control".into());
         }
         let detached =
-            super::automations::person_directs_automation_chat(&tx, &current, before, now_ms)?;
+            super::automations::person_directs_automation_chat(&tx, &current, did, before, now_ms)?;
         claim_agent_interaction_in(&tx, agent.id, None)?;
         if detached {
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])

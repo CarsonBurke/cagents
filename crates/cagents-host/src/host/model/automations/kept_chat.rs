@@ -1,7 +1,8 @@
 //! The chat an automation goes on in from run to run, while a person uses it
 //! too. They write in it, answer it and stop its turns, and it stays the
 //! automation's: its next run goes on there, once its provider was opened
-//! again with what the automation is defined to run with.
+//! again with what the automation is defined to run with, or as it is where that
+//! is known to come to the same.
 //!
 //! What a person did is kept in the agent's record under a name of its own,
 //! which a version that doesn't know it leaves alone. The agent is marked as
@@ -39,11 +40,33 @@ pub(in crate::host) struct RanWith {
     pub(in crate::host) account: Option<AccountId>,
 }
 
+/// What a person did in a chat, by what it can have left in the process there.
+/// The later ones leave what the earlier do as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::host) enum Did {
+    /// They wrote in it. It runs with what it ran with.
+    Wrote,
+    /// They changed its permission mode, and it reports which it has now.
+    SetMode,
+    /// They changed its model, effort or speed, and it reports those too.
+    Set,
+    /// They may have allowed something for as long as the process lasts, which
+    /// it reports to nobody. Also what a later version has a name for.
+    #[serde(other)]
+    Allowed,
+}
+
 /// That a person used the chat since the automation's last run was sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PersonUse {
     /// When they last did.
     at_ms: u64,
+    /// The most of what they did. Releases that don't know this leave it out of
+    /// each use they note, also of one that had it, so that none of theirs can
+    /// pass for less than it was.
+    #[serde(default = "allowed")]
+    did: Did,
     /// What it ran with before they did.
     before: RanWith,
 }
@@ -56,6 +79,10 @@ pub(in crate::host) enum PutBack {
     To(RanWith),
     /// Nothing says what the chat is to run with, or it can't be had.
     Impossible,
+}
+
+fn allowed() -> Did {
+    Did::Allowed
 }
 
 const PERSON_USE: &str = "$.person_use";
@@ -187,16 +214,19 @@ pub(super) fn stays(db: &Connection, agent: &Agent, before: &RanWith) -> Result<
 pub(super) fn note_use(
     db: &Connection,
     agent: &Agent,
+    did: Did,
     before: &RanWith,
     now_ms: u64,
 ) -> Result<(), String> {
     let used = match person_use(db, agent.id)? {
         Some(used) => PersonUse {
             at_ms: now_ms.max(used.at_ms),
+            did: did.max(used.did),
             ..used
         },
         None => PersonUse {
             at_ms: now_ms,
+            did,
             before: RanWith {
                 account: before
                     .account
@@ -311,12 +341,25 @@ impl Registry {
         used_at(&self.db, agent).map(|used| used.is_some())
     }
 
+    /// The most a person did in the chat of `agent`, which its automation keeps,
+    /// since its last run was sent.
+    pub(in crate::host) fn person_did_in_kept_chat(
+        &self,
+        agent: &Agent,
+    ) -> Result<Option<Did>, String> {
+        if !is_kept(&self.db, agent)? {
+            return Ok(None);
+        }
+        Ok(person_use(&self.db, agent.id)?.map(|used| used.did))
+    }
+
     /// Notes that a person answered or set something in the chat of `agent`,
     /// which leaves it with its automation. Without that, what they allowed
     /// would hold for its next run too.
     pub(in crate::host) fn note_person_use(
         &mut self,
         agent: AgentId,
+        did: Did,
         before: &RanWith,
         now_ms: u64,
     ) -> Result<(), String> {
@@ -327,7 +370,7 @@ impl Registry {
         let agent =
             super::super::execution::read_agent(&tx, agent).map_err(|error| error.to_string())?;
         if is_kept(&tx, &agent)? {
-            note_use(&tx, &agent, before, now_ms)?;
+            note_use(&tx, &agent, did, before, now_ms)?;
             // A run it was being opened for is put off as well.
             tx.execute(
                 "UPDATE agent_policies SET interactive_run=NULL WHERE agent=?1",
@@ -357,8 +400,8 @@ impl Registry {
         put_back(&self.db, &automation, agent)
     }
 
-    /// Records that the chat of `agent`, whose process has ended, is opened
-    /// `with` this for `run`. Only that run may be sent to it, until a person
+    /// Records that the chat of `agent` is opened `with` this for `run`, or that
+    /// its process has it already. Only that run may be sent to it, until a person
     /// uses the chat once more.
     pub(in crate::host) fn open_chat_as_defined(
         &mut self,

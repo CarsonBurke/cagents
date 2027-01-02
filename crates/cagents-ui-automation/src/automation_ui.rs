@@ -5682,9 +5682,9 @@ impl State {
                     }
                     // A run that waits says what holds it.
                     self.requested_run = Some(firing.id);
-                    self.notice = Some(match &firing.diagnostic {
-                        Some(diagnostic) if firing.waits_for().is_some() => {
-                            format!("Run requested. {diagnostic}")
+                    self.notice = Some(match firing.note() {
+                        Some(why) if firing.waits_for().is_some() => {
+                            format!("Run requested. {why}")
                         }
                         _ => format!("Run requested: {}", cagents_ui_kit::bot::run_label(&firing)),
                     });

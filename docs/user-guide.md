@@ -1912,6 +1912,11 @@ run it missed in the last 15 minutes and skips older ones. An automation has one
 run at a time; one that comes due meanwhile is skipped. A time that a clock change
 leaves out is skipped, and one it repeats runs once.
 
+A scheduled run that waits to start isn't given up for a later one. Times that come
+due meanwhile are skipped, and the history says that the waiting run does their work:
+scheduled runs are all told the same. What the other triggers found, such as a merge or
+a command's output, is kept until the bot has room for it.
+
 You get a notification on this computer when a scheduled run is skipped, or fails
 before its agent starts, at most one a day for each automation. It opens the
 automation, whose history says why, and where **Run now** makes up for it. A run
@@ -1967,11 +1972,19 @@ what for:
 
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
-1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
-busy with other work starts once it is free, and one that was refused before it was
-given an agent starts once it can. If one waits for a minute, you get a
+1, 5 and 15 minutes, and fails if none of those works. One that was refused before it
+was given an agent starts once it can, and if it waits for a minute, you get a
 notification. A run that never could start, such as one whose instructions are too
 long, fails and pauses the automation.
+
+A run that goes on in [the chat of the last one](#keep-one-chat-across-runs) may have to
+wait for that, however long it takes. It is looked at again every minute, and its page
+says more:
+
+- **Waiting for its chat**: the agent is at work there, waits for your answer or has
+  messages of yours queued.
+- **Waiting for a command in its chat**: nothing but a command that the agent left
+  running in the background keeps the run. Stop the command to start the run sooner.
 
 If the automation's folder or account is gone, the run fails without a new agent or
 channel, and the automation pauses until you fix it. After a folder was moved or
@@ -2041,13 +2054,24 @@ leave out from now on. The chat stays the automation's, and the next run knows w
 you said. A run that comes due while the agent works on your message, waits for your
 answer or has messages of yours queued starts once that is done.
 
-What you set in the chat is for your own messages. Before each run, cagents opens
-the agent again with the permissions and model the automation was saved with, so
-neither a wider permission mode nor an **Always allow** you gave for the session
-carries over to a run nobody is watching. Rules you saved to the project's or your
-own settings apply to every chat there, and so to runs too. If those permissions can't
-be confirmed, nothing is sent. Afterwards the chat keeps the automation's settings
-until you change them again.
+What you set in the chat is for your own messages. Each run has the permissions and
+model the automation was saved with, so neither a wider permission mode nor an
+**Always allow** you gave for the session carries over to a run nobody is watching.
+Rules you saved to the project's or your own settings apply to every chat there, and so
+to runs too. If those permissions can't be confirmed, nothing is sent. Afterwards the
+chat keeps the automation's settings until you change them again.
+
+If all you did in a Claude Code chat was write, or change the model or the permission
+mode, the run changes that back and starts at once, also while a command that the agent
+left running goes on. Otherwise cagents opens the agent again first, which would end the
+command, so the run waits for that instead. That is so after you:
+
+- allowed something for the session, or approved a plan
+- chose **YOLO**, or the automation itself runs with that and you chose
+  another mode
+- chose another mode, model, effort or speed where the automation itself plans
+- used a slash command
+- used the chat in any way, where the agent is Codex
 
 The chat becomes yours, and the next run starts a new one, when you:
 

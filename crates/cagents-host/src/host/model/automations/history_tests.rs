@@ -270,7 +270,10 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
             );
             registry.told_of_wait(&told).unwrap();
         }
-        assert!(claim.firing.awaited_answer());
+        assert_eq!(
+            claim.firing.skipped_as(),
+            Some(crate::automations::WAITED_FOR_ANSWER)
+        );
         assert_eq!(
             claim.firing.name, original_name,
             "group retains first immutable presentation snapshot"
@@ -368,7 +371,109 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
             199 * 60_000,
         )
         .unwrap();
-    assert!(missed.awaited_answer());
+    assert_eq!(
+        missed.skipped_as(),
+        Some(crate::automations::WAITED_FOR_ANSWER)
+    );
+}
+
+/// A scheduled run that waits to start does what the ones skipped for it would
+/// have, and they say so. One started by hand can be about something else, and
+/// one that was sent is at work already.
+#[test]
+fn a_time_skipped_for_a_run_yet_to_start_says_that_run_does_its_work() {
+    use crate::automations::{
+        AWAITING_COMMAND, CHAT_RUNS_COMMAND, SkipReason, Trigger, WAITED_TO_START,
+    };
+    for by_hand in [false, true] {
+        let (mut registry, _directory, definition) = fixture();
+        let automation = registry
+            .create_automation(definition, 0, test_identity())
+            .unwrap();
+        let enabled = registry
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(history_occurrence(1)),
+                true,
+                1,
+            )
+            .unwrap();
+        let comes_due = |registry: &mut Registry, index| {
+            let occurrence = history_occurrence(index);
+            registry
+                .claim_automation(
+                    enabled.id,
+                    enabled.execution_revision,
+                    Some(&occurrence),
+                    Trigger::Scheduled {
+                        occurrence: occurrence.clone(),
+                    },
+                    Some(history_occurrence(index + 1)),
+                    false,
+                    None,
+                    occurrence.due_ms,
+                )
+                .unwrap()
+        };
+        let (held, first) = if by_hand {
+            let (_, held) =
+                history_claim_manual(&mut registry, enabled.id, enabled.execution_revision, 100);
+            (held, 1)
+        } else {
+            (comes_due(&mut registry, 1), 2)
+        };
+        let run = held.accepted.unwrap().run;
+        registry
+            .unsent_firing_says(held.firing.id, CHAT_RUNS_COMMAND)
+            .unwrap();
+        let waiting = registry.automation_firing(held.firing.id).unwrap();
+        assert_eq!(waiting.waits_for(), Some(AWAITING_COMMAND));
+        let listed = registry.automations(None, 10).unwrap().remove(0);
+        assert_eq!(listed.waiting.as_deref(), Some(AWAITING_COMMAND));
+
+        let skipped = comes_due(&mut registry, first).firing;
+        assert_eq!(skipped.skip, Some(SkipReason::Overlap));
+        assert_eq!(
+            skipped.skipped_as(),
+            (!by_hand).then_some(WAITED_TO_START),
+            "{skipped:?}"
+        );
+        if !by_hand {
+            let due_ms = history_occurrence(first).due_ms;
+            let told = registry.untold_wait(due_ms).unwrap().expect("a notice");
+            assert_eq!(
+                told.missed,
+                Some(crate::host::model::automation_sign_ins::Missed::AwaitingStart)
+            );
+        }
+        // What somebody starts can be about something else.
+        let (_, asked) =
+            history_claim_manual(&mut registry, enabled.id, enabled.execution_revision, 101);
+        assert_eq!(asked.firing.skip, Some(SkipReason::Overlap));
+        assert_eq!(asked.firing.skipped_as(), None);
+        // It is still the one that starts.
+        let current = registry.automation(enabled.id).unwrap();
+        assert_eq!(current.active_firing, Some(held.firing.id));
+        assert!(registry.agent_run_is_queued(run.id).unwrap());
+
+        registry
+            .update_agent_run(
+                run.id,
+                run.revision,
+                crate::agent_execution::Update::Started {
+                    provider_key: "sent".into(),
+                },
+                10_000_000,
+            )
+            .unwrap();
+        registry
+            .reconcile_automation_run(run.id, 10_000_001)
+            .unwrap();
+        let skipped = comes_due(&mut registry, first + 1).firing;
+        assert_eq!(skipped.skip, Some(SkipReason::Overlap));
+        assert_eq!(skipped.skipped_as(), None, "{skipped:?}");
+    }
 }
 
 #[test]

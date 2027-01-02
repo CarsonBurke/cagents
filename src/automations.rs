@@ -512,6 +512,12 @@ pub const NOTHING_HOLDS_IT: &str =
 /// something.
 pub const WAITED_FOR_ANSWER: &str = "The run before it was waiting for your answer.";
 
+/// Said of a scheduled run skipped because the one before it, scheduled as
+/// well, hadn't started yet. Neither was given anything but the instructions, so
+/// the one that waits does what this one would have.
+pub const WAITED_TO_START: &str =
+    "The run before it was still waiting to start, and does this one's work once it starts.";
+
 /// The receipt with which the system paused the automation last, of `events`
 /// newest first; `None` when its owner paused it, or enabled it again since.
 /// One its owner had already turned off, or never enabled, is the system's only
@@ -2499,6 +2505,17 @@ pub const AWAITING_CONNECTION: &str = "Waiting for the network";
 /// What a firing reads as while its run could not start, with nothing sent
 /// yet, and is tried again. Its diagnostic goes on with why.
 pub const AWAITING_RETRY: &str = "Trying again";
+/// What a firing reads as while the chat it goes on in is at something else, or
+/// has nothing under way but a command that it left running.
+///
+/// Its diagnostic is that of any run tried again, with one of the causes below.
+/// So releases that know neither label read it as such a run.
+pub const AWAITING_CHAT: &str = "Waiting for its chat";
+pub const AWAITING_COMMAND: &str = "Waiting for a command in its chat";
+/// Why a run is tried again that waits for its chat. Releases before
+/// [`AWAITING_CHAT`] save the first as well.
+pub const CHAT_AT_WORK: &str = "its chat is still busy with other work.";
+pub const CHAT_RUNS_COMMAND: &str = "its chat is still running a command.";
 
 impl Firing {
     /// The linked computer whose prompts this run decides, by the name it had
@@ -2509,14 +2526,17 @@ impl Firing {
             .flatten()
     }
 
-    /// Whether it was skipped because the run before it was asking the person
-    /// something.
-    pub fn awaited_answer(&self) -> bool {
-        self.skip == Some(SkipReason::Overlap)
-            && self
-                .diagnostic
-                .as_deref()
-                .is_some_and(|why| why.starts_with(WAITED_FOR_ANSWER))
+    /// What the run before it, for which it was skipped, was waiting for, where
+    /// its diagnostic opens with that. It says more than the reason it was
+    /// skipped for.
+    pub fn skipped_as(&self) -> Option<&'static str> {
+        let why = self
+            .diagnostic
+            .as_deref()
+            .filter(|_| self.skip == Some(SkipReason::Overlap))?;
+        [WAITED_FOR_ANSWER, WAITED_TO_START]
+            .into_iter()
+            .find(|said| why.starts_with(said))
     }
 
     /// Whether this firing waits to start: refused a run for the agent
@@ -2541,6 +2561,19 @@ impl Firing {
     /// know that a run waits for its subagents lets go of the run and leaves
     /// that it does there.
     pub fn note(&self) -> Option<&str> {
+        match self.waits_for() {
+            Some(AWAITING_COMMAND) => {
+                return Some(
+                    "Its chat is still running a command. You used the chat since the last run, so this one waits for the command to end, and then starts with its own permissions. To start it sooner, stop the command there.",
+                );
+            }
+            Some(AWAITING_CHAT) => {
+                return Some(
+                    "Its chat is still at work, waits for your answer or has messages of yours queued. This run starts once that is done.",
+                );
+            }
+            _ => {}
+        }
         let says = self.diagnostic.as_deref()?;
         let note = if self.awaits_subagents() {
             says
@@ -2566,7 +2599,13 @@ impl Firing {
             return None;
         }
         self.waits_for_account()
-            .or_else(|| self.says(AWAITING_RETRY).then_some(AWAITING_RETRY))
+            .or_else(|| {
+                Some(match self.retry_cause()? {
+                    CHAT_RUNS_COMMAND => AWAITING_COMMAND,
+                    CHAT_AT_WORK => AWAITING_CHAT,
+                    _ => AWAITING_RETRY,
+                })
+            })
             .or_else(|| {
                 (self.awaits_start() || self.says(AWAITING_AGENT_SLOT))
                     .then_some(AWAITING_AGENT_SLOT)
@@ -2656,6 +2695,48 @@ pub fn took(milliseconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run that waits for its chat says which wait it is. Its diagnostic stays
+    /// one that releases before these labels read as tried again.
+    #[test]
+    fn a_run_that_waits_for_its_chat_says_what_for() {
+        let mut firing: Firing = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::nil(),
+            "automation": uuid::Uuid::nil(),
+            "name": "Watch",
+            "revision": 1,
+            "trigger": {"manual": {"request": uuid::Uuid::nil()}},
+            "state": "accepted",
+            "release_pending": false,
+            "cancel_requested": false,
+            "created_ms": 1,
+            "run": crate::model::RunId::new(),
+        }))
+        .unwrap();
+        assert_eq!(firing.waits_for(), None);
+        for (cause, label, note) in [
+            (
+                CHAT_RUNS_COMMAND,
+                AWAITING_COMMAND,
+                "Its chat is still running a command.",
+            ),
+            (CHAT_AT_WORK, AWAITING_CHAT, "Its chat is still at work"),
+            ("out of memory", AWAITING_RETRY, "Trying again: out of"),
+        ] {
+            let diagnostic = format!("{AWAITING_RETRY}: {cause}");
+            assert!(diagnostic.starts_with("Trying again:"));
+            firing.diagnostic = Some(diagnostic);
+            assert_eq!(firing.waits_for(), Some(label));
+            assert_eq!(firing.state_label(), label);
+            assert_eq!(firing.retry_cause(), Some(cause));
+            let said = firing.note().unwrap();
+            assert!(said.starts_with(note), "{said}");
+        }
+        // What stopped one that is over is as it was saved.
+        firing.diagnostic = Some(format!("{AWAITING_RETRY}: {CHAT_RUNS_COMMAND}"));
+        firing.state = FiringState::Cancelled;
+        assert_eq!(firing.note(), firing.diagnostic.as_deref());
+    }
 
     #[test]
     fn a_schedule_reads_as_words_and_a_cron_without_them_as_its_expression() {
