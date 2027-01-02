@@ -87,10 +87,7 @@ pub(super) fn explained(
                 if name.eq_ignore_ascii_case(missing.executable()))
     });
     if let Some(notice) = meant.and_then(|meant| super::uninstalled::notice(&[*meant])) {
-        return Err(AppError::new(
-            "unknown_account",
-            format!("{notice}, and has no accounts"),
-        ));
+        return Err(AppError::new("unknown_account", notice));
     }
     let installed: Vec<AccountInfo> = accounts
         .iter()

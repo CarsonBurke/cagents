@@ -29,6 +29,9 @@ fn bare(accounts: &[AccountInfo]) -> Vec<Provider> {
     let unused = |account: &AccountInfo| {
         account.id.as_str().ends_with("/system")
             && super::raw_name(account).is_none()
+            && account.registered_identity.is_none()
+            && account.observed_identity.is_none()
+            && account.usage.is_none()
             && account.remaining.is_empty()
             && !account.selected_by_caller
     };
@@ -202,14 +205,8 @@ mod tests {
             .unwrap_err()
             .message
         };
-        assert_eq!(
-            of("vibe", None),
-            "vibe isn't installed, and has no accounts"
-        );
-        assert_eq!(
-            of("work", Some(Provider::Vibe)),
-            "vibe isn't installed, and has no accounts"
-        );
+        assert_eq!(of("vibe", None), "vibe isn't installed");
+        assert_eq!(of("work", Some(Provider::Vibe)), "vibe isn't installed");
         let other = of("nosuch", None);
         assert!(
             other.contains("Name one of these:\n  claude  own login"),
