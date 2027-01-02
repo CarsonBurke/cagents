@@ -169,6 +169,13 @@ impl Calls {
         self.calls.contains_key(id)
     }
 
+    /// The call as it is shown now.
+    pub fn shown(&self, id: &str) -> Option<(String, ItemContent)> {
+        let call = self.calls.get(id)?;
+        let body = self.bodies.load(&call.body).unwrap_or_default();
+        Some((format!("tool:{id}"), call.content(&body)))
+    }
+
     pub fn needs_question_title(&self, id: &str) -> bool {
         self.calls
             .get(id)

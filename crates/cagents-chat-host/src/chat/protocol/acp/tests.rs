@@ -2,6 +2,7 @@ use super::*;
 use crate::chat::{ChangeKind, CommandAction, Phase, ToolStatus};
 use std::path::Path;
 
+mod child_steps;
 mod detached_children;
 
 /// Antigravity 1.5.12's `initialize` reply, as captured.
@@ -6658,7 +6659,7 @@ impl AgyRecords {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY,
                  step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0,
-                 step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0)",
+                 step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0, metadata BLOB)",
         )
         .unwrap();
         db
@@ -6689,7 +6690,7 @@ impl AgyRecords {
         }
         self.conversation(&self.parent.clone())
             .execute(
-                "INSERT OR REPLACE INTO steps VALUES (?1, 132, 3, ?2, 0)",
+                "INSERT OR REPLACE INTO steps VALUES (?1, 132, 3, ?2, 0, NULL)",
                 rusqlite::params![step, payload],
             )
             .unwrap();
@@ -6701,7 +6702,7 @@ impl AgyRecords {
         let payload = b"\x2a\x0f\x22\x0d\x12\x0brun_command".to_vec();
         for step in from..from + count {
             db.execute(
-                "INSERT OR REPLACE INTO steps VALUES (?1, 132, 3, ?2, 0)",
+                "INSERT OR REPLACE INTO steps VALUES (?1, 132, 3, ?2, 0, NULL)",
                 rusqlite::params![step, payload],
             )
             .unwrap();

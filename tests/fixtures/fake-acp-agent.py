@@ -753,6 +753,9 @@ class Steps:
                 self.insert(132, 3 if call["status"] == "completed" else 7,
                             self.call(self.calls.pop(update["toolCallId"])))
 
+    def write(self, text):
+        self.add({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+
     def flush(self):
         if self.said is None:
             return
@@ -2008,8 +2011,18 @@ class Agent:
                 "Run `make check` in the project and report whether it passes.")
         invoke = self.invoke_subagent(session, "Release Checker", task)
         child = str(uuid.uuid4())
-        if recorded_identity:
+        own = None
+        if recorded_identity or not two_agents:
             self.record_subagent(session, child, invoke)
+        if not two_agents:
+            # What it does without asking is only in its own conversation.
+            own = Steps(child)
+            own.write("I'll see what the checks run before I run them.")
+            own.add({"sessionUpdate": "tool_call", "toolCallId": "call_read",
+                     "status": "completed", "rawInput": {"CommandLine": "cat Makefile"},
+                     "rawOutput": {"output": "check:\n\tcargo test --workspace\n"}})
+            own.write("`make check` runs the whole workspace's tests.")
+            own.flush()
         self.say(session, "I asked two subagents to work." if two_agents else
                  "I asked a subagent to run the checks. Waiting for its report.")
         self.usage(session)
@@ -2018,7 +2031,11 @@ class Agent:
             if review == "cancelled":
                 return review
         checks = self.subagent_command(session, "make check", "All 214 checks passed.\n",
-                                       sparse=late_identity, child=child)
+                                       sparse=late_identity, child=child, own=own)
+        if own is not None:
+            if checks == "allowed":
+                own.write("`make check` passes: all 214 checks.")
+            own.close()
         if checks == "cancelled":
             return checks
         if checks == "allowed":
@@ -2170,8 +2187,10 @@ class Agent:
         self.say(session, "Every track has reported back.")
         return "end_turn"
 
-    def subagent_command(self, session, line, output, sparse=False, child=None):
-        command = {"toolCallId": f"{child or uuid.uuid4()}:call_{str(uuid.uuid4().int)[:19]}",
+    def subagent_command(self, session, line, output, sparse=False, child=None, own=None):
+        """`own` is the child's conversation, which keeps how the command ended."""
+        call = f"call_{str(uuid.uuid4().int)[:19]}"
+        command = {"toolCallId": f"{child or uuid.uuid4()}:{call}",
                    "name": "run_command", "kind": "execute", "title": line,
                    "rawInput": {"CommandLine": line, "Cwd": session.cwd,
                                 "WaitMsBeforeAsync": 5000}}
@@ -2204,6 +2223,9 @@ class Agent:
             return "cancelled"
         session.update({"sessionUpdate": "tool_call_update", **command, "status": "completed",
                         "rawOutput": {"output": output, "exit_code": 0}}, record=False)
+        if own is not None:
+            own.add({"sessionUpdate": "tool_call", **command, "toolCallId": call,
+                     "status": "completed", "rawOutput": {"output": output, "exit_code": 0}})
         return "allowed"
 
     def index(self):

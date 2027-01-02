@@ -2666,16 +2666,6 @@ impl Runtime {
         let child_has_activity = selected
             .is_some_and(|agent| self.closing_activity(transitioning, Some(agent)).is_some());
         if let Some(agent) = selected.filter(|_| show_transcript) {
-            // Antigravity streams a subagent's steps that need approval, and
-            // may leave out its reads, its messages and its report, so a short
-            // transcript is not a broken one.
-            if self.session.launch.provider == Provider::Antigravity {
-                transcript.push(
-                    design::caption(ANTIGRAVITY_CHILD_STEPS)
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .into(),
-                );
-            }
             if let Some(placeholder) = child_placeholder(agent, child_has_activity) {
                 transcript.push(transcript_body(placeholder, target));
             }

@@ -30,7 +30,14 @@ const ERROR: i64 = 7;
 const INTERRUPTED: i64 = 12;
 const KILLED: &str = "SUBAGENT_STATE_KILLED";
 
-pub(super) struct Records(PathBuf);
+/// The `CortexStepStatus` values of a step that is waiting or under way.
+pub(super) const LIVE: [i64; 5] = [1, 2, 8, 9, 11];
+
+pub(super) struct Records {
+    home: PathBuf,
+    /// Where the conversations work.
+    pub folder: PathBuf,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,7 +57,10 @@ impl Records {
         if recipe.unset_environment.contains("HOME") {
             return None;
         }
-        Some(Self(Provider::Antigravity.session_root(recipe)?))
+        Some(Self {
+            home: Provider::Antigravity.session_root(recipe)?,
+            folder: recipe.working_directory.clone(),
+        })
     }
 
     /// Antigravity 1.5.22 records a spawn step index on the child. That
@@ -170,8 +180,8 @@ impl Records {
         let connection = connection.transaction().ok()?;
         let live = connection
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM steps WHERE status IN (1, 2, 8, 9, 11))",
-                [],
+                "SELECT EXISTS (SELECT 1 FROM steps WHERE status IN (?1, ?2, ?3, ?4, ?5))",
+                LIVE,
                 |row| row.get::<_, bool>(0),
             )
             .ok()?;
@@ -211,7 +221,7 @@ impl Records {
     /// while it has no database, or its files cannot be read.
     pub fn stamp(&self, id: &str) -> Option<Stamp> {
         uuid::Uuid::try_parse(id).ok()?;
-        let directory = self.0.join("conversations");
+        let directory = self.home.join("conversations");
         let mut stamp = Stamp::default();
         for (slot, suffix) in stamp.0.iter_mut().zip(["", "-wal"]) {
             match fs::symlink_metadata(directory.join(format!("{id}.db{suffix}"))) {
@@ -225,7 +235,7 @@ impl Records {
 
     fn missing(&self, id: &str) -> bool {
         uuid::Uuid::try_parse(id).is_ok()
-            && fs::symlink_metadata(self.0.join("conversations").join(format!("{id}.db")))
+            && fs::symlink_metadata(self.home.join("conversations").join(format!("{id}.db")))
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
@@ -233,7 +243,7 @@ impl Records {
     fn record(&self, parent: &str, child: &str) -> Option<Spawn> {
         uuid::Uuid::try_parse(parent).ok()?;
         uuid::Uuid::try_parse(child).ok()?;
-        let root = fs_safety::Root::open(&self.0.canonicalize().ok()?).ok()?;
+        let root = fs_safety::Root::open(&self.home.canonicalize().ok()?).ok()?;
         let record = Path::new("brain")
             .join(parent)
             .join(".system_generated/subagents")
@@ -251,9 +261,9 @@ impl Records {
     }
 
     /// A read-only connection to the conversation `id` that never waits.
-    fn conversation(&self, id: &str) -> Option<Connection> {
+    pub fn conversation(&self, id: &str) -> Option<Connection> {
         uuid::Uuid::try_parse(id).ok()?;
-        let directory = self.0.canonicalize().ok()?.join("conversations");
+        let directory = self.home.canonicalize().ok()?.join("conversations");
         let database = directory.join(format!("{id}.db"));
         if !fs::symlink_metadata(&database).ok()?.is_file() {
             return None;
