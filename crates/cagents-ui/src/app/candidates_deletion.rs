@@ -244,7 +244,7 @@ impl Cagents {
         let lines = group_question::lines(fates, checking > 0, |member| {
             (members[member].worktree.as_ref()).is_some_and(|(_, worktree, _)| loses(worktree))
         });
-        if deletion.changed {
+        if deletion.changed && !going.is_empty() {
             rows.push(super::notice_body(group_question::CHANGED));
         }
         rows.push(group_question::list(

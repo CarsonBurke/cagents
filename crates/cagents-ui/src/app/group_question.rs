@@ -21,9 +21,9 @@ impl Fate {
 }
 
 /// What a question says when a row it listed went or stayed otherwise by the
-/// time it was confirmed: nothing was done, and the list is up to date.
+/// time it was confirmed. It took no row, and the list is up to date.
 pub(super) const CHANGED: &str =
-    "The list changed as you confirmed, so nothing was done. Check it and confirm again.";
+    "The list changed before you confirmed. Check it and confirm again.";
 
 /// A line of the question's list.
 pub(super) enum Line {

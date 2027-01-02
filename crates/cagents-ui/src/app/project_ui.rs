@@ -985,15 +985,19 @@ impl Cagents {
         let Some(row) = self.sidebar_model.project(project) else {
             return Some("The project is no longer open.".into());
         };
-        if self.project_ui.removing.contains_key(&row.repository)
-            || (self.project_ui.closing.contains_key(&project)
-                && !self.project_ui.close_failed.contains(&project))
-        {
+        if self.project_closing(row) {
             return Some("Project removal is already in progress.".into());
         }
         self.project_has_unsaved_editors(project)
             .then(|| "Save or close the files with unsaved changes in this project first.".into())
             .or_else(|| self.project_review_checkout_blocker(project))
+    }
+
+    /// Whether `project` is on its way out of this window.
+    pub(super) fn project_closing(&self, project: &crate::sidebar::SidebarProject) -> bool {
+        self.project_ui.removing.contains_key(&project.repository)
+            || (self.project_ui.closing.contains_key(&project.id)
+                && !self.project_ui.close_failed.contains(&project.id))
     }
 
     pub(super) fn selected_worktree_deletion_blocker(

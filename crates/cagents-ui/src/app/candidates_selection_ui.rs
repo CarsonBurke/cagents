@@ -209,15 +209,17 @@ impl Cagents {
     }
 
     /// Where the open dismissal question takes the keyboard: its action, or
-    /// Cancel where the list changed under the last answer, or a worktree to
-    /// delete would lose something or close a terminal.
+    /// Cancel where the list changed under the last answer or as a review kept
+    /// a worktree, or one to delete would lose something or close a terminal.
     pub(super) fn candidates_dismissal_focus(&self) -> Option<widget::Id> {
         let dialog = match self.candidates_selection_ui.dialog.as_ref()? {
             Dialog::Dismissal(dialog) => dialog,
             Dialog::Deletion(deletion) => return Some(self.candidates_deletion_focus(deletion)),
         };
         let going = dialog.going(&self.dismissal_fates(dialog));
-        let ready = !dialog.changed && self.group_deletion_expected(&going);
+        let refused = dialog.delete_worktrees
+            && self.worktree_deletion_refused(dialog.worktrees().map(|(_, id, _)| id));
+        let ready = !dialog.changed && !refused && self.group_deletion_expected(&going);
         Some(dialog_ui::Question::DismissCandidates.initial_focus_if(
             ready,
             close_focus_id(),
