@@ -461,6 +461,10 @@ pub struct ReleasingTerminal {
     /// Processes the person chose to leave running.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leave: Vec<crate::upgrade::UnreadableProcess>,
+    /// The person chose to close it although processes it started may run on:
+    /// the daemon lets it go without stopping anything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abandon: bool,
     /// The device whose daemon hosts it, named as its pane closed, as the
     /// closed pane no longer says. `None` for the window's own device. Only
     /// that device's daemon is ever asked for the release.
