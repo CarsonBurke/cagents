@@ -273,7 +273,8 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
 }
 
 /// What the conversation ran under outlives its helper, for the one that goes
-/// on with it after its idle process was parked.
+/// on with it after its idle process was parked, under the rules its account
+/// gained meanwhile too.
 #[test]
 fn a_parked_conversation_goes_on_under_the_settings_it_had() {
     if isolated() {
@@ -316,8 +317,14 @@ fn a_parked_conversation_goes_on_under_the_settings_it_had() {
     });
     owner.finish();
 
-    // The account approves everything by the time the conversation goes on.
-    save_settings(&root, "always-proceed");
+    // The account approves everything by the time the conversation goes on,
+    // but for one more thing that it denies.
+    let changed = json!({
+        "toolPermission": "always-proceed",
+        "permissions": {"deny": ["command(added)"]},
+    });
+    let account = crate::agent::antigravity::settings_path(None, &root);
+    fs::write(account, changed.to_string()).unwrap();
     let inspection =
         RemoteActor::inspect_retained_retirement(&owner.0.0.identity.record, &owner.0.0.proof)
             .unwrap();
@@ -350,7 +357,7 @@ fn a_parked_conversation_goes_on_under_the_settings_it_had() {
     assert_eq!(settings_in(&private)["toolPermission"], "strict");
     assert_eq!(
         settings_in(&private)["permissions"]["deny"],
-        json!(["command(example)"])
+        json!(["command(example)", "command(added)"])
     );
     let snapshot = successor.0.snapshot(None).unwrap();
     assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
@@ -410,7 +417,8 @@ fn a_process_that_keeps_a_job_is_not_parked() {
 
 /// One that bypasses permissions comes back in that mode under the sandbox and
 /// rules it had, whatever the account's settings lost since, and under the
-/// rules they gained. It asks under those it last asked under.
+/// rules they gained before it was prepared. It asks under those it last asked
+/// under, and the ones gained since.
 #[test]
 fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
     if isolated() {
@@ -446,8 +454,27 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
     let rules = [Restriction::Sandbox, Restriction::PermissionRules];
     assert_eq!(owner.0.delegation_restrictions(), rules);
 
-    // It keeps them however often it is parked.
-    for _ in 0..2 {
+    // It keeps them however often it is parked. A rule that the account gains
+    // once a resume was prepared counts from the next one.
+    let gains = |rules: Value| {
+        let changed = json!({
+            "toolPermission": "always-proceed",
+            "permissions": {"deny": rules},
+        });
+        fs::write(&account, changed.to_string()).unwrap();
+    };
+    for (gained, late, denied) in [
+        (
+            json!(["command(added)"]),
+            json!(["command(added)", "command(late)"]),
+            json!(["command(other)", "command(added)"]),
+        ),
+        (
+            json!(["command(added)", "command(late)"]),
+            json!(["command(added)", "command(late)"]),
+            json!(["command(other)", "command(added)", "command(late)"]),
+        ),
+    ] {
         eventually(&owner.0, |state| {
             owner
                 .0
@@ -456,11 +483,7 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
                 .unwrap()
         });
         owner.finish();
-        let changed = json!({
-            "toolPermission": "always-proceed",
-            "permissions": {"deny": ["command(added)"]},
-        });
-        fs::write(&account, changed.to_string()).unwrap();
+        gains(gained);
         let inspection =
             RemoteActor::inspect_retained_retirement(&owner.0.0.identity.record, &owner.0.0.proof)
                 .unwrap();
@@ -486,7 +509,7 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
             chat::protocol::create_for_antigravity_policy_resume(&next.launch, &kept.policy)
                 .unwrap();
         let before = launches(&root).len();
-        owner = start_created(&next, created, || {}, |_| {});
+        owner = start_created(&next, created, || gains(late), |_| {});
         let started = launches(&root);
         assert_eq!(started.len(), before + 1, "{started:?}");
         assert!(
@@ -496,7 +519,7 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
         );
         let private = private_settings(&started[before], &next.launch).expect("its own copy");
         let mut kept = restricted.clone();
-        kept["permissions"]["deny"] = json!(["command(other)", "command(added)"]);
+        kept["permissions"]["deny"] = denied;
         assert_eq!(settings_in(&private), kept);
         assert_eq!(
             owner.0.snapshot(None).unwrap().permission_mode.as_deref(),
@@ -519,7 +542,7 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
     assert_eq!(settings_in(&private)["toolPermission"], "strict");
     assert_eq!(
         settings_in(&private)["permissions"]["deny"],
-        json!(["command(example)"])
+        json!(["command(example)", "command(added)", "command(late)"])
     );
 }
 

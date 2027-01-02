@@ -11,8 +11,8 @@ use super::{
 };
 use crate::agent::Provider;
 use crate::agent::antigravity::{
-    ACP_HOME_ALIAS, BYPASS_SWITCH, HOME_OPTION, TERMINAL_STRICT_SETTINGS, ToolPermission,
-    read_settings, same_name, selected_home, spelled, terminal_settings_options,
+    ACP_HOME_ALIAS, BYPASS_SWITCH, HOME_OPTION, TERMINAL_STRICT_SETTINGS, read_settings, same_name,
+    selected_home, spelled, terminal_settings_options,
 };
 use crate::agent_execution::permission::Restriction;
 use crate::chat::{self, Launch, failure::permission, protocol::RecordedMode};
@@ -294,28 +294,18 @@ impl StartupPermissionPolicy {
         self.preserves_tool_rules() || self.pinned.is_some()
     }
 
-    /// This policy for a conversation of `launch` that is started again. One
-    /// that bypasses permissions also takes what its account restricts since.
+    /// This policy for a conversation of `launch` that is started again, with
+    /// what its account restricts since.
     pub(super) fn started_again(&self, launch: &Launch) -> Self {
         let mut policy = self.clone();
-        if policy.mode != chat::ANTIGRAVITY_BYPASS {
-            return policy;
-        }
-        let Some(kept) = policy.bypass.take().map(Arc::unwrap_or_clone) else {
-            return policy;
+        let settings = if policy.mode == chat::ANTIGRAVITY_BYPASS {
+            &mut policy.bypass
+        } else {
+            &mut policy.pinned
         };
-        let account = settings_root(launch)
-            .ok_or_else(|| std::io::Error::other(permission::NO_ACCOUNT_DIRECTORY))
-            .and_then(|root| read_settings(&root.join(SETTINGS_FILE)))
-            .map(Option::unwrap_or_default)
-            .unwrap_or_else(|error| {
-                tracing::warn!(
-                    %error,
-                    "cannot read the account's settings for a resumed Antigravity conversation that bypasses permissions; what they restrict since is not added to the ones it had"
-                );
-                kept.clone()
-            });
-        policy.bypass = Some(Arc::new(tightened(kept, &account)));
+        *settings = settings
+            .take()
+            .map(|kept| with_account_restrictions(launch, kept));
         policy
     }
 
@@ -427,22 +417,30 @@ pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<
 /// `previous` ones, or the account's as they are now, unchanged. Its process
 /// reads a copy, so that it can be started again under the sandbox and
 /// permission rules it had. None where the account's can't be read or a copy
-/// might not mean the same: the process then goes by the account's own.
+/// might not mean the same: the process then goes by the account's own. One
+/// that had settings of its own isn't started without them.
 pub(super) fn bypass_settings(
     launch: &Launch,
     arguments: &[String],
     previous: Option<Arc<SettingsDocument>>,
-) -> Option<PermissionSettings> {
-    let root = settings_root(launch)?;
+) -> Result<Option<PermissionSettings>, String> {
+    let Some(root) = settings_root(launch) else {
+        return match previous {
+            Some(_) => Err(permission::NO_ACCOUNT_DIRECTORY.into()),
+            None => Ok(None),
+        };
+    };
     let mut arguments_left = arguments.iter();
     let mut directories = vec![launch.recipe.working_directory.clone()];
     // launch emits a separate value for every option, even when the
     // original used '='. A value named "--add-dir" isn't another option.
     while let Some(argument) = arguments_left.next() {
         if Provider::Antigravity.is_value_option(argument) {
-            let value = arguments_left.next()?;
+            let value = arguments_left
+                .next()
+                .ok_or_else(|| format!("Missing value for {argument}"))?;
             if argument == "--add-dir" {
-                directories.push(added_directory(launch, value).ok()?);
+                directories.push(added_directory(launch, value)?);
             }
         }
     }
@@ -455,7 +453,7 @@ pub(super) fn bypass_settings(
     }
     let document = match previous {
         Some(previous) => previous,
-        None if elsewhere.is_some() => return None,
+        None if elsewhere.is_some() => return Ok(None),
         None => match read_plain(&root.join(SETTINGS_FILE)).map(Option::unwrap_or_default) {
             Ok(account) => Arc::new(account),
             Err(error) => {
@@ -463,11 +461,11 @@ pub(super) fn bypass_settings(
                     %error,
                     "cannot copy the account's settings for an Antigravity conversation that bypasses permissions; it goes by the account's own file and is not paused"
                 );
-                return None;
+                return Ok(None);
             }
         },
     };
-    Some(PermissionSettings {
+    Ok(Some(PermissionSettings {
         delegation_restrictions: crate::agent::antigravity::restrictions(
             arguments, &document, false,
         ),
@@ -475,7 +473,41 @@ pub(super) fn bypass_settings(
         root,
         directory: None,
         complete: elsewhere.is_none(),
-    })
+    }))
+}
+
+/// The setting that decides what Antigravity asks about, whatever its mode.
+const PERMISSION: &str = "toolPermission";
+
+fn is_strict(permission: &Value) -> bool {
+    permission.as_str() == Some("strict")
+}
+
+/// Has `settings` give `name` this `value`, in one spelling.
+fn set(settings: &mut SettingsDocument, name: &str, value: Value) {
+    settings.retain(|key, _| !same_name(key, name));
+    settings.insert(name.into(), value);
+}
+
+/// The settings a conversation of `launch` `kept`, with whatever its account
+/// restricts since. Where the account's can't be read, nothing is added.
+pub(super) fn with_account_restrictions(
+    launch: &Launch,
+    kept: Arc<SettingsDocument>,
+) -> Arc<SettingsDocument> {
+    let kept = Arc::unwrap_or_clone(kept);
+    let account = settings_root(launch)
+        .ok_or_else(|| std::io::Error::other(permission::NO_ACCOUNT_DIRECTORY))
+        .and_then(|root| read_settings(&root.join(SETTINGS_FILE)))
+        .map(Option::unwrap_or_default)
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                "cannot read the account's settings for an Antigravity conversation that is started again; what they restrict since is not added to the ones it had"
+            );
+            kept.clone()
+        });
+    Arc::new(tightened(kept, &account))
 }
 
 /// `kept` with whatever `account` restricts beyond it. Antigravity 1.6.4 reads
@@ -489,11 +521,6 @@ pub(super) fn bypass_settings(
 /// counts whatever any of them restricts.
 fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> SettingsDocument {
     let is_on = |value: &Value| value.as_bool() == Some(true);
-    let is_strict = |value: &Value| value.as_str() == Some("strict");
-    let set = |kept: &mut SettingsDocument, name: &str, value: Value| {
-        kept.retain(|key, _| !same_name(key, name));
-        kept.insert(name.into(), value);
-    };
     const SANDBOX: &str = "enableTerminalSandbox";
     if spelled(&kept, SANDBOX).any(is_on) || spelled(account, SANDBOX).any(is_on) {
         set(&mut kept, SANDBOX, true.into());
@@ -506,7 +533,6 @@ fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> Settings
             set(&mut kept, grant, false.into());
         }
     }
-    const PERMISSION: &str = "toolPermission";
     if spelled(&kept, PERMISSION).any(is_strict) || spelled(account, PERMISSION).any(is_strict) {
         set(&mut kept, PERMISSION, "strict".into());
     }
@@ -598,36 +624,31 @@ fn settings_root(launch: &Launch) -> Option<PathBuf> {
 }
 
 /// ACP's Default mode can still follow a looser `toolPermission` from the
-/// account. Decides the private settings document that pins the permission
-/// policy for the process's whole lifetime: the `previous` one, or the
-/// account's settings as they are now.
+/// account, by any spelling of its name. Decides the private settings document
+/// that pins the permission policy for the process's whole lifetime: the
+/// `previous` one, or the account's settings as they are now.
 pub(super) fn permission_settings(
     launch: &Launch,
     arguments: &[String],
     previous: Option<&SettingsDocument>,
 ) -> Result<PermissionSettings, String> {
     let root = settings_root(launch).ok_or(permission::NO_ACCOUNT_DIRECTORY)?;
-    let settings = match previous {
+    let mut settings = match previous {
         Some(previous) => previous.clone(),
-        None => {
-            let mut settings = read_settings(&root.join(SETTINGS_FILE))
-                .map_err(permission::account_settings_unread)?
-                .unwrap_or_default();
-            let carries_strict = terminal_settings_options(&launch.recipe.arguments)
-                .last()
-                .is_some_and(|(_, value)| value == Some(TERMINAL_STRICT_SETTINGS));
-            let permission = if carries_strict
-                || ToolPermission::from_settings(&settings) == Some(ToolPermission::Strict)
-            {
-                "strict"
-            } else {
-                "request-review"
-            };
-            settings.insert("toolPermission".into(), permission.into());
-            settings.insert("agentMode".into(), "".into());
-            settings
-        }
+        None => read_settings(&root.join(SETTINGS_FILE))
+            .map_err(permission::account_settings_unread)?
+            .unwrap_or_default(),
     };
+    let carries_strict = terminal_settings_options(&launch.recipe.arguments)
+        .last()
+        .is_some_and(|(_, value)| value == Some(TERMINAL_STRICT_SETTINGS));
+    let permission = if carries_strict || spelled(&settings, PERMISSION).any(is_strict) {
+        "strict"
+    } else {
+        "request-review"
+    };
+    set(&mut settings, PERMISSION, permission.into());
+    set(&mut settings, "agentMode", "".into());
     let delegation_restrictions =
         crate::agent::antigravity::restrictions(arguments, &settings, true);
     Ok(PermissionSettings {
@@ -1077,6 +1098,126 @@ mod tests {
                 .is_err_and(|error| permission::is_reported(&error))
         );
         assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
+    }
+
+    /// One that asks again is given what its account restricts since, and
+    /// nothing that it allows since. What can't be read adds nothing.
+    #[test]
+    fn a_paused_chat_that_asks_takes_what_its_account_restricts_since() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let launch = launch_of(
+            &[
+                HOME_OPTION,
+                home.path().to_str().unwrap(),
+                "--mode",
+                "default",
+            ],
+            None,
+        );
+        let source = root.join(SETTINGS_FILE);
+        let account = |settings: Value| std::fs::write(&source, settings.to_string()).unwrap();
+        let started = |previous: Option<&SettingsDocument>| {
+            let settings = permission_settings(&launch, &["acp".into()], previous).unwrap();
+            (settings.document, settings.delegation_restrictions)
+        };
+        account(json!({
+            "toolPermission": "always-proceed",
+            "agentMode": "auto",
+            "permissions": {"allow": ["command(a)", "command(b)"], "deny": ["command(c)"]},
+        }));
+        let policy = StartupPermissionPolicy {
+            mode: "default".into(),
+            pinned: Some(started(None).0),
+            bypass: None,
+        };
+        let resumed = || {
+            let pinned = policy.started_again(&launch).pinned.unwrap();
+            let (document, restrictions) = started(Some(&pinned));
+            (Value::Object((*document).clone()), restrictions)
+        };
+        let had = json!({
+            "toolPermission": "request-review",
+            "agentMode": "",
+            "permissions": {"allow": ["command(a)", "command(b)"], "deny": ["command(c)"]},
+        });
+        assert_eq!(resumed().0, had);
+        // Approving everything, or more, is for new chats.
+        account(json!({
+            "toolPermission": "always-proceed",
+            "agentMode": "auto",
+            "permissions": {"allow": ["command(a)", "command(b)", "command(*)"]},
+        }));
+        assert_eq!(resumed().0, had);
+
+        account(json!({
+            "toolPermission": "strict",
+            "enableTerminalSandbox": true,
+            "permissions": {"allow": ["command(b)"], "ask": ["command(e)"], "deny": ["command(d)"]},
+        }));
+        let (settings, restrictions) = resumed();
+        assert_eq!(
+            settings,
+            json!({
+                "toolPermission": "strict",
+                "agentMode": "",
+                "enableTerminalSandbox": true,
+                "permissions": {
+                    "allow": ["command(b)"],
+                    "ask": ["command(e)"],
+                    "deny": ["command(c)", "command(d)"],
+                },
+            })
+        );
+        assert!(
+            restrictions.contains(&Restriction::Sandbox),
+            "{restrictions:?}"
+        );
+
+        std::fs::write(&source, "{").unwrap();
+        assert_eq!(resumed().0, had);
+        // An account without settings allows nothing by itself.
+        std::fs::remove_file(&source).unwrap();
+        assert_eq!(resumed().0["permissions"], json!({"deny": ["command(c)"]}));
+    }
+
+    /// Antigravity takes a name in any case, and the last of several, so none
+    /// may stay beside the one that is pinned.
+    #[test]
+    fn a_chat_that_asks_pins_every_spelling_of_what_it_asks_about() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        let launch = launch_of(&[HOME_OPTION, home.path().to_str().unwrap()], None);
+        for (ambient, pinned) in [("always-proceed", "request-review"), ("strict", "strict")] {
+            let settings = json!({"tool_permission": ambient, "AgentMode": "auto"});
+            std::fs::write(root.join(SETTINGS_FILE), settings.to_string()).unwrap();
+            let settings = permission_settings(&launch, &[], None).unwrap();
+            assert_eq!(
+                Value::Object((*settings.document).clone()),
+                json!({"toolPermission": pinned, "agentMode": ""})
+            );
+        }
+    }
+
+    /// A conversation that bypasses permissions isn't started without the
+    /// rules it had because nothing says where its account is.
+    #[test]
+    fn a_bypassed_chat_with_rules_of_its_own_needs_its_account_directory() {
+        let mut launch = launch_of(&[BYPASS_SWITCH], None);
+        launch.recipe.environment.remove("HOME");
+        launch.recipe.unset_environment.insert("HOME".into());
+        assert!(settings_root(&launch).is_none());
+        let kept = json!({"permissions": {"deny": ["command(a)"]}});
+        let Value::Object(kept) = kept else {
+            unreachable!();
+        };
+        assert!(
+            bypass_settings(&launch, &[], Some(Arc::new(kept)))
+                .is_err_and(|error| error == permission::NO_ACCOUNT_DIRECTORY)
+        );
+        assert!(bypass_settings(&launch, &[], None).unwrap().is_none());
     }
 
     /// A conversation with permissions bypassed keeps the account's own
