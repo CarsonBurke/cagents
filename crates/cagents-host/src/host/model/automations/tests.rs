@@ -2318,6 +2318,19 @@ fn a_bots_chat_that_opens_with_a_permission_request_goes_by_its_bot() {
     assert_eq!(unsaved.name(Some(&heading)), None);
 }
 
+/// So is one told only who it is, in words every run opens with.
+#[test]
+fn a_bot_told_only_who_it_is_names_its_chat() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.name = "Release notes".into();
+    definition.prompt = "You are the release reviewer. Read docs/release.md first.".into();
+    let (_, _, agent) = completed_run(&mut registry, definition);
+    assert_eq!(
+        registry.agent_labels().unwrap(),
+        [(agent.id, "Release notes".to_owned())]
+    );
+}
+
 #[test]
 fn a_fresh_automation_replaces_its_previous_pane_every_run() {
     use crate::{
