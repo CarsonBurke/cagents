@@ -166,6 +166,7 @@ fn put_back(runs: &[Run], items: &mut Vec<Arc<Item>>, held: &[Arc<Item>]) -> Res
         return Ok(());
     }
     let most = items.len() + held.len();
+    let mut placed = vec![false; held.len()];
     let mut sent = std::mem::take(items).into_iter();
     for run in runs {
         match *run {
@@ -178,6 +179,11 @@ fn put_back(runs: &[Run], items: &mut Vec<Arc<Item>>, held: &[Arc<Item>]) -> Res
             }
             Run::Held { first, count } => {
                 let end = first.checked_add(count).ok_or(Misplaced)?;
+                for seen in placed.get_mut(first..end).ok_or(Misplaced)? {
+                    if std::mem::replace(seen, true) {
+                        return Err(Misplaced);
+                    }
+                }
                 items.extend_from_slice(held.get(first..end).ok_or(Misplaced)?);
             }
         }
@@ -485,12 +491,27 @@ mod tests {
         ));
         assert!(refused(vec![Run::Sent(2)], 1));
         assert!(refused(vec![Run::Held { first: 0, count: 1 }], 1));
-        // The same again and again.
+        // The same again and again, including duplicates within `most`.
         assert!(refused(vec![Run::Held { first: 0, count: 2 }; 2], 0));
+        assert!(refused(vec![Run::Held { first: 0, count: 1 }; 2], 0));
         assert!(!refused(
             vec![Run::Held { first: 0, count: 2 }, Run::Sent(1)],
             1
         ));
+
+        let three = conversation(
+            vec![said("a", "one"), said("b", "two"), said("c", "three")],
+            Vec::new(),
+        );
+        let mut snapshot = conversation(Vec::new(), Vec::new());
+        let overlapping = Places {
+            items: vec![
+                Run::Held { first: 0, count: 2 },
+                Run::Held { first: 1, count: 1 },
+            ],
+            subagents: BTreeMap::new(),
+        };
+        assert_eq!(overlapping.put_back(&mut snapshot, &three), Err(Misplaced));
 
         let mut snapshot = conversation(Vec::new(), Vec::new());
         let places = Places {

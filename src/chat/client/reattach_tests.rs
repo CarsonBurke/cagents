@@ -84,13 +84,12 @@ impl Daemon {
         ipc::write_frame(&mut self.stream, &understood.with_frame(answer)).unwrap();
     }
 
-    /// The next request, and its ID.
-    fn hears(&mut self) -> (u64, Asked) {
+    /// The next request, and its ID, or `None` when the client closed.
+    fn try_hears(&mut self) -> Option<(u64, Asked)> {
         let frame = self
             .codec
             .read_decoding(&mut self.stream, Frame::<ClientEnvelope>::decode)
-            .unwrap()
-            .unwrap();
+            .unwrap()?;
         let (request_id, session, asked) = match frame {
             Frame::Baseline(envelope) => {
                 let ClientRequest::ChatAttach { session } = envelope.request else {
@@ -105,7 +104,12 @@ impl Daemon {
             }
         };
         assert_eq!(session, self.session);
-        (request_id, asked)
+        Some((request_id, asked))
+    }
+
+    /// The next request, and its ID.
+    fn hears(&mut self) -> (u64, Asked) {
+        self.try_hears().expect("client asked for a request")
     }
 
     fn says(&mut self, request_id: Option<u64>, message: ServerMessage) {
@@ -130,6 +134,18 @@ impl Daemon {
         self.codec.write(&mut self.stream, &reply.wire()).unwrap();
     }
 
+    fn corrupt_reply(&mut self, request_id: u64) {
+        let reply = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            request_id,
+            self.proof(),
+            ChatReattach::CAPABILITY,
+            "not valid places json",
+        )
+        .unwrap();
+        self.codec.write(&mut self.stream, &reply.wire()).unwrap();
+    }
+
     fn attaches(&mut self, request_id: u64, snapshot: Snapshot) {
         let session = self.session.clone();
         self.says(
@@ -141,12 +157,8 @@ impl Daemon {
     }
 }
 
-/// Has a client that still has `held` attach to a conversation of `daemon`.
-fn attach(
-    held: Option<Arc<Snapshot>>,
-    daemon: impl FnOnce(&mut Daemon) + Send + 'static,
-) -> Result<ClientHandle, StartFailure> {
-    let session = Session {
+fn test_session() -> Session {
+    Session {
         id: TerminalId::new(),
         launch: crate::chat::Launch {
             provider: crate::agent::Provider::Claude,
@@ -164,7 +176,15 @@ fn attach(
         terminal: None,
         owned_codex_listener: None,
         native_continuity: Default::default(),
-    };
+    }
+}
+
+/// Has a client that still has `held` attach to a conversation of `daemon`.
+fn attach(
+    held: Option<Arc<Snapshot>>,
+    daemon: impl FnOnce(&mut Daemon) + Send + 'static,
+) -> Result<ClientHandle, StartFailure> {
+    let session = test_session();
     let (client, stream) = UnixStream::pair().unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -188,6 +208,54 @@ fn attach(
     );
     peer.join().unwrap();
     attached
+}
+
+/// Has a client that still has `held` attach, opening a second stream if it
+/// needs to reconnect plainly without `held`.
+fn attach_retrying(
+    held: Option<Arc<Snapshot>>,
+    daemon: impl FnOnce(Daemon, Daemon) + Send + 'static,
+) -> (Result<ClientHandle, StartFailure>, usize) {
+    let session = test_session();
+    let make_pair = || {
+        let (client, stream) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        (
+            client,
+            Daemon {
+                session: session.clone(),
+                stream,
+                codec: FrameCodec::new(ipc::MAX_FRAME_BYTES),
+            },
+        )
+    };
+    let (client1, peer1) = make_pair();
+    let (client2, peer2) = make_pair();
+    let streams = Arc::new(Mutex::new(VecDeque::from([client1, client2])));
+    let remaining = Arc::clone(&streams);
+    let peer = thread::spawn(move || daemon(peer1, peer2));
+    let attached = ClientHandle::connect_retrying_plainly(
+        crate::device::registry().primary(),
+        move || {
+            Ok(streams
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("at most two connections"))
+        },
+        Reconnect { session, held },
+        Intent::Restore,
+        None,
+        false,
+        None,
+        WindowEnvironment::Inherit,
+        |_| {},
+    );
+    peer.join().unwrap();
+    let unused = remaining.lock().unwrap().len();
+    (attached, unused)
 }
 
 /// The messages in the client's hands are the ones it had, and with them what
@@ -243,49 +311,134 @@ fn a_client_with_nothing_left_asks_plainly() {
 }
 
 /// A conversation is never shown with messages missing or in a wrong place.
+/// On a single connection, a mismatch or unreadable reply closes cleanly
+/// without sending a second attach on the same connection.
 #[test]
-fn all_of_it_is_asked_for_when_the_messages_left_have_no_place_in_it() {
+fn a_single_connection_does_not_ask_again_on_mismatch_or_bad_reply() {
+    enum ReplyKind {
+        WrongPlaces,
+        MissingPlaces,
+        CorruptPlaces,
+    }
     let one_more = {
         let mut conversation = conversation(&["a", "b"]);
         Held::of(&conversation, PROTOCOL_VERSION).leave_out(&mut conversation, PROTOCOL_VERSION)
     };
-    for places in [Some(one_more), None] {
-        let client = attach(Some(Arc::new(conversation(&["a"]))), |daemon| {
+    for kind in [
+        ReplyKind::WrongPlaces,
+        ReplyKind::MissingPlaces,
+        ReplyKind::CorruptPlaces,
+    ] {
+        let places = one_more.clone();
+        let failure = attach(Some(Arc::new(conversation(&["a"]))), move |daemon| {
             daemon.greets(true);
-            let (request, _) = daemon.hears();
-            if let Some(places) = places {
-                daemon.replies(request, places);
+            let (request, asked) = daemon.hears();
+            assert!(matches!(asked, Asked::AllBut(_)));
+            match kind {
+                ReplyKind::WrongPlaces => {
+                    daemon.replies(request, places);
+                    daemon.attaches(request, conversation(&["c"]));
+                }
+                ReplyKind::MissingPlaces => {
+                    daemon.attaches(request, conversation(&["c"]));
+                }
+                ReplyKind::CorruptPlaces => {
+                    daemon.corrupt_reply(request);
+                }
             }
-            daemon.attaches(request, conversation(&["c"]));
-            assert_eq!(daemon.hears(), (request, Asked::Everything));
-            daemon.attaches(request, conversation(&["a", "b", "c"]));
+            assert_eq!(daemon.try_hears(), None);
         })
+        .err()
         .unwrap();
+        assert_eq!(failure.recovery, crate::chat::Recovery::Retry);
+    }
+}
+
+/// When the messages left don't fit or the reply cannot be decoded, the client
+/// reconnects on a fresh connection without `held` and asks plainly.
+#[test]
+fn all_of_it_is_asked_for_on_a_fresh_connection_when_reattach_does_not_fit() {
+    enum ReplyKind {
+        WrongPlaces,
+        MissingPlaces,
+        CorruptPlaces,
+    }
+    let one_more = {
+        let mut conversation = conversation(&["a", "b"]);
+        Held::of(&conversation, PROTOCOL_VERSION).leave_out(&mut conversation, PROTOCOL_VERSION)
+    };
+    for kind in [
+        ReplyKind::WrongPlaces,
+        ReplyKind::MissingPlaces,
+        ReplyKind::CorruptPlaces,
+    ] {
+        let places = one_more.clone();
+        let (result, unused) = attach_retrying(
+            Some(Arc::new(conversation(&["a"]))),
+            move |mut first, mut second| {
+                first.greets(true);
+                let (request, asked) = first.hears();
+                assert!(matches!(asked, Asked::AllBut(_)));
+                match kind {
+                    ReplyKind::WrongPlaces => {
+                        first.replies(request, places);
+                        first.attaches(request, conversation(&["c"]));
+                    }
+                    ReplyKind::MissingPlaces => {
+                        first.attaches(request, conversation(&["c"]));
+                    }
+                    ReplyKind::CorruptPlaces => {
+                        first.corrupt_reply(request);
+                    }
+                }
+                assert_eq!(first.try_hears(), None);
+                drop(first);
+
+                second.greets(true);
+                let (request, asked) = second.hears();
+                assert_eq!(asked, Asked::Everything);
+                second.attaches(request, conversation(&["a", "b", "c"]));
+            },
+        );
+        assert_eq!(unused, 0);
+        let client = result.unwrap();
         assert_eq!(ids(&client.snapshot()), ["a", "b", "c"]);
     }
 }
 
-/// Whatever stood in the way of leaving messages out needn't stand in the way
-/// of the conversation. If something does, that is what the client is told.
+/// A refusal from the daemon is surfaced directly without sending another
+/// attach on the same connection or reconnecting to mask it.
 #[test]
-fn a_client_that_is_refused_asks_plainly() {
+fn a_client_that_is_refused_surfaces_the_refusal_without_asking_again() {
     let refusal = |why: &str| {
-        ServerMessage::Error(ProtocolError::new(ProtocolErrorCode::Internal, why, false))
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::NotAdmitted,
+            why,
+            false,
+        ))
     };
-    let refused = |granted: bool| {
-        attach(Some(Arc::new(conversation(&["a"]))), move |daemon| {
-            daemon.greets(true);
-            let (request, _) = daemon.hears();
-            daemon.says(Some(request), refusal("nothing can be left out"));
-            assert_eq!(daemon.hears(), (request, Asked::Everything));
-            if granted {
-                daemon.attaches(request, conversation(&["a", "b"]));
-            } else {
-                daemon.says(Some(request), refusal("the conversation is gone"));
-            }
-        })
-    };
-    assert_eq!(ids(&refused(true).unwrap().snapshot()), ["a", "b"]);
-    let failure = refused(false).err().unwrap();
+    let single = attach(Some(Arc::new(conversation(&["a"]))), move |daemon| {
+        daemon.greets(true);
+        let (request, _) = daemon.hears();
+        daemon.says(Some(request), refusal("the conversation is gone"));
+        assert_eq!(daemon.try_hears(), None);
+    })
+    .err()
+    .unwrap();
+    assert_eq!(single.message, "the conversation is gone");
+    assert_eq!(single.recovery, crate::chat::Recovery::NotAdmitted);
+
+    let (retrying, unused) = attach_retrying(
+        Some(Arc::new(conversation(&["a"]))),
+        move |mut first, _second| {
+            first.greets(true);
+            let (request, _) = first.hears();
+            first.says(Some(request), refusal("the conversation is gone"));
+            assert_eq!(first.try_hears(), None);
+        },
+    );
+    let failure = retrying.err().unwrap();
+    assert_eq!(unused, 1);
     assert_eq!(failure.message, "the conversation is gone");
+    assert_eq!(failure.recovery, crate::chat::Recovery::NotAdmitted);
 }

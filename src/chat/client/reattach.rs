@@ -27,6 +27,8 @@ pub(super) struct Reattachment {
     held: Arc<Snapshot>,
     /// Where those belong in what is sent, once the daemon has said so.
     places: Option<Places>,
+    /// Whether the daemon's reply could not be decoded.
+    decode_failed: bool,
 }
 
 impl Reattachment {
@@ -48,6 +50,7 @@ impl Reattachment {
             session: session.clone(),
             held: held.filter(|held| !held.items.is_empty())?,
             places: None,
+            decode_failed: false,
         })
     }
 
@@ -89,10 +92,20 @@ impl Reattachment {
             return Ok(false);
         }
         // A payload reads the same whatever protocol the connection speaks.
-        let ChatReattachReply(places) =
-            ipc::decoding_from(PROTOCOL_VERSION, || reply.decode_payload())?;
-        self.places = Some(places);
-        Ok(true)
+        match ipc::decoding_from(PROTOCOL_VERSION, || reply.decode_payload()) {
+            Ok(ChatReattachReply(places)) => {
+                self.places = Some(places);
+                Ok(true)
+            }
+            Err(error) => {
+                self.decode_failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn decode_failed(&self) -> bool {
+        self.decode_failed
     }
 
     /// Puts the messages held back into what was sent. Returns whether they
@@ -101,12 +114,5 @@ impl Reattachment {
         self.places
             .as_ref()
             .is_some_and(|places| places.put_back(sent, &self.held).is_ok())
-    }
-
-    /// The request for all of the conversation.
-    pub(super) fn plainly(self) -> ClientRequest {
-        ClientRequest::ChatAttach {
-            session: self.session,
-        }
     }
 }
